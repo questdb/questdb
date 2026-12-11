@@ -212,7 +212,7 @@ public abstract class AbstractNoRecordSampleByCursor extends AbstractSampleByCur
         }
 
         long from = Long.MIN_VALUE;
-        if (tzOffset == 0 && fixedOffset == Long.MIN_VALUE) {
+        if (!isCalendarAligned()) {
             // this is the default path, we align time intervals to the first observation
             timestampSampler.setStart(timestamp);
         } else {

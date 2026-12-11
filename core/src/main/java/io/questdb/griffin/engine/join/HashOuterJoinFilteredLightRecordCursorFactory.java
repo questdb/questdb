@@ -329,12 +329,20 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
 
             @Override
             public long chainSize(MapValue value) {
-                return slaveChain.getCursor(value.getInt(0)).remaining();
+                final LongChain.Cursor cursor = slaveChain.getCursor(value.getInt(0));
+                long count = 0;
+                while (cursor.hasNext()) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                    cursor.next();
+                    count++;
+                }
+                return count;
             }
 
             @Override
             public boolean hasPassingSlaveRow(Function filter, Record joined) {
                 for (long i = 0, n = slaveChain.valueCount(); i < n; i++) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                     slaveCursor.recordAt(slaveRecord, slaveChain.valueAt(i));
                     if (filter.getBool(joined)) {
                         return true;
@@ -422,8 +430,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
 
             if (slaveChainCursor != null) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 while (slaveChainCursor.hasNext()) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                     slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
                     if (filter.getBool(record)) {
                         MapKey keys = matchIdsMap.withKey();
@@ -438,13 +446,14 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             while (masterCursor.hasNext()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 hasSlave(true);
-                nullKeys.matchNullKeyRows(record, slaveRecord, matchIdsMap);
+                nullKeys.matchNullKeyRows(record, slaveRecord, matchIdsMap, circuitBreaker);
                 MapKey key = joinKeyMap.withKey();
                 key.put(masterRecord, masterCursorSink);
                 MapValue value = key.findValue();
                 if (value != null) {
                     slaveChainCursor = slaveChain.getCursor(value.getInt(0));
                     while (slaveChainCursor.hasNext()) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                         slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
                         hasSlave(true);
                         if (filter.getBool(record)) {
@@ -471,6 +480,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             while (true) {
                 if (unmatchedChainCursor != null) {
                     while (unmatchedChainCursor.hasNext()) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                         slaveCursor.recordAt(slaveRecord, unmatchedChainCursor.next());
                         if (nullKeys.isSlaveRowUnmatched(record, slaveRecord, matchIdsMap)) {
                             return true;
@@ -601,9 +611,9 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
 
             if (slaveChainCursor != null && slaveChainCursor.hasNext()) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 record.hasSlave(true);
                 while (slaveChainCursor.hasNext()) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                     slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
                     if (filter.getBool(record)) {
                         return true;
@@ -620,6 +630,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 if (value != null) {
                     slaveChainCursor = slaveChain.getCursor(value.getInt(0));
                     while (slaveChainCursor.hasNext()) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                         slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
                         if (filter.getBool(record)) {
                             return true;
@@ -706,8 +717,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
 
             if (slaveChainCursor != null) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 while (slaveChainCursor.hasNext()) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                     slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
                     if (record.hasMaster()) {
                         if (filter.getBool(record)) {
@@ -726,13 +737,14 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
 
             while (masterCursor.hasNext()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                nullKeys.matchNullKeyRows(record, slaveRecord, matchIdsMap);
+                nullKeys.matchNullKeyRows(record, slaveRecord, matchIdsMap, circuitBreaker);
                 MapKey key = joinKeyMap.withKey();
                 key.put(masterRecord, masterKeySink);
                 MapValue value = key.findValue();
                 if (value != null) {
                     slaveChainCursor = slaveChain.getCursor(value.getInt(0));
                     while (slaveChainCursor.hasNext()) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                         slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
                         if (filter.getBool(record)) {
                             MapKey keys = matchIdsMap.withKey();
@@ -758,6 +770,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 }
                 slaveChainCursor = slaveChain.getCursor(chainHead);
                 while (slaveChainCursor.hasNext()) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                     slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
                     if (nullKeys.isSlaveRowUnmatched(record, slaveRecord, matchIdsMap)) {
                         return true;

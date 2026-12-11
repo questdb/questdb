@@ -746,7 +746,10 @@ impl TryFrom<u8> for FieldRepetition {
 ///   under [`FooterFeatureFlags::HEADER_ASCII_VALID_BIT`]; it can be wrong, see there.
 /// - bits 2-3: FIELD_REPETITION (2 bits)
 /// - bit 4: DESCENDING (for sorted columns)
-/// - bits 5-31: reserved
+/// - bit 5: UNSIGNED_INT (parquet logical/converted type is UINT_8/16/32/64;
+///   used by `_pm` pruning to decline signed min/max comparisons on third-party
+///   unsigned integer columns)
+/// - bits 6-31: reserved
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 pub struct ColumnFlags(pub i32);
 
@@ -756,6 +759,7 @@ impl ColumnFlags {
     const REPETITION_SHIFT: u32 = 2;
     const REPETITION_MASK: i32 = 0b11 << Self::REPETITION_SHIFT;
     const DESCENDING_BIT: i32 = 1 << 4;
+    pub const UNSIGNED_INT_BIT: i32 = 1 << 5;
 
     pub const fn new() -> Self {
         Self(0)
@@ -778,6 +782,10 @@ impl ColumnFlags {
         self.0 & Self::DESCENDING_BIT != 0
     }
 
+    pub const fn is_unsigned_int(self) -> bool {
+        self.0 & Self::UNSIGNED_INT_BIT != 0
+    }
+
     pub const fn with_local_key_is_global(self) -> Self {
         Self(self.0 | Self::LOCAL_KEY_IS_GLOBAL_BIT)
     }
@@ -793,6 +801,10 @@ impl ColumnFlags {
 
     pub const fn with_descending(self) -> Self {
         Self(self.0 | Self::DESCENDING_BIT)
+    }
+
+    pub const fn with_unsigned_int(self) -> Self {
+        Self(self.0 | Self::UNSIGNED_INT_BIT)
     }
 }
 
@@ -1003,6 +1015,7 @@ mod tests {
         assert!(!f.is_ascii());
         assert_eq!(f.repetition().unwrap(), FieldRepetition::Required);
         assert!(!f.is_descending());
+        assert!(!f.is_unsigned_int());
         assert_eq!(f.0, 0);
     }
 
@@ -1027,6 +1040,11 @@ mod tests {
         let f = ColumnFlags::new().with_descending();
         assert!(f.is_descending());
         assert_eq!(f.0, 1 << 4);
+
+        let f = ColumnFlags::new().with_unsigned_int();
+        assert!(f.is_unsigned_int());
+        assert_eq!(f.0, ColumnFlags::UNSIGNED_INT_BIT);
+        assert_eq!(f.0, 1 << 5);
     }
 
     #[test]
@@ -1034,11 +1052,13 @@ mod tests {
         let f = ColumnFlags::new()
             .with_local_key_is_global()
             .with_repetition(FieldRepetition::Optional)
-            .with_descending();
+            .with_descending()
+            .with_unsigned_int();
         assert!(f.is_local_key_global());
         assert!(!f.is_ascii());
         assert_eq!(f.repetition().unwrap(), FieldRepetition::Optional);
         assert!(f.is_descending());
+        assert!(f.is_unsigned_int());
     }
 
     #[test]

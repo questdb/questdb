@@ -29,6 +29,7 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.NumericException;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.FixedTimeZoneRule;
+import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.microtime.TimeZoneRulesMicros;
@@ -37,11 +38,15 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.math.BigInteger;
+import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.Month;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneOffsetTransitionRule;
 import java.time.zone.ZoneRules;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -146,6 +151,111 @@ public class TimeZoneRulesMicrosTest {
         Assert.assertEquals(0, rules.getDstGapOffset(MicrosFormatUtils.parseTimestamp("1997-10-26T01:01:00.000Z")));
         Assert.assertEquals(0, rules.getDstGapOffset(MicrosFormatUtils.parseTimestamp("1997-10-26T02:01:00.000Z")));
         Assert.assertEquals(0, rules.getDstGapOffset(MicrosFormatUtils.parseTimestamp("1997-10-26T03:01:00.000Z")));
+    }
+
+    @Test
+    public void testCutoffYearCacheAndFallbackBoundary() {
+        final ZoneOffset stdNeg = ZoneOffset.ofHours(-5);
+        final ZoneOffset dstNeg = ZoneOffset.ofHours(-4);
+        final List<ZoneOffsetTransitionRule> negRules = List.of(
+                ZoneOffsetTransitionRule.of(
+                        Month.MARCH, 8, DayOfWeek.SUNDAY, LocalTime.of(2, 0), false,
+                        ZoneOffsetTransitionRule.TimeDefinition.WALL, stdNeg, stdNeg, dstNeg
+                ),
+                ZoneOffsetTransitionRule.of(
+                        Month.NOVEMBER, 1, DayOfWeek.SUNDAY, LocalTime.of(2, 0), false,
+                        ZoneOffsetTransitionRule.TimeDefinition.WALL, stdNeg, dstNeg, stdNeg
+                )
+        );
+
+        // Case 1 & 2: cutoffYear = 2025 with Jan-1 UTC cutoff in a negative-offset zone so
+        // localCutoffTransition is Dec 31 of 2024 (unpopulated L1 slot) and early-2025 UTC instants
+        // precede the first 2025 rule transition.
+        final ZoneRules cutoff2025 = ZoneRules.of(
+                stdNeg,
+                dstNeg,
+                Collections.emptyList(),
+                List.of(ZoneOffsetTransition.of(LocalDateTime.of(2024, 12, 31, 20, 0), dstNeg, stdNeg)),
+                negRules
+        );
+        final TimeZoneRulesMicros rules2025 = new TimeZoneRulesMicros(cutoff2025);
+        final long cutoff2025HighWater = Micros.toMicros(2024, 12, 31, 20, 0) - 1;
+        Assert.assertEquals(cutoff2025HighWater, rules2025.getWallClockHighWater(Micros.toMicros(2025, 1, 1, 0, 0)));
+        Assert.assertEquals(cutoff2025HighWater, rules2025.getWallClockHighWater(Micros.toMicros(2025, 1, 1, 0, 30)));
+        Assert.assertEquals(TimeZoneRules.wallClockHighWater(rules2025, Micros.toMicros(2025, 1, 1, 0, 30)),
+                rules2025.getWallClockHighWater(Micros.toMicros(2025, 1, 1, 0, 30)));
+        assertHighWater("cutoff2025", cutoff2025, rules2025, Micros.toMicros(2025, 1, 1, 1, 0));
+        assertHighWater("cutoff2025", cutoff2025, rules2025, Micros.toMicros(2025, 1, 15, 12, 0));
+        for (long local : new long[]{
+                Micros.toMicros(2024, 12, 31, 19, 30),
+                Micros.toMicros(2024, 12, 31, 20, 0),
+                Micros.toMicros(2024, 12, 31, 21, 0),
+                Micros.toMicros(2025, 1, 1, 0, 30)
+        }) {
+            assertFirstInstant("cutoff2025", cutoff2025, rules2025, local);
+            Assert.assertEquals(0, rules2025.getDstGapOffset(local));
+        }
+
+        // Non-null previous rule transition <= cutoffTransition: mid-year and post-rule historic fall-backs.
+        final ZoneOffset stdPos = ZoneOffset.ofHours(1);
+        final ZoneOffset dstPos = ZoneOffset.ofHours(2);
+        final ZoneRules midYearCutoff = ZoneRules.of(
+                stdPos,
+                dstPos,
+                Collections.emptyList(),
+                List.of(ZoneOffsetTransition.of(LocalDateTime.of(2025, 6, 15, 3, 0), dstPos, stdPos)),
+                List.of(
+                        ZoneOffsetTransitionRule.of(
+                                Month.MARCH, 25, DayOfWeek.SUNDAY, LocalTime.of(2, 0), false,
+                                ZoneOffsetTransitionRule.TimeDefinition.WALL, stdPos, dstPos, stdPos
+                        ),
+                        ZoneOffsetTransitionRule.of(
+                                Month.OCTOBER, 25, DayOfWeek.SUNDAY, LocalTime.of(2, 0), false,
+                                ZoneOffsetTransitionRule.TimeDefinition.WALL, stdPos, stdPos, dstPos
+                        )
+                )
+        );
+        final TimeZoneRulesMicros midYearRules = new TimeZoneRulesMicros(midYearCutoff);
+        Assert.assertEquals(Micros.toMicros(2025, 6, 15, 3, 0) - 1, midYearRules.getWallClockHighWater(Micros.toMicros(2025, 6, 15, 1, 30)));
+        Assert.assertEquals(TimeZoneRules.wallClockHighWater(midYearRules, Micros.toMicros(2025, 6, 15, 1, 30)),
+                midYearRules.getWallClockHighWater(Micros.toMicros(2025, 6, 15, 1, 30)));
+        Assert.assertEquals(Micros.toMicros(2025, 6, 15, 3, 0), midYearRules.getWallClockHighWater(Micros.toMicros(2025, 6, 15, 2, 0)));
+
+        final ZoneRules postRuleCutoff = ZoneRules.of(
+                stdPos,
+                dstPos,
+                Collections.emptyList(),
+                List.of(ZoneOffsetTransition.of(LocalDateTime.of(2025, 11, 15, 3, 0), dstPos, stdPos)),
+                List.of(
+                        ZoneOffsetTransitionRule.of(
+                                Month.MARCH, 25, DayOfWeek.SUNDAY, LocalTime.of(2, 0), false,
+                                ZoneOffsetTransitionRule.TimeDefinition.WALL, stdPos, stdPos, dstPos
+                        ),
+                        ZoneOffsetTransitionRule.of(
+                                Month.OCTOBER, 25, DayOfWeek.SUNDAY, LocalTime.of(3, 0), false,
+                                ZoneOffsetTransitionRule.TimeDefinition.WALL, stdPos, dstPos, stdPos
+                        )
+                )
+        );
+        final TimeZoneRulesMicros postRuleRules = new TimeZoneRulesMicros(postRuleCutoff);
+        Assert.assertEquals(Micros.toMicros(2025, 11, 15, 3, 0) - 1, postRuleRules.getWallClockHighWater(Micros.toMicros(2025, 11, 15, 1, 30)));
+        Assert.assertEquals(TimeZoneRules.wallClockHighWater(postRuleRules, Micros.toMicros(2025, 11, 15, 1, 30)),
+                postRuleRules.getWallClockHighWater(Micros.toMicros(2025, 11, 15, 1, 30)));
+        Assert.assertEquals(Micros.toMicros(2025, 11, 15, 3, 0), postRuleRules.getWallClockHighWater(Micros.toMicros(2025, 11, 15, 2, 0)));
+
+        // Case 3: cutoffYear = 2051 -> transitionsL1Cache == null; queries touching year 2050 must fall through to L2.
+        final ZoneRules cutoff2051 = ZoneRules.of(
+                stdNeg,
+                dstNeg,
+                Collections.emptyList(),
+                List.of(ZoneOffsetTransition.of(LocalDateTime.of(2050, 12, 31, 20, 0), dstNeg, stdNeg)),
+                negRules
+        );
+        final TimeZoneRulesMicros rules2051 = new TimeZoneRulesMicros(cutoff2051);
+        Assert.assertEquals(Micros.toMicros(2050, 12, 31, 20, 0) - 1, rules2051.getWallClockHighWater(Micros.toMicros(2051, 1, 1, 0, 30)));
+        assertHighWater("cutoff2051", cutoff2051, rules2051, Micros.toMicros(2051, 1, 15, 12, 0));
+        assertFirstInstant("cutoff2051", cutoff2051, rules2051, Micros.toMicros(2050, 12, 31, 21, 0));
+        Assert.assertEquals(0, rules2051.getDstGapOffset(Micros.toMicros(2050, 12, 31, 21, 0)));
     }
 
     @Test

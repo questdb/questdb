@@ -158,7 +158,6 @@ public class AsyncWindowJoinAtom implements StatefulAtom, PerWorkerLockOwner, Re
             long slaveTsScale,
             int workerCount
     ) {
-        final int slotCount = Math.min(workerCount, configuration.getPageFrameReduceQueueCapacity());
         try {
             joinFilter.setFunction(ownerJoinFilter);
             joinFilter.setPerWorkerFunctions(perWorkerJoinFilters);
@@ -177,6 +176,7 @@ public class AsyncWindowJoinAtom implements StatefulAtom, PerWorkerLockOwner, Re
             this.masterTimestampIndex = masterTimestampIndex;
             this.ownerGroupByFunctions = ownerGroupByFunctions;
             this.perWorkerGroupByFunctions = perWorkerGroupByFunctions;
+            final int slotCount = Math.min(workerCount, configuration.getPageFrameReduceQueueCapacity());
             final ObjList<Function> perWorkerMasterFilters = masterFilterResources.getPerWorkerFilters();
             this.masterFilter = new AsyncFilter(masterFilterResources, slotCount);
             this.joinSymbolTableSource = new JoinSymbolTableSource(columnSplit);

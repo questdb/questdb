@@ -244,15 +244,19 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         return filter;
     }
 
-    // Stable iff the retained filter and the base are stable.
+    // Stable iff the retained filter, any fused LIMIT expression, and the base are stable.
     @Override
     public boolean isNonDeterministic() {
-        return filter.isNonDeterministic() || base.isNonDeterministic();
+        return filter.isNonDeterministic()
+                || (limitLoFunction != null && limitLoFunction.isNonDeterministic())
+                || base.isNonDeterministic();
     }
 
     @Override
     public boolean isLegacyStableWithinExecution() {
-        return filter.isStableWithinExecution() && base.isLegacyStableWithinExecution();
+        return filter.isStableWithinExecution()
+                && (limitLoFunction == null || limitLoFunction.isStableWithinExecution())
+                && base.isLegacyStableWithinExecution();
     }
 
     @Override

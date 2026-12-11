@@ -151,7 +151,7 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     @Override
     public long getFirstInstantAtOrAfter(long localEpoch) {
         if (standardOffset != Long.MIN_VALUE) {
-            return localEpoch - standardOffset;
+            return TimeZoneRules.subClamped(localEpoch, standardOffset);
         }
         if (ruleCount == 0 || localEpoch <= localCutoffTransition) {
             return TimeZoneRules.firstInstantAtOrAfter(this, localEpoch);
@@ -161,14 +161,14 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
         for (int i = 0, n = transitions.length; i < n; i++) {
             final Transition tr = transitions[i];
             if (localEpoch < tr.transition + tr.offsetBefore) {
-                return localEpoch - tr.offsetBefore;
+                return TimeZoneRules.subClamped(localEpoch, tr.offsetBefore);
             }
             if (localEpoch < tr.transition + tr.offsetAfter) {
                 return tr.transition;
             }
             offsetAfter = tr.offsetAfter;
         }
-        return localEpoch - offsetAfter;
+        return TimeZoneRules.subClamped(localEpoch, offsetAfter);
     }
 
     @Override
@@ -281,7 +281,7 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     @Override
     public long getWallClockHighWater(long utcEpoch) {
         if (standardOffset != Long.MIN_VALUE) {
-            return utcEpoch + standardOffset;
+            return TimeZoneRules.addClamped(utcEpoch, standardOffset);
         }
         if (ruleCount == 0 || utcEpoch <= cutoffTransition) {
             return TimeZoneRules.wallClockHighWater(this, utcEpoch);
@@ -295,13 +295,16 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
                 if (previous == null) {
                     final Transition[] previousYear = getTransitions(year - 1);
                     previous = previousYear[previousYear.length - 1];
-                    if (previous.transition <= cutoffTransition) {
-                        return TimeZoneRules.wallClockHighWater(this, utcEpoch);
-                    }
+                }
+                if (previous.transition <= cutoffTransition) {
+                    return TimeZoneRules.wallClockHighWater(this, utcEpoch);
                 }
                 return highWater(utcEpoch, previous, tr.offsetBefore);
             }
             previous = tr;
+        }
+        if (previous.transition <= cutoffTransition) {
+            return TimeZoneRules.wallClockHighWater(this, utcEpoch);
         }
         return highWater(utcEpoch, previous, previous.offsetAfter);
     }
@@ -325,7 +328,9 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     // A backward shift repeats [transition + offsetAfter, transition + offsetBefore) of local time.
     private static long highWater(long utcEpoch, Transition previous, long offset) {
         final long repeat = previous.offsetBefore - previous.offsetAfter;
-        return repeat > 0 && utcEpoch < previous.transition + repeat ? previous.transition + previous.offsetBefore - 1 : utcEpoch + offset;
+        return repeat > 0 && utcEpoch < previous.transition + repeat
+                ? TimeZoneRules.addClamped(previous.transition, previous.offsetBefore - 1)
+                : TimeZoneRules.addClamped(utcEpoch, offset);
     }
 
     // The offset that converts a local time with the time of day of localTime to UTC around a shift at the local time
@@ -464,8 +469,11 @@ public abstract class AbstractTimeZoneRules implements TimeZoneRules {
     }
 
     private Transition[] getTransitions(int year) {
-        if (year >= L1_CACHE_YEAR_LO && year < L1_CACHE_YEAR_HI) {
-            return transitionsL1Cache[year - L1_CACHE_YEAR_LO];
+        if (transitionsL1Cache != null && year >= L1_CACHE_YEAR_LO && year < L1_CACHE_YEAR_HI) {
+            final Transition[] transitions = transitionsL1Cache[year - L1_CACHE_YEAR_LO];
+            if (transitions != null) {
+                return transitions;
+            }
         }
 
         final Transition[] transitions = transitionsL2Cache.get(year);

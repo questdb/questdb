@@ -1363,6 +1363,72 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullFiltersKeepNullSentinelValues() throws Exception {
+        assertMemoryLeak(() -> {
+            // PyArrow stores NaN and integer NULL sentinels as ordinary non-null values; every column has null_count=0.
+            final String fixture = "null_sentinel_values.parquet";
+            copyParquetFixture("/sqllogictest/data/parquet-testing/", fixture);
+
+            final int previousJitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (String[] col : new String[][]{
+                            {"i", "1000000", "null::INT"},
+                            {"l", "1000000", "null::LONG"},
+                            {"f", "1000000.0", "null::FLOAT"},
+                            {"d", "1000000.0", "null::DOUBLE"},
+                    }) {
+                        final String column = col[0];
+                        final String absent = col[1];
+                        final String typedNull = col[2];
+                        assertIdsAndRowGroupsSkipped(
+                                "SELECT id FROM read_parquet('" + fixture + "') WHERE " + column + " IS NULL",
+                                "id\n1\n",
+                                0
+                        );
+                        assertIdsAndRowGroupsSkipped(
+                                "SELECT id FROM read_parquet('" + fixture + "') WHERE " + column + " = " + typedNull,
+                                "id\n1\n",
+                                0
+                        );
+                        assertIdsAndRowGroupsSkipped(
+                                "SELECT id FROM read_parquet('" + fixture + "') WHERE " + column + " IN (" + absent + ", NULL)",
+                                "id\n1\n",
+                                0
+                        );
+                        assertIdsAndRowGroupsSkipped(
+                                "SELECT id FROM read_parquet('" + fixture + "') WHERE " + column + " = " + absent + " OR " + column + " IS NULL",
+                                "id\n1\n",
+                                0
+                        );
+                    }
+
+                    // Positive control: `id` holds [1, 2] with null_count=0, so bounds exclude i64::MIN
+                    // and IS NULL / NULL-bearing equality filters still prune the row group.
+                    assertIdsAndRowGroupsSkipped(
+                            "SELECT id FROM read_parquet('" + fixture + "') WHERE id IS NULL",
+                            "id\n",
+                            1
+                    );
+                    assertIdsAndRowGroupsSkipped(
+                            "SELECT id FROM read_parquet('" + fixture + "') WHERE id IN (1000000, NULL)",
+                            "id\n",
+                            1
+                    );
+                    assertIdsAndRowGroupsSkipped(
+                            "SELECT id FROM read_parquet('" + fixture + "') WHERE id = 1000000 OR id IS NULL",
+                            "id\n",
+                            1
+                    );
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(previousJitMode);
+            }
+        });
+    }
+
+    @Test
     public void testNegatedFloatingPointRangePrunesFiniteRowGroupsQuestDB8Wrote() throws Exception {
         assertMemoryLeak(() -> {
             // QuestDB 8.3.5 wrote d DOUBLE and f FLOAT, both 1, 2 | NaN, 4 | 5, 6, with created_by "QuestDB version 8.0".

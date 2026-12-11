@@ -40,6 +40,7 @@ import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.table.AbstractAsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AdaptiveSymbolPatternRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.SymbolPatternIndexRecordCursorFactory;
@@ -212,6 +213,64 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .noRandomAccess()
                             .expectSize()
                             .returns("count\n1\n");
+                },
+                configuration,
+                LOG
+        );
+    }
+
+    @Test
+    public void testNonDeterministicLimitMarksAsyncFilterNonDeterministic() throws Exception {
+        WorkerPool pool = new TestWorkerPool(2, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+        TestUtils.execute(
+                pool,
+                (engine, _, sqlExecutionContext) -> {
+                    engine.execute("CREATE TABLE x (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", sqlExecutionContext);
+                    engine.execute("INSERT INTO x SELECT x, timestamp_sequence(0, 1_000_000) FROM long_sequence(100)", sqlExecutionContext);
+                    final int[] jitModes = JitUtil.isJitSupported()
+                            ? new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}
+                            : new int[]{SqlJitMode.JIT_MODE_DISABLED};
+                    try {
+                        for (boolean isLegacy : new boolean[]{false, true}) {
+                            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, Boolean.toString(isLegacy));
+                            for (int jitMode : jitModes) {
+                                sqlExecutionContext.setJitMode(jitMode);
+                                try (RecordCursorFactory factory = engine.select("SELECT * FROM x WHERE v > 0 LIMIT 5", sqlExecutionContext)) {
+                                    final RecordCursorFactory base = factory.getBaseFactory();
+                                    Assert.assertTrue(base.implementsLimit());
+                                    if (!isLegacy) {
+                                        Assert.assertTrue(base instanceof AbstractAsyncFilteredRecordCursorFactory<?>);
+                                    }
+                                    Assert.assertFalse(base.isNonDeterministic());
+                                    Assert.assertTrue(base.isLegacyStableWithinExecution());
+                                }
+                                try (RecordCursorFactory factory = engine.select("SELECT * FROM x WHERE v > 0 LIMIT now()::LONG % 5 + 1", sqlExecutionContext)) {
+                                    final RecordCursorFactory base = factory.getBaseFactory();
+                                    Assert.assertTrue(base.implementsLimit());
+                                    if (!isLegacy) {
+                                        Assert.assertTrue(base instanceof AbstractAsyncFilteredRecordCursorFactory<?>);
+                                    }
+                                    Assert.assertTrue(base.isNonDeterministic());
+                                    if (isLegacy) {
+                                        Assert.assertTrue(base.isLegacyStableWithinExecution());
+                                    }
+                                }
+                                try (RecordCursorFactory factory = engine.select("SELECT * FROM x WHERE v > 0 LIMIT -(now()::LONG % 5 + 1)", sqlExecutionContext)) {
+                                    final RecordCursorFactory base = factory.getBaseFactory();
+                                    Assert.assertTrue(base.implementsLimit());
+                                    if (!isLegacy) {
+                                        Assert.assertTrue(base instanceof AbstractAsyncFilteredRecordCursorFactory<?>);
+                                    }
+                                    Assert.assertTrue(base.isNonDeterministic());
+                                    if (isLegacy) {
+                                        Assert.assertTrue(base.isLegacyStableWithinExecution());
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+                    }
                 },
                 configuration,
                 LOG

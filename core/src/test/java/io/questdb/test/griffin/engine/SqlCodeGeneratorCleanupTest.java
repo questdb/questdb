@@ -25,15 +25,21 @@
 package io.questdb.test.griffin.engine;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
+import io.questdb.legacy.griffin.LegacyPlannerImpl;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.GenerationStepContext;
+import io.questdb.test.tools.FaultInjectedException;
+import io.questdb.test.tools.FaultInjectingConfiguration;
+import io.questdb.test.tools.FaultInjectingConfiguration.FaultMethod;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -127,6 +133,60 @@ public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLegacyAsyncGroupByConstructorFailureClosesAdoptedResourcesOnce() throws Exception {
+        assertLegacyConstructorFailuresCloseOnce(
+                FaultMethod.CIRCUIT_BREAKER_CONFIGURATION,
+                4,
+                true,
+                "SELECT sym, sum(CASE WHEN " + TestFaultFunctionFactory.CALL + " THEN price ELSE 0 END) FROM trades GROUP BY sym"
+        );
+    }
+
+    @Test
+    public void testLegacyAsyncWindowJoinConstructorFailureClosesAdoptedResourcesOnce() throws Exception {
+        assertLegacyConstructorFailuresCloseOnce(
+                FaultMethod.SQL_AS_OF_JOIN_LOOK_AHEAD,
+                4,
+                true,
+                "SELECT t.ts, t.price, sum(p.px) FROM (SELECT * FROM trades WHERE price > 10 AND "
+                        + TestFaultFunctionFactory.CALL + ") t WINDOW JOIN prices p ON (t.sym = p.sym AND "
+                        + TestFaultFunctionFactory.CALL + ") RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING",
+                "SELECT t.ts, t.price, sum(p.px) FROM (SELECT * FROM trades WHERE price > 10 AND "
+                        + TestFaultFunctionFactory.CALL + ") t WINDOW JOIN prices p ON (t.price > p.px AND "
+                        + TestFaultFunctionFactory.CALL + ") RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING"
+        );
+    }
+
+    @Test
+    public void testLegacyCachedWindowConstructorFailureClosesAdoptedResourcesOnce() throws Exception {
+        assertLegacyConstructorFailuresCloseOnce(
+                FaultMethod.SQL_WINDOW_STORE_PAGE_SIZE,
+                1,
+                false,
+                // Random-access base -> CachedWindowLightRecordCursorFactory
+                "SELECT sym, ts, sum(CASE WHEN " + TestFaultFunctionFactory.CALL
+                        + " THEN price ELSE 0 END) OVER (PARTITION BY sym ORDER BY price) FROM trades",
+                // Non-random-access UNION ALL base -> CachedWindowRecordCursorFactory
+                "SELECT sym, ts, sum(CASE WHEN " + TestFaultFunctionFactory.CALL
+                        + " THEN price ELSE 0 END) OVER (PARTITION BY sym ORDER BY price) FROM "
+                        + "(SELECT sym, price, ts FROM trades UNION ALL SELECT sym, price, ts FROM trades)"
+        );
+    }
+
+    @Test
+    public void testLegacySerialWindowJoinConstructorFailureClosesAdoptedResourcesOnce() throws Exception {
+        assertLegacyConstructorFailuresCloseOnce(
+                FaultMethod.SQL_AS_OF_JOIN_LOOK_AHEAD,
+                1,
+                false,
+                "SELECT t.ts, t.price, sum(p.px) FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym AND "
+                        + TestFaultFunctionFactory.CALL + ") RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING",
+                "SELECT t.ts, t.price, sum(p.px) FROM trades t WINDOW JOIN prices p ON (t.price > p.px AND "
+                        + TestFaultFunctionFactory.CALL + ") RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING"
+        );
+    }
+
+    @Test
     public void testRegeneratedBranchFailureClosesAdoptedFunctionsOnce() throws Exception {
         assertEveryGenerationFailure("SELECT x::TIMESTAMP ts, x FROM long_sequence(200) WHERE x IN (101, 200) AND "
                 + TestFaultFunctionFactory.CALL + " LIMIT 1");
@@ -193,6 +253,52 @@ public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
             }
         }
         return false;
+    }
+
+    private void assertLegacyConstructorFailuresCloseOnce(
+            FaultMethod faultMethod,
+            int workerCount,
+            boolean parallelWindowJoinEnabled,
+            String... queries
+    ) throws Exception {
+        final FaultInjectingConfiguration config =
+                new FaultInjectingConfiguration(configuration, faultMethod, null, false);
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    CairoEngine faultEngine = new CairoEngine(config);
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(faultEngine, workerCount)
+                            .with(faultEngine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null);
+                    io.questdb.legacy.griffin.SqlCompiler compiler = LegacyPlannerImpl.getSqlCompiler(faultEngine)
+            ) {
+                context.setParallelWindowJoinEnabled(parallelWindowJoinEnabled);
+                faultEngine.execute("CREATE TABLE trades (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+                faultEngine.execute("CREATE TABLE prices (sym SYMBOL, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+                faultEngine.execute("INSERT INTO trades VALUES ('a', 100.0, '2022-01-01T00:00:00.000000Z'), ('b', 200.0, '2022-01-01T00:01:00.000000Z')", context);
+                faultEngine.execute("INSERT INTO prices VALUES ('a', 1.0, '2022-01-01T00:00:00.000000Z'), ('b', 2.0, '2022-01-01T00:01:00.000000Z')", context);
+
+                for (String query : queries) {
+                    TestFaultFunctionFactory.armCloseFailures(Integer.MAX_VALUE);
+                    config.setArmed(true);
+                    try {
+                        try (RecordCursorFactory ignored = compiler.compile(query, context).getRecordCursorFactory()) {
+                            Assert.fail("expected the injected " + faultMethod + " fault for query: " + query);
+                        } catch (FaultInjectedException expected) {
+                            // The failing shared factory constructor owns every adopted handle and
+                            // must close each exactly once while legacy SqlCodeGenerator frees nothing.
+                        }
+                        Assert.assertTrue("query must instantiate test_fault(): " + query, TestFaultFunctionFactory.created() > 0);
+                        Assert.assertEquals(
+                                "each test_fault() must be closed exactly once for query: " + query,
+                                TestFaultFunctionFactory.created(),
+                                TestFaultFunctionFactory.closeCalls()
+                        );
+                    } finally {
+                        config.setArmed(false);
+                        TestFaultFunctionFactory.disarm();
+                    }
+                }
+            }
+        });
     }
 
     /**

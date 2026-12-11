@@ -62,8 +62,7 @@ import org.jetbrains.annotations.Nullable;
  * rows itself, so the base computes its rows once per execution for all of them.
  */
 public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory {
-    // Records the shared cursor that opened the cursor, until getCursor() takes the cursor over or that shared cursor
-    // closes it.
+    // Coordinates the shared lifecycle of the primary cursor and any shared cursors reading the copy.
     private final SharedCursorHandover handover = new SharedCursorHandover();
     private final boolean isShared;
     private final boolean isStrict;
@@ -116,7 +115,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
                     maxBytes,
                     isStrict
             );
-            cursor = isStrict ? new MaterializedRecordCursor(rows, maxBytes, isCopiedInBatches) : new LaxRecordCursor(rows);
+            cursor = isStrict ? new MaterializedRecordCursor(rows, maxBytes, isCopiedInBatches, isShared ? handover : null) : new LaxRecordCursor(rows);
         } catch (Throwable th) {
             Misc.free(rows, th);
             Misc.free(this, th);
@@ -131,17 +130,19 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (handover.takeOver()) {
-            return cursor;
+        if (isShared) {
+            if (handover.acquirePrimary()) {
+                cursor.toTop();
+                return cursor;
+            }
+            try {
+                return openCursor(executionContext);
+            } catch (Throwable th) {
+                handover.abortPrimary();
+                throw th;
+            }
         }
-        final RecordCursor baseCursor = base.getCursor(executionContext);
-        try {
-            cursor.of(baseCursor, executionContext);
-            return cursor;
-        } catch (Throwable th) {
-            Misc.free(baseCursor, th);
-            throw th;
-        }
+        return openCursor(executionContext);
     }
 
     @Override
@@ -151,29 +152,38 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
 
     /**
      * A reader of the rows the cursor copies, from the first, which copies the next base row itself whenever it reads
-     * past the copy. A reader that opens before the cursor, as one on the build side of a hash join does, opens the
-     * cursor, which getCursor() then hands over; closing that reader, and no other, closes the cursor when nobody took
-     * it over.
+     * past the copy. Whichever consumer (primary or shared) opens first opens the underlying cursor, which remains open
+     * until every open consumer has closed.
      */
     @Override
     public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) throws SqlException {
         if (!isShared) {
             return super.getSharedCursor(executionContext, sharedId);
         }
+        assert sharedId > 0;
         final MaterializedRecordCursor primary = (MaterializedRecordCursor) cursor;
         if (sharedCursors == null) {
             sharedCursors = new ObjList<>();
         }
-        SharedRecordCursor shared = sharedCursors.getQuiet(sharedId - 1);
+        final int idx = sharedId - 1;
+        SharedRecordCursor shared = sharedCursors.getQuiet(idx);
         if (shared == null) {
             shared = new SharedRecordCursor(primary);
-            sharedCursors.extendAndSet(sharedId - 1, shared);
+            sharedCursors.extendAndSet(idx, shared);
         }
-        if (!primary.isOpen()) {
-            getCursor(executionContext);
-            handover.open(shared);
+        assert !shared.isOpen;
+        final boolean alreadyOpen = handover.acquireShared();
+        if (!alreadyOpen) {
+            try {
+                openCursor(executionContext);
+            } catch (Throwable th) {
+                if (handover.releaseShared()) {
+                    primary.closeUnderlyingBestEffort(th);
+                }
+                throw th;
+            }
         }
-        shared.toTop();
+        shared.of();
         return shared;
     }
 
@@ -221,12 +231,28 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         this.base = null;
         final DelegatingRecordCursor cursor = this.cursor;
         this.cursor = null;
-        // Shared cursors hold no native memory: the copy belongs to the cursor.
-        sharedCursors = null;
+        final ObjList<SharedRecordCursor> sharedCursors = this.sharedCursors;
+        this.sharedCursors = null;
+        Throwable failure = Misc.freeObjListBestEffort(null, sharedCursors);
         handover.clear();
-        Throwable failure = Misc.freeBestEffort(null, base);
-        failure = Misc.freeBestEffort(failure, cursor);
+        if (cursor instanceof MaterializedRecordCursor materializedCursor) {
+            failure = materializedCursor.forceCloseBestEffort(failure);
+        } else {
+            failure = Misc.freeBestEffort(failure, cursor);
+        }
+        failure = Misc.freeBestEffort(failure, base);
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    private RecordCursor openCursor(SqlExecutionContext executionContext) throws SqlException {
+        final RecordCursor baseCursor = base.getCursor(executionContext);
+        try {
+            cursor.of(baseCursor, executionContext);
+            return cursor;
+        } catch (Throwable th) {
+            Misc.free(baseCursor, th);
+            throw th;
+        }
     }
 
     private static class CacheLimitException extends CairoException {
@@ -560,6 +586,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
      */
     private static class MaterializedRecordCursor implements DelegatingRecordCursor {
         private static final int COPY_BATCH_ROWS = 256;
+        private final @Nullable SharedCursorHandover handover;
         private final boolean isCopiedInBatches;
         private final long maxBytes;
         private final RecordArray rows;
@@ -567,10 +594,16 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         private Record baseRecord;
         private boolean isBaseExhausted;
 
-        private MaterializedRecordCursor(RecordArray rows, long maxBytes, boolean isCopiedInBatches) {
+        private MaterializedRecordCursor(
+                RecordArray rows,
+                long maxBytes,
+                boolean isCopiedInBatches,
+                @Nullable SharedCursorHandover handover
+        ) {
             this.rows = rows;
             this.maxBytes = maxBytes;
             this.isCopiedInBatches = isCopiedInBatches;
+            this.handover = handover;
         }
 
         @Override
@@ -587,12 +620,30 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
 
         @Override
         public void close() {
+            if (handover != null && !handover.releasePrimary()) {
+                return;
+            }
+            closeUnderlying();
+        }
+
+        void closeUnderlying() {
+            CairoException.rethrowCleanupFailure(closeUnderlyingBestEffort(null));
+        }
+
+        @Nullable Throwable closeUnderlyingBestEffort(@Nullable Throwable failure) {
             final RecordCursor baseCursor = this.baseCursor;
             this.baseCursor = null;
             baseRecord = null;
-            Throwable failure = Misc.freeBestEffort(null, baseCursor);
+            failure = Misc.freeBestEffort(failure, baseCursor);
             failure = Misc.freeBestEffort(failure, rows);
-            CairoException.rethrowCleanupFailure(failure);
+            return failure;
+        }
+
+        @Nullable Throwable forceCloseBestEffort(@Nullable Throwable failure) {
+            if (handover != null) {
+                handover.clear();
+            }
+            return closeUnderlyingBestEffort(failure);
         }
 
         @Override
@@ -702,10 +753,6 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             assert hasRow;
             return true;
         }
-
-        private boolean isOpen() {
-            return baseCursor != null;
-        }
     }
 
     /**
@@ -717,6 +764,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         private final Record recordA;
         private final Record recordB;
         private final CachedRecordArray rows;
+        private boolean isOpen;
         private long rowIndex;
 
         private SharedRecordCursor(MaterializedRecordCursor primary) {
@@ -739,8 +787,12 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
 
         @Override
         public void close() {
-            if (handover.release(this)) {
-                primary.close();
+            if (!isOpen) {
+                return;
+            }
+            isOpen = false;
+            if (handover.releaseShared()) {
+                primary.closeUnderlying();
             }
         }
 
@@ -791,6 +843,11 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         @Override
         public void toTop() {
             rowIndex = 0;
+        }
+
+        void of() {
+            rowIndex = 0;
+            isOpen = true;
         }
     }
 }

@@ -52,7 +52,9 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.lv.LiveViewCheckpointKeyProjector;
+import io.questdb.cairo.lv.LiveViewCheckpointRangePlan;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
+import io.questdb.cairo.lv.LiveViewWindowStatePlan;
 import io.questdb.cairo.map.RecordValueSink;
 import io.questdb.cairo.map.RecordValueSinkFactory;
 import io.questdb.cairo.sql.Function;
@@ -280,6 +282,7 @@ import io.questdb.griffin.engine.orderby.SortKeyMaterializingRecordCursorFactory
 import io.questdb.griffin.engine.orderby.SortedLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinNotKeyedRecordCursorFactory;
@@ -7178,32 +7181,33 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             final boolean isSelfJoin,
             final IQueryModel model,
             final IQueryModel slaveModel,
-            final RecordCursorFactory master,
+            RecordCursorFactory master,
             final RecordMetadata masterMetadata,
             final CharSequence masterAlias,
-            final RecordCursorFactory slave,
+            RecordCursorFactory slave,
             final RecordMetadata slaveMetadata
     ) throws SqlException {
-        long toleranceInterval = tolerance(slaveModel, masterMetadata.getTimestampType(), slaveMetadata.getTimestampType());
-        CharSequence slaveAlias = slaveModel.getName();
-
-        if (fullFatJoins || !slave.recordCursorSupportsRandomAccess()) {
-            return createFullFatJoin(
-                    master,
-                    masterMetadata,
-                    masterAlias,
-                    slave,
-                    slaveMetadata,
-                    slaveAlias,
-                    slaveModel.getJoinKeywordPosition(),
-                    CREATE_FULL_FAT_AS_OF_JOIN,
-                    slaveModel.getJoinContext(),
-                    toleranceInterval
-            );
-        }
-
-        final JoinRecordMetadata joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveAlias, slaveMetadata);
+        JoinRecordMetadata joinMetadata = null;
         try {
+            long toleranceInterval = tolerance(slaveModel, masterMetadata.getTimestampType(), slaveMetadata.getTimestampType());
+            CharSequence slaveAlias = slaveModel.getName();
+
+            if (fullFatJoins || !slave.recordCursorSupportsRandomAccess()) {
+                return createFullFatJoin(
+                        master,
+                        masterMetadata,
+                        masterAlias,
+                        slave,
+                        slaveMetadata,
+                        slaveAlias,
+                        slaveModel.getJoinKeywordPosition(),
+                        CREATE_FULL_FAT_AS_OF_JOIN,
+                        slaveModel.getJoinContext(),
+                        toleranceInterval
+                );
+            }
+
+            joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveAlias, slaveMetadata);
             boolean hasLinearHint = SqlHints.hasAsOfLinearHint(model, masterAlias, slaveAlias);
             if (isKeyedTemporalJoin(masterMetadata, slaveMetadata)) {
                 SymbolShortCircuit symbolShortCircuit = createSymbolShortCircuit(masterMetadata, slaveMetadata, isSelfJoin);
@@ -7320,28 +7324,48 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         Function stolenFilter = slave.getFilter();
                         assert stolenFilter != null;
 
-                        Misc.free(LegacyRecordCursorFactory.getCompiledFilter(slave));
-                        Misc.free(LegacyRecordCursorFactory.getBindVarMemory(slave));
-                        Misc.freeObjList(LegacyRecordCursorFactory.getBindVarFunctions(slave));
-                        LegacyRecordCursorFactory.halfClose(slave);
-
                         int[][] filteredSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata);
-                        return new FilteredAsOfJoinFastRecordCursorFactory(
-                                configuration,
-                                joinMetadata,
-                                master,
-                                createRecordCopierMaster(masterMetadata),
-                                slaveBase,
-                                createRecordCopierSlave(slaveMetadata),
-                                stolenFilter,
-                                masterMetadata.getColumnCount(),
-                                NullRecordFactory.getInstance(slaveMetadata),
-                                null,
-                                slaveTimestampIndex,
-                                toleranceInterval,
-                                filteredSymbolKeyIndices != null ? filteredSymbolKeyIndices[0] : null,
-                                filteredSymbolKeyIndices != null ? filteredSymbolKeyIndices[1] : null
-                        );
+                        RecordSink masterCopier = createRecordCopierMaster(masterMetadata);
+                        RecordSink slaveCopier = createRecordCopierSlave(slaveMetadata);
+                        Record slaveNullRecord = NullRecordFactory.getInstance(slaveMetadata);
+                        int columnSplit = masterMetadata.getColumnCount();
+
+                        var compiledFilter = LegacyRecordCursorFactory.getCompiledFilter(slave);
+                        var bindVarMemory = LegacyRecordCursorFactory.getBindVarMemory(slave);
+                        var bindVarFunctions = LegacyRecordCursorFactory.getBindVarFunctions(slave);
+                        LegacyRecordCursorFactory.releaseStolenFilter(slave);
+                        try {
+                            compiledFilter = Misc.free(compiledFilter);
+                            bindVarMemory = Misc.free(bindVarMemory);
+                            Misc.freeObjList(bindVarFunctions);
+                            bindVarFunctions = null;
+                            LegacyRecordCursorFactory.halfClose(slave);
+                            slave = null;
+                            return new FilteredAsOfJoinFastRecordCursorFactory(
+                                    configuration,
+                                    joinMetadata,
+                                    master,
+                                    masterCopier,
+                                    slaveBase,
+                                    slaveCopier,
+                                    stolenFilter,
+                                    columnSplit,
+                                    slaveNullRecord,
+                                    null,
+                                    slaveTimestampIndex,
+                                    toleranceInterval,
+                                    filteredSymbolKeyIndices != null ? filteredSymbolKeyIndices[0] : null,
+                                    filteredSymbolKeyIndices != null ? filteredSymbolKeyIndices[1] : null
+                            );
+                        } catch (Throwable th) {
+                            Misc.free(compiledFilter, th);
+                            Misc.free(bindVarMemory, th);
+                            Misc.freeObjList(bindVarFunctions, th);
+                            Misc.free(stolenFilter, th);
+                            Misc.free(slaveBase, th);
+                            slave = null;
+                            throw th;
+                        }
                     } else if (slave.isProjection()) {
                         RecordCursorFactory projectionBase = slave.getBaseFactory();
                         // We know projectionBase does not support supportsTimeFrameCursor, because
@@ -7362,28 +7386,48 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 int slaveTimestampIndex = slaveMetadata.getTimestampIndex();
                                 assert stolenCrossIndex.get(slaveTimestampIndex) == filterStealingBase.getMetadata().getTimestampIndex();
 
-                                Misc.free(LegacyRecordCursorFactory.getCompiledFilter(projectionBase));
-                                Misc.free(LegacyRecordCursorFactory.getBindVarMemory(projectionBase));
-                                Misc.freeObjList(LegacyRecordCursorFactory.getBindVarFunctions(projectionBase));
-                                LegacyRecordCursorFactory.halfClose(projectionBase);
-
                                 int[][] projFilteredSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata);
-                                return new FilteredAsOfJoinFastRecordCursorFactory(
-                                        configuration,
-                                        joinMetadata,
-                                        master,
-                                        createRecordCopierMaster(masterMetadata),
-                                        filterStealingBase,
-                                        createRecordCopierSlave(slaveMetadata),
-                                        stolenFilter,
-                                        masterMetadata.getColumnCount(),
-                                        NullRecordFactory.getInstance(slaveMetadata),
-                                        stolenCrossIndex,
-                                        slaveTimestampIndex,
-                                        toleranceInterval,
-                                        projFilteredSymbolKeyIndices != null ? projFilteredSymbolKeyIndices[0] : null,
-                                        projFilteredSymbolKeyIndices != null ? projFilteredSymbolKeyIndices[1] : null
-                                );
+                                RecordSink masterCopier = createRecordCopierMaster(masterMetadata);
+                                RecordSink slaveCopier = createRecordCopierSlave(slaveMetadata);
+                                Record slaveNullRecord = NullRecordFactory.getInstance(slaveMetadata);
+                                int columnSplit = masterMetadata.getColumnCount();
+
+                                var compiledFilter = LegacyRecordCursorFactory.getCompiledFilter(projectionBase);
+                                var bindVarMemory = LegacyRecordCursorFactory.getBindVarMemory(projectionBase);
+                                var bindVarFunctions = LegacyRecordCursorFactory.getBindVarFunctions(projectionBase);
+                                LegacyRecordCursorFactory.releaseStolenFilter(projectionBase);
+                                try {
+                                    compiledFilter = Misc.free(compiledFilter);
+                                    bindVarMemory = Misc.free(bindVarMemory);
+                                    Misc.freeObjList(bindVarFunctions);
+                                    bindVarFunctions = null;
+                                    LegacyRecordCursorFactory.halfClose(projectionBase);
+                                    slave = null;
+                                    return new FilteredAsOfJoinFastRecordCursorFactory(
+                                            configuration,
+                                            joinMetadata,
+                                            master,
+                                            masterCopier,
+                                            filterStealingBase,
+                                            slaveCopier,
+                                            stolenFilter,
+                                            columnSplit,
+                                            slaveNullRecord,
+                                            stolenCrossIndex,
+                                            slaveTimestampIndex,
+                                            toleranceInterval,
+                                            projFilteredSymbolKeyIndices != null ? projFilteredSymbolKeyIndices[0] : null,
+                                            projFilteredSymbolKeyIndices != null ? projFilteredSymbolKeyIndices[1] : null
+                                    );
+                                } catch (Throwable th) {
+                                    Misc.free(compiledFilter, th);
+                                    Misc.free(bindVarMemory, th);
+                                    Misc.freeObjList(bindVarFunctions, th);
+                                    Misc.free(stolenFilter, th);
+                                    Misc.free(filterStealingBase, th);
+                                    slave = null;
+                                    throw th;
+                                }
                             }
                         }
                     }
@@ -7437,12 +7481,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // reaching this point means the join is non-keyed
             if (!hasLinearHint) {
                 if (slave.supportsTimeFrameCursor()) {
+                    final int columnSplit = masterMetadata.getColumnCount();
+                    final JoinRecordMetadata adoptedMetadata = joinMetadata;
+                    final RecordCursorFactory adoptedMaster = master;
+                    final RecordCursorFactory adoptedSlave = slave;
+                    joinMetadata = null;
+                    master = null;
+                    slave = null;
                     return new AsOfJoinNoKeyFastRecordCursorFactory(
                             configuration,
-                            joinMetadata,
-                            master,
-                            slave,
-                            masterMetadata.getColumnCount(),
+                            adoptedMetadata,
+                            adoptedMaster,
+                            adoptedSlave,
+                            columnSplit,
                             toleranceInterval
                     );
                 }
@@ -7457,20 +7508,40 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     Function stolenFilter = slave.getFilter();
                     assert stolenFilter != null;
 
-                    Misc.free(LegacyRecordCursorFactory.getCompiledFilter(slave));
-                    Misc.free(LegacyRecordCursorFactory.getBindVarMemory(slave));
-                    Misc.freeObjList(LegacyRecordCursorFactory.getBindVarFunctions(slave));
-                    LegacyRecordCursorFactory.halfClose(slave);
-                    // The join frees the stolen filter on its own failure, so the slave gives it up first.
+                    final int columnSplit = masterMetadata.getColumnCount();
                     final Record slaveNullRecord = NullRecordFactory.getInstance(slaveMetadata);
+                    var compiledFilter = LegacyRecordCursorFactory.getCompiledFilter(slave);
+                    var bindVarMemory = LegacyRecordCursorFactory.getBindVarMemory(slave);
+                    var bindVarFunctions = LegacyRecordCursorFactory.getBindVarFunctions(slave);
                     LegacyRecordCursorFactory.releaseStolenFilter(slave);
+                    try {
+                        compiledFilter = Misc.free(compiledFilter);
+                        bindVarMemory = Misc.free(bindVarMemory);
+                        Misc.freeObjList(bindVarFunctions);
+                        bindVarFunctions = null;
+                        LegacyRecordCursorFactory.halfClose(slave);
+                    } catch (Throwable th) {
+                        Misc.free(compiledFilter, th);
+                        Misc.free(bindVarMemory, th);
+                        Misc.freeObjList(bindVarFunctions, th);
+                        Misc.free(stolenFilter, th);
+                        Misc.free(slaveBase, th);
+                        slave = null;
+                        throw th;
+                    }
+                    // The join frees the stolen filter and its adopted owners on its own failure.
+                    final JoinRecordMetadata adoptedMetadata = joinMetadata;
+                    final RecordCursorFactory adoptedMaster = master;
+                    joinMetadata = null;
+                    master = null;
+                    slave = null;
                     return new FilteredAsOfJoinNoKeyFastRecordCursorFactory(
                             configuration,
-                            joinMetadata,
-                            master,
+                            adoptedMetadata,
+                            adoptedMaster,
                             slaveBase,
                             stolenFilter,
-                            masterMetadata.getColumnCount(),
+                            columnSplit,
                             slaveNullRecord,
                             null,
                             slaveTimestampIndex,
@@ -7497,20 +7568,40 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             int slaveTimestampIndex = slaveMetadata.getTimestampIndex();
                             assert stolenCrossIndex.get(slaveTimestampIndex) == filterStealingBase.getMetadata().getTimestampIndex();
 
-                            Misc.free(LegacyRecordCursorFactory.getCompiledFilter(projectionBase));
-                            Misc.free(LegacyRecordCursorFactory.getBindVarMemory(projectionBase));
-                            Misc.freeObjList(LegacyRecordCursorFactory.getBindVarFunctions(projectionBase));
-                            LegacyRecordCursorFactory.halfClose(projectionBase);
-
+                            final int columnSplit = masterMetadata.getColumnCount();
                             final Record slaveNullRecord = NullRecordFactory.getInstance(slaveMetadata);
+                            var compiledFilter = LegacyRecordCursorFactory.getCompiledFilter(projectionBase);
+                            var bindVarMemory = LegacyRecordCursorFactory.getBindVarMemory(projectionBase);
+                            var bindVarFunctions = LegacyRecordCursorFactory.getBindVarFunctions(projectionBase);
                             LegacyRecordCursorFactory.releaseStolenFilter(projectionBase);
+                            try {
+                                compiledFilter = Misc.free(compiledFilter);
+                                bindVarMemory = Misc.free(bindVarMemory);
+                                Misc.freeObjList(bindVarFunctions);
+                                bindVarFunctions = null;
+                                LegacyRecordCursorFactory.halfClose(projectionBase);
+                            } catch (Throwable th) {
+                                Misc.free(compiledFilter, th);
+                                Misc.free(bindVarMemory, th);
+                                Misc.freeObjList(bindVarFunctions, th);
+                                Misc.free(stolenFilter, th);
+                                Misc.free(filterStealingBase, th);
+                                slave = null;
+                                throw th;
+                            }
+
+                            final JoinRecordMetadata adoptedMetadata = joinMetadata;
+                            final RecordCursorFactory adoptedMaster = master;
+                            joinMetadata = null;
+                            master = null;
+                            slave = null;
                             return new FilteredAsOfJoinNoKeyFastRecordCursorFactory(
                                     configuration,
-                                    joinMetadata,
-                                    master,
+                                    adoptedMetadata,
+                                    adoptedMaster,
                                     filterStealingBase,
                                     stolenFilter,
-                                    masterMetadata.getColumnCount(),
+                                    columnSplit,
                                     slaveNullRecord,
                                     stolenCrossIndex,
                                     slaveTimestampIndex,
@@ -7521,15 +7612,26 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
             // fallback for non-keyed join when no optimizations are applicable, or the asof_linear hint is used:
+            final int columnSplit = masterMetadata.getColumnCount();
+            final JoinRecordMetadata adoptedMetadata = joinMetadata;
+            final RecordCursorFactory adoptedMaster = master;
+            final RecordCursorFactory adoptedSlave = slave;
+            joinMetadata = null;
+            master = null;
+            slave = null;
             return new AsOfJoinLightNoKeyRecordCursorFactory(
-                    joinMetadata,
-                    master,
-                    slave,
-                    masterMetadata.getColumnCount(),
+                    adoptedMetadata,
+                    adoptedMaster,
+                    adoptedSlave,
+                    columnSplit,
                     toleranceInterval
             );
         } catch (Throwable t) {
-            Misc.free(joinMetadata);
+            Misc.free(joinMetadata, t);
+            Misc.free(master, t);
+            if (slave != master) {
+                Misc.free(slave, t);
+            }
             throw t;
         }
     }
@@ -7543,26 +7645,27 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             RecordCursorFactory slave,
             RecordMetadata slaveMetadata
     ) throws SqlException {
-        long toleranceInterval = tolerance(slaveModel, masterMetadata.getTimestampType(), slaveMetadata.getTimestampType());
-        CharSequence slaveAlias = slaveModel.getName();
-
-        if (!slave.recordCursorSupportsRandomAccess() || fullFatJoins) {
-            return createFullFatJoin(
-                    master,
-                    masterMetadata,
-                    masterAlias,
-                    slave,
-                    slaveMetadata,
-                    slaveAlias,
-                    slaveModel.getJoinKeywordPosition(),
-                    CREATE_FULL_FAT_LT_JOIN,
-                    slaveModel.getJoinContext(),
-                    toleranceInterval
-            );
-        }
-
-        JoinRecordMetadata joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveAlias, slaveMetadata);
+        JoinRecordMetadata joinMetadata = null;
         try {
+            long toleranceInterval = tolerance(slaveModel, masterMetadata.getTimestampType(), slaveMetadata.getTimestampType());
+            CharSequence slaveAlias = slaveModel.getName();
+
+            if (!slave.recordCursorSupportsRandomAccess() || fullFatJoins) {
+                return createFullFatJoin(
+                        master,
+                        masterMetadata,
+                        masterAlias,
+                        slave,
+                        slaveMetadata,
+                        slaveAlias,
+                        slaveModel.getJoinKeywordPosition(),
+                        CREATE_FULL_FAT_LT_JOIN,
+                        slaveModel.getJoinContext(),
+                        toleranceInterval
+                );
+            }
+
+            joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveAlias, slaveMetadata);
             if (isKeyedTemporalJoin(masterMetadata, slaveMetadata)) {
                 int[][] ltSymbolKeyIndices = convertSymbolJoinKeysToInt(masterMetadata, slaveMetadata);
                 RecordSink masterKeyCopier = createRecordCopierMaster(masterMetadata);
@@ -7589,26 +7692,43 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
 
             boolean hasLinearHint = SqlHints.hasAsOfLinearHint(model, masterAlias, slaveAlias);
+            final int columnSplit = masterMetadata.getColumnCount();
             if (!hasLinearHint && slave.supportsTimeFrameCursor()) {
+                final JoinRecordMetadata adoptedMetadata = joinMetadata;
+                final RecordCursorFactory adoptedMaster = master;
+                final RecordCursorFactory adoptedSlave = slave;
+                joinMetadata = null;
+                master = null;
+                slave = null;
                 return new LtJoinNoKeyFastRecordCursorFactory(
                         configuration,
-                        joinMetadata,
-                        master,
-                        slave,
-                        masterMetadata.getColumnCount(),
+                        adoptedMetadata,
+                        adoptedMaster,
+                        adoptedSlave,
+                        columnSplit,
                         toleranceInterval
                 );
             }
 
+            final JoinRecordMetadata adoptedMetadata = joinMetadata;
+            final RecordCursorFactory adoptedMaster = master;
+            final RecordCursorFactory adoptedSlave = slave;
+            joinMetadata = null;
+            master = null;
+            slave = null;
             return new LtJoinNoKeyRecordCursorFactory(
-                    joinMetadata,
-                    master,
-                    slave,
-                    masterMetadata.getColumnCount(),
+                    adoptedMetadata,
+                    adoptedMaster,
+                    adoptedSlave,
+                    columnSplit,
                     toleranceInterval
             );
         } catch (Throwable t) {
-            Misc.free(joinMetadata);
+            Misc.free(joinMetadata, t);
+            Misc.free(master, t);
+            if (slave != master) {
+                Misc.free(slave, t);
+            }
             throw t;
         }
     }
@@ -7679,8 +7799,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     // UNNEST join - no slave query to compile
                     if (slaveModel.getJoinType() == JOIN_UNNEST) {
                         assert master != null : "UNNEST requires a master factory";
-                        master = generateUnnest(master, masterAlias, slaveModel, executionContext);
+                        final RecordCursorFactory unnestMaster = master;
+                        master = null;
                         closeSlaveOnFailure = false;
+                        master = generateUnnest(unnestMaster, masterAlias, slaveModel, executionContext);
                         masterAlias = null;
                         // Apply post-UNNEST filter (e.g., WHERE u.val > 3.0)
                         ExpressionNode unnestFilter = slaveModel.getPostJoinWhereClause();
@@ -7881,12 +8003,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     RecordSink slaveRecordSink = RecordSinkFactory.getInstance(configuration, asm, slaveMetadata, entityColumnFilter);
 
                                     // Use the optimized MarkoutHorizonRecordCursorFactory
+                                    joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata, -1);
+                                    final int markoutColumnSplit = masterMetadata.getColumnCount();
+                                    final JoinRecordMetadata markoutMetadata = joinMetadata;
+                                    final RecordCursorFactory markoutMaster = master;
+                                    final RecordCursorFactory markoutSlave = slaveToFree;
+                                    joinMetadata = null;
+                                    master = null;
+                                    closeSlaveOnFailure = false;
                                     master = new MarkoutHorizonRecordCursorFactory(
                                             configuration,
-                                            createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata, -1),
-                                            master,
-                                            slaveToFree,
-                                            masterMetadata.getColumnCount(),
+                                            markoutMetadata,
+                                            markoutMaster,
+                                            markoutSlave,
+                                            markoutColumnSplit,
                                             horizonInfo.masterTimestampColumnIndex,
                                             horizonInfo.slaveSequenceColumnIndex,
                                             slaveRecordSink
@@ -7905,11 +8035,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         master = null;
                                         master = materialize(masterToMaterialize, true);
                                     }
+                                    joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata);
+                                    final int crossColumnSplit = masterMetadata.getColumnCount();
+                                    final JoinRecordMetadata crossMetadata = joinMetadata;
+                                    final RecordCursorFactory crossMaster = master;
+                                    final RecordCursorFactory crossSlave = slaveToFree;
+                                    joinMetadata = null;
+                                    master = null;
+                                    closeSlaveOnFailure = false;
                                     master = new CrossJoinRecordCursorFactory(
-                                            createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata),
-                                            master,
-                                            slaveToFree,
-                                            masterMetadata.getColumnCount()
+                                            crossMetadata,
+                                            crossMaster,
+                                            crossSlave,
+                                            crossColumnSplit
                                     );
                                 }
                                 masterAlias = null;
@@ -7938,12 +8076,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     slaveToFree = null;
                                     slaveToFree = materialize(slaveToMaterialize, true);
                                 }
-                                master = joinType == IQueryModel.JOIN_ASOF
-                                        ? generateJoinAsof(isSelfJoin, model, slaveModel, master, masterMetadata, masterAlias, slaveToFree, slaveMetadata)
-                                        : generateJoinLt(model, slaveModel, master, masterMetadata, masterAlias, slaveToFree, slaveMetadata);
-                                masterAlias = null;
-                                // from now on, master owns slave, so we don't have to close it
+                                final RecordCursorFactory temporalMaster = master;
+                                final RecordCursorFactory temporalSlave = slaveToFree;
+                                master = null;
                                 closeSlaveOnFailure = false;
+                                master = joinType == IQueryModel.JOIN_ASOF
+                                        ? generateJoinAsof(isSelfJoin, model, slaveModel, temporalMaster, masterMetadata, masterAlias, temporalSlave, slaveMetadata)
+                                        : generateJoinLt(model, slaveModel, temporalMaster, masterMetadata, masterAlias, temporalSlave, slaveMetadata);
+                                masterAlias = null;
                                 break;
                             case IQueryModel.JOIN_SPLICE:
                                 validateBothTimestamps(slaveModel, masterMetadata, slaveMetadata);
@@ -8383,7 +8523,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             // the ctor call can throw.
                                             ObjList<Function> fastWorkerJoinFilters = null;
                                             ObjList<ObjList<GroupByFunction>> fastWorkerGroupByFuncs = null;
-                                            final ObjList<Function> fastWorkerMasterFilters;
+                                            ObjList<Function> fastWorkerMasterFilters = null;
+                                            final IntList fastArgumentColumns;
+                                            final AsyncFilterResources fastFilterResources;
                                             try {
                                                 fastWorkerJoinFilters = compileWorkerFiltersConditionally(
                                                         executionContext,
@@ -8407,7 +8549,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                         masterFilterExpr,
                                                         master.getMetadata()
                                                 );
+                                                fastArgumentColumns = LegacyRuntimeArguments.argumentColumns(allVectorized, groupByFunctions);
+                                                fastFilterResources = LegacyRuntimeArguments.filterResources(
+                                                        compiledFilter,
+                                                        bindVarMemory,
+                                                        bindVarFunctions,
+                                                        masterFilter,
+                                                        masterFilterUsedColumnIndexes,
+                                                        fastWorkerMasterFilters
+                                                );
                                             } catch (Throwable th) {
+                                                Misc.freeObjList(fastWorkerMasterFilters, th);
                                                 Misc.freeObjList(fastWorkerJoinFilters, th);
                                                 if (fastWorkerGroupByFuncs != null) {
                                                     for (int wi = 0, wn = fastWorkerGroupByFuncs.size(); wi < wn; wi++) {
@@ -8416,26 +8568,29 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 }
                                                 throw th;
                                             }
+                                            final JoinRecordMetadata fastJoinMetadata = joinMetadata;
+                                            final RecordCursorFactory fastMaster = master;
+                                            final RecordCursorFactory fastSlave = slaveToFree;
                                             final Function fastJoinFilter = joinFilter;
                                             final ObjList<GroupByFunction> fastGroupByFunctions = groupByFunctions;
+                                            joinMetadata = null;
+                                            master = null;
+                                            closeSlaveOnFailure = false;
                                             joinFilter = null;
                                             groupByFunctions = null;
-                                            // Both constructors free the four stolen handles on their
-                                            // own failure (the atom adopts them first and closes itself),
-                                            // so hand ownership over BEFORE the call. Setting the flag
-                                            // afterwards would make the catch above free them a second
-                                            // time - a double free of native JIT memory, not a leak.
+                                            // Both constructors free every adopted handle on their
+                                            // own failure, so hand ownership over BEFORE the call.
                                             isStolenFilterAdopted = true;
                                             master = new AsyncWindowJoinFastRecordCursorFactory(
                                                     executionContext.getCairoEngine(),
                                                     configuration,
                                                     asm,
                                                     executionContext.getMessageBus(),
-                                                    joinMetadata,
+                                                    fastJoinMetadata,
                                                     outerProjectionMetadata,
                                                     columnIndex,
-                                                    master,
-                                                    slaveToFree,
+                                                    fastMaster,
+                                                    fastSlave,
                                                     fastJoinFilter,
                                                     fastWorkerJoinFilters,
                                                     context.isIncludePrevailing(),
@@ -8446,8 +8601,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                     valueTypes,
                                                     fastGroupByFunctions,
                                                     fastWorkerGroupByFuncs,
-                                                    LegacyRuntimeArguments.filterResources(compiledFilter, bindVarMemory, bindVarFunctions, masterFilter, masterFilterUsedColumnIndexes, fastWorkerMasterFilters),
-                                                    LegacyRuntimeArguments.argumentColumns(allVectorized, fastGroupByFunctions),
+                                                    fastFilterResources,
+                                                    fastArgumentColumns,
                                                     reduceTaskFactory,
                                                     executionContext.getSharedQueryWorkerCount()
                                             );
@@ -8475,7 +8630,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             // and the ctor call can throw.
                                             ObjList<Function> stdWorkerJoinFilters = null;
                                             ObjList<ObjList<GroupByFunction>> stdWorkerGroupByFuncs = null;
-                                            final ObjList<Function> stdWorkerMasterFilters;
+                                            ObjList<Function> stdWorkerMasterFilters = null;
+                                            final IntList stdArgumentColumns;
+                                            final AsyncFilterResources stdFilterResources;
                                             try {
                                                 stdWorkerJoinFilters = compileWorkerFiltersConditionally(
                                                         executionContext,
@@ -8499,7 +8656,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                         masterFilterExpr,
                                                         master.getMetadata()
                                                 );
+                                                stdArgumentColumns = LegacyRuntimeArguments.argumentColumns(allVectorized, groupByFunctions);
+                                                stdFilterResources = LegacyRuntimeArguments.filterResources(
+                                                        compiledFilter,
+                                                        bindVarMemory,
+                                                        bindVarFunctions,
+                                                        masterFilter,
+                                                        masterFilterUsedColumnIndexes,
+                                                        stdWorkerMasterFilters
+                                                );
                                             } catch (Throwable th) {
+                                                Misc.freeObjList(stdWorkerMasterFilters, th);
                                                 Misc.freeObjList(stdWorkerJoinFilters, th);
                                                 if (stdWorkerGroupByFuncs != null) {
                                                     for (int wi = 0, wn = stdWorkerGroupByFuncs.size(); wi < wn; wi++) {
@@ -8508,12 +8675,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 }
                                                 throw th;
                                             }
+                                            final JoinRecordMetadata stdJoinMetadata = joinMetadata;
+                                            final RecordCursorFactory stdMaster = master;
+                                            final RecordCursorFactory stdSlave = slaveToFree;
                                             final Function stdJoinFilter = joinFilter;
                                             final ObjList<GroupByFunction> stdGroupByFunctions = groupByFunctions;
                                             final Function stdWindowLoFunc = windowLoFunc;
                                             final Function stdWindowHiFunc = windowHiFunc;
                                             final ObjList<Function> stdPerWorkerWindowLoFuncs = perWorkerWindowLoFuncs;
                                             final ObjList<Function> stdPerWorkerWindowHiFuncs = perWorkerWindowHiFuncs;
+                                            joinMetadata = null;
+                                            master = null;
+                                            closeSlaveOnFailure = false;
                                             joinFilter = null;
                                             groupByFunctions = null;
                                             windowLoFunc = null;
@@ -8528,11 +8701,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                     configuration,
                                                     asm,
                                                     executionContext.getMessageBus(),
-                                                    joinMetadata,
+                                                    stdJoinMetadata,
                                                     outerProjectionMetadata,
                                                     columnIndex,
-                                                    master,
-                                                    slaveToFree,
+                                                    stdMaster,
+                                                    stdSlave,
                                                     context.isIncludePrevailing(),
                                                     stdJoinFilter,
                                                     stdWorkerJoinFilters,
@@ -8550,8 +8723,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                     valueTypes,
                                                     stdGroupByFunctions,
                                                     stdWorkerGroupByFuncs,
-                                                    LegacyRuntimeArguments.filterResources(compiledFilter, bindVarMemory, bindVarFunctions, masterFilter, masterFilterUsedColumnIndexes, stdWorkerMasterFilters),
-                                                    LegacyRuntimeArguments.argumentColumns(allVectorized, stdGroupByFunctions),
+                                                    stdFilterResources,
+                                                    stdArgumentColumns,
                                                     reduceTaskFactory,
                                                     executionContext.getSharedQueryWorkerCount()
                                             );
@@ -8588,17 +8761,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     // at all - the cursor merely clears the list - and every aggregate
                                     // that allocates in its constructor leaks.
                                     if (leftSymbolIndex != -1 && !isDynamicWindow) {
+                                        final IntList serialArgumentColumns = LegacyRuntimeArguments.argumentColumns(allVectorized, groupByFunctions);
+                                        final JoinRecordMetadata serialJoinMetadata = joinMetadata;
+                                        final RecordCursorFactory serialMaster = master;
+                                        final RecordCursorFactory serialSlave = slaveToFree;
                                         final Function serialJoinFilter = joinFilter;
                                         final ObjList<GroupByFunction> serialGroupByFunctions = groupByFunctions;
+                                        joinMetadata = null;
+                                        master = null;
+                                        closeSlaveOnFailure = false;
                                         joinFilter = null;
                                         groupByFunctions = null;
                                         master = new WindowJoinFastRecordCursorFactory(
                                                 asm,
                                                 configuration,
                                                 outerProjectionMetadata,
-                                                joinMetadata,
-                                                master,
-                                                slaveToFree,
+                                                serialJoinMetadata,
+                                                serialMaster,
+                                                serialSlave,
                                                 columnIndex,
                                                 context.isIncludePrevailing(),
                                                 lo,
@@ -8608,13 +8788,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 rightSymbolIndex,
                                                 leftSymbolIndex,
                                                 serialJoinFilter,
-                                                LegacyRuntimeArguments.argumentColumns(allVectorized, serialGroupByFunctions)
+                                                serialArgumentColumns
                                         );
                                     } else {
+                                        final JoinRecordMetadata serialJoinMetadata = joinMetadata;
+                                        final RecordCursorFactory serialMaster = master;
+                                        final RecordCursorFactory serialSlave = slaveToFree;
                                         final Function serialJoinFilter = joinFilter;
                                         final Function serialWindowLoFunc = windowLoFunc;
                                         final Function serialWindowHiFunc = windowHiFunc;
                                         final ObjList<GroupByFunction> serialGroupByFunctions = groupByFunctions;
+                                        joinMetadata = null;
+                                        master = null;
+                                        closeSlaveOnFailure = false;
                                         joinFilter = null;
                                         windowLoFunc = null;
                                         windowHiFunc = null;
@@ -8623,9 +8809,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 asm,
                                                 configuration,
                                                 outerProjectionMetadata,
-                                                joinMetadata,
-                                                master,
-                                                slaveToFree,
+                                                serialJoinMetadata,
+                                                serialMaster,
+                                                serialSlave,
                                                 context.isIncludePrevailing(),
                                                 columnIndex,
                                                 lo,
@@ -11667,15 +11853,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 perWorkerFilters = compileWorkerFiltersConditionally(executionContext, filter,
                         executionContext.getSharedQueryWorkerCount(), filterExpr, base.getMetadata());
 
+                final AsyncFilterResources filterResources = LegacyRuntimeArguments.filterResources(
+                        compiledFilter,
+                        bindVarMemory,
+                        bindVarFunctions,
+                        filter,
+                        filterColumns,
+                        perWorkerFilters
+                );
                 final RecordCursorFactory base0 = base;
                 final ObjList<Function> recordFunctions0 = recordFunctions;
                 final ObjList<ObjList<GroupByFunction>> perWorkerFunctions0 = perWorkerFunctions;
                 final ObjList<ObjList<Function>> perWorkerKeys0 = perWorkerKeys;
-                final ObjList<Function> perWorkerFilters0 = perWorkerFilters;
-                final Function filter0 = filter;
-                final CompiledFilter compiledFilter0 = compiledFilter;
-                final MemoryCARW bindVarMemory0 = bindVarMemory;
-                final ObjList<Function> bindVarFunctions0 = bindVarFunctions;
                 base = null;
                 recordFunctions = null;
                 innerFunctions = null;
@@ -11690,7 +11879,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         executionContext.getCairoEngine(), asm, configuration, executionContext.getMessageBus(),
                         base0, metadata, columnFilter, keys, values, streamKeyIndex, streamKey,
                         functions, perWorkerFunctions0, keyFunctions, perWorkerKeys0, recordFunctions0,
-                        LegacyRuntimeArguments.filterResources(compiledFilter0, bindVarMemory0, bindVarFunctions0, filter0, filterColumns, perWorkerFilters0),
+                        filterResources,
                         reduceTaskFactory, executionContext.getSharedQueryWorkerCount(), false
                 );
             }
@@ -11968,14 +12157,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     private RecordCursorFactory generateSelectDistinct(IQueryModel model, SqlExecutionContext executionContext) throws SqlException {
-        final RecordCursorFactory factory = generateSubQuery(model, executionContext);
+        RecordCursorFactory factory = generateSubQuery(model, executionContext);
         Function limitLoFunc = null;
         Function limitHiFunc = null;
         try {
             if (factory.recordCursorSupportsRandomAccess() && factory.getMetadata().getTimestampIndex() != -1) {
+                final RecordCursorFactory distinctBase = factory;
+                factory = null;
                 return new DistinctTimeSeriesRecordCursorFactory(
                         configuration,
-                        factory,
+                        distinctBase,
                         entityColumnFilter,
                         asm
                 );
@@ -11989,22 +12180,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 limitLoFunc = getLoFunction(model, executionContext);
                 limitHiFunc = getHiFunction(model, executionContext);
             }
-            final Function adoptedLoFunc = limitLoFunc;
-            final Function adoptedHiFunc = limitHiFunc;
+            final LimitBounds limitBounds = LegacyRuntimeArguments.limitBounds(limitLoFunc, limitHiFunc, model.getLimitPosition());
+            final RecordCursorFactory distinctBase = factory;
             limitLoFunc = null;
             limitHiFunc = null;
+            factory = null;
 
             return new DistinctRecordCursorFactory(
                     configuration,
-                    factory,
+                    distinctBase,
                     entityColumnFilter,
                     asm,
-                    LegacyRuntimeArguments.limitBounds(adoptedLoFunc, adoptedHiFunc, model.getLimitPosition())
+                    limitBounds
             );
         } catch (Throwable e) {
             Misc.free(limitLoFunc, e);
             Misc.free(limitHiFunc, e);
-            Misc.free(factory);
+            Misc.free(factory, e);
             throw e;
         }
     }
@@ -12333,18 +12525,25 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
 
                 if (isKeyed) {
+                    final int keyIndexInBase = tempKeyIndexesInBase.getQuick(0);
+                    final int keyIndex = tempKeyIndex.getQuick(0);
+                    final int workerCount = executionContext.getSharedQueryWorkerCount();
+                    final int rostiCapacity = configuration.getGroupByMapCapacity();
+                    final RecordCursorFactory vectBase = factory;
+                    factory = null;
                     return generateFill(
                             model,
                             new GroupByRecordCursorFactory(
                                     executionContext.getCairoEngine(),
                                     configuration,
-                                    factory,
+                                    vectBase,
                                     meta,
                                     arrayColumnTypes,
-                                    executionContext.getSharedQueryWorkerCount(),
+                                    rostiCapacity,
+                                    workerCount,
                                     tempVaf,
-                                    tempKeyIndexesInBase.getQuick(0),
-                                    tempKeyIndex.getQuick(0),
+                                    keyIndexInBase,
+                                    keyIndex,
                                     tempSymbolSkewIndexes
                             ),
                             executionContext
@@ -12510,11 +12709,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 final ObjList<ObjList<Function>> perWorkerKeyFunctions0 = perWorkerKeyFunctions;
                 final ObjList<Function> recordFunctions0 = outerProjectionFunctions;
                 final ObjList<Function> perWorkerFilters0 = perWorkerFilters;
+                final RecordCursorFactory groupByBase = factory;
                 innerProjectionFunctions = null;
                 outerProjectionFunctions = null;
                 perWorkerGroupByFunctions = null;
                 perWorkerKeyFunctions = null;
                 perWorkerFilters = null;
+                factory = null;
 
                 return generateGroupingSetsFill(
                         model,
@@ -12523,7 +12724,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 asm,
                                 configuration,
                                 executionContext.getMessageBus(),
-                                factory,
+                                groupByBase,
                                 outerProjectionMetadata,
                                 listColumnFilterA,
                                 keyTypes,
@@ -12622,27 +12823,37 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         );
 
                         // Transfer ownership to the factory constructor.
+                        final AsyncFilterResources filterResources = LegacyRuntimeArguments.filterResources(
+                                compiledFilter,
+                                bindVarMemory,
+                                bindVarFunctions,
+                                filter,
+                                filterUsedColumnIndexes,
+                                perWorkerFilters
+                        );
+                        final int valueCount = valueTypesCopy.getColumnCount();
                         final ObjList<GroupByFunction> groupByFunctions0 = groupByFunctions;
                         final ObjList<ObjList<GroupByFunction>> perWorkerGroupByFunctions0 = perWorkerGroupByFunctions;
-                        final ObjList<Function> perWorkerFilters0 = perWorkerFilters;
                         final ObjList<ObjList<Function>> sharedOuterProjectionFunctions0 = sharedOuterProjectionFunctions;
+                        final RecordCursorFactory groupByBase = factory;
                         innerProjectionFunctions = null;
                         outerProjectionFunctions = null;
                         perWorkerGroupByFunctions = null;
                         perWorkerFilters = null;
                         sharedOuterProjectionFunctions = null;
+                        factory = null;
 
                         return new AsyncGroupByNotKeyedRecordCursorFactory(
                                 executionContext.getCairoEngine(),
                                 asm,
                                 configuration,
                                 executionContext.getMessageBus(),
-                                factory,
+                                groupByBase,
                                 outerProjectionMetadata,
                                 groupByFunctions0,
                                 perWorkerGroupByFunctions0,
-                                valueTypesCopy.getColumnCount(),
-                                LegacyRuntimeArguments.filterResources(compiledFilter, bindVarMemory, bindVarFunctions, filter, filterUsedColumnIndexes, perWorkerFilters0),
+                                valueCount,
+                                filterResources,
                                 executionContext.getSharedQueryWorkerCount(),
                                 sharedOuterProjectionFunctions0
                         );
@@ -12672,33 +12883,44 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             factory.getMetadata()
                     );
 
+                    final boolean isStreamDescending = streamKey != null
+                            && setStreamGroupByTimestampIndex(model, outerProjectionMetadata, outerProjectionFunctions,
+                            valueTypesCopy.getColumnCount() + streamKeyIndex, true);
+                    final AsyncFilterResources filterResources = LegacyRuntimeArguments.filterResources(
+                            compiledFilter,
+                            bindVarMemory,
+                            bindVarFunctions,
+                            filter,
+                            filterUsedColumnIndexes,
+                            perWorkerFilters
+                    );
+
                     // Transfer ownership to the factory constructor. The factory adopts the
                     // per-worker projection clones through the disjoint group-by/key views.
                     final ObjList<GroupByFunction> groupByFunctions0 = groupByFunctions;
                     final ObjList<Function> outerProjectionFunctions0 = outerProjectionFunctions;
                     final ObjList<ObjList<GroupByFunction>> perWorkerGroupByFunctions0 = perWorkerGroupByFunctions;
                     final ObjList<ObjList<Function>> perWorkerKeyFunctions0 = perWorkerKeyFunctions;
-                    final ObjList<Function> perWorkerFilters0 = perWorkerFilters;
                     final ObjList<ObjList<Function>> sharedOuterProjectionFunctions0 = sharedOuterProjectionFunctions;
+                    final RecordCursorFactory groupByBase = factory;
                     innerProjectionFunctions = null;
                     outerProjectionFunctions = null;
                     perWorkerFilters = null;
                     perWorkerGroupByFunctions = null;
                     perWorkerKeyFunctions = null;
                     sharedOuterProjectionFunctions = null;
+                    factory = null;
 
                     if (streamKey != null) {
-                        final boolean isDescending = setStreamGroupByTimestampIndex(model, outerProjectionMetadata, outerProjectionFunctions0,
-                                valueTypesCopy.getColumnCount() + streamKeyIndex, true);
                         return generateFill(
                                 model,
                                 new AsyncStreamGroupByRecordCursorFactory(
                                         executionContext.getCairoEngine(), asm, configuration, executionContext.getMessageBus(),
-                                        factory, outerProjectionMetadata, listColumnFilterCopy, keyTypesCopy, valueTypesCopy, streamKeyIndex, streamKey,
+                                        groupByBase, outerProjectionMetadata, listColumnFilterCopy, keyTypesCopy, valueTypesCopy, streamKeyIndex, streamKey,
                                         groupByFunctions0, perWorkerGroupByFunctions0, keyFunctions, perWorkerKeyFunctions0,
                                         outerProjectionFunctions0,
-                                        LegacyRuntimeArguments.filterResources(compiledFilter, bindVarMemory, bindVarFunctions, filter, filterUsedColumnIndexes, perWorkerFilters0),
-                                        reduceTaskFactory, executionContext.getSharedQueryWorkerCount(), isDescending
+                                        filterResources,
+                                        reduceTaskFactory, executionContext.getSharedQueryWorkerCount(), isStreamDescending
                                 ),
                                 executionContext
                         );
@@ -12711,7 +12933,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     asm,
                                     configuration,
                                     executionContext.getMessageBus(),
-                                    factory,
+                                    groupByBase,
                                     outerProjectionMetadata,
                                     listColumnFilterCopy,
                                     keyTypesCopy,
@@ -12721,7 +12943,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     keyFunctions,
                                     perWorkerKeyFunctions0,
                                     outerProjectionFunctions0,
-                                    LegacyRuntimeArguments.filterResources(compiledFilter, bindVarMemory, bindVarFunctions, filter, filterUsedColumnIndexes, perWorkerFilters0),
+                                    filterResources,
                                     executionContext.getSharedQueryWorkerCount(),
                                     sharedOuterProjectionFunctions0
                             ),
@@ -12775,15 +12997,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // aggregate, key, and projection functions even when construction fails.
                 final ObjList<GroupByFunction> groupByFunctions0 = groupByFunctions;
                 final ObjList<Function> outerProjectionFunctions0 = outerProjectionFunctions;
+                final RecordCursorFactory groupByBase = factory;
                 innerProjectionFunctions = null;
                 outerProjectionFunctions = null;
+                factory = null;
 
                 return generateGroupingSetsFill(
                         model,
                         new GroupingSetsRecordCursorFactory(
                                 asm,
                                 configuration,
-                                factory,
+                                groupByBase,
                                 listColumnFilterA,
                                 keyTypes,
                                 valueTypes,
@@ -12800,19 +13024,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 );
             }
 
+            if (streamKey != null) {
+                setStreamGroupByTimestampIndex(model, outerProjectionMetadata, outerProjectionFunctions, valueTypes.getColumnCount() + streamKeyIndex, false);
+            }
+
             // Transfer ownership to the factory constructor.
             final ObjList<GroupByFunction> groupByFunctions0 = groupByFunctions;
             final ObjList<Function> outerProjectionFunctions0 = outerProjectionFunctions;
             final ObjList<ObjList<Function>> sharedOuterProjectionFunctions0 = sharedOuterProjectionFunctions;
+            final RecordCursorFactory groupByBase = factory;
             innerProjectionFunctions = null;
             outerProjectionFunctions = null;
             sharedOuterProjectionFunctions = null;
+            factory = null;
 
             if (streamKey != null) {
-                setStreamGroupByTimestampIndex(model, outerProjectionMetadata, outerProjectionFunctions0, valueTypes.getColumnCount() + streamKeyIndex, false);
                 return generateFill(
                         model,
-                        new StreamGroupByRecordCursorFactory(asm, configuration, factory, outerProjectionMetadata,
+                        new StreamGroupByRecordCursorFactory(asm, configuration, groupByBase, outerProjectionMetadata,
                                 keyTypes, valueTypes, listColumnFilterA, streamKeyIndex,
                                 streamKey, groupByFunctions0, keyFunctions, outerProjectionFunctions0),
                         executionContext
@@ -12824,7 +13053,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     new io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory(
                             asm,
                             configuration,
-                            factory,
+                            groupByBase,
                             listColumnFilterA,
                             keyTypes,
                             valueTypes,
@@ -13420,8 +13649,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             Misc.free(f);
                             throw SqlException.$(ast.position, "non-window function called in window context");
                         }
-
-                        functions.extendAndSet(i, f);
+                        partitionByFunctions = null;
+                        try {
+                            functions.extendAndSet(i, f);
+                        } catch (Throwable th) {
+                            Misc.free(af, th);
+                            throw th;
+                        }
                         if (checkpointFactorySignatures != null) {
                             checkpointFactorySignatures.extendAndSet(i, functionParser.getLastFunctionFactorySignature());
                         }
@@ -13606,31 +13840,40 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // bound function's private map stays closed from here on, so this must not
                 // run twice over one function - and it cannot: it runs once per compile.
                 windowMapStates = WindowMapState.createGroups(configuration, asm, windowAccumulatorPlans, baseMetadata);
-                final WindowRecordCursorFactory windowFactory = new WindowRecordCursorFactory(
-                        base,
-                        factoryMetadata,
-                        functions,
-                        anchorableWindowFunctions,
-                        checkpointKeyProjector,
-                        lvCompile ? LiveViewCheckpointFunctionCompiler.rangePlan(functions, columns) : null,
-                        checkpointRowsPlan,
-                        // The fused window-state plan only references `functions`, so unlike
-                        // the ROWS plan it needs no local for the outer catch to free.
-                        lvCompile
-                                ? LiveViewCheckpointFunctionCompiler.windowStatePlan(
+                final LiveViewCheckpointRangePlan rangePlan = lvCompile
+                        ? LiveViewCheckpointFunctionCompiler.rangePlan(functions, columns)
+                        : null;
+                final LiveViewWindowStatePlan windowStatePlan = lvCompile
+                        ? LiveViewCheckpointFunctionCompiler.windowStatePlan(
                                 functions,
                                 anchorableWindowFunctions,
                                 baseMetadata
                         )
-                                : null,
-                        null,
-                        windowAccumulatorPlans,
-                        windowMapStates
-                );
+                        : null;
+                final RecordCursorFactory windowBase = base;
+                final ObjList<Function> windowFunctions = functions;
+                final LiveViewCheckpointKeyProjector keyProjector = checkpointKeyProjector;
+                final LiveViewCheckpointRowsPlan rowsPlan = checkpointRowsPlan;
+                final ObjList<WindowMapState> mapStates = windowMapStates;
+                base = null;
+                functions = null;
                 checkpointKeyProjector = null;
                 checkpointRowsPlan = null;
                 windowMapStates = null;
-                return windowFactory;
+                partitionByFunctions = null;
+                return new WindowRecordCursorFactory(
+                        windowBase,
+                        factoryMetadata,
+                        windowFunctions,
+                        anchorableWindowFunctions,
+                        keyProjector,
+                        rangePlan,
+                        rowsPlan,
+                        windowStatePlan,
+                        null,
+                        windowAccumulatorPlans,
+                        mapStates
+                );
             } else {
                 factoryMetadata.clear();
                 Misc.freeObjListAndClear(functions);
@@ -13831,28 +14074,34 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             Misc.free(f);
                             throw SqlException.$(ast.position, "non-window function called in window context");
                         }
+                        partitionByFunctions = null;
                         // Snapshot the normalized window while the context still holds it: it
                         // is a per-function scratch the finally below clears, and the key
                         // types it exposes are this invocation's reused list. Taken before
                         // the ORDER BY directions are flipped for a backward pass-1 function
                         // a few lines down, so every column reports the order as written.
                         if (cachedWindowMapSpecs != null) {
-                            cachedWindowSpecFunctions.add(af);
-                            cachedWindowMapSpecs.add(windowMapSpecOf(
-                                    executionContext.getWindowContext(),
-                                    ac.getPartitionBy(),
-                                    ac.getOrderBy(),
-                                    ac.getOrderByDirection(),
-                                    dismissOrder,
-                                    af,
-                                    // These functions resolve their names through the chain
-                                    // metadata and read the chain record, and the two are the
-                                    // same columns counted differently: the metadata leaves a
-                                    // hole where every window output sits, so only chainTypes
-                                    // can say how many indexes the record spans.
-                                    chainMetadata,
-                                    chainTypes
-                            ));
+                            try {
+                                cachedWindowSpecFunctions.add(af);
+                                cachedWindowMapSpecs.add(windowMapSpecOf(
+                                        executionContext.getWindowContext(),
+                                        ac.getPartitionBy(),
+                                        ac.getOrderBy(),
+                                        ac.getOrderByDirection(),
+                                        dismissOrder,
+                                        af,
+                                        // These functions resolve their names through the chain
+                                        // metadata and read the chain record, and the two are the
+                                        // same columns counted differently: the metadata leaves a
+                                        // hole where every window output sits, so only chainTypes
+                                        // can say how many indexes the record spans.
+                                        chainMetadata,
+                                        chainTypes
+                                ));
+                            } catch (Throwable th) {
+                                Misc.free(af, th);
+                                throw th;
+                            }
                         }
                     } finally {
                         executionContext.clearWindowContext();
@@ -14009,19 +14258,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         sourceMap.add(columnIndexes.getQuick(c));
                     }
                 }
-                // The cached factories adopt the base and the map groups before anything can throw and
-                // free them on their own failure, so the catch below must not.
+                // The cached factories adopt the base, map groups and window functions before
+                // anything can throw and free them on their own failure, so the catch below must not.
                 final RecordCursorFactory windowBase = base;
-                base = null;
                 final CachedWindowMapGroups windowMapGroups = cachedWindowMapGroups;
+                final ObjList<WindowFunction> unorderedFunctions = naturalOrderFunctions;
+                base = null;
                 cachedWindowMapGroups = null;
-                final CachedWindowLightRecordCursorFactory lightFactory = new CachedWindowLightRecordCursorFactory(
+                groupedWindow.clear();
+                naturalOrderFunctions = null;
+                partitionByFunctions = null;
+                return new CachedWindowLightRecordCursorFactory(
                         configuration,
                         windowBase,
                         factoryMetadata,
                         narrowChainTypes,
                         functionGroups,
-                        naturalOrderFunctions,
+                        unorderedFunctions,
                         columnIndexes,
                         keys,
                         chainMetadata,
@@ -14029,7 +14282,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         windowMapGroups,
                         windowSymbolFunctions
                 );
-                return lightFactory;
             }
 
             final RecordSink recordSink = RecordSinkFactory.getInstance(
@@ -14044,10 +14296,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             );
 
             final RecordCursorFactory windowBase = base;
-            base = null;
             final CachedWindowMapGroups windowMapGroups = cachedWindowMapGroups;
+            final ObjList<WindowFunction> unorderedFunctions = naturalOrderFunctions;
+            base = null;
             cachedWindowMapGroups = null;
-            final CachedWindowRecordCursorFactory cachedFactory = new CachedWindowRecordCursorFactory(
+            groupedWindow.clear();
+            naturalOrderFunctions = null;
+            partitionByFunctions = null;
+            return new CachedWindowRecordCursorFactory(
                     configuration,
                     windowBase,
                     recordSink,
@@ -14055,14 +14311,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     chainTypes,
                     windowComparators,
                     functionGroups,
-                    naturalOrderFunctions,
+                    unorderedFunctions,
                     columnIndexes,
                     keys,
                     chainMetadata,
                     windowMapGroups,
                     windowSymbolFunctions
             );
-            return cachedFactory;
         } catch (Throwable th) {
             for (ObjObjHashMap.Entry<IntList, ObjList<WindowFunction>> e : groupedWindow) {
                 Misc.freeObjList(e.value);
@@ -14404,18 +14659,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         if (tableToken.isLiveView() && !model.isUpdate()) {
             // Wrap for read queries only; UPDATE goes through a different
-            // execution path that doesn't open the LV cursor. Free the base
-            // factory if the wrapper ctor throws, otherwise it leaks.
-            try {
-                return new LiveViewRecordCursorFactory(
-                        executionContext.getCairoEngine(),
-                        tableToken,
-                        result
-                );
-            } catch (Throwable th) {
-                Misc.free(result);
-                throw th;
-            }
+            // execution path that doesn't open the LV cursor. LiveViewRecordCursorFactory
+            // frees the base factory on its own constructor failure.
+            return new LiveViewRecordCursorFactory(
+                    executionContext.getCairoEngine(),
+                    tableToken,
+                    result
+            );
         }
         return result;
     }
@@ -14698,24 +14948,32 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     if (intrinsicModel.keySubQuery != null) {
                         RecordCursorFactory rcf = null;
                         final Record.CharSequenceFunction func;
-                        Function filter;
+                        Function filter = null;
                         try {
                             rcf = generate(intrinsicModel.keySubQuery, executionContext);
                             func = validateSubQueryColumnAndGetGetter(intrinsicModel, rcf.getMetadata());
                             filter = compileFilter(intrinsicModel, queryMeta, executionContext);
+                            if (filter != null && filter.isConstant() && !filter.getBool(null)) {
+                                Misc.free(filter);
+                                filter = null;
+                                Misc.free(rcf);
+                                rcf = null;
+                                Misc.free(dfcFactory);
+                                dfcFactory = null;
+                                return new EmptyTableRecordCursorFactory(queryMeta);
+                            }
                         } catch (Throwable th) {
-                            Misc.free(rcf);
+                            Misc.free(filter, th);
+                            Misc.free(rcf, th);
                             throw th;
                         }
 
-                        if (filter != null && filter.isConstant() && !filter.getBool(null)) {
-                            Misc.free(dfcFactory);
-                            return new EmptyTableRecordCursorFactory(queryMeta);
-                        }
+                        final PartitionFrameCursorFactory adoptedDfc = dfcFactory;
+                        dfcFactory = null;
                         return new FilterOnSubQueryRecordCursorFactory(
                                 configuration,
                                 queryMeta,
-                                dfcFactory,
+                                adoptedDfc,
                                 rcf,
                                 keyColumnIndex,
                                 filter,
@@ -15457,15 +15715,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
             virtualMetadata.setTimestampIndex(baseMetadata.getTimestampIndex());
+            final RecordCursorFactory unionBase = unionFactory;
+            final ObjList<Function> castFunctions = functions;
+            unionFactory = null;
+            functions = null;
             return new UnionSymbolCastRecordCursorFactory(
                     virtualMetadata,
-                    unionFactory,
+                    unionBase,
                     columnToFunctionIndex,
-                    functions
+                    castFunctions
             );
         } catch (Throwable e) {
-            Misc.freeObjList(functions);
-            Misc.free(unionFactory);
+            Misc.freeObjList(functions, e);
+            Misc.free(unionFactory, e);
             throw e;
         }
     }
@@ -15489,205 +15751,209 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             IQueryModel unnestModel,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final ObjList<ExpressionNode> unnestExprs =
-                unnestModel.getUnnestExpressions();
-        final ObjList<CharSequence> columnAliases =
-                unnestModel.getUnnestColumnAliases();
-        final boolean hasOrdinality = unnestModel.isUnnestOrdinality();
-        final boolean isStandalone = unnestModel.isStandaloneUnnest();
-        final int exprCount = unnestExprs.size();
-        final RecordMetadata masterMetadata = masterFactory.getMetadata();
-        final int masterColumnCount = masterMetadata.getColumnCount();
-        final CharSequence unnestAlias = unnestModel.getName();
-        final int totalOutputCols = unnestModel.getUnnestOutputColumnCount();
-        final int totalUnnestColumns = totalOutputCols + (hasOrdinality ? 1 : 0);
-
-        // For standalone UNNEST, the base is a synthetic
-        // long_sequence(1) whose columns we exclude from output.
-        final int columnSplit = isStandalone ? 0 : masterColumnCount;
-
-        // Build JoinRecordMetadata with master columns first so
-        // the function parser can resolve table-qualified
-        // references like t.arr against the master alias.
-        JoinRecordMetadata parserMetadata = new LegacyJoinRecordMetadata(
-                configuration,
-                masterColumnCount + totalUnnestColumns
-        );
+        JoinRecordMetadata parserMetadata = null;
+        JoinRecordMetadata outputMetadata = null;
+        ObjList<Function> functions = null;
+        ObjList<UnnestSource> sources = null;
         try {
+            final ObjList<ExpressionNode> unnestExprs =
+                    unnestModel.getUnnestExpressions();
+            final ObjList<CharSequence> columnAliases =
+                    unnestModel.getUnnestColumnAliases();
+            final boolean hasOrdinality = unnestModel.isUnnestOrdinality();
+            final boolean isStandalone = unnestModel.isStandaloneUnnest();
+            final int exprCount = unnestExprs.size();
+            final RecordMetadata masterMetadata = masterFactory.getMetadata();
+            final int masterColumnCount = masterMetadata.getColumnCount();
+            final CharSequence unnestAlias = unnestModel.getName();
+            final int totalOutputCols = unnestModel.getUnnestOutputColumnCount();
+            final int totalUnnestColumns = totalOutputCols + (hasOrdinality ? 1 : 0);
+
+            // For standalone UNNEST, the base is a synthetic
+            // long_sequence(1) whose columns we exclude from output.
+            final int columnSplit = isStandalone ? 0 : masterColumnCount;
+
+            // Build JoinRecordMetadata with master columns first so
+            // the function parser can resolve table-qualified
+            // references like t.arr against the master alias.
+            parserMetadata = new LegacyJoinRecordMetadata(
+                    configuration,
+                    masterColumnCount + totalUnnestColumns
+            );
             parserMetadata.copyColumnMetadataFrom(masterAlias, masterMetadata);
 
-            ObjList<Function> functions = new ObjList<>(exprCount);
-            ObjList<UnnestSource> sources = new ObjList<>(exprCount);
-            try {
-                // Build output metadata separately from the
-                // parser metadata to avoid leaking UNNEST columns
-                // into subsequent parseFunction() calls.
-                JoinRecordMetadata outputMetadata =
-                        new LegacyJoinRecordMetadata(
-                                configuration,
-                                isStandalone
-                                        ? totalUnnestColumns
-                                        : masterColumnCount
-                                          + totalUnnestColumns
-                        );
-                if (!isStandalone) {
-                    outputMetadata.copyColumnMetadataFrom(
-                            masterAlias, masterMetadata
+            functions = new ObjList<>(exprCount);
+            sources = new ObjList<>(exprCount);
+
+            // Build output metadata separately from the
+            // parser metadata to avoid leaking UNNEST columns
+            // into subsequent parseFunction() calls.
+            outputMetadata =
+                    new LegacyJoinRecordMetadata(
+                            configuration,
+                            isStandalone
+                                    ? totalUnnestColumns
+                                    : masterColumnCount
+                                      + totalUnnestColumns
                     );
-                }
+            if (!isStandalone) {
+                outputMetadata.copyColumnMetadataFrom(
+                        masterAlias, masterMetadata
+                );
+            }
 
-                try {
-                    ObjList<CharSequence> columnNames = new ObjList<>(totalUnnestColumns);
-                    int aliasIdx = 0;
+            ObjList<CharSequence> columnNames = new ObjList<>(totalUnnestColumns);
+            int aliasIdx = 0;
 
-                    // Compile each UNNEST expression and build
-                    // source + metadata entries.
-                    for (int i = 0; i < exprCount; i++) {
-                        Function f = functionParser.parseFunction(
-                                unnestExprs.getQuick(i),
-                                parserMetadata,
-                                executionContext
-                        );
-                        functions.add(f);
+            // Compile each UNNEST expression and build
+            // source + metadata entries.
+            for (int i = 0; i < exprCount; i++) {
+                Function f = functionParser.parseFunction(
+                        unnestExprs.getQuick(i),
+                        parserMetadata,
+                        executionContext
+                );
+                functions.add(f);
 
-                        if (unnestModel.isUnnestJsonSource(i)) {
-                            // JSON source: VARCHAR input, N output
-                            // columns from COLUMNS declaration
-                            int fType = f.getType();
-                            if (ColumnType.tagOf(fType)
-                                    != ColumnType.VARCHAR) {
-                                throw SqlException
-                                        .$(unnestExprs.getQuick(i)
-                                                        .position,
-                                                "VARCHAR expected for "
-                                                        + "JSON UNNEST")
-                                        .put(", got ")
-                                        .put(ColumnType.nameOf(fType));
-                            }
-                            ObjList<CharSequence> jsonColNames =
-                                    unnestModel
-                                            .getUnnestJsonColumnNames()
-                                            .getQuick(i);
-                            IntList jsonColTypes =
-                                    unnestModel
-                                            .getUnnestJsonColumnTypes()
-                                            .getQuick(i);
-                            sources.add(new JsonUnnestSource(f, jsonColNames, jsonColTypes, configuration.getJsonUnnestMaxValueSize()));
-                            for (int j = 0, jn = jsonColNames.size();
-                                 j < jn; j++) {
-                                CharSequence colName;
-                                if (aliasIdx < columnAliases.size()) {
-                                    colName = columnAliases
-                                            .getQuick(aliasIdx);
-                                } else {
-                                    colName = jsonColNames.getQuick(j);
-                                }
-                                columnNames.add(colName);
-                                outputMetadata.add(
-                                        unnestAlias, colName,
-                                        jsonColTypes.getQuick(j),
-                                        IndexType.NONE, 0, false, null
-                                );
-                                aliasIdx++;
-                            }
-                        } else {
-                            // Array source: array input, 1 output
-                            int fType = f.getType();
-                            if (!ColumnType.isArray(fType)) {
-                                throw SqlException
-                                        .$(unnestExprs.getQuick(i)
-                                                        .position,
-                                                "array type expected "
-                                                        + "in UNNEST")
-                                        .put(", got ")
-                                        .put(ColumnType.nameOf(fType));
-                            }
-                            sources.add(new ArrayUnnestSource(f));
-                            CharSequence colName;
-                            if (aliasIdx < columnAliases.size()) {
-                                colName = columnAliases
-                                        .getQuick(aliasIdx);
-                            } else if (totalOutputCols == 1) {
-                                colName = "value";
-                            } else {
-                                colName = "value" + (aliasIdx + 1);
-                            }
-                            columnNames.add(colName);
-                            int elemType = ColumnType
-                                    .decodeArrayElementType(fType);
-                            int dims = ColumnType
-                                    .decodeArrayDimensionality(fType);
-                            int outputType;
-                            if (dims > 1) {
-                                outputType =
-                                        ColumnType.encodeArrayType(
-                                                (short) elemType,
-                                                dims - 1
-                                        );
-                            } else {
-                                outputType = elemType;
-                            }
-                            outputMetadata.add(
-                                    unnestAlias, colName, outputType,
-                                    IndexType.NONE, 0, false, null
-                            );
-                            aliasIdx++;
-                        }
+                if (unnestModel.isUnnestJsonSource(i)) {
+                    // JSON source: VARCHAR input, N output
+                    // columns from COLUMNS declaration
+                    int fType = f.getType();
+                    if (ColumnType.tagOf(fType)
+                            != ColumnType.VARCHAR) {
+                        throw SqlException
+                                .$(unnestExprs.getQuick(i)
+                                                .position,
+                                        "VARCHAR expected for "
+                                                + "JSON UNNEST")
+                                .put(", got ")
+                                .put(ColumnType.nameOf(fType));
                     }
-
-                    // Add ordinality column.
-                    if (hasOrdinality) {
-                        CharSequence ordColName;
-                        if (columnAliases.size()
-                                == totalUnnestColumns) {
-                            ordColName = columnAliases
-                                    .getQuick(totalOutputCols);
+                    ObjList<CharSequence> jsonColNames =
+                            unnestModel
+                                    .getUnnestJsonColumnNames()
+                                    .getQuick(i);
+                    IntList jsonColTypes =
+                            unnestModel
+                                    .getUnnestJsonColumnTypes()
+                                    .getQuick(i);
+                    sources.add(new JsonUnnestSource(f, jsonColNames, jsonColTypes, configuration.getJsonUnnestMaxValueSize()));
+                    for (int j = 0, jn = jsonColNames.size();
+                         j < jn; j++) {
+                        CharSequence colName;
+                        if (aliasIdx < columnAliases.size()) {
+                            colName = columnAliases
+                                    .getQuick(aliasIdx);
                         } else {
-                            ordColName = "ordinality";
+                            colName = jsonColNames.getQuick(j);
                         }
-                        columnNames.add(ordColName);
+                        columnNames.add(colName);
                         outputMetadata.add(
-                                unnestAlias, ordColName,
-                                ColumnType.LONG,
+                                unnestAlias, colName,
+                                jsonColTypes.getQuick(j),
                                 IndexType.NONE, 0, false, null
                         );
+                        aliasIdx++;
                     }
-
-                    if (!isStandalone
-                            && masterMetadata.getTimestampIndex()
-                            != -1
-                    ) {
-                        outputMetadata.setTimestampIndex(
-                                masterMetadata.getTimestampIndex()
-                        );
+                } else {
+                    // Array source: array input, 1 output
+                    int fType = f.getType();
+                    if (!ColumnType.isArray(fType)) {
+                        throw SqlException
+                                .$(unnestExprs.getQuick(i)
+                                                .position,
+                                        "array type expected "
+                                                + "in UNNEST")
+                                .put(", got ")
+                                .put(ColumnType.nameOf(fType));
                     }
-
-                    RecordCursorFactory factory =
-                            new UnnestRecordCursorFactory(
-                                    outputMetadata,
-                                    masterFactory,
-                                    functions,
-                                    sources,
-                                    columnSplit,
-                                    hasOrdinality,
-                                    columnNames
-                            );
-                    // parserMetadata was only needed for
-                    // function compilation; outputMetadata is
-                    // now owned by the factory.
-                    Misc.free(parserMetadata);
-                    return factory;
-                } catch (Throwable th) {
-                    Misc.free(outputMetadata);
-                    throw th;
+                    sources.add(new ArrayUnnestSource(f));
+                    CharSequence colName;
+                    if (aliasIdx < columnAliases.size()) {
+                        colName = columnAliases
+                                .getQuick(aliasIdx);
+                    } else if (totalOutputCols == 1) {
+                        colName = "value";
+                    } else {
+                        colName = "value" + (aliasIdx + 1);
+                    }
+                    columnNames.add(colName);
+                    int elemType = ColumnType
+                            .decodeArrayElementType(fType);
+                    int dims = ColumnType
+                            .decodeArrayDimensionality(fType);
+                    int outputType;
+                    if (dims > 1) {
+                        outputType =
+                                ColumnType.encodeArrayType(
+                                        (short) elemType,
+                                        dims - 1
+                                );
+                    } else {
+                        outputType = elemType;
+                    }
+                    outputMetadata.add(
+                            unnestAlias, colName, outputType,
+                            IndexType.NONE, 0, false, null
+                    );
+                    aliasIdx++;
                 }
-            } catch (Throwable th) {
-                Misc.freeObjList(functions);
-                Misc.freeObjListIfCloseable(sources);
-                throw th;
             }
+
+            // Add ordinality column.
+            if (hasOrdinality) {
+                CharSequence ordColName;
+                if (columnAliases.size()
+                        == totalUnnestColumns) {
+                    ordColName = columnAliases
+                            .getQuick(totalOutputCols);
+                } else {
+                    ordColName = "ordinality";
+                }
+                columnNames.add(ordColName);
+                outputMetadata.add(
+                        unnestAlias, ordColName,
+                        ColumnType.LONG,
+                        IndexType.NONE, 0, false, null
+                );
+            }
+
+            if (!isStandalone
+                    && masterMetadata.getTimestampIndex()
+                    != -1
+            ) {
+                outputMetadata.setTimestampIndex(
+                        masterMetadata.getTimestampIndex()
+                );
+            }
+
+            // parserMetadata was only needed for function compilation; free it before
+            // transferring ownership into UnnestRecordCursorFactory, which frees all
+            // adopted handles on constructor failure.
+            parserMetadata = Misc.free(parserMetadata);
+            final JoinRecordMetadata unnestOutputMetadata = outputMetadata;
+            final RecordCursorFactory unnestMaster = masterFactory;
+            final ObjList<Function> unnestFunctions = functions;
+            final ObjList<UnnestSource> unnestSources = sources;
+            outputMetadata = null;
+            masterFactory = null;
+            functions = null;
+            sources = null;
+            return new UnnestRecordCursorFactory(
+                    unnestOutputMetadata,
+                    unnestMaster,
+                    unnestFunctions,
+                    unnestSources,
+                    columnSplit,
+                    hasOrdinality,
+                    columnNames
+            );
         } catch (Throwable th) {
-            Misc.free(parserMetadata);
+            Misc.free(outputMetadata, th);
+            Misc.freeObjList(functions, th);
+            Misc.freeObjListIfCloseable(sources, th);
+            Misc.free(parserMetadata, th);
+            Misc.free(masterFactory, th);
             throw th;
         }
     }

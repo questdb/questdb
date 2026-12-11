@@ -466,7 +466,7 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
         public long startFrom(long timestamp) {
             // Skip initialization if timestamp is the same as last returned
             if (!initialized || timestamp != localEpoch - tzOffset) {
-                if (fixedOffset != Long.MIN_VALUE) {
+                if (isCalendarAligned()) {
                     localEpoch = calendarBucket(timestamp + tzOffset);
                 } else {
                     localEpoch = timestamp + tzOffset;
@@ -802,7 +802,7 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             frameAddressCache.of(metadata, frameCursor);
             toTop();
             parseParams(this, sqlExecutionContext);
-            if (fixedOffset != Long.MIN_VALUE) {
+            if (isCalendarAligned()) {
                 sampleFromFunc.init(this, sqlExecutionContext);
                 anchorCalendarGrid();
             }

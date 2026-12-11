@@ -151,7 +151,7 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
 
             if (masterSize == 0) {
                 if (!isMasterHasNextPending) {
-                    counter.add(slavePartialSize);
+                    addSaturating(counter, slavePartialSize);
                 }
             } else {
                 if (!isSlaveSizeCalculated) {
@@ -164,11 +164,11 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
                     isSlaveSizeCalculated = true;
                 }
 
-                long size = masterSize * slaveSize;
+                long size = multiplySaturating(masterSize, slaveSize);
                 if (!isMasterHasNextPending) {
-                    size += slavePartialSize; // slave cursor was in the middle of the data set
+                    size = size > Long.MAX_VALUE - slavePartialSize ? Long.MAX_VALUE : size + slavePartialSize; // slave cursor was in the middle of the data set
                 }
-                counter.add(size);
+                addSaturating(counter, size);
             }
         }
 
@@ -216,21 +216,38 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
         public long remainingMasterRowCount() {
             final long slaveRowCount = isSlaveSizeCalculated ? slaveSize : slaveCursor.size();
             final long masterRowsLeft = masterCursor.remainingMasterRowCount();
-            if (isMasterHasNextPending || !masterHasNext || slaveRowCount < 0 || masterRowsLeft < 0) {
+            if (isMasterHasNextPending
+                    || !masterHasNext
+                    || slaveRowCount < 0
+                    || slaveRowCount == Long.MAX_VALUE
+                    || masterRowsLeft < 0) {
                 return -1;
             }
-            return slaveRowCount - slaveRowsRead + masterRowsLeft * slaveRowCount;
+            final long slaveLeft = slaveRowCount - slaveRowsRead;
+            if (slaveLeft < 0) {
+                return -1;
+            }
+            if (masterRowsLeft == 0 || slaveRowCount == 0) {
+                return slaveLeft;
+            }
+            if (masterRowsLeft > Long.MAX_VALUE / slaveRowCount) {
+                return -1;
+            }
+            final long remainingFromMaster = masterRowsLeft * slaveRowCount;
+            if (slaveLeft > Long.MAX_VALUE - remainingFromMaster) {
+                return -1;
+            }
+            return slaveLeft + remainingFromMaster;
         }
 
         @Override
         public long size() {
             long sizeA = masterCursor.size();
             long sizeB = slaveCursor.size();
-            if (sizeA == -1 || sizeB == -1) {
+            if (sizeA < 0 || sizeB < 0) {
                 return -1;
             }
-            final long result = sizeA * sizeB;
-            return result < sizeA && sizeB > 0 ? Long.MAX_VALUE : result;
+            return multiplySaturating(sizeA, sizeB);
         }
 
         @Override
@@ -240,8 +257,7 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
             if (sizeA < 0 || sizeB < 0) {
                 return -1;
             }
-            final long result = sizeA * sizeB;
-            return result < sizeA && sizeB > 0 ? Long.MAX_VALUE : result;
+            return multiplySaturating(sizeA, sizeB);
         }
 
         @Override
@@ -251,10 +267,7 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
             if (sizeA < 0 || sizeB < 0) {
                 return -1;
             }
-            if (sizeA == 0 || sizeB == 0) {
-                return 0;
-            }
-            return sizeA > Long.MAX_VALUE / sizeB ? Long.MAX_VALUE : sizeA * sizeB;
+            return multiplySaturating(sizeA, sizeB);
         }
 
         @Override
@@ -332,6 +345,21 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
             masterSize = 0;
             slaveSize = 0;
             slavePartialSize = 0;
+        }
+
+        private static void addSaturating(Counter counter, long delta) {
+            if (counter.get() > Long.MAX_VALUE - delta) {
+                counter.set(Long.MAX_VALUE);
+            } else {
+                counter.add(delta);
+            }
+        }
+
+        private static long multiplySaturating(long a, long b) {
+            if (a == 0 || b == 0) {
+                return 0;
+            }
+            return a > Long.MAX_VALUE / b ? Long.MAX_VALUE : a * b;
         }
 
         void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionCircuitBreaker circuitBreaker) {

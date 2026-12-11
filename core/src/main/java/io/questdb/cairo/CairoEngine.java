@@ -1815,8 +1815,24 @@ public class CairoEngine implements Closeable, WriterSource {
                         }
                     }
 
-                    // The compile of the SELECT checked that the principal may read what its plan reads, as a SELECT
-                    // does when its cursor opens, see QueryPlanner.optimise(): CREATE LIVE VIEW opens no cursor.
+                    // The new planner checked that the principal may read what its plan reads during the compile
+                    // of the SELECT, as a SELECT does when its cursor opens, see QueryPlanner.optimise(). The
+                    // legacy planner runs no such check, and CREATE LIVE VIEW opens no cursor over the compiled
+                    // factory, so authorize reading the base columns here for a legacy-compiled SELECT. Runs
+                    // before the table is created, so a denial leaves nothing behind.
+                    if (isCompiledByLegacyPlanner) {
+                        final SecurityContext securityContext = executionContext.getSecurityContext();
+                        if (dependencyColumnNames.size() > 0) {
+                            // Widen to the authorizeSelect signature; CREATE is not a hot path.
+                            final ObjList<CharSequence> authorizeColumnNames = new ObjList<>(dependencyColumnNames.size());
+                            for (int i = 0, n = dependencyColumnNames.size(); i < n; i++) {
+                                authorizeColumnNames.add(dependencyColumnNames.getQuick(i));
+                            }
+                            securityContext.authorizeSelect(baseTableToken, authorizeColumnNames);
+                        } else {
+                            securityContext.authorizeSelectOnAnyColumn(baseTableToken);
+                        }
+                    }
 
                     // The new planner binds the anchor into the plan and checks it there; the legacy planner
                     // compiles no anchor, so its CREATE checks the stored anchor text.

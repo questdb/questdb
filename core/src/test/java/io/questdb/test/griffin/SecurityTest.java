@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
@@ -658,6 +659,113 @@ public class SecurityTest extends AbstractCairoTest {
             Assert.assertFalse(recorder.anyColumnAuthorized);
 
             execute("drop live view lv");
+        });
+    }
+
+    @Test
+    public void testCreateLiveViewAuthorizesOnlyReferencedBaseColumnsLegacyPlanner() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            try {
+                execute("create table base (ts timestamp, x int, y int, secret int) timestamp(ts) partition by day wal");
+                final String window = "count(*) over (partition by x order by ts rows between 1 preceding and current row) as rn";
+                final String unfilteredSql = "create live view lv flush every 1s start from now as select ts, x, " + window + " from base";
+                final String filteredSql = "create live view lv flush every 1s start from now as select ts, x, " + window + " from base where y > 0";
+
+                // Unfiltered: authorizes only [ts, x], never demanding y or secret.
+                final RecordingSelectSecurityContext unfilteredRecorder = new RecordingSelectSecurityContext();
+                try (SqlExecutionContext recordingContext = new SqlExecutionContextImpl(engine, 1)
+                        .with(unfilteredRecorder, null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER)) {
+                    engine.execute(unfilteredSql, recordingContext);
+                }
+                Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                Assert.assertEquals("base", unfilteredRecorder.selectTable);
+                unfilteredRecorder.selectColumns.sort(Chars::compare);
+                Assert.assertEquals("[ts,x]", unfilteredRecorder.selectColumns.toString());
+                Assert.assertFalse(unfilteredRecorder.anyColumnAuthorized);
+                execute("drop live view lv");
+
+                for (String column : new String[]{"ts", "x"}) {
+                    try (SqlExecutionContext context = denyColumnContext(column, SqlJitMode.JIT_MODE_DISABLED)) {
+                        engine.execute(unfilteredSql, context);
+                        Assert.fail(unfilteredSql + " must need SELECT on " + column);
+                    } catch (Exception e) {
+                        TestUtils.assertContains(e.getMessage(), "permission denied [table=base, column=" + column + ']');
+                    }
+                    Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                }
+                try (SqlExecutionContext context = denyColumnContext("secret", SqlJitMode.JIT_MODE_DISABLED)) {
+                    engine.execute(unfilteredSql, context);
+                }
+                Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                execute("drop live view lv");
+
+                // Filtered: authorizes [ts, x, y] under both JIT modes, never demanding secret.
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    final RecordingSelectSecurityContext filteredRecorder = new RecordingSelectSecurityContext();
+                    try (SqlExecutionContext recordingContext = new SqlExecutionContextImpl(engine, 1)
+                            .with(filteredRecorder, null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER)) {
+                        recordingContext.setJitMode(jitMode);
+                        engine.execute(filteredSql, recordingContext);
+                    }
+                    Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                    Assert.assertEquals("base", filteredRecorder.selectTable);
+                    filteredRecorder.selectColumns.sort(Chars::compare);
+                    Assert.assertEquals("[ts,x,y]", filteredRecorder.selectColumns.toString());
+                    Assert.assertFalse(filteredRecorder.anyColumnAuthorized);
+                    execute("drop live view lv");
+
+                    for (String column : new String[]{"ts", "x", "y"}) {
+                        try (SqlExecutionContext context = denyColumnContext(column, jitMode)) {
+                            engine.execute(filteredSql, context);
+                            Assert.fail(filteredSql + " must need SELECT on " + column);
+                        } catch (Exception e) {
+                            TestUtils.assertContains(e.getMessage(), "permission denied [table=base, column=" + column + ']');
+                        }
+                        Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                    }
+                    try (SqlExecutionContext context = denyColumnContext("secret", jitMode)) {
+                        engine.execute(filteredSql, context);
+                    }
+                    Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                    execute("drop live view lv");
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+            }
+        });
+    }
+
+    @Test
+    public void testCreateLiveViewDeniedOnNoBaseTableSelectLegacyPlanner() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            try {
+                execute("create table base (ts timestamp, x int, y int) timestamp(ts) partition by day wal");
+                final String window = "count(*) over (partition by x order by ts rows between 1 preceding and current row) as rn";
+                final String[] sqls = {
+                        "create live view lv flush every 1s start from now as select ts, x, " + window + " from base",
+                        "create live view lv flush every 1s start from now as select ts, x, " + window + " from base where y > 0"
+                };
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    for (String sql : sqls) {
+                        try (SqlExecutionContext denyContext = new SqlExecutionContextImpl(engine, 1)
+                                .with(new DenyBaseTableSelectSecurityContext(), null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER)) {
+                            denyContext.setJitMode(jitMode);
+                            engine.execute(sql, denyContext);
+                            Assert.fail("expected permission denied for: " + sql);
+                        } catch (Exception ex) {
+                            TestUtils.assertContains(ex.getMessage(), "permission denied");
+                        }
+                        Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                        assertQuery("select count() from lv")
+                                .noLeakCheck()
+                                .failsWith("table does not exist");
+                    }
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+            }
         });
     }
 

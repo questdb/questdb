@@ -26,15 +26,41 @@ package io.questdb.std.datetime;
 
 public interface TimeZoneRules {
 
+    static long addClamped(long a, long b) {
+        final long r = a + b;
+        if (((a ^ r) & (b ^ r)) < 0) {
+            return b < 0 ? Long.MIN_VALUE + 1 : Long.MAX_VALUE;
+        }
+        return r == Long.MIN_VALUE ? Long.MIN_VALUE + 1 : r;
+    }
+
     static long firstInstantAtOrAfter(TimeZoneRules rules, long localEpoch) {
-        return localEpoch - rules.getDstGapOffset(localEpoch) - rules.getLocalOffset(localEpoch);
+        return subClamped(localEpoch, rules.getDstGapOffset(localEpoch) + rules.getLocalOffset(localEpoch));
+    }
+
+    static long subClamped(long a, long b) {
+        final long r = a - b;
+        if (((a ^ b) & (a ^ r)) < 0) {
+            return b > 0 ? Long.MIN_VALUE + 1 : Long.MAX_VALUE;
+        }
+        return r == Long.MIN_VALUE ? Long.MIN_VALUE + 1 : r;
     }
 
     static long wallClockHighWater(TimeZoneRules rules, long utcEpoch) {
         final long offset = rules.getOffset(utcEpoch);
         final long local = utcEpoch + offset;
+        if (((utcEpoch ^ local) & (offset ^ local)) < 0) {
+            return offset < 0 ? Long.MIN_VALUE + 1 : Long.MAX_VALUE;
+        }
+        if (local == Long.MIN_VALUE) {
+            return Long.MIN_VALUE + 1;
+        }
         final long firstOffset = rules.getLocalOffset(local);
-        return firstOffset > offset ? rules.getNextDST(local - firstOffset) + firstOffset - 1 : local;
+        if (firstOffset > offset) {
+            final long nextDst = rules.getNextDST(subClamped(local, firstOffset));
+            return nextDst == Long.MAX_VALUE ? Long.MAX_VALUE : addClamped(nextDst, firstOffset - 1);
+        }
+        return local;
     }
 
     /**

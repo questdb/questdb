@@ -6,9 +6,16 @@
 package io.questdb.test.griffin.engine.groupby;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.ListColumnFilter;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -18,7 +25,22 @@ import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.engine.functions.columns.IntColumn;
+import io.questdb.griffin.engine.functions.columns.LongColumn;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.engine.functions.constants.NullConstant;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.functions.groupby.SumLongGroupByFunction;
+import io.questdb.griffin.engine.groupby.SampleByFillNoneNotKeyedRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.SampleByFillNoneRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.SampleByFillRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -5001,6 +5023,272 @@ public class SampleByFillTest extends AbstractCairoTest {
                 (3, 3, 3.0, 3.0, '3.3.3.3', '2024-01-03', 'c', false, 'b', 'z', 'z', '33333333-3333-3333-3333-333333333333', 3.75m,
                  '2024-01-03T00:00:00.000000001Z', '2024-01-01T02:00:00.000000Z')
                 """);
+    }
+
+    @Test
+    public void testRuntimeNullFromPreservesOffsetAcrossFillModes() throws Exception {
+        // When FROM evaluates to NULL at runtime (non-constant fromFunc returning LONG_NULL),
+        // AbstractSampleByCursor.anchorCalendarGrid() must preserve OFFSET instead of dropping it,
+        // and SampleByFillGrid.firstBucket() must stay on the upstream sub-day (offset - tzOffset)
+        // grid without crashing with dataRowBeforeBucket for non-whole-stride zones like Asia/Kolkata.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_utc (k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_utc VALUES
+                    (1, 10, '2026-01-01T00:20:00.000000Z'),
+                    (1, 30, '2026-01-01T02:20:00.000000Z')
+                    """);
+            execute("CREATE TABLE t_ist (k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_ist VALUES
+                    (1, 10, '2026-01-01T00:50:00.000000Z'),
+                    (1, 30, '2026-01-01T02:50:00.000000Z')
+                    """);
+
+            final int[] modes = {
+                    SampleByFillRecordCursorFactory.FILL_CONSTANT,
+                    SampleByFillRecordCursorFactory.FILL_PREV_SELF,
+                    SampleByFillRecordCursorFactory.FILL_CONSTANT
+            };
+            final Function[] fillConstants = {
+                    LongConstant.NULL,
+                    NullConstant.NULL,
+                    LongConstant.newInstance(42)
+            };
+            final String[] gapValues = {"null", "10", "42"};
+
+            for (int i = 0; i < modes.length; i++) {
+                final String expectedUtc = "ts\ts\n"
+                        + "2026-01-01T00:15:00.000000Z\t10\n"
+                        + "2026-01-01T01:15:00.000000Z\t" + gapValues[i] + "\n"
+                        + "2026-01-01T02:15:00.000000Z\t30\n";
+                try (RecordCursorFactory factory = buildSubDayFillFactory("t_utc", null, false, modes[i], fillConstants[i])) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursorTwoPass(expectedUtc, cursor, factory.getMetadata());
+                    }
+                }
+
+                // Asia/Kolkata (+05:30) + OFFSET '00:15' on 1h: 06:15/07:15/08:15 IST = 00:45/01:45/02:45 UTC
+                final String expectedIst = "ts\ts\n"
+                        + "2026-01-01T00:45:00.000000Z\t10\n"
+                        + "2026-01-01T01:45:00.000000Z\t" + gapValues[i] + "\n"
+                        + "2026-01-01T02:45:00.000000Z\t30\n";
+                try (RecordCursorFactory factory = buildSubDayFillFactory("t_ist", "Asia/Kolkata", false, modes[i], fillConstants[i])) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursorTwoPass(expectedIst, cursor, factory.getMetadata());
+                    }
+                }
+
+                final String expectedIstKeyed = "ts\tk\ts\n"
+                        + "2026-01-01T00:45:00.000000Z\t1\t10\n"
+                        + "2026-01-01T01:45:00.000000Z\t1\t" + gapValues[i] + "\n"
+                        + "2026-01-01T02:45:00.000000Z\t1\t30\n";
+                try (RecordCursorFactory factory = buildSubDayFillFactory("t_ist", "Asia/Kolkata", true, modes[i], fillConstants[i])) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursorTwoPass(expectedIstKeyed, cursor, factory.getMetadata());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSubDayNonWholeStrideTzWithOffsetAndFill() throws Exception {
+        // Sub-day SAMPLE BY + FILL + non-whole-stride TIME ZONE ('Asia/Kolkata', +05:30) + OFFSET ('00:15')
+        // without FROM must stay on the (:45 UTC / :15 IST) grid instead of snapping to :15 UTC and crashing.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, 10, '2026-01-01T00:50:00.000000Z'),
+                    (1, 30, '2026-01-01T02:50:00.000000Z')
+                    """);
+            final String[][] fills = {
+                    {"FILL(NULL)", "null"},
+                    {"FILL(PREV)", "10"},
+                    {"FILL(42)", "42"}
+            };
+            final String[] sources = {"t", "(SELECT * FROM t)"};
+            for (String src : sources) {
+                for (String[] fill : fills) {
+                    final String expectedNotKeyed = "ts\ts\n"
+                            + "2026-01-01T00:45:00.000000Z\t10\n"
+                            + "2026-01-01T01:45:00.000000Z\t" + fill[1] + "\n"
+                            + "2026-01-01T02:45:00.000000Z\t30\n";
+                    assertQuery("SELECT ts, sum(v) s FROM " + src
+                            + " SAMPLE BY 1h " + fill[0] + " ALIGN TO CALENDAR TIME ZONE 'Asia/Kolkata' WITH OFFSET '00:15'")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .noRandomAccess()
+                            .returns(expectedNotKeyed);
+
+                    final String expectedKeyed = "ts\tk\ts\n"
+                            + "2026-01-01T00:45:00.000000Z\t1\t10\n"
+                            + "2026-01-01T01:45:00.000000Z\t1\t" + fill[1] + "\n"
+                            + "2026-01-01T02:45:00.000000Z\t1\t30\n";
+                    assertQuery("SELECT ts, k, sum(v) s FROM " + src
+                            + " SAMPLE BY 1h " + fill[0] + " ALIGN TO CALENDAR TIME ZONE 'Asia/Kolkata' WITH OFFSET '00:15'")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .noRandomAccess()
+                            .returns(expectedKeyed);
+                }
+            }
+        });
+    }
+
+    private static RecordCursorFactory buildSubDayFillFactory(
+            String tableName,
+            String timezoneName,
+            boolean keyed,
+            int valueFillMode,
+            Function valueFillConst
+    ) throws Exception {
+        final RecordCursorFactory selected = select("SELECT * FROM " + tableName);
+        final RecordCursorFactory base = selected instanceof QueryProgress
+                ? ((QueryProgress) selected).getBaseFactory()
+                : selected;
+        final Function nullTs = MicrosTimestampDriver.INSTANCE.getTimestampConstantNull();
+        final Function tzFunc = timezoneName == null ? StrConstant.NULL : new StrConstant(timezoneName);
+
+        final GenericRecordMetadata meta = new GenericRecordMetadata();
+        meta.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+        if (keyed) {
+            meta.add(new TableColumnMetadata("k", ColumnType.INT));
+        }
+        meta.add(new TableColumnMetadata("s", ColumnType.LONG));
+        meta.setTimestampIndex(0);
+
+        final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+        if (keyed) {
+            valueTypes.add(ColumnType.LONG); // BUCKET_SLOT
+        }
+        final SumLongGroupByFunction sumFn = new SumLongGroupByFunction(LongColumn.newInstance(1));
+        sumFn.initValueTypes(valueTypes);
+        final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+        groupByFunctions.add(sumFn);
+
+        final ObjList<Function> recordFunctions = new ObjList<>();
+        recordFunctions.add(null);
+        if (keyed) {
+            recordFunctions.add(IntColumn.newInstance(valueTypes.getColumnCount()));
+        }
+        recordFunctions.add(sumFn);
+
+        final RecordCursorFactory sampleBySource;
+        if (keyed) {
+            final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+            keyTypes.add(ColumnType.INT);
+            final ListColumnFilter listColumnFilter = new ListColumnFilter();
+            listColumnFilter.add(1); // 1-based index of column k (index 0)
+            sampleBySource = new SampleByFillNoneRecordCursorFactory(
+                    new BytecodeAssembler(),
+                    configuration,
+                    base,
+                    meta,
+                    groupByFunctions,
+                    recordFunctions,
+                    TimestampSamplerFactory.getInstance(MicrosTimestampDriver.INSTANCE, "1h", 0),
+                    listColumnFilter,
+                    keyTypes,
+                    valueTypes,
+                    2,
+                    ColumnType.TIMESTAMP,
+                    tzFunc,
+                    0,
+                    new StrConstant("00:15"),
+                    0,
+                    runtimeNullFromFunction(),
+                    0,
+                    nullTs,
+                    0,
+                    'h'
+            );
+        } else {
+            sampleBySource = new SampleByFillNoneNotKeyedRecordCursorFactory(
+                    new BytecodeAssembler(),
+                    configuration,
+                    base,
+                    TimestampSamplerFactory.getInstance(MicrosTimestampDriver.INSTANCE, "1h", 0),
+                    meta,
+                    groupByFunctions,
+                    recordFunctions,
+                    valueTypes.getColumnCount(),
+                    2,
+                    ColumnType.TIMESTAMP,
+                    tzFunc,
+                    0,
+                    new StrConstant("00:15"),
+                    0,
+                    runtimeNullFromFunction(),
+                    0,
+                    nullTs,
+                    0,
+                    'h'
+            );
+        }
+
+        final IntList fillModes = new IntList();
+        final ObjList<Function> constantFills = new ObjList<>();
+        final IntList keyColIndices = new IntList();
+        final IntList prevValueSlot = new IntList();
+        fillModes.add(SampleByFillRecordCursorFactory.FILL_CONSTANT);
+        constantFills.add(NullConstant.NULL);
+        prevValueSlot.add(-1);
+        if (keyed) {
+            fillModes.add(SampleByFillRecordCursorFactory.FILL_KEY);
+            constantFills.add(NullConstant.NULL);
+            keyColIndices.add(1);
+            prevValueSlot.add(-1);
+        }
+        fillModes.add(valueFillMode);
+        constantFills.add(valueFillConst);
+        prevValueSlot.add(-1);
+
+        return new SampleByFillRecordCursorFactory(
+                new BytecodeAssembler(),
+                configuration,
+                meta,
+                sampleBySource,
+                runtimeNullFromFunction(),
+                nullTs,
+                0,
+                1L,
+                'h',
+                TimestampSamplerFactory.getInstance(MicrosTimestampDriver.INSTANCE, "1h", 0),
+                fillModes,
+                constantFills,
+                0,
+                ColumnType.TIMESTAMP,
+                null,
+                null,
+                null,
+                keyColIndices,
+                new IntList(),
+                new StrConstant("00:15"),
+                0,
+                null,
+                0,
+                new IntList(),
+                new IntList(),
+                prevValueSlot,
+                false,
+                true
+        );
+    }
+
+    private static Function runtimeNullFromFunction() {
+        return new TimestampFunction(ColumnType.TIMESTAMP) {
+            @Override
+            public long getTimestamp(Record rec) {
+                return Numbers.LONG_NULL;
+            }
+
+            @Override
+            public boolean isRuntimeConstant() {
+                return true;
+            }
+        };
     }
 
     private void assertDroppedAggregate(String sql, String fill, String expected) throws Exception {

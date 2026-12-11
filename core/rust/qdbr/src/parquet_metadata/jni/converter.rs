@@ -171,9 +171,7 @@ where
     let reader = ParquetMetaReader::from_file_size(&existing, committed_size)?;
     reader.verify_checksum()?;
     let footer = reader.footer();
-    if footer.parquet_footer_offset() + footer.parquet_footer_length() as u64 + 8
-        != parquet_file_size
-    {
+    if footer.parquet_file_size()? != parquet_file_size {
         return Ok(-1);
     }
     if footer.feature_flags().is_written_by_questdb() {
@@ -259,8 +257,17 @@ fn append_footer(
     let committed_size = u64::from_le_bytes(mmap[off..off + 8].try_into().expect("8 bytes"));
     let (offset, footer) =
         ParquetMetaReader::find_footer_for_parquet_size(&mmap, committed_size, parquet_file_size)?;
-    let resolved_size =
-        offset + footer.crc_offset() as u64 + (FOOTER_CHECKSUM_SIZE + FOOTER_TRAILER_SIZE) as u64;
+    let resolved_size = offset
+        .checked_add(footer.crc_offset() as u64)
+        .and_then(|s| s.checked_add((FOOTER_CHECKSUM_SIZE + FOOTER_TRAILER_SIZE) as u64))
+        .ok_or_else(|| {
+            parquet_meta_err!(
+                ParquetMetaErrorKind::InvalidValue,
+                "resolved _pm size overflow [footer_offset={}, crc_offset={}]",
+                offset,
+                footer.crc_offset()
+            )
+        })?;
     let reader = ParquetMetaReader::from_file_size(&mmap[..], resolved_size)?;
     reader.verify_checksum()?;
 
@@ -888,5 +895,44 @@ mod tests {
             .unwrap();
         assert!(set_base_seq_txn(&mut file, parquet_size + 1, 9).is_err());
         assert_eq!(stamp(&pm, parquet_size), Some(SeqTxn::new(7)));
+    }
+
+    #[test]
+    fn mark_rejects_overflowing_parquet_footer_offset() {
+        let parquet = questdb_parquet(&[1.0, 2.0, 3.0]);
+        let mut parquet_file = NamedTempFile::new().unwrap();
+        parquet_file.write_all(&parquet).unwrap();
+
+        // Craft a valid-CRC `_pm` whose footer records parquet_footer_offset = u64::MAX
+        // so `parquet_footer_offset + parquet_footer_length + 8` overflows u64.
+        let mut writer = ParquetMetaWriter::new();
+        writer.add_column(
+            "d",
+            0,
+            ColumnTypeTag::Double as i32,
+            ColumnFlags::new(),
+            0,
+            5,
+            0,
+            1,
+        );
+        writer.parquet_footer(u64::MAX, 0);
+        let (pm_bytes, _) = writer.finish().unwrap();
+
+        let mut pm_file = NamedTempFile::new().unwrap();
+        pm_file.write_all(&pm_bytes).unwrap();
+
+        let mut parquet_fd = File::open(parquet_file.path()).unwrap();
+        let mut pm_fd = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pm_file.path())
+            .unwrap();
+        let err = mark_written_by_questdb(&mut parquet_fd, parquet.len() as u64, &mut pm_fd)
+            .expect_err("overflowing parquet_footer_offset must return Err, not panic or wrap");
+        assert!(
+            err.to_string().contains("parquet file size overflow"),
+            "unexpected error: {err}"
+        );
     }
 }

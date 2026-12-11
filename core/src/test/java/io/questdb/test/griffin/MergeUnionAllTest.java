@@ -38,6 +38,30 @@ import org.junit.Test;
 public class MergeUnionAllTest extends AbstractCairoTest {
 
     @Test
+    public void testIsLegacyStableWithinExecution() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table a (px double, ts timestamp) timestamp(ts) partition by day");
+            execute("create table b (px double, ts timestamp) timestamp(ts) partition by day");
+            execute("insert into a values (10.0, 1), (30.0, 3)");
+            execute("insert into b values (20.0, 2), (40.0, 4)");
+            try (RecordCursorFactory factory = select(
+                    "((select * from a) union all (select * from b)) order by ts")) {
+                Assert.assertTrue(factory.getBaseFactory() instanceof MergeUnionAllRecordCursorFactory);
+                final MergeUnionAllRecordCursorFactory mergeFactory = (MergeUnionAllRecordCursorFactory) factory.getBaseFactory();
+                Assert.assertFalse(mergeFactory.isNonDeterministic());
+                Assert.assertTrue(mergeFactory.isLegacyStableWithinExecution());
+            }
+            try (RecordCursorFactory factory = select(
+                    "((select * from a) union all (select px, ts from b where rnd_double() < 2)) order by ts")) {
+                Assert.assertTrue(factory.getBaseFactory() instanceof MergeUnionAllRecordCursorFactory);
+                final MergeUnionAllRecordCursorFactory mergeFactory = (MergeUnionAllRecordCursorFactory) factory.getBaseFactory();
+                Assert.assertTrue(mergeFactory.isNonDeterministic());
+                Assert.assertFalse(mergeFactory.isLegacyStableWithinExecution());
+            }
+        });
+    }
+
+    @Test
     public void testCalculateSizeHonorsCircuitBreakerAfterHasNext() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table a (px double, ts timestamp) timestamp(ts) partition by day");

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -41,6 +42,7 @@ import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
     private final ObjList<GroupByFunction> groupByFunctions;
@@ -72,17 +74,8 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
 
     @Override
     public void close() {
-        handover.clear();
-        if (isOpen) {
-            try {
-                if (frameSequence != null) {
-                    frameSequence.await();
-                    frameSequence.reset();
-                }
-            } finally {
-                Misc.clearObjList(groupByFunctions);
-                isOpen = false;
-            }
+        if (handover.releasePrimary()) {
+            closeUnderlying();
         }
     }
 
@@ -110,6 +103,32 @@ class AsyncGroupByNotKeyedRecordCursor implements NoRandomAccessRecordCursor {
         if (!isValueBuilt) {
             buildValue();
         }
+    }
+
+    void closeUnderlying() {
+        CairoException.rethrowCleanupFailure(closeUnderlyingBestEffort(null));
+    }
+
+    @Nullable Throwable closeUnderlyingBestEffort(@Nullable Throwable failure) {
+        if (isOpen) {
+            isOpen = false;
+            isValueBuilt = false;
+            if (frameSequence != null) {
+                try {
+                    frameSequence.await();
+                    frameSequence.reset();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+            failure = Misc.clearObjListBestEffort(failure, groupByFunctions);
+        }
+        return failure;
+    }
+
+    @Nullable Throwable forceCloseBestEffort(@Nullable Throwable failure) {
+        handover.clear();
+        return closeUnderlyingBestEffort(failure);
     }
 
     @Override

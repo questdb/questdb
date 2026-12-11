@@ -25,18 +25,27 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.join.CrossJoinRecordCursorFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.Numbers;
@@ -2364,6 +2373,96 @@ public class JoinTest extends AbstractCairoTest {
                             1\t10\t10
                             2\t10\t10
                             """);
+        });
+    }
+
+    @Test
+    public void testCrossJoinOverflowSaturatesSizesAndDisablesRemainingMasterRowCount() throws Exception {
+        assertMemoryLeak(() -> {
+            // 5_000_000_000L * 5_000_000_000L wraps to 6_553_255_926_290_448_384L (> 5e9), which
+            // defeated the old (result < sizeA && sizeB > 0) overflow check.
+            try (RecordCursorFactory factory = select(
+                    "select * from long_sequence(5000000000) a cross join long_sequence(5000000000) b");
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertEquals(Long.MAX_VALUE, cursor.size());
+                Assert.assertEquals(Long.MAX_VALUE, cursor.sizeEstimate());
+                Assert.assertEquals(Long.MAX_VALUE, cursor.sizeUpperBound());
+            }
+
+            final GenericRecordMetadata joinMeta = new GenericRecordMetadata();
+            joinMeta.add(new TableColumnMetadata("a", ColumnType.LONG));
+            joinMeta.add(new TableColumnMetadata("b", ColumnType.LONG));
+
+            // Multiplication overflow in remainingMasterRowCount() and calculateSize() saturation.
+            try (CrossJoinRecordCursorFactory factory = new CrossJoinRecordCursorFactory(
+                    joinMeta,
+                    new StubCountCursorFactory(5_000_000_000L, 5_000_000_000L, 2),
+                    new StubCountCursorFactory(5_000_000_000L, 0, 2),
+                    1
+            ); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertEquals(Long.MAX_VALUE, cursor.size());
+                Assert.assertEquals(Long.MAX_VALUE, cursor.sizeEstimate());
+                Assert.assertEquals(Long.MAX_VALUE, cursor.sizeUpperBound());
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(-1, cursor.remainingMasterRowCount());
+
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+                cursor.calculateSize(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, counter);
+                Assert.assertEquals(Long.MAX_VALUE, counter.get());
+            }
+
+            // Saturated slave size (Long.MAX_VALUE) must cause remainingMasterRowCount() to return -1.
+            try (CrossJoinRecordCursorFactory factory = new CrossJoinRecordCursorFactory(
+                    joinMeta,
+                    new StubCountCursorFactory(2, 0, 2),
+                    new StubCountCursorFactory(Long.MAX_VALUE, 0, 2),
+                    1
+            ); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(-1, cursor.remainingMasterRowCount());
+            }
+
+            // Exact fit at Long.MAX_VALUE succeeds; +1 addition overflow returns -1.
+            try (CrossJoinRecordCursorFactory factory = new CrossJoinRecordCursorFactory(
+                    joinMeta,
+                    new StubCountCursorFactory(1, Long.MAX_VALUE / 2, 1),
+                    new StubCountCursorFactory(2, 0, 2),
+                    1
+            ); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(Long.MAX_VALUE, cursor.remainingMasterRowCount());
+            }
+            try (CrossJoinRecordCursorFactory factory = new CrossJoinRecordCursorFactory(
+                    joinMeta,
+                    new StubCountCursorFactory(1, Long.MAX_VALUE / 3, 1),
+                    new StubCountCursorFactory(3, 0, 3),
+                    1
+            ); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(-1, cursor.remainingMasterRowCount());
+            }
+
+            // Negative slaveLeft (slaveRowsRead > reported slaveRowCount) returns -1, and normal case stays exact.
+            try (CrossJoinRecordCursorFactory factory = new CrossJoinRecordCursorFactory(
+                    joinMeta,
+                    new StubCountCursorFactory(1, 0, 1),
+                    new StubCountCursorFactory(1, 0, 2),
+                    1
+            ); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(0, cursor.remainingMasterRowCount());
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(-1, cursor.remainingMasterRowCount());
+            }
+            try (CrossJoinRecordCursorFactory factory = new CrossJoinRecordCursorFactory(
+                    joinMeta,
+                    new StubCountCursorFactory(5, 4, 1),
+                    new StubCountCursorFactory(3, 0, 3),
+                    1
+            ); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(14, cursor.remainingMasterRowCount());
+            }
         });
     }
 
@@ -13566,6 +13665,109 @@ public class JoinTest extends AbstractCairoTest {
                     fullFatJoins
             );
         });
+    }
+
+    private static final class StubCountCursorFactory extends AbstractRecordCursorFactory {
+        private final StubCountCursor cursor;
+
+        private StubCountCursorFactory(long reportedSize, long remainingMasterRows, int actualRows) {
+            super(createSingleLongMetadata());
+            this.cursor = new StubCountCursor(reportedSize, remainingMasterRows, actualRows);
+        }
+
+        @Override
+        public RecordCursor getCursor(SqlExecutionContext executionContext) {
+            cursor.toTop();
+            return cursor;
+        }
+
+        @Override
+        public boolean recordCursorSupportsRandomAccess() {
+            return false;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.type("StubCount");
+        }
+
+        private static GenericRecordMetadata createSingleLongMetadata() {
+            final GenericRecordMetadata meta = new GenericRecordMetadata();
+            meta.add(new TableColumnMetadata("x", ColumnType.LONG));
+            return meta;
+        }
+    }
+
+    private static final class StubCountCursor implements NoRandomAccessRecordCursor {
+        private final int actualRows;
+        private final Record record = new Record() {
+            @Override
+            public long getLong(int col) {
+                return row;
+            }
+        };
+        private final long remainingMasterRows;
+        private final long reportedSize;
+        private int row;
+
+        private StubCountCursor(long reportedSize, long remainingMasterRows, int actualRows) {
+            this.reportedSize = reportedSize;
+            this.remainingMasterRows = remainingMasterRows;
+            this.actualRows = actualRows;
+        }
+
+        @Override
+        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
+            counter.add(reportedSize);
+        }
+
+        @Override
+        public void close() {
+        }
+
+        @Override
+        public Record getRecord() {
+            return record;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (row < actualRows) {
+                row++;
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public long preComputedStateSize() {
+            return 0;
+        }
+
+        @Override
+        public long remainingMasterRowCount() {
+            return remainingMasterRows;
+        }
+
+        @Override
+        public long size() {
+            return reportedSize;
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return reportedSize;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return reportedSize;
+        }
+
+        @Override
+        public void toTop() {
+            row = 0;
+        }
     }
 
     @FunctionalInterface

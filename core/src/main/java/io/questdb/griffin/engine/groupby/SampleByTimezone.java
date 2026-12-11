@@ -41,6 +41,7 @@ import io.questdb.std.datetime.millitime.Dates;
  */
 final class SampleByTimezone {
     private long fixedOffset;
+    private boolean hasTimezone;
     private TimeZoneRules rules;
     private long tzOffset;
 
@@ -56,6 +57,10 @@ final class SampleByTimezone {
         return tzOffset;
     }
 
+    boolean isCalendarAligned() {
+        return hasTimezone || fixedOffset != Long.MIN_VALUE;
+    }
+
     void of(
             Function timezoneNameFunc,
             int timezoneNameFuncPos,
@@ -69,9 +74,12 @@ final class SampleByTimezone {
         offsetFunc.init(base, executionContext);
         rules = null;
         tzOffset = 0;
+        hasTimezone = false;
+        fixedOffset = Long.MIN_VALUE;
 
         final CharSequence tz = timezoneNameFunc.getStrA(null);
         if (tz != null) {
+            hasTimezone = true;
             try {
                 long opt = Dates.parseOffset(tz);
                 if (opt == Long.MIN_VALUE) {

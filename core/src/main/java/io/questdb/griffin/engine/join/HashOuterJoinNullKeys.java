@@ -31,6 +31,7 @@ import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.NullKeyMatch;
@@ -182,7 +183,7 @@ final class HashOuterJoinNullKeys {
      * row passes it; {@link #isSlaveRowUnmatched} evaluates one that reads only the hashed input on each row of the
      * chain instead.
      */
-    void matchNullKeyRows(Record joined, Record slaveRecord, Map matchIdsMap) {
+    void matchNullKeyRows(Record joined, Record slaveRecord, Map matchIdsMap, SqlExecutionCircuitBreaker circuitBreaker) {
         hasMasterRow = true;
         if (nullKeyRowsToMatch > 0) {
             if (isPerProbedRow) {
@@ -193,11 +194,12 @@ final class HashOuterJoinNullKeys {
             }
             chains.toChain(nullKeyChainHead);
             while (chains.nextChainRow()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 if (filter.getBool(joined)) {
                     final MapKey keys = matchIdsMap.withKey();
                     keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
-                    if (keys.createValue().isNew()) {
-                        nullKeyRowsToMatch--;
+                    if (keys.createValue().isNew() && --nullKeyRowsToMatch == 0) {
+                        return;
                     }
                 }
             }

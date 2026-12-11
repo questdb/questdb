@@ -27,50 +27,90 @@ package io.questdb.griffin.engine;
 import io.questdb.std.Mutable;
 
 /**
- * The hand-over of a factory's own cursor, the primary, that a shared cursor of the same factory opened first, as a
- * shared cursor on the build side of a hash join does: the factory's getCursor() then takes the open primary over
- * instead of opening it again. It records the shared cursor that opened the primary, its owner, so that only the owner
- * closes a primary nobody took over; another shared cursor that closes first leaves the primary open for the owner.
+ * Reference-counted lifecycle coordinator for a factory's primary cursor and any shared cursors reading
+ * its materialized or aggregated state.
+ * <p>
+ * Whichever consumer (primary or shared) opens first opens the underlying cursor, and the underlying cursor
+ * remains open until every open consumer (both the primary handle, if acquired, and all acquired shared
+ * handles) has closed. This allows consumers to open and close in any order — for example, a shared cursor
+ * on the build side of a hash join opening before {@code getCursor()}, or the primary cursor or one shared
+ * cursor closing while another consumer is still reading.
  */
 public final class SharedCursorHandover implements Mutable {
-    private Object owner;
+    private boolean primaryOpen;
+    private int sharedCount;
 
     /**
-     * Forgets the owner, as closing the primary does.
+     * Undoes a failed {@link #acquirePrimary()} when opening the underlying cursor threw.
+     */
+    public void abortPrimary() {
+        primaryOpen = false;
+    }
+
+    /**
+     * Acquires the primary cursor handle.
+     *
+     * @return {@code true} if the underlying cursor is already open (opened by a shared consumer),
+     * {@code false} if the caller must open the underlying cursor
+     */
+    public boolean acquirePrimary() {
+        assert !primaryOpen;
+        final boolean alreadyOpen = sharedCount > 0;
+        primaryOpen = true;
+        return alreadyOpen;
+    }
+
+    /**
+     * Acquires a shared cursor handle.
+     *
+     * @return {@code true} if the underlying cursor is already open,
+     * {@code false} if the caller must open the underlying cursor
+     */
+    public boolean acquireShared() {
+        final boolean alreadyOpen = isUnderlyingOpen();
+        sharedCount++;
+        return alreadyOpen;
+    }
+
+    /**
+     * Resets all open state, for forced teardown during factory close.
      */
     @Override
     public void clear() {
-        owner = null;
+        primaryOpen = false;
+        sharedCount = 0;
     }
 
     /**
-     * Records that the shared cursor {@code owner} opened the primary.
+     * Returns whether any primary or shared consumer currently holds the underlying cursor open.
      */
-    public void open(Object owner) {
-        assert this.owner == null;
-        this.owner = owner;
+    public boolean isUnderlyingOpen() {
+        return primaryOpen || sharedCount > 0;
     }
 
     /**
-     * Whether the shared cursor {@code reader}, which closes, opened the primary that nobody took over; it then closes
-     * the primary.
+     * Releases the primary cursor handle (idempotent).
+     *
+     * @return {@code true} if the primary handle was open and no shared consumers remain,
+     * meaning the caller must close the underlying cursor
      */
-    public boolean release(Object reader) {
-        if (owner != reader) {
+    public boolean releasePrimary() {
+        if (!primaryOpen) {
             return false;
         }
-        owner = null;
-        return true;
+        primaryOpen = false;
+        return sharedCount == 0;
     }
 
     /**
-     * Takes over the primary a shared cursor opened, for getCursor(); returns whether one did.
+     * Releases a shared cursor handle.
+     *
+     * @return {@code true} if no primary or shared consumers remain,
+     * meaning the caller must close the underlying cursor
      */
-    public boolean takeOver() {
-        if (owner == null) {
-            return false;
-        }
-        owner = null;
-        return true;
+    public boolean releaseShared() {
+        assert sharedCount > 0;
+        sharedCount--;
+        return !primaryOpen && sharedCount == 0;
     }
 }

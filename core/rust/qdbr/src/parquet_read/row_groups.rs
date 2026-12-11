@@ -18,10 +18,10 @@ use nonmax::NonMaxU32;
 use parquet2::encoding::Encoding;
 use parquet2::metadata::{Descriptor, FileMetaData};
 use parquet2::read::{SlicePageReader, SlicedDataPage, SlicedDictPage, SlicedPage};
-use parquet2::schema::types::{PhysicalType, PrimitiveConvertedType, PrimitiveLogicalType};
+use parquet2::schema::types::PhysicalType;
 use parquet2::types::NativeType;
 use qdb_core::col_type::{nulls, ColumnType, ColumnTypeTag, QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG};
-use qdb_parquet_meta::convert::is_written_by_questdb;
+use qdb_parquet_meta::convert::{is_unsigned_parquet_int, is_written_by_questdb};
 use std::{cmp, mem::size_of, ptr, slice};
 
 // The metadata fields are accessed from Java.
@@ -2894,14 +2894,6 @@ impl ParquetDecoder {
 
             let qdb_column_type = packed_filter.qdb_column_type();
 
-            if op == FILTER_OP_IS_NULL {
-                // A row group can hold a null the writer did not count: an infinity in a FLOAT or
-                // DOUBLE, a (char) 0 in a CHAR. See writer_undercounts_nulls.
-                if null_count == Some(0) && !Self::writer_undercounts_nulls(qdb_column_type) {
-                    return Ok(true);
-                }
-                continue;
-            }
             if op == FILTER_OP_IS_NOT_NULL {
                 // A row group wholly inside a BYTE or SHORT column top reports every value null,
                 // yet those rows decode to 0 and IS NOT NULL is a constant TRUE over them; see
@@ -2915,36 +2907,45 @@ impl ParquetDecoder {
                 }
                 continue;
             }
+            if op == FILTER_OP_IS_NULL && null_count != Some(0) {
+                continue;
+            }
+
+            let physical_type = column_metadata.physical_type();
+            let (min_bytes, max_bytes) =
+                Self::comparable_min_max(statistics, &physical_type, qdb_column_type);
+            let has_no_sql_nulls = Self::has_no_sql_nulls(
+                qdb_column_type,
+                &physical_type,
+                null_count,
+                min_bytes,
+                max_bytes,
+                is_written_by_questdb(self.metadata.created_by.as_deref()),
+            );
+            if op == FILTER_OP_IS_NULL {
+                if has_no_sql_nulls {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if packed_filter.is_null_matching() && !has_no_sql_nulls {
+                continue;
+            }
 
             let filter_desc = ColumnFilterValues {
                 count,
                 ptr: packed_filter.ptr,
                 buf_end: filter_buf_end,
             };
-            let physical_type = column_metadata.physical_type();
-            // A type whose NULLs the statistics cannot identify as NULL never reports
-            // has_nulls == false: the value loops consult this where the FILTER value is the null
-            // sentinel, look at no statistic there, and would prune away the very row the writer
-            // failed to count. See nulls_hidden_from_stats - narrower than writer_undercounts_nulls
-            // above, which gates IS NULL and also covers CHAR.
-            let has_nulls =
-                null_count.is_none_or(|c| c > 0) || Self::nulls_hidden_from_stats(qdb_column_type);
-            let has_implicit_zeros = Self::has_matchable_zero_nulls(qdb_column_type, has_nulls);
+            // Parquet nulls (def-level 0) vs SQL NULLs (which also include in-band sentinels
+            // stored as ordinary values by external writers, CHAR's (char) 0, and FLOAT/DOUBLE
+            // infinities). `has_matchable_zero_nulls` needs Parquet nulls only: only def-level-0
+            // column-top rows decode to 0 without entering statistics or bloom filters.
+            let has_parquet_nulls = null_count.is_none_or(|c| c > 0);
+            let has_sql_nulls = !has_no_sql_nulls;
+            let has_implicit_zeros =
+                Self::has_matchable_zero_nulls(qdb_column_type, has_parquet_nulls);
             let decimal_size = Self::decimal_filter_size(qdb_column_type);
-            let (min_bytes, max_bytes) =
-                Self::comparable_min_max(statistics, &physical_type, qdb_column_type);
-            if packed_filter.is_null_matching()
-                && !Self::has_no_sql_nulls(
-                    qdb_column_type,
-                    &physical_type,
-                    null_count,
-                    min_bytes,
-                    max_bytes,
-                    is_written_by_questdb(self.metadata.created_by.as_deref()),
-                )
-            {
-                continue;
-            }
             let mut zero_widened_min = [0u8; 4];
             let mut zero_widened_max = [0u8; 4];
             let (min_bytes, max_bytes) = if has_implicit_zeros {
@@ -2968,7 +2969,7 @@ impl ParquetDecoder {
                             bitset,
                             &physical_type,
                             &filter_desc,
-                            has_nulls,
+                            has_sql_nulls,
                             has_implicit_zeros,
                             qdb_column_type,
                         )?;
@@ -2990,7 +2991,7 @@ impl ParquetDecoder {
                         && Self::all_values_outside_min_max_with_stats(
                             &physical_type,
                             &filter_desc,
-                            has_nulls,
+                            has_sql_nulls,
                             decimal_size,
                             is_ipv4,
                             is_date,
@@ -3039,9 +3040,13 @@ impl ParquetDecoder {
     /// deprecated `min`/`max` hold bounds in signed order and qualify only where signed order is
     /// the pruner's order:
     ///
-    /// - INT32, INT64, FLOAT and DOUBLE: the old writers computed these with the signed numeric
-    ///   comparison the pruner uses, and that holds for a DATE, TIMESTAMP and an INT32/INT64
-    ///   DECIMAL too. Third-party unsigned integers never get here; the callers decline them.
+    /// - INT32 and INT64: the old writers computed these with the signed numeric comparison the
+    ///   pruner uses, and that holds for a DATE, TIMESTAMP and an INT32/INT64 DECIMAL too.
+    ///   Third-party unsigned integers never get here; the callers decline them.
+    /// - FLOAT and DOUBLE are excluded (PARQUET-1222): writers predating `min_value`/`max_value`
+    ///   did not agree on NaN and `-0.0`/`+0.0` handling when computing deprecated `min`/`max`, so
+    ///   deprecated bounds can omit valid rows (for example recording `+0.0` as min over `-0.0` or
+    ///   poisoning bounds with NaN). Only `min_value`/`max_value` qualify for floating-point types.
     /// - IPv4 is excluded: the pruner compares it as an unsigned 32-bit value.
     /// - BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY are excluded: their deprecated bounds come from a
     ///   signed-byte comparison, which matches neither the unsigned byte order of UTF-8 text, a
@@ -3057,10 +3062,8 @@ impl ParquetDecoder {
         let Some(s) = statistics else {
             return (None, None);
         };
-        let is_signed_order = matches!(
-            physical_type,
-            PhysicalType::Int32 | PhysicalType::Int64 | PhysicalType::Float | PhysicalType::Double
-        ) && qdb_column_type & 0xFF != ColumnTypeTag::IPv4 as i32;
+        let is_signed_order = matches!(physical_type, PhysicalType::Int32 | PhysicalType::Int64)
+            && qdb_column_type & 0xFF != ColumnTypeTag::IPv4 as i32;
         if is_signed_order {
             (
                 s.min_value.as_deref().or(s.min.as_deref()),
@@ -3082,25 +3085,7 @@ impl ParquetDecoder {
 
     #[inline]
     fn is_unsigned_int_type(column_metadata: &parquet2::metadata::ColumnChunkMetaData) -> bool {
-        use parquet2::schema::types::IntegerType;
-        let primitive_type = &column_metadata.descriptor().descriptor.primitive_type;
-        matches!(
-            primitive_type.logical_type,
-            Some(PrimitiveLogicalType::Integer(
-                IntegerType::UInt8
-                    | IntegerType::UInt16
-                    | IntegerType::UInt32
-                    | IntegerType::UInt64
-            ))
-        ) || matches!(
-            primitive_type.converted_type,
-            Some(
-                PrimitiveConvertedType::Uint8
-                    | PrimitiveConvertedType::Uint16
-                    | PrimitiveConvertedType::Uint32
-                    | PrimitiveConvertedType::Uint64
-            )
-        )
+        is_unsigned_parquet_int(&column_metadata.descriptor().descriptor.primitive_type)
     }
 
     #[inline]
@@ -3513,8 +3498,9 @@ impl ParquetDecoder {
         match physical_type {
             PhysicalType::Int32 if is_ipv4 => {
                 Self::validate_filter_span(ptr, count, size_of::<u32>(), filter_desc.buf_end)?;
-                let min_max =
-                    stat_bounds::<i32>(min_bytes, max_bytes).map(|(lo, hi)| (lo as u32, hi as u32));
+                let min_max = stat_bounds::<i32>(min_bytes, max_bytes)
+                    .map(|(lo, hi)| (lo as u32, hi as u32))
+                    .filter(|(lo, hi)| lo <= hi);
                 for i in 0..count {
                     let v = unsafe { (ptr as *const u32).add(i).read_unaligned() };
                     if v == 0 {
@@ -3541,7 +3527,7 @@ impl ParquetDecoder {
                     size_of::<i32>()
                 };
                 Self::validate_filter_span(ptr, count, elem_size, filter_desc.buf_end)?;
-                let min_max = stat_bounds::<i32>(min_bytes, max_bytes);
+                let min_max = stat_bounds::<i32>(min_bytes, max_bytes).filter(|(lo, hi)| lo <= hi);
                 for i in 0..count {
                     let (v, is_null) = if is_date {
                         let millis = unsafe { (ptr as *const i64).add(i).read_unaligned() };
@@ -3571,7 +3557,7 @@ impl ParquetDecoder {
             // Signed Int64 (Long, Timestamp, Date): NULL = i64::MIN
             PhysicalType::Int64 => {
                 Self::validate_filter_span(ptr, count, size_of::<i64>(), filter_desc.buf_end)?;
-                let min_max = stat_bounds::<i64>(min_bytes, max_bytes);
+                let min_max = stat_bounds::<i64>(min_bytes, max_bytes).filter(|(lo, hi)| lo <= hi);
                 for i in 0..count {
                     let v = unsafe { (ptr as *const i64).add(i).read_unaligned() };
                     if v == i64::MIN {
@@ -3591,7 +3577,7 @@ impl ParquetDecoder {
             PhysicalType::Float => {
                 Self::validate_filter_span(ptr, count, size_of::<f32>(), filter_desc.buf_end)?;
                 let min_max = stat_bounds::<f32>(min_bytes, max_bytes)
-                    .filter(|(lo, hi)| !lo.is_nan() && !hi.is_nan());
+                    .filter(|(lo, hi)| !lo.is_nan() && !hi.is_nan() && lo <= hi);
                 for i in 0..count {
                     let v = unsafe { (ptr as *const f32).add(i).read_unaligned() };
                     if v.is_nan() {
@@ -3611,7 +3597,7 @@ impl ParquetDecoder {
             PhysicalType::Double => {
                 Self::validate_filter_span(ptr, count, size_of::<f64>(), filter_desc.buf_end)?;
                 let min_max = stat_bounds::<f64>(min_bytes, max_bytes)
-                    .filter(|(lo, hi)| !lo.is_nan() && !hi.is_nan());
+                    .filter(|(lo, hi)| !lo.is_nan() && !hi.is_nan() && lo <= hi);
                 for i in 0..count {
                     let v = unsafe { (ptr as *const f64).add(i).read_unaligned() };
                     if v.is_nan() {
@@ -3630,7 +3616,7 @@ impl ParquetDecoder {
             }
             PhysicalType::ByteArray => {
                 let (min_b, max_b) = match (min_bytes, max_bytes) {
-                    (Some(min_b), Some(max_b)) => (min_b, max_b),
+                    (Some(min_b), Some(max_b)) if min_b <= max_b => (min_b, max_b),
                     _ => return Ok(false),
                 };
                 let buf_end = filter_desc.buf_end as usize;
@@ -3677,7 +3663,9 @@ impl ParquetDecoder {
                 }
                 Self::validate_filter_span(ptr, count, size, filter_desc.buf_end)?;
                 let min_max = match (min_bytes, max_bytes) {
-                    (Some(min_b), Some(max_b)) if min_b.len() == size && max_b.len() == size => {
+                    (Some(min_b), Some(max_b))
+                        if min_b.len() == size && max_b.len() == size && min_b <= max_b =>
+                    {
                         Some((min_b, max_b))
                     }
                     _ => None,
@@ -3729,74 +3717,6 @@ impl ParquetDecoder {
             || tag == ColumnTypeTag::Char as i32
     }
 
-    /// Reports the types whose QuestDB NULL set is wider than the one the parquet writer counts,
-    /// so that `null_count == 0` does NOT mean "this row group holds no NULLs".
-    ///
-    /// Two independent reasons land a type here, and both make the writer's count an undercount:
-    ///
-    /// - FLOAT and DOUBLE: `Numbers.isNull(double)` is an exponent-bits test, so QuestDB calls every
-    ///   non-finite value - NaN AND +/-Infinity - NULL, while the writer's `Nullable` impls for
-    ///   `f32`/`f64` report `is_nan()` alone. An infinity is written as an ordinary value and never
-    ///   counted.
-    /// - CHAR: its NULL is `(char) 0`, an in-domain value written at definition level 1 like any
-    ///   other. `impl Nullable for u16` (see `parquet_write::mod`) returns `false` unconditionally,
-    ///   so a CHAR NULL is never counted either. Only a column top - definition level 0 - reaches
-    ///   `null_count` for CHAR.
-    ///
-    /// Both make the `IS NULL` skip unsound, which is what this gates: it fires on
-    /// `null_count == Some(0)` and would drop every row native storage returns.
-    ///
-    /// The opposite direction stays correct without help. `null_count == num_values` means every row
-    /// reached definition level 0 or was a NaN, both of which QuestDB also calls null, so the
-    /// `IS NOT NULL` skip is sound; an uncounted null merely keeps `null_count` below `num_values`,
-    /// which declines to skip rather than over-prunes.
-    ///
-    /// This is deliberately WIDER than [`Self::nulls_hidden_from_stats`], which gates `has_nulls` on
-    /// the value paths. CHAR belongs here but not there, because a stored `(char) 0` is an ordinary
-    /// value that lands in the min/max statistics like any other, so the value loops already see it;
-    /// only `null_count` is blind to it. See that method for the other half.
-    ///
-    /// No SQL query reaches this branch today. `PushdownFilterExtractor.isNullOpPushable` refuses
-    /// to emit `OP_IS_NULL` for CHAR, FLOAT and DOUBLE, and its two emitters are the only ones -
-    /// `read_parquet()` runs through the same extractor. Relaxing that gate would recover no
-    /// pruning either, because this guard declines the skip for exactly the pairs it would newly
-    /// push; it would only cost the page frame cursor its up-front `size()`. So treat this as
-    /// defence in depth for a future emitter, and read its coverage as
-    /// `parquet_read::tests::no_skip_row_group_is_null_char_with_stored_zero` and
-    /// `parquet_metadata::skip::tests::no_skip_is_null_when_writer_undercounts_nulls`, not as any
-    /// Java test - `ParquetRowGroupPruningTest`'s IS NULL arms pin the Java gate above and pass
-    /// whether or not this guard exists.
-    pub(crate) fn writer_undercounts_nulls(qdb_column_type: i32) -> bool {
-        let tag = qdb_column_type & 0xFF;
-        tag == ColumnTypeTag::Float as i32
-            || tag == ColumnTypeTag::Double as i32
-            || tag == ColumnTypeTag::Char as i32
-    }
-
-    /// Reports the types holding a NULL that the min/max statistics cannot identify as NULL, so that
-    /// `has_nulls` must not be derived from `null_count` alone.
-    ///
-    /// Every value loop consults `has_nulls` in one place: the branch where the FILTER value is the
-    /// type's own null sentinel (`v.is_nan()` for FLOAT and DOUBLE). It never looks at the statistics
-    /// there, because a NULL is supposed to be a definition-level fact rather than a value. For
-    /// FLOAT and DOUBLE that premise is false - `Numbers.isNull` calls +/-Infinity NULL, and
-    /// `Numbers.equals` therefore calls an infinity EQUAL to a NULL bound, so `d = null::double`
-    /// matches that row natively - while the writer counted only `is_nan()`. Deriving `has_nulls`
-    /// from `null_count` prunes the group holding it.
-    ///
-    /// CHAR is deliberately absent, even though [`Self::writer_undercounts_nulls`] includes it. Its
-    /// NULL is `(char) 0`, an in-domain value, and the two ways one reaches a row group both leave
-    /// the pruning paths already correct: a value stored at definition level 1 is recorded in the
-    /// min/max statistics, and a column top is definition level 0, which lifts `null_count` above 0
-    /// so `has_nulls` is true anyway. Adding CHAR here would force
-    /// [`Self::has_matchable_zero_nulls`] true for every CHAR column and widen its statistics to
-    /// include 0 unconditionally, which costs real pruning - `WHERE val < 'A'` would stop skipping a
-    /// row group that holds no zero at all - and buys no correctness.
-    pub(crate) fn nulls_hidden_from_stats(qdb_column_type: i32) -> bool {
-        let tag = qdb_column_type & 0xFF;
-        tag == ColumnTypeTag::Float as i32 || tag == ColumnTypeTag::Double as i32
-    }
-
     /// Reports the types with no NULL representation whatsoever, for which `IS NOT NULL` is a
     /// constant TRUE and `IS NULL` a constant FALSE.
     ///
@@ -3816,24 +3736,12 @@ impl ParquetDecoder {
     /// to carry a column top. For every type outside that set, def-level 0 is equivalent to a
     /// genuine NULL, so `null_count == num_values` really does mean every row is null.
     ///
-    /// That is a statement about definition levels alone, and it does NOT say the writer counts
-    /// every QuestDB NULL - CHAR's own `(char) 0` and a FLOAT/DOUBLE infinity are written as
-    /// ordinary values and go uncounted. [`Self::writer_undercounts_nulls`] carries that half, and
-    /// the two are independent: this one governs the `IS NOT NULL` skip, which reads
-    /// `null_count == num_values` and stays sound under an undercount, while that one governs the
-    /// `IS NULL` skip and `has_nulls`, which read `null_count == 0` and do not.
-    ///
-    /// No SQL query reaches this branch today either: `PushdownFilterExtractor.isNullOpPushable`
-    /// refuses to emit `OP_IS_NOT_NULL` for BOOLEAN, BYTE and SHORT. Relaxing that gate would
-    /// recover no pruning - this guard declines the skip for exactly those three types - and would
-    /// reopen the `filter == null` alongside active pushdown state that
-    /// `ParquetRowGroupPruningTest.testLimitOverConstantFoldedByteNullFilter` pins closed, because
-    /// `b IS NOT NULL` folds to a constant TRUE the code generator drops. So treat this as defence
-    /// in depth for a future emitter, and read its coverage as
-    /// `parquet_read::tests::no_skip_row_group_is_not_null_over_column_top_of_null_free_type` and
-    /// `parquet_metadata::skip::tests::no_skip_is_not_null_over_column_top_of_null_free_type`, not
-    /// as any Java test - `testByteColumnTopRowsSurviveIsNotNullPruning` pins the Java gate above
-    /// and passes whether or not this guard exists.
+    /// That is a statement about definition levels alone, and it does NOT say a writer counts
+    /// every QuestDB NULL - CHAR's own `(char) 0`, a FLOAT/DOUBLE infinity, and in-band sentinels
+    /// written by external Parquet writers go uncounted. [`Self::has_no_sql_nulls`] carries that
+    /// half: this predicate governs the `IS NOT NULL` skip (which reads `null_count == num_values`
+    /// and stays sound under an undercount), while [`Self::has_no_sql_nulls`] governs `IS NULL`,
+    /// null-matching filters, and NULL equality probes.
     pub(crate) fn is_null_free_type(qdb_column_type: i32) -> bool {
         let tag = qdb_column_type & 0xFF;
         tag == ColumnTypeTag::Boolean as i32
@@ -3841,32 +3749,39 @@ impl ParquetDecoder {
             || tag == ColumnTypeTag::Short as i32
     }
 
-    /// Reports whether a column chunk's statistics prove it holds no SQL NULL, the condition a
-    /// null-matching filter needs to prune. Both read paths call it: the parquet footer supplies
-    /// the statistics and the `created_by` here, a `_pm` sidecar its own copy of them and its
-    /// footer flag. A zero null count rules out Parquet nulls only: an external writer stores a
-    /// value that reads back as the NULL sentinel of the column type as an ordinary value and does
-    /// not count it, so the bounds have to exclude the sentinel as well.
+    /// Reports whether a column chunk's statistics prove it holds no SQL NULL, the condition
+    /// `IS NULL`, null-matching filters, and NULL-sentinel equality probes need to prune. Both
+    /// read paths call it: the parquet footer supplies the statistics and the `created_by` here,
+    /// a `_pm` sidecar its own copy of them and its footer flag. A zero null count rules out
+    /// Parquet nulls only: an external writer stores a value that reads back as the NULL sentinel
+    /// of the column type as an ordinary value and does not count it, so the bounds have to
+    /// exclude the sentinel as well.
     ///
     /// - BOOLEAN, BYTE, SHORT, VARCHAR, STRING and SYMBOL have no sentinel among their values.
-    /// - INT and LONG, and DATE and TIMESTAMP stored as INT64, read the stored value as is, and
-    ///   their sentinel is the domain minimum, so a minimum above it excludes it. Both bounds are
-    ///   read in signed order; a writer that ordered them unsigned leaves a value at or past the
-    ///   sign boundary as a minimum above the maximum, which declines.
-    /// - IPv4 reads the stored value as is and its sentinel is 0, which a non-zero minimum in
-    ///   unsigned order excludes; a writer that ordered the bounds signed leaves 0 as a minimum,
-    ///   or a negative minimum above the maximum in unsigned order, which declines.
-    /// - DATE stored as INT32 reads back as days times 86,400,000 milliseconds, or as the widened
-    ///   value, neither of which reaches LONG's minimum.
-    /// - QuestDB's writer writes a decimal NULL as a Parquet null, so a file it wrote needs no
-    ///   bounds. Another writer's file needs bounds strictly within the precision: every decimal
-    ///   sentinel lies outside every precision of its width, whatever the physical type.
-    /// - CHAR reads an INT32 value as a 16-bit char, and its sentinel is 0, so bounds inside
-    ///   1..=65535 exclude both a stored 0 and a value that truncates to one.
-    /// - FLOAT and DOUBLE also read an infinity as NULL, which the bounds of a finite range
-    ///   exclude. Their NaN is NULL too, and other writers keep it out of both the null count and
-    ///   the bounds, so only a file QuestDB's writer wrote, which writes NaN as a Parquet null,
-    ///   can prove it absent.
+    /// - INT, IPv4, LONG, DATE (INT64), TIMESTAMP, UUID, LONG128, LONG256, GEOHASH, BINARY and
+    ///   DECIMAL*: QuestDB's writer writes every SQL NULL as a Parquet def-level-0 null, so a file
+    ///   it wrote needs no bounds beyond `null_count == 0`.
+    /// - For other writers:
+    ///   - INT and LONG, and DATE and TIMESTAMP stored as INT64, read the stored value as is, and
+    ///     their sentinel is the domain minimum, so a minimum above it excludes it. Both bounds
+    ///     are read in signed order; a writer that ordered them unsigned leaves a value at or past
+    ///     the sign boundary as a minimum above the maximum, which declines.
+    ///   - IPv4 reads the stored value as is and its sentinel is 0, which a non-zero minimum in
+    ///     unsigned order excludes; a writer that ordered the bounds signed leaves 0 as a minimum,
+    ///     or a negative minimum above the maximum in unsigned order, which declines.
+    ///   - DATE stored as INT32 reads back as days times 86,400,000 milliseconds, or as the
+    ///     widened value, neither of which reaches LONG's minimum.
+    ///   - DECIMAL* needs bounds strictly within the precision: every decimal sentinel lies
+    ///     outside every precision of its width, whatever the physical type.
+    ///   - UUID, LONG128, LONG256, GEOHASH and BINARY decline without a QuestDB writer stamp.
+    /// - CHAR reads an INT32 value as a 16-bit char, and its sentinel is 0 (`impl Nullable for
+    ///   u16` always returns false even in QuestDB's writer), so bounds inside `1..=65535` are
+    ///   required regardless of writer to exclude both a stored 0 and a value that truncates to 0.
+    /// - FLOAT and DOUBLE also read +/-Infinity as NULL (which QuestDB's writer does not count in
+    ///   `null_count`), so finite bounds (`lo.is_finite() && hi.is_finite() && lo <= hi`) are
+    ///   always required; NaN is counted only by QuestDB's writer, so external writers decline.
+    /// - ARRAY (nested LIST) leaf `null_count` is element-level rather than top-level array-level,
+    ///   so ARRAY never takes the `is_written_by_questdb` shortcut and always declines.
     pub(crate) fn has_no_sql_nulls(
         qdb_column_type: i32,
         physical_type: &PhysicalType,
@@ -3888,10 +3803,12 @@ impl ParquetDecoder {
         match (tag, physical_type) {
             (ColumnTypeTag::Varchar | ColumnTypeTag::String | ColumnTypeTag::Symbol, _) => true,
             (ColumnTypeTag::Int, PhysicalType::Int32) => {
-                matches!(stat_bounds::<i32>(min, max), Some((lo, hi)) if lo != nulls::INT && lo <= hi)
+                is_written_by_questdb
+                    || matches!(stat_bounds::<i32>(min, max), Some((lo, hi)) if lo != nulls::INT && lo <= hi)
             }
             (ColumnTypeTag::IPv4, PhysicalType::Int32) => {
-                matches!(stat_bounds::<i32>(min, max), Some((lo, hi)) if lo != nulls::IPV4 && (lo as u32) <= (hi as u32))
+                is_written_by_questdb
+                    || matches!(stat_bounds::<i32>(min, max), Some((lo, hi)) if lo != nulls::IPV4 && (lo as u32) <= (hi as u32))
             }
             (ColumnTypeTag::Date, PhysicalType::Int32) => true,
             (ColumnTypeTag::Char, PhysicalType::Int32) => {
@@ -3899,18 +3816,30 @@ impl ParquetDecoder {
             }
             (ColumnTypeTag::Float, PhysicalType::Float) => {
                 is_written_by_questdb
-                    && matches!(stat_bounds::<f32>(min, max), Some((lo, hi)) if lo.is_finite() && hi.is_finite())
+                    && matches!(stat_bounds::<f32>(min, max), Some((lo, hi)) if lo.is_finite() && hi.is_finite() && lo <= hi)
             }
             (ColumnTypeTag::Double, PhysicalType::Double) => {
                 is_written_by_questdb
-                    && matches!(stat_bounds::<f64>(min, max), Some((lo, hi)) if lo.is_finite() && hi.is_finite())
+                    && matches!(stat_bounds::<f64>(min, max), Some((lo, hi)) if lo.is_finite() && hi.is_finite() && lo <= hi)
             }
             (
                 ColumnTypeTag::Long | ColumnTypeTag::Date | ColumnTypeTag::Timestamp,
                 PhysicalType::Int64,
             ) => {
-                matches!(stat_bounds::<i64>(min, max), Some((lo, hi)) if lo != nulls::LONG && lo <= hi)
+                is_written_by_questdb
+                    || matches!(stat_bounds::<i64>(min, max), Some((lo, hi)) if lo != nulls::LONG && lo <= hi)
             }
+            (
+                ColumnTypeTag::Uuid
+                | ColumnTypeTag::Long128
+                | ColumnTypeTag::Long256
+                | ColumnTypeTag::GeoByte
+                | ColumnTypeTag::GeoShort
+                | ColumnTypeTag::GeoInt
+                | ColumnTypeTag::GeoLong
+                | ColumnTypeTag::Binary,
+                _,
+            ) => is_written_by_questdb,
             _ if is_decimal_tag(tag) => {
                 is_written_by_questdb
                     || decimal_bounds_within_precision(physical_type, min, max, column_type)
@@ -3921,15 +3850,18 @@ impl ParquetDecoder {
 
     /// Folds the implicit 0 of [`Self::has_matchable_zero_nulls`] into 4-byte little-endian INT32
     /// statistics, so a predicate matching 0 can no longer prune the row group while one that
-    /// excludes 0 still can. Anything that is not a well-formed 4-byte pair is left alone: the
-    /// callers already decline to prune on a statistic they cannot parse.
+    /// excludes 0 still can. Anything that is not a well-formed, ordered 4-byte pair is left
+    /// alone: the callers already decline to prune on a statistic they cannot parse or that is
+    /// inverted (`min > max`).
     pub(crate) fn widen_int32_stats_to_include_zero<'a>(
         min_bytes: Option<&'a [u8]>,
         max_bytes: Option<&'a [u8]>,
         min_buf: &'a mut [u8; 4],
         max_buf: &'a mut [u8; 4],
     ) -> (Option<&'a [u8]>, Option<&'a [u8]>) {
-        let Some((min_val, max_val)) = stat_bounds::<i32>(min_bytes, max_bytes) else {
+        let Some((min_val, max_val)) =
+            stat_bounds::<i32>(min_bytes, max_bytes).filter(|(lo, hi)| lo <= hi)
+        else {
             return (min_bytes, max_bytes);
         };
         *min_buf = min_val.min(0).to_le_bytes();
@@ -3980,8 +3912,9 @@ impl ParquetDecoder {
         match physical_type {
             PhysicalType::Int32 if is_ipv4 => {
                 Self::validate_filter_span(ptr, count, size_of::<u32>(), filter_desc.buf_end)?;
-                let Some((min_val, max_val)) =
-                    stat_bounds::<i32>(min_bytes, max_bytes).map(|(lo, hi)| (lo as u32, hi as u32))
+                let Some((min_val, max_val)) = stat_bounds::<i32>(min_bytes, max_bytes)
+                    .map(|(lo, hi)| (lo as u32, hi as u32))
+                    .filter(|(lo, hi)| lo <= hi)
                 else {
                     return Ok(false);
                 };
@@ -4016,7 +3949,9 @@ impl ParquetDecoder {
                     size_of::<i32>()
                 };
                 Self::validate_filter_span(ptr, count, elem_size, filter_desc.buf_end)?;
-                let Some((min_val, max_val)) = stat_bounds::<i32>(min_bytes, max_bytes) else {
+                let Some((min_val, max_val)) =
+                    stat_bounds::<i32>(min_bytes, max_bytes).filter(|(lo, hi)| lo <= hi)
+                else {
                     return Ok(false);
                 };
                 if is_date {
@@ -4066,7 +4001,9 @@ impl ParquetDecoder {
             // Signed Int64 (Long, Timestamp, Date): NULL = i64::MIN
             PhysicalType::Int64 => {
                 Self::validate_filter_span(ptr, count, size_of::<i64>(), filter_desc.buf_end)?;
-                let Some((min_val, max_val)) = stat_bounds::<i64>(min_bytes, max_bytes) else {
+                let Some((min_val, max_val)) =
+                    stat_bounds::<i64>(min_bytes, max_bytes).filter(|(lo, hi)| lo <= hi)
+                else {
                     return Ok(false);
                 };
                 if is_between {
@@ -4093,7 +4030,7 @@ impl ParquetDecoder {
             PhysicalType::Float => {
                 Self::validate_filter_span(ptr, count, size_of::<f32>(), filter_desc.buf_end)?;
                 let Some((min_val, max_val)) = stat_bounds::<f32>(min_bytes, max_bytes)
-                    .filter(|(lo, hi)| !lo.is_nan() && !hi.is_nan())
+                    .filter(|(lo, hi)| !lo.is_nan() && !hi.is_nan() && lo <= hi)
                 else {
                     return Ok(false);
                 };
@@ -4121,7 +4058,7 @@ impl ParquetDecoder {
             PhysicalType::Double => {
                 Self::validate_filter_span(ptr, count, size_of::<f64>(), filter_desc.buf_end)?;
                 let Some((min_val, max_val)) = stat_bounds::<f64>(min_bytes, max_bytes)
-                    .filter(|(lo, hi)| !lo.is_nan() && !hi.is_nan())
+                    .filter(|(lo, hi)| !lo.is_nan() && !hi.is_nan() && lo <= hi)
                 else {
                     return Ok(false);
                 };
@@ -4148,7 +4085,7 @@ impl ParquetDecoder {
             }
             PhysicalType::ByteArray => {
                 let (min_b, max_b) = match (min_bytes, max_bytes) {
-                    (Some(min_b), Some(max_b)) => (min_b, max_b),
+                    (Some(min_b), Some(max_b)) if min_b <= max_b => (min_b, max_b),
                     _ => return Ok(false),
                 };
                 let buf_end = filter_desc.buf_end as usize;
@@ -4225,7 +4162,9 @@ impl ParquetDecoder {
                 }
                 Self::validate_filter_span(ptr, count, size, filter_desc.buf_end)?;
                 let (min_b, max_b) = match (min_bytes, max_bytes) {
-                    (Some(min_b), Some(max_b)) if min_b.len() == size && max_b.len() == size => {
+                    (Some(min_b), Some(max_b))
+                        if min_b.len() == size && max_b.len() == size && min_b <= max_b =>
+                    {
                         (min_b, max_b)
                     }
                     _ => return Ok(false),
@@ -4609,6 +4548,9 @@ impl ParquetDecoder {
 /// Matches the write path null_value: `i64::MIN` LE bytes repeated.
 /// Used for UUID and LONG128.
 fn is_fixed_len_null(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(8) {
+        return false;
+    }
     let le_null = i64::MIN.to_le_bytes();
     bytes.iter().enumerate().all(|(i, &b)| b == le_null[i % 8])
 }
@@ -4700,8 +4642,9 @@ fn decimal_bounds_within_precision(
         && compare_signed_be_varlen(min, max) != cmp::Ordering::Greater
 }
 
-/// Returns a decimal column's statistics as big-endian two's complement integers. INT32 and
-/// INT64 statistics are little-endian, so this reverses them into the caller's buffers;
+/// Returns a decimal column's statistics as ordered (`min <= max`) big-endian two's complement
+/// integers, or `None` when either bound is missing, malformed, or inverted. INT32 and INT64
+/// statistics are little-endian, so this reverses them into the caller's buffers;
 /// FIXED_LEN_BYTE_ARRAY and BYTE_ARRAY statistics already are big-endian.
 fn decimal_stats_be<'a>(
     physical_type: &PhysicalType,
@@ -4711,27 +4654,39 @@ fn decimal_stats_be<'a>(
     max_buf: &'a mut [u8; 8],
 ) -> Option<(&'a [u8], &'a [u8])> {
     let (min, max) = (min_bytes?, max_bytes?);
-    let size = match physical_type {
-        PhysicalType::Int32 => size_of::<i32>(),
-        PhysicalType::Int64 => size_of::<i64>(),
+    let (min_be, max_be) = match physical_type {
+        PhysicalType::Int32 | PhysicalType::Int64 => {
+            let size = if matches!(physical_type, PhysicalType::Int32) {
+                size_of::<i32>()
+            } else {
+                size_of::<i64>()
+            };
+            if min.len() != size || max.len() != size {
+                return None;
+            }
+            let min_be = &mut min_buf[..size];
+            min_be.copy_from_slice(min);
+            min_be.reverse();
+            let max_be = &mut max_buf[..size];
+            max_be.copy_from_slice(max);
+            max_be.reverse();
+            (&*min_be, &*max_be)
+        }
         PhysicalType::FixedLenByteArray(size) => {
-            return (*size > 0 && min.len() == *size && max.len() == *size).then_some((min, max));
+            if *size == 0 || min.len() != *size || max.len() != *size {
+                return None;
+            }
+            (min, max)
         }
         PhysicalType::ByteArray => {
-            return (!min.is_empty() && !max.is_empty()).then_some((min, max));
+            if min.is_empty() || max.is_empty() {
+                return None;
+            }
+            (min, max)
         }
         _ => return None,
     };
-    if min.len() != size || max.len() != size {
-        return None;
-    }
-    let min_be = &mut min_buf[..size];
-    min_be.copy_from_slice(min);
-    min_be.reverse();
-    let max_be = &mut max_buf[..size];
-    max_be.copy_from_slice(max);
-    max_be.reverse();
-    Some((min_be, max_be))
+    (compare_signed_be_varlen(min_be, max_be) != cmp::Ordering::Greater).then_some((min_be, max_be))
 }
 
 /// Compare two big-endian signed integers of potentially different lengths.
@@ -6480,6 +6435,21 @@ mod column_top_zero_tests {
         );
         assert_eq!(widened_min.unwrap(), &wide_min[..]);
         assert_eq!(widened_max.unwrap(), &wide_max[..]);
+
+        // Inverted bounds (min > max, e.g. from an unsigned writer straddling the sign bit) must
+        // pass through untouched rather than collapse to [0, 0].
+        let mut min_buf = [0u8; 4];
+        let mut max_buf = [0u8; 4];
+        let inv_min = 5i32.to_le_bytes();
+        let inv_max = (-1i32).to_le_bytes();
+        let (widened_min, widened_max) = ParquetDecoder::widen_int32_stats_to_include_zero(
+            Some(&inv_min),
+            Some(&inv_max),
+            &mut min_buf,
+            &mut max_buf,
+        );
+        assert_eq!(widened_min.unwrap(), &inv_min[..]);
+        assert_eq!(widened_max.unwrap(), &inv_max[..]);
     }
     #[test]
     fn is_null_free_type_covers_boolean_byte_and_short() {
@@ -6509,98 +6479,133 @@ mod column_top_zero_tests {
             );
         }
     }
+
     #[test]
-    fn writer_undercounts_nulls_covers_float_double_and_char() {
-        // QuestDB calls every non-finite value NULL; the writer counts only NaN, so an infinity
-        // leaves null_count at 0 while the row is null to a reader.
-        assert!(ParquetDecoder::writer_undercounts_nulls(qdb_type(
-            ColumnTypeTag::Float
-        )));
-        assert!(ParquetDecoder::writer_undercounts_nulls(qdb_type(
-            ColumnTypeTag::Double
-        )));
-        // CHAR's NULL is (char) 0, an in-domain value written at definition level 1 that
-        // `impl Nullable for u16` never reports, so it goes uncounted for the same reason.
-        assert!(ParquetDecoder::writer_undercounts_nulls(qdb_type(
-            ColumnTypeTag::Char
-        )));
-        // BYTE and SHORT also decode a column top to 0, but that 0 is NOT their NULL - they have
-        // no NULL at all - so null_count == 0 is the truth for them and pruning may rely on it.
-        for tag in [
-            ColumnTypeTag::Byte,
-            ColumnTypeTag::Short,
-            ColumnTypeTag::Boolean,
-            ColumnTypeTag::Int,
-            ColumnTypeTag::Long,
-            ColumnTypeTag::Timestamp,
-            ColumnTypeTag::IPv4,
-            ColumnTypeTag::GeoByte,
-            ColumnTypeTag::GeoShort,
+    fn has_no_sql_nulls_questdb_fast_path_and_exclusions() {
+        // Types whose SQL NULLs QuestDB always writes at def-level 0 take the `is_written_by_questdb`
+        // fast path even without min/max bounds, while external files must decline without bounds.
+        for (col_type, phys) in [
+            (qdb_type(ColumnTypeTag::Int), PhysicalType::Int32),
+            (qdb_type(ColumnTypeTag::IPv4), PhysicalType::Int32),
+            (qdb_type(ColumnTypeTag::Long), PhysicalType::Int64),
+            (qdb_type(ColumnTypeTag::Date), PhysicalType::Int64),
+            (qdb_type(ColumnTypeTag::Timestamp), PhysicalType::Int64),
+            (
+                qdb_type(ColumnTypeTag::Timestamp) | (QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG << 8),
+                PhysicalType::Int64,
+            ),
+            (
+                ColumnType::new_decimal(9, 2).unwrap().code(),
+                PhysicalType::Int32,
+            ),
+            (
+                ColumnType::new_decimal(18, 2).unwrap().code(),
+                PhysicalType::Int64,
+            ),
+            (
+                qdb_type(ColumnTypeTag::Uuid),
+                PhysicalType::FixedLenByteArray(16),
+            ),
+            (
+                qdb_type(ColumnTypeTag::Long128),
+                PhysicalType::FixedLenByteArray(16),
+            ),
+            (
+                qdb_type(ColumnTypeTag::Long256),
+                PhysicalType::FixedLenByteArray(32),
+            ),
+            (
+                qdb_type(ColumnTypeTag::GeoByte) | (5 << 8),
+                PhysicalType::Int32,
+            ),
+            (
+                qdb_type(ColumnTypeTag::GeoShort) | (10 << 8),
+                PhysicalType::Int32,
+            ),
+            (
+                qdb_type(ColumnTypeTag::GeoInt) | (20 << 8),
+                PhysicalType::Int32,
+            ),
+            (
+                qdb_type(ColumnTypeTag::GeoLong) | (40 << 8),
+                PhysicalType::Int64,
+            ),
+            (qdb_type(ColumnTypeTag::Binary), PhysicalType::ByteArray),
         ] {
             assert!(
-                !ParquetDecoder::writer_undercounts_nulls(qdb_type(tag)),
-                "{tag:?} has every NULL counted by the writer"
+                ParquetDecoder::has_no_sql_nulls(col_type, &phys, Some(0), None, None, true),
+                "QuestDB-written col_type={col_type} {phys:?} with null_count=0 must prove no SQL nulls"
+            );
+            assert!(
+                !ParquetDecoder::has_no_sql_nulls(col_type, &phys, Some(0), None, None, false),
+                "external col_type={col_type} {phys:?} without bounds must decline"
+            );
+            assert!(
+                !ParquetDecoder::has_no_sql_nulls(col_type, &phys, Some(1), None, None, true),
+                "non-zero null_count must decline for col_type={col_type}"
             );
         }
-    }
 
-    #[test]
-    fn nulls_hidden_from_stats_excludes_char() {
-        // The narrower of the pair. FLOAT and DOUBLE are in it because an infinity is a NULL that
-        // the value loops cannot recognise: they consult has_nulls where the FILTER value is NaN
-        // and read no statistic there.
-        assert!(ParquetDecoder::nulls_hidden_from_stats(qdb_type(
-            ColumnTypeTag::Float
-        )));
-        assert!(ParquetDecoder::nulls_hidden_from_stats(qdb_type(
-            ColumnTypeTag::Double
-        )));
-        // CHAR is the whole point of keeping two predicates. A stored (char) 0 lands in the min/max
-        // statistics like any other value, and a column top lifts null_count above 0, so has_nulls
-        // needs no help - while forcing it true would make has_matchable_zero_nulls widen every
-        // CHAR column's statistics to include 0 and stop `WHERE val < 'A'` pruning a group that
-        // holds no zero. It IS in writer_undercounts_nulls, which gates IS NULL.
-        assert!(!ParquetDecoder::nulls_hidden_from_stats(qdb_type(
-            ColumnTypeTag::Char
-        )));
-        assert!(ParquetDecoder::writer_undercounts_nulls(qdb_type(
-            ColumnTypeTag::Char
-        )));
-        for tag in [
-            ColumnTypeTag::Byte,
-            ColumnTypeTag::Short,
-            ColumnTypeTag::Boolean,
-            ColumnTypeTag::Int,
-            ColumnTypeTag::Long,
-            ColumnTypeTag::Timestamp,
-            ColumnTypeTag::IPv4,
+        // Sentinel-free types need only null_count == 0 regardless of writer.
+        for (col_type, phys) in [
+            (qdb_type(ColumnTypeTag::Boolean), PhysicalType::Boolean),
+            (qdb_type(ColumnTypeTag::Byte), PhysicalType::Int32),
+            (qdb_type(ColumnTypeTag::Short), PhysicalType::Int32),
+            (qdb_type(ColumnTypeTag::String), PhysicalType::ByteArray),
+            (qdb_type(ColumnTypeTag::Varchar), PhysicalType::ByteArray),
+            (qdb_type(ColumnTypeTag::Symbol), PhysicalType::ByteArray),
+            (qdb_type(ColumnTypeTag::Date), PhysicalType::Int32),
         ] {
             assert!(
-                !ParquetDecoder::nulls_hidden_from_stats(qdb_type(tag)),
-                "{tag:?} has no NULL the statistics cannot identify"
+                ParquetDecoder::has_no_sql_nulls(col_type, &phys, Some(0), None, None, false),
+                "col_type={col_type} {phys:?} with null_count=0 should prove no SQL nulls"
+            );
+            assert!(
+                ParquetDecoder::has_no_sql_nulls(col_type, &phys, Some(0), None, None, true),
+                "col_type={col_type} {phys:?} with null_count=0 should prove no SQL nulls"
             );
         }
-    }
 
-    #[test]
-    fn nulls_hidden_from_stats_ignores_the_high_type_bits() {
-        let packed = qdb_type(ColumnTypeTag::Float) | (7 << 8);
-        assert!(ParquetDecoder::nulls_hidden_from_stats(packed));
-        let packed_int = qdb_type(ColumnTypeTag::Int) | (7 << 8);
-        assert!(!ParquetDecoder::nulls_hidden_from_stats(packed_int));
-    }
+        // CHAR, FLOAT, DOUBLE and ARRAY must NEVER take the `is_written_by_questdb` shortcut
+        // without bounds: CHAR stores (char) 0 at def-level 1, FLOAT/DOUBLE store +/-Infinity at
+        // def-level 1, and ARRAY's leaf null_count is element-level rather than top-level.
+        let array_type = qdb_core::col_type::encode_array_type(ColumnTypeTag::Double, 1)
+            .unwrap()
+            .code();
+        for (col_type, phys) in [
+            (qdb_type(ColumnTypeTag::Char), PhysicalType::Int32),
+            (qdb_type(ColumnTypeTag::Float), PhysicalType::Float),
+            (qdb_type(ColumnTypeTag::Double), PhysicalType::Double),
+            (array_type, PhysicalType::Double),
+            (array_type, PhysicalType::ByteArray),
+        ] {
+            assert!(
+                !ParquetDecoder::has_no_sql_nulls(col_type, &phys, Some(0), None, None, true),
+                "col_type={col_type} {phys:?} must not take is_written_by_questdb shortcut"
+            );
+            assert!(
+                !ParquetDecoder::has_no_sql_nulls(col_type, &phys, Some(0), None, None, false),
+                "col_type={col_type} {phys:?} without bounds must decline"
+            );
+        }
 
-    #[test]
-    fn writer_undercounts_nulls_ignores_the_high_type_bits() {
-        // The tag lives in the low byte; a packed type (geohash bits, timestamp precision, array
-        // dimensionality) must not read as a different type. Mirrors the has_matchable_zero_nulls
-        // twin above, because both predicates gate a skip that would drop rows.
-        let packed = qdb_type(ColumnTypeTag::Double) | (7 << 8);
-        assert!(ParquetDecoder::writer_undercounts_nulls(packed));
-        let packed_char = qdb_type(ColumnTypeTag::Char) | (11 << 8);
-        assert!(ParquetDecoder::writer_undercounts_nulls(packed_char));
-        let packed_int = qdb_type(ColumnTypeTag::Int) | (7 << 8);
-        assert!(!ParquetDecoder::writer_undercounts_nulls(packed_int));
+        // Inverted finite float/double bounds must also decline even when written by QuestDB.
+        assert!(!ParquetDecoder::has_no_sql_nulls(
+            qdb_type(ColumnTypeTag::Float),
+            &PhysicalType::Float,
+            Some(0),
+            Some(&5.0f32.to_le_bytes()),
+            Some(&1.0f32.to_le_bytes()),
+            true,
+        ));
+        assert!(!ParquetDecoder::has_no_sql_nulls(
+            qdb_type(ColumnTypeTag::Double),
+            &PhysicalType::Double,
+            Some(0),
+            Some(&5.0f64.to_le_bytes()),
+            Some(&1.0f64.to_le_bytes()),
+            true,
+        ));
     }
 }
 
@@ -6964,8 +6969,6 @@ mod legacy_stats_tests {
             (PhysicalType::Int32, ColumnTypeTag::Date),
             (PhysicalType::Int64, ColumnTypeTag::Long),
             (PhysicalType::Int64, ColumnTypeTag::Decimal64),
-            (PhysicalType::Float, ColumnTypeTag::Float),
-            (PhysicalType::Double, ColumnTypeTag::Double),
         ] {
             assert_eq!(
                 ParquetDecoder::comparable_min_max(Some(&deprecated), &physical_type, tag as i32),
@@ -6974,6 +6977,8 @@ mod legacy_stats_tests {
             );
         }
         for (physical_type, tag) in [
+            (PhysicalType::Float, ColumnTypeTag::Float),
+            (PhysicalType::Double, ColumnTypeTag::Double),
             (PhysicalType::Int32, ColumnTypeTag::IPv4),
             (PhysicalType::ByteArray, ColumnTypeTag::Varchar),
             (PhysicalType::ByteArray, ColumnTypeTag::Binary),
@@ -6994,6 +6999,8 @@ mod legacy_stats_tests {
         let current = stats(Some(b"lo"), Some(b"hi"), Some(b"a"), Some(b"z"));
         for (physical_type, tag) in [
             (PhysicalType::Int64, ColumnTypeTag::Long),
+            (PhysicalType::Float, ColumnTypeTag::Float),
+            (PhysicalType::Double, ColumnTypeTag::Double),
             (PhysicalType::Int32, ColumnTypeTag::IPv4),
             (PhysicalType::ByteArray, ColumnTypeTag::Varchar),
             (PhysicalType::FixedLenByteArray(16), ColumnTypeTag::Uuid),
@@ -7012,5 +7019,283 @@ mod legacy_stats_tests {
             ),
             (None, None)
         );
+    }
+}
+
+#[cfg(test)]
+mod inverted_bounds_tests {
+    use super::*;
+
+    fn desc(buf: &[u8], count: usize) -> ColumnFilterValues {
+        ColumnFilterValues {
+            count: count as u32,
+            ptr: buf.as_ptr() as u64,
+            buf_end: buf.as_ptr() as u64 + buf.len() as u64,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_no_prune_all_ops(
+        physical_type: &PhysicalType,
+        decimal_size: Option<usize>,
+        is_ipv4: bool,
+        is_date: bool,
+        min_bytes: &[u8],
+        max_bytes: &[u8],
+        single_val: &[u8],
+        between_vals: &[u8],
+        label: &str,
+    ) {
+        assert!(
+            !ParquetDecoder::all_values_outside_min_max_with_stats(
+                physical_type,
+                &desc(single_val, 1),
+                false,
+                decimal_size,
+                is_ipv4,
+                is_date,
+                Some(min_bytes),
+                Some(max_bytes),
+            )
+            .unwrap(),
+            "{label}: EQ must not prune with inverted bounds"
+        );
+        for op in [FILTER_OP_LT, FILTER_OP_LE, FILTER_OP_GT, FILTER_OP_GE] {
+            assert!(
+                !ParquetDecoder::value_outside_range(
+                    physical_type,
+                    &desc(single_val, 1),
+                    decimal_size,
+                    is_ipv4,
+                    is_date,
+                    op,
+                    Some(min_bytes),
+                    Some(max_bytes),
+                )
+                .unwrap(),
+                "{label}: op {op} must not prune with inverted bounds"
+            );
+        }
+        assert!(
+            !ParquetDecoder::value_outside_range(
+                physical_type,
+                &desc(between_vals, 2),
+                decimal_size,
+                is_ipv4,
+                is_date,
+                FILTER_OP_BETWEEN,
+                Some(min_bytes),
+                Some(max_bytes),
+            )
+            .unwrap(),
+            "{label}: BETWEEN must not prune with inverted bounds"
+        );
+    }
+
+    #[test]
+    fn inverted_bounds_never_prune_any_type() {
+        // Signed Int32 (Int/Short/Byte/Char): min=10, max=-1 (e.g. unsigned stats straddling sign bit).
+        let i32_single = 5i32.to_le_bytes();
+        let i32_pair: Vec<u8> = [2i32, 8i32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_no_prune_all_ops(
+            &PhysicalType::Int32,
+            None,
+            false,
+            false,
+            &10i32.to_le_bytes(),
+            &(-1i32).to_le_bytes(),
+            &i32_single,
+            &i32_pair,
+            "Int32 signed",
+        );
+
+        // Date (Int32 days): min=100, max=50.
+        let date_single = (75i64 * MILLIS_PER_DAY).to_le_bytes();
+        let date_pair: Vec<u8> = [60i64 * MILLIS_PER_DAY, 80i64 * MILLIS_PER_DAY]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_no_prune_all_ops(
+            &PhysicalType::Int32,
+            None,
+            false,
+            true,
+            &100i32.to_le_bytes(),
+            &50i32.to_le_bytes(),
+            &date_single,
+            &date_pair,
+            "Int32 Date",
+        );
+
+        // IPv4 (unsigned Int32): signed writer wrote min=-1 (0xFFFF_FFFF), max=10.
+        let ip_single = 5u32.to_le_bytes();
+        let ip_pair: Vec<u8> = [2u32, 8u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_no_prune_all_ops(
+            &PhysicalType::Int32,
+            None,
+            true,
+            false,
+            &(-1i32).to_le_bytes(),
+            &10i32.to_le_bytes(),
+            &ip_single,
+            &ip_pair,
+            "Int32 IPv4",
+        );
+
+        // Signed Int64 (Long/Timestamp/Date): min=10, max=-1 (e.g. UInt64 straddling sign bit).
+        let i64_single = 5i64.to_le_bytes();
+        let i64_pair: Vec<u8> = [2i64, 8i64].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_no_prune_all_ops(
+            &PhysicalType::Int64,
+            None,
+            false,
+            false,
+            &10i64.to_le_bytes(),
+            &(-1i64).to_le_bytes(),
+            &i64_single,
+            &i64_pair,
+            "Int64 signed",
+        );
+
+        // Float: inverted and NaN bounds.
+        let f32_single = 5.0f32.to_le_bytes();
+        let f32_pair: Vec<u8> = [2.0f32, 8.0f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_no_prune_all_ops(
+            &PhysicalType::Float,
+            None,
+            false,
+            false,
+            &10.0f32.to_le_bytes(),
+            &1.0f32.to_le_bytes(),
+            &f32_single,
+            &f32_pair,
+            "Float inverted",
+        );
+        assert_no_prune_all_ops(
+            &PhysicalType::Float,
+            None,
+            false,
+            false,
+            &f32::NAN.to_le_bytes(),
+            &10.0f32.to_le_bytes(),
+            &f32_single,
+            &f32_pair,
+            "Float NaN min",
+        );
+
+        // Double: inverted and NaN bounds.
+        let f64_single = 5.0f64.to_le_bytes();
+        let f64_pair: Vec<u8> = [2.0f64, 8.0f64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_no_prune_all_ops(
+            &PhysicalType::Double,
+            None,
+            false,
+            false,
+            &10.0f64.to_le_bytes(),
+            &1.0f64.to_le_bytes(),
+            &f64_single,
+            &f64_pair,
+            "Double inverted",
+        );
+        assert_no_prune_all_ops(
+            &PhysicalType::Double,
+            None,
+            false,
+            false,
+            &1.0f64.to_le_bytes(),
+            &f64::NAN.to_le_bytes(),
+            &f64_single,
+            &f64_pair,
+            "Double NaN max",
+        );
+
+        // ByteArray: min="z", max="a".
+        let mut ba_single = Vec::new();
+        ba_single.extend_from_slice(&1i32.to_le_bytes());
+        ba_single.extend_from_slice(b"m");
+        let mut ba_pair = Vec::new();
+        ba_pair.extend_from_slice(&1i32.to_le_bytes());
+        ba_pair.extend_from_slice(b"d");
+        ba_pair.extend_from_slice(&1i32.to_le_bytes());
+        ba_pair.extend_from_slice(b"p");
+        assert_no_prune_all_ops(
+            &PhysicalType::ByteArray,
+            None,
+            false,
+            false,
+            b"z",
+            b"a",
+            &ba_single,
+            &ba_pair,
+            "ByteArray",
+        );
+
+        // FixedLenByteArray(16) (UUID): min=0xFF.., max=0x11..
+        let flba_single = [0x55u8; 16];
+        let mut flba_pair = Vec::new();
+        flba_pair.extend_from_slice(&[0x22u8; 16]);
+        flba_pair.extend_from_slice(&[0x88u8; 16]);
+        assert_no_prune_all_ops(
+            &PhysicalType::FixedLenByteArray(16),
+            None,
+            false,
+            false,
+            &[0xFFu8; 16],
+            &[0x11u8; 16],
+            &flba_single,
+            &flba_pair,
+            "FixedLenByteArray(16)",
+        );
+
+        // Decimals across Int32, Int64, FLBA(5), ByteArray.
+        let dec_single = 50i64.to_be_bytes();
+        let dec_pair: Vec<u8> = [20i64, 80i64]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect();
+        for (phys, min, max, name) in [
+            (
+                PhysicalType::Int32,
+                100i32.to_le_bytes().to_vec(),
+                (-10i32).to_le_bytes().to_vec(),
+                "Decimal Int32",
+            ),
+            (
+                PhysicalType::Int64,
+                100i64.to_le_bytes().to_vec(),
+                (-10i64).to_le_bytes().to_vec(),
+                "Decimal Int64",
+            ),
+            (
+                PhysicalType::FixedLenByteArray(5),
+                100i64.to_be_bytes()[3..].to_vec(),
+                (-10i64).to_be_bytes()[3..].to_vec(),
+                "Decimal FLBA(5)",
+            ),
+            (
+                PhysicalType::ByteArray,
+                100i64.to_be_bytes().to_vec(),
+                (-10i64).to_be_bytes().to_vec(),
+                "Decimal ByteArray",
+            ),
+        ] {
+            assert_no_prune_all_ops(
+                &phys,
+                Some(8),
+                false,
+                false,
+                &min,
+                &max,
+                &dec_single,
+                &dec_pair,
+                name,
+            );
+        }
     }
 }

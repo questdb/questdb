@@ -269,28 +269,45 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (cursor.handover.takeOver()) {
+        if (cursor.handover.acquirePrimary()) {
+            if (cursor.isRostiBuilt) {
+                cursor.toTop();
+            }
             return cursor;
         }
-        return openCursor(executionContext);
+        try {
+            return openCursor(executionContext);
+        } catch (Throwable th) {
+            cursor.handover.abortPrimary();
+            throw th;
+        }
     }
 
     @Override
     public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) throws SqlException {
+        assert sharedId > 0;
         if (sharedCursors == null) {
             sharedCursors = new ObjList<>();
         }
-        int idx = sharedId - 1;
+        final int idx = sharedId - 1;
         RostiSharedCursor shared = sharedCursors.getQuiet(idx);
         if (shared == null) {
             shared = new RostiSharedCursor();
             sharedCursors.extendAndSet(idx, shared);
         }
+        assert !shared.isOpen;
         // A shared consumer on the build side of a hash join opens before the primary cursor and reads its
-        // symbol tables as it opens; getCursor then hands over the open primary.
-        if (cursor.frameCursor == null) {
-            openCursor(executionContext);
-            cursor.handover.open(shared);
+        // symbol tables as it opens; getCursor then shares the open primary until all consumers close.
+        final boolean alreadyOpen = cursor.handover.acquireShared();
+        if (!alreadyOpen) {
+            try {
+                openCursor(executionContext);
+            } catch (Throwable th) {
+                if (cursor.handover.releaseShared()) {
+                    cursor.closeUnderlyingBestEffort(th);
+                }
+                throw th;
+            }
         }
         shared.of();
         return shared;
@@ -412,13 +429,18 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
             vafList.getQuick(i).clear();
         }
         final PageFrameCursor pageFrameCursor = base.getPageFrameCursor(executionContext, ORDER_ASC);
-        return cursor.of(
-                base.getMetadata(),
-                pageFrameCursor,
-                executionContext.getMessageBus(),
-                executionContext.getCircuitBreaker(),
-                executionContext.getMemoryTracker()
-        );
+        try {
+            return cursor.of(
+                    base.getMetadata(),
+                    pageFrameCursor,
+                    executionContext.getMessageBus(),
+                    executionContext.getCircuitBreaker(),
+                    executionContext.getMemoryTracker()
+            );
+        } catch (Throwable th) {
+            cursor.closeUnderlyingBestEffort(th);
+            throw th;
+        }
     }
 
     private void resetRostiMemorySize() {
@@ -442,7 +464,14 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         final ObjList<VectorAggregateFunction> vafList = this.vafList;
         this.vafList = null;
 
-        Throwable failure = Misc.freeObjListAndKeepObjectsBestEffort(null, frameMemoryPools);
+        // Close any leaked open shared cursors and force-close the primary cursor BEFORE freeing
+        // pRosti/frameMemoryPools/vafList/base so frameAddressCache, frameCursor, and raf.reset(pRostiBig, ...)
+        // run while pRosti is still allocated.
+        Throwable failure = Misc.freeObjListBestEffort(null, sharedCursors);
+        if (cursor != null) {
+            failure = cursor.forceCloseBestEffort(failure);
+        }
+        failure = Misc.freeObjListAndKeepObjectsBestEffort(failure, frameMemoryPools);
         failure = Misc.freeObjListBestEffort(failure, vafList);
         if (pRosti != null) {
             for (int i = 0, n = pRosti.length; i < n; i++) {
@@ -452,18 +481,12 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                     try {
                         raf.free(pointer);
                     } catch (Throwable th) {
-                        if (failure == null) {
-                            failure = th;
-                        } else if (failure != th) {
-                            failure.addSuppressed(th);
-                        }
+                        failure = Misc.foldCleanupFailure(failure, th);
                     }
                 }
             }
         }
         failure = Misc.freeBestEffort(failure, base);
-        // Shared cursors hold no native memory; primary state freed above covers it.
-        Misc.clear(sharedCursors);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -480,6 +503,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         private int frameCount;
         private final SharedCursorHandover handover = new SharedCursorHandover();
         private PageFrameCursor frameCursor;
+        private boolean isOpen;
         private boolean isRostiBuilt;
         private long pRostiBig;
         private RostiRecord recordB;
@@ -507,10 +531,35 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
+            if (handover.releasePrimary()) {
+                closeUnderlying();
+            }
+        }
+
+        void closeUnderlying() {
+            CairoException.rethrowCleanupFailure(closeUnderlyingBestEffort(null));
+        }
+
+        @Nullable Throwable closeUnderlyingBestEffort(@Nullable Throwable failure) {
+            if (isOpen) {
+                isOpen = false;
+                isRostiBuilt = false;
+                failure = Misc.freeBestEffort(failure, frameAddressCache);
+                final PageFrameCursor fc = this.frameCursor;
+                this.frameCursor = null;
+                failure = Misc.freeBestEffort(failure, fc);
+                try {
+                    raf.reset(pRostiBig, ROSTI_MINIMIZED_SIZE);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+            return failure;
+        }
+
+        @Nullable Throwable forceCloseBestEffort(@Nullable Throwable failure) {
             handover.clear();
-            Misc.free(frameAddressCache);
-            frameCursor = Misc.free(frameCursor);
-            raf.reset(pRostiBig, ROSTI_MINIMIZED_SIZE);
+            return closeUnderlyingBestEffort(failure);
         }
 
         @Override
@@ -579,6 +628,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                 MemoryTracker memoryTracker
         ) {
             this.frameCursor = frameCursor;
+            this.isOpen = true;
             this.bus = bus;
             this.circuitBreaker = circuitBreaker;
             frameAddressCache.of(metadata, frameCursor);
@@ -1044,6 +1094,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         private long ctrl;
         private long ctrlStart;
         private boolean isBuilt;
+        private boolean isOpen;
         private RostiRecordCursor.RostiRecord recordB;
         private long shift;
         private long size;
@@ -1064,8 +1115,12 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
-            if (cursor.handover.release(this)) {
-                cursor.close();
+            if (!isOpen) {
+                return;
+            }
+            isOpen = false;
+            if (cursor.handover.releaseShared()) {
+                cursor.closeUnderlying();
             }
         }
 
@@ -1165,6 +1220,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         void of() {
             isBuilt = false;
+            isOpen = true;
         }
     }
 }

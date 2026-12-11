@@ -436,6 +436,9 @@ namespace questdb::avx2 {
                 return cmp_le(c, type, rhs, lhs, null_check);
             default: {
                 Vec mask = mask_not(c, cmp_lt(c, type, lhs, rhs));
+                if (!is_check_for_null(type, null_check)) {
+                    return mask;
+                }
                 Vec not_xor_nulls = not_xor_nulls_mask(c, type, lhs, rhs);
                 return mask_and(c, mask, not_xor_nulls);
             }
@@ -496,8 +499,13 @@ namespace questdb::avx2 {
             case data_type_t::f32:
             case data_type_t::f64:
                 return cmp_not_le(c, type, rhs, lhs, null_check);
-            default:
-                return mask_or(c, cmp_lt(c, type, lhs, rhs), xor_nulls_mask(c, type, lhs, rhs));
+            default: {
+                Vec mask = cmp_lt(c, type, lhs, rhs);
+                if (!is_check_for_null(type, null_check)) {
+                    return mask;
+                }
+                return mask_or(c, mask, xor_nulls_mask(c, type, lhs, rhs));
+            }
         }
     }
 

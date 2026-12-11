@@ -228,10 +228,12 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
         return limitBounds != null;
     }
 
-    // Stable iff the retained filter and the base are stable.
+    // Stable iff the retained filter, any fused LIMIT expression, and the base are stable.
     @Override
     public boolean isNonDeterministic() {
-        return getFilter().isNonDeterministic() || base.isNonDeterministic();
+        return getFilter().isNonDeterministic()
+                || (limitBounds != null && limitBounds.isNonDeterministic())
+                || base.isNonDeterministic();
     }
 
     /**

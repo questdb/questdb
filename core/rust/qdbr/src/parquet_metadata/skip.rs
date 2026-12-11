@@ -91,14 +91,6 @@ pub fn can_skip_row_group(
         let num_values = Some(chunk.num_values as i64);
         let qdb_column_type = packed_filter.qdb_column_type();
 
-        if op == FILTER_OP_IS_NULL {
-            // See ParquetDecoder::writer_undercounts_nulls: a row group can hold a null the writer
-            // did not count - an infinity in a FLOAT or DOUBLE, a (char) 0 in a CHAR.
-            if null_count == Some(0) && !ParquetDecoder::writer_undercounts_nulls(qdb_column_type) {
-                return Ok(true);
-            }
-            continue;
-        }
         if op == FILTER_OP_IS_NOT_NULL {
             // See ParquetDecoder::is_null_free_type: a row group wholly inside a BYTE or SHORT
             // column top reports every value null, but those rows decode to 0 and IS NOT NULL is a
@@ -112,12 +104,9 @@ pub fn can_skip_row_group(
             }
             continue;
         }
-
-        let filter_desc = ColumnFilterValues {
-            count,
-            ptr: packed_filter.ptr,
-            buf_end: filter_buf_end,
-        };
+        if op == FILTER_OP_IS_NULL && null_count != Some(0) {
+            continue;
+        }
 
         let col_desc = reader.column_descriptor(column_idx)?;
         let physical_type = match col_desc.physical_type {
@@ -131,15 +120,6 @@ pub fn can_skip_row_group(
             7 => PhysicalType::FixedLenByteArray(col_desc.fixed_byte_len as usize),
             _ => continue,
         };
-        // Paired with the identical composition in ParquetDecoder::can_skip_row_group: a type whose
-        // NULLs the statistics cannot identify as NULL never reports has_nulls == false, or a value
-        // loop would prune a group on the very null the writer failed to count. Narrower than the
-        // writer_undercounts_nulls gate on IS NULL above - see nulls_hidden_from_stats.
-        let has_nulls = null_count.is_none_or(|c| c > 0)
-            || ParquetDecoder::nulls_hidden_from_stats(qdb_column_type);
-        let col_type_tag = qdb_column_type & 0xFF;
-
-        let decimal_size = ParquetDecoder::decimal_filter_size(qdb_column_type);
 
         // Inline stats hold parquet bytes verbatim at parquet physical type
         // width: the convert path writes them this way and the comparison
@@ -217,23 +197,38 @@ pub fn can_skip_row_group(
             None
         };
 
-        if packed_filter.is_null_matching()
-            && !ParquetDecoder::has_no_sql_nulls(
-                qdb_column_type,
-                &physical_type,
-                null_count,
-                min_bytes,
-                max_bytes,
-                reader.footer().feature_flags().is_written_by_questdb(),
-            )
-        {
+        let has_no_sql_nulls = ParquetDecoder::has_no_sql_nulls(
+            qdb_column_type,
+            &physical_type,
+            null_count,
+            min_bytes,
+            max_bytes,
+            reader.footer().feature_flags().is_written_by_questdb(),
+        );
+        if op == FILTER_OP_IS_NULL {
+            if has_no_sql_nulls {
+                return Ok(true);
+            }
             continue;
         }
+        if packed_filter.is_null_matching() && !has_no_sql_nulls {
+            continue;
+        }
+
+        let filter_desc = ColumnFilterValues {
+            count,
+            ptr: packed_filter.ptr,
+            buf_end: filter_buf_end,
+        };
+        let has_parquet_nulls = null_count.is_none_or(|c| c > 0);
+        let has_sql_nulls = !has_no_sql_nulls;
+        let col_type_tag = qdb_column_type & 0xFF;
+        let decimal_size = ParquetDecoder::decimal_filter_size(qdb_column_type);
 
         // See ParquetDecoder::has_matchable_zero_nulls: a BYTE, SHORT or CHAR column top decodes
         // back to a plain 0 that neither the statistics nor the bloom set record.
         let has_implicit_zeros =
-            ParquetDecoder::has_matchable_zero_nulls(qdb_column_type, has_nulls);
+            ParquetDecoder::has_matchable_zero_nulls(qdb_column_type, has_parquet_nulls);
         let mut zero_widened_min = [0u8; 4];
         let mut zero_widened_max = [0u8; 4];
         let (min_bytes, max_bytes) = if has_implicit_zeros {
@@ -246,6 +241,14 @@ pub fn can_skip_row_group(
         } else {
             (min_bytes, max_bytes)
         };
+
+        let is_ipv4 = col_type_tag == ColumnTypeTag::IPv4 as i32;
+        let is_date = col_type_tag == ColumnTypeTag::Date as i32;
+        let is_qdb_unsigned = is_ipv4 || col_type_tag == ColumnTypeTag::Char as i32;
+        // Skip min/max filtering for third-party unsigned types (not IPv4 or Char).
+        // QuestDB doesn't support unsigned integers, so filter values are signed
+        // but third-party Parquet statistics are unsigned - comparison would be incorrect.
+        let is_third_party_unsigned = !is_qdb_unsigned && col_desc.flags().is_unsigned_int();
 
         match op {
             FILTER_OP_EQ => {
@@ -294,7 +297,7 @@ pub fn can_skip_row_group(
                         bitset,
                         &physical_type,
                         &filter_desc,
-                        has_nulls,
+                        has_sql_nulls,
                         has_implicit_zeros,
                         qdb_column_type,
                     )?;
@@ -303,15 +306,12 @@ pub fn can_skip_row_group(
                     }
                 }
 
-                let is_ipv4 = col_type_tag == ColumnTypeTag::IPv4 as i32;
-                let is_date = col_type_tag == ColumnTypeTag::Date as i32;
-                let is_third_party_unsigned = false;
                 if !is_third_party_unsigned {
                     if let (Some(min_b), Some(max_b)) = (min_bytes, max_bytes) {
                         if ParquetDecoder::all_values_outside_min_max_with_stats(
                             &physical_type,
                             &filter_desc,
-                            has_nulls,
+                            has_sql_nulls,
                             decimal_size,
                             is_ipv4,
                             is_date,
@@ -323,9 +323,9 @@ pub fn can_skip_row_group(
                     }
                 }
             }
-            FILTER_OP_LT | FILTER_OP_LE | FILTER_OP_GT | FILTER_OP_GE | FILTER_OP_BETWEEN => {
-                let is_ipv4 = col_type_tag == ColumnTypeTag::IPv4 as i32;
-                let is_date = col_type_tag == ColumnTypeTag::Date as i32;
+            FILTER_OP_LT | FILTER_OP_LE | FILTER_OP_GT | FILTER_OP_GE | FILTER_OP_BETWEEN
+                if !is_third_party_unsigned =>
+            {
                 if let (Some(min_b), Some(max_b)) = (min_bytes, max_bytes) {
                     if ParquetDecoder::value_outside_range(
                         &physical_type,
@@ -363,6 +363,12 @@ mod tests {
 
     /// Physical type ordinal for Int64 in the `_pm` format.
     const PHYS_INT64: u8 = 2;
+
+    /// Physical type ordinal for Float in the `_pm` format.
+    const PHYS_FLOAT: u8 = 4;
+
+    /// Physical type ordinal for Double in the `_pm` format.
+    const PHYS_DOUBLE: u8 = 5;
 
     /// Physical type ordinal for ByteArray in the `_pm` format.
     const PHYS_BYTE_ARRAY: u8 = 6;
@@ -614,38 +620,90 @@ mod tests {
     }
 
     #[test]
-    fn no_skip_is_null_when_writer_undercounts_nulls() -> ParquetResult<()> {
-        // The `_pm` twin of
-        // parquet_read::tests::no_skip_row_group_is_null_char_with_stored_zero, for the
-        // CONVERT PARTITION TO PARQUET path. A CHAR NULL is `(char) 0` and a FLOAT/DOUBLE infinity
-        // is an ordinary value; the writer counts neither, so null_count == 0 does not mean the row
-        // group holds no NULL. See ParquetDecoder::writer_undercounts_nulls.
-        //
-        // This test is the guard's only coverage on this arm. PushdownFilterExtractor
-        // .isNullOpPushable refuses IS NULL for these three types, so no SQL query reaches it.
-        let (parquet_meta, fo) = build_long_parquet_meta(&[(100, 0, 10, 200, true)])?;
-        let reader = ParquetMetaReader::from_file_size(&parquet_meta, fo)?;
+    fn no_skip_is_null_when_sql_nulls_are_not_ruled_out() -> ParquetResult<()> {
+        // CHAR's NULL is `(char) 0` (def-level 1 even in QuestDB's writer), and FLOAT/DOUBLE
+        // infinities and external NaNs are uncounted too. `IS NULL` must consult `has_no_sql_nulls`
+        // rather than `null_count == 0` alone.
 
-        // The arm answers from the null count alone and returns before it reads the column
-        // descriptor, so the INT64 chunk above carries these QuestDB types faithfully here.
-        for tag in [
-            ColumnTypeTag::Char,
-            ColumnTypeTag::Float,
-            ColumnTypeTag::Double,
+        // CHAR holding stored (char) 0: must not skip even when written by QuestDB.
+        let (pm, fo) = build_stats_parquet_meta(
+            ColumnTypeTag::Char as i32,
+            PHYS_INT32,
+            0,
+            0,
+            &0i32.to_le_bytes(),
+            &65i32.to_le_bytes(),
+            true,
+        )?;
+        let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+        let filter = make_filter(0, 0, FILTER_OP_IS_NULL, 0, ColumnTypeTag::Char as i32);
+        assert!(!can_skip_row_group(&reader, 0, &[filter], 0)?);
+
+        // CHAR holding strictly positive u16 values [65, 66]: proven null-free, skips IS NULL.
+        let (pm, fo) = build_stats_parquet_meta(
+            ColumnTypeTag::Char as i32,
+            PHYS_INT32,
+            0,
+            0,
+            &65i32.to_le_bytes(),
+            &66i32.to_le_bytes(),
+            true,
+        )?;
+        let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+        assert!(can_skip_row_group(&reader, 0, &[filter], 0)?);
+
+        // FLOAT / DOUBLE: external files must never skip IS NULL or EQ NaN (NaN uncounted);
+        // QuestDB-written files skip iff bounds are finite, and keep groups holding +/-Infinity.
+        for (tag, phys, lo_fin, hi_fin, inf, nan) in [
+            (
+                ColumnTypeTag::Float,
+                PHYS_FLOAT,
+                1.0f32.to_le_bytes().to_vec(),
+                2.0f32.to_le_bytes().to_vec(),
+                f32::INFINITY.to_le_bytes().to_vec(),
+                f32::NAN.to_le_bytes().to_vec(),
+            ),
+            (
+                ColumnTypeTag::Double,
+                PHYS_DOUBLE,
+                1.0f64.to_le_bytes().to_vec(),
+                2.0f64.to_le_bytes().to_vec(),
+                f64::INFINITY.to_le_bytes().to_vec(),
+                f64::NAN.to_le_bytes().to_vec(),
+            ),
         ] {
-            let filter = make_filter(0, 0, FILTER_OP_IS_NULL, 0, tag as i32);
-            assert!(
-                !can_skip_row_group(&reader, 0, &[filter], 0)?,
-                "{tag:?}: IS NULL must not skip on a count blind to the type's own NULL"
-            );
+            let is_null_filter = make_filter(0, 0, FILTER_OP_IS_NULL, 0, tag as i32);
+            let eq_nan_filter = make_filter(0, 1, FILTER_OP_EQ, nan.as_ptr() as u64, tag as i32);
+            let nan_end = nan.as_ptr_range().end as u64;
+
+            // External file with finite bounds -> must NOT skip IS NULL or EQ NaN.
+            let (pm, fo) =
+                build_stats_parquet_meta(tag as i32, phys, 0, 0, &lo_fin, &hi_fin, false)?;
+            let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+            assert!(!can_skip_row_group(&reader, 0, &[is_null_filter], 0)?);
+            assert!(!can_skip_row_group(&reader, 0, &[eq_nan_filter], nan_end)?);
+
+            // QuestDB file with +Infinity in bounds -> must NOT skip IS NULL or EQ NaN.
+            let (pm, fo) = build_stats_parquet_meta(tag as i32, phys, 0, 0, &lo_fin, &inf, true)?;
+            let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+            assert!(!can_skip_row_group(&reader, 0, &[is_null_filter], 0)?);
+            assert!(!can_skip_row_group(&reader, 0, &[eq_nan_filter], nan_end)?);
+
+            // QuestDB file with finite bounds -> proven null-free, skips IS NULL and EQ NaN.
+            let (pm, fo) =
+                build_stats_parquet_meta(tag as i32, phys, 0, 0, &lo_fin, &hi_fin, true)?;
+            let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+            assert!(can_skip_row_group(&reader, 0, &[is_null_filter], 0)?);
+            assert!(can_skip_row_group(&reader, 0, &[eq_nan_filter], nan_end)?);
         }
 
-        // BYTE has no NULL at all, so a zero count is the truth for it and the skip still fires -
-        // skip_is_null_when_no_nulls carries the LONG control.
+        // BYTE has no NULL at all, so a zero count is the truth for it and IS NULL skips.
+        let (parquet_meta, fo) = build_long_parquet_meta(&[(100, 0, 10, 200, true)])?;
+        let reader = ParquetMetaReader::from_file_size(&parquet_meta, fo)?;
         let filter = make_filter(0, 0, FILTER_OP_IS_NULL, 0, ColumnTypeTag::Byte as i32);
         assert!(
             can_skip_row_group(&reader, 0, &[filter], 0)?,
-            "BYTE has every NULL counted, so IS NULL should still skip"
+            "BYTE has no NULL, so IS NULL should still skip"
         );
         Ok(())
     }
@@ -1199,6 +1257,307 @@ mod tests {
                     is_within_precision || is_written_by_questdb,
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_skip_is_null_and_eq_null_on_external_sentinel_values() -> ParquetResult<()> {
+        // External INT column holding i32::MIN as an ordinary value (null_count=0).
+        let (pm, fo) = build_stats_parquet_meta(
+            ColumnTypeTag::Int as i32,
+            PHYS_INT32,
+            0,
+            0,
+            &i32::MIN.to_le_bytes(),
+            &10i32.to_le_bytes(),
+            false,
+        )?;
+        let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+        let is_null = make_filter(0, 0, FILTER_OP_IS_NULL, 0, ColumnTypeTag::Int as i32);
+        assert!(!can_skip_row_group(&reader, 0, &[is_null], 0)?);
+        let eq_vals = [999i32, i32::MIN];
+        let eq_filter = make_filter(
+            0,
+            2,
+            FILTER_OP_EQ,
+            eq_vals.as_ptr() as u64,
+            ColumnTypeTag::Int as i32,
+        );
+        assert!(!can_skip_row_group(
+            &reader,
+            0,
+            &[eq_filter],
+            eq_vals.as_ptr_range().end as u64,
+        )?);
+
+        // External LONG column holding i64::MIN as an ordinary value (null_count=0).
+        let (pm, fo) = build_long_parquet_meta(&[(100, 0, i64::MIN, 10, true)])?;
+        let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+        let is_null = make_filter(0, 0, FILTER_OP_IS_NULL, 0, ColumnTypeTag::Long as i32);
+        assert!(!can_skip_row_group(&reader, 0, &[is_null], 0)?);
+        let eq_vals = [999i64, i64::MIN];
+        let eq_filter = make_filter(
+            0,
+            2,
+            FILTER_OP_EQ,
+            eq_vals.as_ptr() as u64,
+            ColumnTypeTag::Long as i32,
+        );
+        assert!(!can_skip_row_group(
+            &reader,
+            0,
+            &[eq_filter],
+            eq_vals.as_ptr_range().end as u64,
+        )?);
+
+        // External LONG column with bloom filter where min=i64::MIN and 999 is absent from bloom:
+        // EQ [999, i64::MIN] must not prune via bloom either.
+        let mut bitset = vec![0u8; 32];
+        parquet2::bloom_filter::insert(&mut bitset, parquet2::bloom_filter::hash_native(10i64));
+        let mut writer = ParquetMetaWriter::new();
+        writer
+            .designated_timestamp(-1)
+            .add_column(
+                "val",
+                0,
+                ColumnTypeTag::Long as i32,
+                ColumnFlags::new().with_repetition(FieldRepetition::Optional),
+                0,
+                PHYS_INT64,
+                0,
+                1,
+            )
+            .parquet_footer(0, 0)
+            .written_by_questdb(false);
+        let mut rg = RowGroupBlockBuilder::new(1);
+        rg.set_num_rows(2);
+        let mut chunk = ColumnChunkRaw::zeroed();
+        chunk.codec = Codec::Uncompressed as u8;
+        chunk.num_values = 2;
+        chunk.null_count = 0;
+        chunk.stat_flags = StatFlags::new()
+            .with_min(true, true)
+            .with_max(true, true)
+            .with_null_count()
+            .0;
+        chunk.stat_sizes = encode_stat_sizes(8, 8);
+        chunk.min_stat = i64::MIN as u64;
+        chunk.max_stat = 10u64;
+        rg.set_column_chunk(0, chunk)?;
+        writer.add_row_group(rg);
+        writer.add_bloom_filter_to_last_row_group(0, &bitset)?;
+        let (pm, fo) = writer.finish()?;
+        let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+        assert!(!can_skip_row_group(
+            &reader,
+            0,
+            &[eq_filter],
+            eq_vals.as_ptr_range().end as u64,
+        )?);
+
+        // External IPv4 column holding 0.0.0.0 as an ordinary value (null_count=0).
+        let (pm, fo) = build_stats_parquet_meta(
+            ColumnTypeTag::IPv4 as i32,
+            PHYS_INT32,
+            0,
+            0,
+            &0i32.to_le_bytes(),
+            &10i32.to_le_bytes(),
+            false,
+        )?;
+        let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+        let is_null = make_filter(0, 0, FILTER_OP_IS_NULL, 0, ColumnTypeTag::IPv4 as i32);
+        assert!(!can_skip_row_group(&reader, 0, &[is_null], 0)?);
+        let ip_vals = [999u32, 0u32];
+        let ip_eq = make_filter(
+            0,
+            2,
+            FILTER_OP_EQ,
+            ip_vals.as_ptr() as u64,
+            ColumnTypeTag::IPv4 as i32,
+        );
+        assert!(!can_skip_row_group(
+            &reader,
+            0,
+            &[ip_eq],
+            ip_vals.as_ptr_range().end as u64,
+        )?);
+
+        // Without min/max stats, QuestDB-written Long with null_count=0 still skips IS NULL,
+        // while an external Long without stats declines.
+        for is_qdb in [false, true] {
+            let mut writer = ParquetMetaWriter::new();
+            writer
+                .designated_timestamp(-1)
+                .add_column(
+                    "val",
+                    0,
+                    ColumnTypeTag::Long as i32,
+                    ColumnFlags::new().with_repetition(FieldRepetition::Optional),
+                    0,
+                    PHYS_INT64,
+                    0,
+                    1,
+                )
+                .parquet_footer(0, 0)
+                .written_by_questdb(is_qdb);
+            let mut rg = RowGroupBlockBuilder::new(1);
+            rg.set_num_rows(10);
+            let mut chunk = ColumnChunkRaw::zeroed();
+            chunk.codec = Codec::Uncompressed as u8;
+            chunk.num_values = 10;
+            chunk.null_count = 0;
+            chunk.stat_flags = StatFlags::new().with_null_count().0;
+            rg.set_column_chunk(0, chunk)?;
+            writer.add_row_group(rg);
+            let (pm, fo) = writer.finish()?;
+            let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+            let is_null = make_filter(0, 0, FILTER_OP_IS_NULL, 0, ColumnTypeTag::Long as i32);
+            assert_eq!(can_skip_row_group(&reader, 0, &[is_null], 0)?, is_qdb);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn third_party_unsigned_flag_declines_eq_and_range_pruning_in_pm() -> ParquetResult<()> {
+        let build_col = |col_type: i32, phys: u8, flags: ColumnFlags, min: u64, max: u64| {
+            let mut writer = ParquetMetaWriter::new();
+            writer
+                .designated_timestamp(-1)
+                .add_column("val", 0, col_type, flags, 0, phys, 0, 1)
+                .parquet_footer(0, 0);
+            let mut rg = RowGroupBlockBuilder::new(1);
+            rg.set_num_rows(100);
+            let mut chunk = ColumnChunkRaw::zeroed();
+            chunk.codec = Codec::Uncompressed as u8;
+            chunk.num_values = 100;
+            chunk.null_count = 0;
+            let sz = if phys == PHYS_INT32 { 4 } else { 8 };
+            chunk.stat_flags = StatFlags::new()
+                .with_min(true, true)
+                .with_max(true, true)
+                .with_null_count()
+                .0;
+            chunk.stat_sizes = encode_stat_sizes(sz, sz);
+            chunk.min_stat = min;
+            chunk.max_stat = max;
+            rg.set_column_chunk(0, chunk)?;
+            writer.add_row_group(rg);
+            writer.finish()
+        };
+
+        // Third-party UINT_64 read as Long: even with ordered [10, 20] bounds, UNSIGNED_INT_BIT
+        // must decline EQ and all range ops.
+        let (pm, fo) = build_col(
+            ColumnTypeTag::Long as i32,
+            PHYS_INT64,
+            ColumnFlags::new()
+                .with_repetition(FieldRepetition::Optional)
+                .with_unsigned_int(),
+            10,
+            20,
+        )?;
+        let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+        let v_hi: i64 = 100;
+        let v_lo: i64 = 5;
+        let v_pair: [i64; 2] = [100, 200];
+        for (op, ptr, count, end) in
+            [
+                (FILTER_OP_EQ, &v_hi as *const i64 as u64, 1, unsafe {
+                    (&v_hi as *const i64).add(1)
+                }
+                    as u64),
+                (FILTER_OP_GT, &v_hi as *const i64 as u64, 1, unsafe {
+                    (&v_hi as *const i64).add(1)
+                }
+                    as u64),
+                (FILTER_OP_GE, &v_hi as *const i64 as u64, 1, unsafe {
+                    (&v_hi as *const i64).add(1)
+                }
+                    as u64),
+                (FILTER_OP_LT, &v_lo as *const i64 as u64, 1, unsafe {
+                    (&v_lo as *const i64).add(1)
+                }
+                    as u64),
+                (FILTER_OP_LE, &v_lo as *const i64 as u64, 1, unsafe {
+                    (&v_lo as *const i64).add(1)
+                }
+                    as u64),
+                (
+                    FILTER_OP_BETWEEN,
+                    v_pair.as_ptr() as u64,
+                    2,
+                    v_pair.as_ptr_range().end as u64,
+                ),
+            ]
+        {
+            let filter = make_filter(0, count, op, ptr, ColumnTypeTag::Long as i32);
+            assert!(
+                !can_skip_row_group(&reader, 0, &[filter], end)?,
+                "third-party unsigned Long must decline op {op}"
+            );
+        }
+
+        // QuestDB unsigned types (IPv4 and Char) with UNSIGNED_INT_BIT set still prune normally.
+        for (tag, min, max, probe) in [
+            (ColumnTypeTag::IPv4, 10u64, 20u64, 100i32),
+            (ColumnTypeTag::Char, 65u64, 70u64, 100i32),
+        ] {
+            let (pm, fo) = build_col(
+                tag as i32,
+                PHYS_INT32,
+                ColumnFlags::new()
+                    .with_repetition(FieldRepetition::Optional)
+                    .with_unsigned_int(),
+                min,
+                max,
+            )?;
+            let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+            let end = unsafe { (&probe as *const i32).add(1) } as u64;
+            let eq = make_filter(0, 1, FILTER_OP_EQ, &probe as *const i32 as u64, tag as i32);
+            let gt = make_filter(0, 1, FILTER_OP_GT, &probe as *const i32 as u64, tag as i32);
+            assert!(can_skip_row_group(&reader, 0, &[eq], end)?, "{tag:?} EQ");
+            assert!(can_skip_row_group(&reader, 0, &[gt], end)?, "{tag:?} GT");
+        }
+
+        // Defense-in-depth for pre-existing `_pm` files without UNSIGNED_INT_BIT whose stats
+        // straddle the sign boundary (min=1, max=-1 in signed order): must never prune.
+        let (pm, fo) = build_col(
+            ColumnTypeTag::Long as i32,
+            PHYS_INT64,
+            ColumnFlags::new().with_repetition(FieldRepetition::Optional),
+            1u64,
+            (-1i64) as u64,
+        )?;
+        let reader = ParquetMetaReader::from_file_size(&pm, fo)?;
+        for (op, ptr, count, end) in
+            [
+                (FILTER_OP_EQ, &v_lo as *const i64 as u64, 1, unsafe {
+                    (&v_lo as *const i64).add(1)
+                }
+                    as u64),
+                (FILTER_OP_GT, &v_lo as *const i64 as u64, 1, unsafe {
+                    (&v_lo as *const i64).add(1)
+                }
+                    as u64),
+                (FILTER_OP_LT, &v_lo as *const i64 as u64, 1, unsafe {
+                    (&v_lo as *const i64).add(1)
+                }
+                    as u64),
+                (
+                    FILTER_OP_BETWEEN,
+                    v_pair.as_ptr() as u64,
+                    2,
+                    v_pair.as_ptr_range().end as u64,
+                ),
+            ]
+        {
+            let filter = make_filter(0, count, op, ptr, ColumnTypeTag::Long as i32);
+            assert!(
+                !can_skip_row_group(&reader, 0, &[filter], end)?,
+                "inverted bounds in legacy _pm must decline op {op}"
+            );
         }
         Ok(())
     }

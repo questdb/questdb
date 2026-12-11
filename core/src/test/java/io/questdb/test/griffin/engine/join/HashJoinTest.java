@@ -25,12 +25,16 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -40,6 +44,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -2586,6 +2591,111 @@ public class HashJoinTest extends AbstractCairoTest {
     private void createConstantLimitTables() throws Exception {
         execute("CREATE TABLE small_input AS (SELECT x::INT id, x::INT k FROM long_sequence(100_000))");
         execute("CREATE TABLE large_input AS (SELECT x::INT id, ((x - 1) % 100_000 + 1)::INT k FROM long_sequence(200_000))");
+    }
+
+    @Test
+    public void testHashOuterJoinHasPassingSlaveRowHonorsCircuitBreaker() throws Exception {
+        // LEFT JOIN NULL-extended BY_ON_RESIDUAL with NullKeyMatch.PER_PAIR walks every hashed
+        // slave row inside NullKeyChains.hasPassingSlaveRow() for a master row whose key is NULL.
+        // Both Light and Record filtered hash outer join factories must honor the circuit breaker
+        // inside that loop.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, x INT)");
+            execute("CREATE TABLE b (k INT, x INT)");
+            execute("CREATE TABLE c (k INT, x INT)");
+            // Row 1 of a matches (1, 10) in b and (1, 0) in c so the 1st hasNext() completes the
+            // hash-build phase; row 2 has k = NULL and x = 999 which fails a.x < b.x on all 201 rows.
+            execute("INSERT INTO a VALUES (1, 1), (NULL, 999)");
+            execute("INSERT INTO b VALUES (1, 10)");
+            execute("INSERT INTO b SELECT (x + 1)::INT, 2 FROM long_sequence(200)");
+            execute("INSERT INTO c VALUES (1, 0), (NULL, 0)");
+
+            final String sql = "SELECT a.k, a.x, b.x FROM a LEFT JOIN b ON a.x < b.x JOIN c ON a.k = c.k AND b.k = c.k";
+            assertCircuitBreakerTripsOnSecondRow(sql, false, "Hash Left Outer Join Light\n");
+            assertCircuitBreakerTripsOnSecondRow(sql, true, "Hash Left Outer Join\n");
+        });
+    }
+
+    @Test
+    public void testHashOuterJoinMatchNullKeyRowsHonorsCircuitBreaker() throws Exception {
+        // RIGHT and FULL JOIN NULL-extended BY_ON_RESIDUAL with NullKeyMatch.PER_PAIR walk the
+        // slave NULL-key chain inside HashOuterJoinNullKeys.matchNullKeyRows() on each master row.
+        // Both Light and Record filtered hash outer join factories must honor the circuit breaker
+        // inside that loop.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, x INT)");
+            execute("CREATE TABLE a_one (k INT, x INT)");
+            execute("CREATE TABLE b (k INT, x INT)");
+            execute("CREATE TABLE c (k INT, x INT)");
+            // Row 1 matches on k = 1 after the hash build; row 2 also matches on k = 2 (or k = 1
+            // via UNION ALL for FULL JOIN), so without circuit-breaker checks inside matchNullKeyRows
+            // the 2nd hasNext() would return true after <= 5 breaker calls instead of tripping.
+            execute("INSERT INTO a VALUES (1, 1), (2, 2)");
+            execute("INSERT INTO a_one VALUES (1, 1)");
+            execute("INSERT INTO b VALUES (1, 10), (2, 10)");
+            execute("INSERT INTO b SELECT CAST(NULL AS INT), 0 FROM long_sequence(200)");
+            execute("INSERT INTO c VALUES (1, 0), (2, 0)");
+
+            final String rightSql = "SELECT a.k, a.x, b.x FROM a RIGHT JOIN b ON a.x < b.x JOIN c ON a.k = c.k AND b.k = c.k";
+            assertCircuitBreakerTripsOnSecondRow(rightSql, false, "Hash Right Outer Join Light\n");
+            assertCircuitBreakerTripsOnSecondRow(rightSql, true, "Hash Right Outer Join\n");
+
+            // Non-random-access UNION ALL master keeps FULL JOIN hashing the 202-row slave b.
+            final String fullSql = "SELECT a.k, a.x, b.x FROM (SELECT * FROM a_one UNION ALL SELECT * FROM a_one) a "
+                    + "FULL JOIN b ON a.x < b.x JOIN c ON a.k = c.k AND b.k = c.k";
+            assertCircuitBreakerTripsOnSecondRow(fullSql, false, "Hash Full Outer Join Light\n");
+            assertCircuitBreakerTripsOnSecondRow(fullSql, true, "Hash Full Outer Join\n");
+        });
+    }
+
+    private static void assertCircuitBreakerTripsOnSecondRow(
+            String sql,
+            boolean fullFatJoins,
+            String expectedPlanFragment
+    ) throws Exception {
+        final TripAfterCircuitBreaker breaker = new TripAfterCircuitBreaker();
+        try (
+                SqlCompiler compiler = engine.getSqlCompiler();
+                SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)
+                        .with(AllowAllSecurityContext.INSTANCE, null, null, -1, breaker)
+        ) {
+            compiler.setFullFatJoins(fullFatJoins);
+            try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                TestUtils.assertContains(planText(factory), expectedPlanFragment);
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    Assert.assertTrue("first row must match after build phase", cursor.hasNext());
+                    breaker.tripAfter(10);
+                    try {
+                        cursor.hasNext();
+                        Assert.fail("expected circuit breaker to trip during null-key scan");
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected cancellation exception, got: " + e.getMessage(), e.isCancellation());
+                    }
+                }
+            } finally {
+                compiler.setFullFatJoins(false);
+            }
+        }
+    }
+
+    private static final class TripAfterCircuitBreaker extends CountingSqlExecutionCircuitBreaker {
+        private long remaining = Long.MAX_VALUE;
+
+        private TripAfterCircuitBreaker() {
+            super(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTripped() {
+            super.statefulThrowExceptionIfTripped();
+            if (remaining != Long.MAX_VALUE && --remaining <= 0) {
+                throw CairoException.queryCancelled();
+            }
+        }
+
+        void tripAfter(long calls) {
+            this.remaining = calls;
+        }
     }
 
     private void createOrdersAndFills(String venueType) throws Exception {

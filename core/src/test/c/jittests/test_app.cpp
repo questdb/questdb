@@ -1831,6 +1831,354 @@ public:
     }
 };
 
+class Test_VecInt64GeNoNullCheck : public TestCase
+{
+public:
+    Test_VecInt64GeNoNullCheck() : TestCase("VecInt64GeNoNullCheck") {}
+
+    static void add(TestApp &app)
+    {
+        app.add(new Test_VecInt64GeNoNullCheck());
+    }
+
+    void compile(BaseCompiler &c) override
+    {
+        auto &cc = dynamic_cast<x86::Compiler &>(c);
+        auto *func = cc.add_func(FuncSignature::build<void, int64_t *, int64_t *>(CallConvId::kCDecl));
+
+        x86::Gp a_ptr = cc.new_gp64("a_ptr");
+        func->set_arg(0, a_ptr);
+        x86::Gp b_ptr = cc.new_gp64("b_ptr");
+        func->set_arg(1, b_ptr);
+
+        x86::Mem am = ymmword_ptr(a_ptr);
+        x86::Mem bm = ymmword_ptr(b_ptr);
+
+        x86::Vec adata = cc.new_ymm();
+        x86::Vec bdata = cc.new_ymm();
+
+        cc.vmovdqu(adata, am);
+        cc.vmovdqu(bdata, bm);
+        x86::Vec r = questdb::avx2::cmp_ge(cc, data_type_t::i64, adata, bdata, false);
+        cc.vmovdqu(bm, r);
+
+        cc.ret();
+        cc.end_func();
+    }
+
+    bool run(void *_func, String &result, String &expect) override
+    {
+        typedef void (*Func)(int64_t *, int64_t *);
+        Func func = ptr_as_func<Func>(_func);
+
+        int64_t a[4] = {-22, 44, LONG_NULL, 0};
+        int64_t c[4] = {0, 0, LONG_NULL, LONG_NULL};
+        int64_t e[4] = {0, -1, -1, -1};
+
+        func(reinterpret_cast<int64_t *>(&a), reinterpret_cast<int64_t *>(&c));
+
+        result.assign_format("ret=[{%lld}, {%lld}, {%lld}, {%lld}]", c[0], c[1], c[2], c[3]);
+        expect.assign_format("ret=[{%lld}, {%lld}, {%lld}, {%lld}]", e[0], e[1], e[2], e[3]);
+
+        for (int i = 0; i < 4; ++i)
+        {
+            if (c[i] != e[i])
+                return false;
+        }
+        return true;
+    }
+};
+
+class Test_VecInt64LeNoNullCheck : public TestCase
+{
+public:
+    Test_VecInt64LeNoNullCheck() : TestCase("VecInt64LeNoNullCheck") {}
+
+    static void add(TestApp &app)
+    {
+        app.add(new Test_VecInt64LeNoNullCheck());
+    }
+
+    void compile(BaseCompiler &c) override
+    {
+        auto &cc = dynamic_cast<x86::Compiler &>(c);
+        auto *func = cc.add_func(FuncSignature::build<void, int64_t *, int64_t *>(CallConvId::kCDecl));
+
+        x86::Gp a_ptr = cc.new_gp64("a_ptr");
+        func->set_arg(0, a_ptr);
+        x86::Gp b_ptr = cc.new_gp64("b_ptr");
+        func->set_arg(1, b_ptr);
+
+        x86::Mem am = ymmword_ptr(a_ptr);
+        x86::Mem bm = ymmword_ptr(b_ptr);
+
+        x86::Vec adata = cc.new_ymm();
+        x86::Vec bdata = cc.new_ymm();
+
+        cc.vmovdqu(adata, am);
+        cc.vmovdqu(bdata, bm);
+        x86::Vec r = questdb::avx2::cmp_le(cc, data_type_t::i64, adata, bdata, false);
+        cc.vmovdqu(bm, r);
+
+        cc.ret();
+        cc.end_func();
+    }
+
+    bool run(void *_func, String &result, String &expect) override
+    {
+        typedef void (*Func)(int64_t *, int64_t *);
+        Func func = ptr_as_func<Func>(_func);
+
+        int64_t a[4] = {-22, 44, LONG_NULL, 0};
+        int64_t c[4] = {0, 0, 0, LONG_NULL};
+        int64_t e[4] = {-1, 0, -1, 0};
+
+        func(reinterpret_cast<int64_t *>(&a), reinterpret_cast<int64_t *>(&c));
+
+        result.assign_format("ret=[{%lld}, {%lld}, {%lld}, {%lld}]", c[0], c[1], c[2], c[3]);
+        expect.assign_format("ret=[{%lld}, {%lld}, {%lld}, {%lld}]", e[0], e[1], e[2], e[3]);
+
+        for (int i = 0; i < 4; ++i)
+        {
+            if (c[i] != e[i])
+                return false;
+        }
+        return true;
+    }
+};
+
+class Test_VecInt64NotGeNoNullCheck : public TestCase
+{
+public:
+    Test_VecInt64NotGeNoNullCheck() : TestCase("VecInt64NotGeNoNullCheck") {}
+
+    static void add(TestApp &app)
+    {
+        app.add(new Test_VecInt64NotGeNoNullCheck());
+    }
+
+    void compile(BaseCompiler &c) override
+    {
+        auto &cc = dynamic_cast<x86::Compiler &>(c);
+        auto *func = cc.add_func(FuncSignature::build<void, int64_t *, int64_t *>(CallConvId::kCDecl));
+
+        x86::Gp a_ptr = cc.new_gp64("a_ptr");
+        func->set_arg(0, a_ptr);
+        x86::Gp b_ptr = cc.new_gp64("b_ptr");
+        func->set_arg(1, b_ptr);
+
+        x86::Mem am = ymmword_ptr(a_ptr);
+        x86::Mem bm = ymmword_ptr(b_ptr);
+
+        x86::Vec adata = cc.new_ymm();
+        x86::Vec bdata = cc.new_ymm();
+
+        cc.vmovdqu(adata, am);
+        cc.vmovdqu(bdata, bm);
+        x86::Vec r = questdb::avx2::cmp_not_ge(cc, data_type_t::i64, adata, bdata, false);
+        cc.vmovdqu(bm, r);
+
+        cc.ret();
+        cc.end_func();
+    }
+
+    bool run(void *_func, String &result, String &expect) override
+    {
+        typedef void (*Func)(int64_t *, int64_t *);
+        Func func = ptr_as_func<Func>(_func);
+
+        int64_t a[4] = {-22, 44, LONG_NULL, 0};
+        int64_t c[4] = {0, 0, 0, LONG_NULL};
+        int64_t e[4] = {-1, 0, -1, 0};
+
+        func(reinterpret_cast<int64_t *>(&a), reinterpret_cast<int64_t *>(&c));
+
+        result.assign_format("ret=[{%lld}, {%lld}, {%lld}, {%lld}]", c[0], c[1], c[2], c[3]);
+        expect.assign_format("ret=[{%lld}, {%lld}, {%lld}, {%lld}]", e[0], e[1], e[2], e[3]);
+
+        for (int i = 0; i < 4; ++i)
+        {
+            if (c[i] != e[i])
+                return false;
+        }
+        return true;
+    }
+};
+
+class Test_VecInt64NotLeNoNullCheck : public TestCase
+{
+public:
+    Test_VecInt64NotLeNoNullCheck() : TestCase("VecInt64NotLeNoNullCheck") {}
+
+    static void add(TestApp &app)
+    {
+        app.add(new Test_VecInt64NotLeNoNullCheck());
+    }
+
+    void compile(BaseCompiler &c) override
+    {
+        auto &cc = dynamic_cast<x86::Compiler &>(c);
+        auto *func = cc.add_func(FuncSignature::build<void, int64_t *, int64_t *>(CallConvId::kCDecl));
+
+        x86::Gp a_ptr = cc.new_gp64("a_ptr");
+        func->set_arg(0, a_ptr);
+        x86::Gp b_ptr = cc.new_gp64("b_ptr");
+        func->set_arg(1, b_ptr);
+
+        x86::Mem am = ymmword_ptr(a_ptr);
+        x86::Mem bm = ymmword_ptr(b_ptr);
+
+        x86::Vec adata = cc.new_ymm();
+        x86::Vec bdata = cc.new_ymm();
+
+        cc.vmovdqu(adata, am);
+        cc.vmovdqu(bdata, bm);
+        x86::Vec r = questdb::avx2::cmp_not_le(cc, data_type_t::i64, adata, bdata, false);
+        cc.vmovdqu(bm, r);
+
+        cc.ret();
+        cc.end_func();
+    }
+
+    bool run(void *_func, String &result, String &expect) override
+    {
+        typedef void (*Func)(int64_t *, int64_t *);
+        Func func = ptr_as_func<Func>(_func);
+
+        int64_t a[4] = {-22, 44, LONG_NULL, 0};
+        int64_t c[4] = {0, 0, 0, LONG_NULL};
+        int64_t e[4] = {0, -1, 0, -1};
+
+        func(reinterpret_cast<int64_t *>(&a), reinterpret_cast<int64_t *>(&c));
+
+        result.assign_format("ret=[{%lld}, {%lld}, {%lld}, {%lld}]", c[0], c[1], c[2], c[3]);
+        expect.assign_format("ret=[{%lld}, {%lld}, {%lld}, {%lld}]", e[0], e[1], e[2], e[3]);
+
+        for (int i = 0; i < 4; ++i)
+        {
+            if (c[i] != e[i])
+                return false;
+        }
+        return true;
+    }
+};
+
+class Test_VecInt64NotGeNullCheck : public TestCase
+{
+public:
+    Test_VecInt64NotGeNullCheck() : TestCase("VecInt64NotGeNullCheck") {}
+
+    static void add(TestApp &app)
+    {
+        app.add(new Test_VecInt64NotGeNullCheck());
+    }
+
+    void compile(BaseCompiler &c) override
+    {
+        auto &cc = dynamic_cast<x86::Compiler &>(c);
+        auto *func = cc.add_func(FuncSignature::build<void, int64_t *, int64_t *>(CallConvId::kCDecl));
+
+        x86::Gp a_ptr = cc.new_gp64("a_ptr");
+        func->set_arg(0, a_ptr);
+        x86::Gp b_ptr = cc.new_gp64("b_ptr");
+        func->set_arg(1, b_ptr);
+
+        x86::Mem am = ymmword_ptr(a_ptr);
+        x86::Mem bm = ymmword_ptr(b_ptr);
+
+        x86::Vec adata = cc.new_ymm();
+        x86::Vec bdata = cc.new_ymm();
+
+        cc.vmovdqu(adata, am);
+        cc.vmovdqu(bdata, bm);
+        x86::Vec r = questdb::avx2::cmp_not_ge(cc, data_type_t::i64, adata, bdata, true);
+        cc.vmovdqu(bm, r);
+
+        cc.ret();
+        cc.end_func();
+    }
+
+    bool run(void *_func, String &result, String &expect) override
+    {
+        typedef void (*Func)(int64_t *, int64_t *);
+        Func func = ptr_as_func<Func>(_func);
+
+        int64_t a[4] = {-22, 44, LONG_NULL, 0};
+        int64_t c[4] = {0, 0, LONG_NULL, LONG_NULL};
+        int64_t e[4] = {-1, 0, 0, -1};
+
+        func(reinterpret_cast<int64_t *>(&a), reinterpret_cast<int64_t *>(&c));
+
+        result.assign_format("ret=[{%lld}, {%lld}, {%lld}, {%lld}]", c[0], c[1], c[2], c[3]);
+        expect.assign_format("ret=[{%lld}, {%lld}, {%lld}, {%lld}]", e[0], e[1], e[2], e[3]);
+
+        for (int i = 0; i < 4; ++i)
+        {
+            if (c[i] != e[i])
+                return false;
+        }
+        return true;
+    }
+};
+
+class Test_VecInt64NotLeNullCheck : public TestCase
+{
+public:
+    Test_VecInt64NotLeNullCheck() : TestCase("VecInt64NotLeNullCheck") {}
+
+    static void add(TestApp &app)
+    {
+        app.add(new Test_VecInt64NotLeNullCheck());
+    }
+
+    void compile(BaseCompiler &c) override
+    {
+        auto &cc = dynamic_cast<x86::Compiler &>(c);
+        auto *func = cc.add_func(FuncSignature::build<void, int64_t *, int64_t *>(CallConvId::kCDecl));
+
+        x86::Gp a_ptr = cc.new_gp64("a_ptr");
+        func->set_arg(0, a_ptr);
+        x86::Gp b_ptr = cc.new_gp64("b_ptr");
+        func->set_arg(1, b_ptr);
+
+        x86::Mem am = ymmword_ptr(a_ptr);
+        x86::Mem bm = ymmword_ptr(b_ptr);
+
+        x86::Vec adata = cc.new_ymm();
+        x86::Vec bdata = cc.new_ymm();
+
+        cc.vmovdqu(adata, am);
+        cc.vmovdqu(bdata, bm);
+        x86::Vec r = questdb::avx2::cmp_not_le(cc, data_type_t::i64, adata, bdata, true);
+        cc.vmovdqu(bm, r);
+
+        cc.ret();
+        cc.end_func();
+    }
+
+    bool run(void *_func, String &result, String &expect) override
+    {
+        typedef void (*Func)(int64_t *, int64_t *);
+        Func func = ptr_as_func<Func>(_func);
+
+        int64_t a[4] = {-22, 44, LONG_NULL, 0};
+        int64_t c[4] = {0, 0, 0, LONG_NULL};
+        int64_t e[4] = {0, -1, -1, -1};
+
+        func(reinterpret_cast<int64_t *>(&a), reinterpret_cast<int64_t *>(&c));
+
+        result.assign_format("ret=[{%lld}, {%lld}, {%lld}, {%lld}]", c[0], c[1], c[2], c[3]);
+        expect.assign_format("ret=[{%lld}, {%lld}, {%lld}, {%lld}]", e[0], e[1], e[2], e[3]);
+
+        for (int i = 0; i < 4; ++i)
+        {
+            if (c[i] != e[i])
+                return false;
+        }
+        return true;
+    }
+};
+
 class Test_Float64CmpVec : public TestCase
 {
 public:
@@ -2480,6 +2828,12 @@ void compiler_add_x86_tests(TestApp &app)
     app.addT<Test_VecInt64Add>();
     app.addT<Test_VecInt64GeZero>();
     app.addT<Test_VecInt64LeZero>();
+    app.addT<Test_VecInt64GeNoNullCheck>();
+    app.addT<Test_VecInt64LeNoNullCheck>();
+    app.addT<Test_VecInt64NotGeNoNullCheck>();
+    app.addT<Test_VecInt64NotLeNoNullCheck>();
+    app.addT<Test_VecInt64NotGeNullCheck>();
+    app.addT<Test_VecInt64NotLeNullCheck>();
     app.addT<Test_Float64CmpVec>();
     app.addT<Test_Int32EqNull>();
     app.addT<Test_Compress256>();

@@ -216,10 +216,17 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (cursor.getHandover().takeOver()) {
+        final SharedCursorHandover handover = cursor.getHandover();
+        if (handover.acquirePrimary()) {
+            cursor.toTop();
             return cursor;
         }
-        return openCursor(executionContext);
+        try {
+            return openCursor(executionContext);
+        } catch (Throwable th) {
+            handover.abortPrimary();
+            throw th;
+        }
     }
 
     @Override
@@ -233,22 +240,32 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         if (sharedRecordFunctions == null) {
             throw new UnsupportedOperationException();
         }
+        assert sharedId > 0;
         if (sharedCursors == null) {
             sharedCursors = new ObjList<>();
         }
-        int idx = sharedId - 1;
+        final int idx = sharedId - 1;
+        assert idx < sharedRecordFunctions.size();
+        final ObjList<Function> sharedFunctions = sharedRecordFunctions.getQuick(idx);
         AsyncGroupByNotKeyedSharedCursor shared = sharedCursors.getQuiet(idx);
         if (shared == null) {
-            assert idx < sharedRecordFunctions.size();
-            shared = new AsyncGroupByNotKeyedSharedCursor(cursor, sharedRecordFunctions.getQuick(idx), frameSequence.getAtom().getOwnerMapValue());
+            shared = new AsyncGroupByNotKeyedSharedCursor(cursor, sharedFunctions, frameSequence.getAtom().getOwnerMapValue());
             sharedCursors.extendAndSet(idx, shared);
         }
+        assert !shared.isOpen();
         // A shared consumer on the build side of a hash join opens before the primary cursor and reads its
-        // symbol tables as it opens; getCursor then hands over the open primary.
-        final boolean isPrimaryOpened = !cursor.isOpen();
-        if (isPrimaryOpened) {
-            openCursor(executionContext);
-            cursor.getHandover().open(shared);
+        // symbol tables as it opens; getCursor then shares the open primary until all consumers close.
+        final SharedCursorHandover handover = cursor.getHandover();
+        final boolean alreadyOpen = handover.acquireShared();
+        if (!alreadyOpen) {
+            try {
+                openCursor(executionContext);
+            } catch (Throwable th) {
+                if (handover.releaseShared()) {
+                    cursor.closeUnderlyingBestEffort(th);
+                }
+                throw th;
+            }
         }
         // Donate the owner state to the consumer's aligned clones before they initialize, so
         // stateful functions inside aggregate arguments - such as cursor comparisons caching a
@@ -258,20 +275,21 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         // self-execution, and the donated value itself is never read - shared consumers only
         // materialize the owner's map value through VirtualRecord - while the owner initializes
         // exactly once in the atom when the primary cursor opens.
-        final ObjList<Function> sharedFunctions = sharedRecordFunctions.getQuick(idx);
         assert groupByFunctions.size() == sharedFunctions.size();
         try {
             for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
                 groupByFunctions.getQuick(i).offerStateTo(sharedFunctions.getQuick(i));
             }
             shared.of(executionContext, frameSequence);
+            return shared;
         } catch (Throwable th) {
-            if (isPrimaryOpened) {
-                cursor.close();
+            Function.cursorClosedBestEffort(th, sharedFunctions);
+            Misc.clearObjListBestEffort(th, sharedFunctions);
+            if (handover.releaseShared()) {
+                cursor.closeUnderlyingBestEffort(th);
             }
             throw th;
         }
-        return shared;
     }
 
     // The cursor computes its one row once and emits it again on a rewind.
@@ -602,16 +620,17 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         final ObjList<ObjList<Function>> sharedRecordFunctions = this.sharedRecordFunctions;
         this.sharedRecordFunctions = null;
 
-        Throwable cleanupFailure = Misc.freeBestEffort(null, base);
-        cleanupFailure = Misc.freeBestEffort(cleanupFailure, cursor);
+        Throwable cleanupFailure = Misc.freeObjListBestEffort(null, sharedCursors);
+        if (cursor != null) {
+            cleanupFailure = cursor.forceCloseBestEffort(cleanupFailure);
+        }
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, base);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, frameSequence);
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, groupByFunctions);
         cleanupFailure = GroupByRecordCursorFactory.freeSharedRecordFunctionsBestEffort(
                 cleanupFailure,
                 sharedRecordFunctions
         );
-        // Shared cursors hold no native memory; primary state freed above covers it.
-        Misc.clear(sharedCursors);
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
@@ -622,9 +641,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             cursor.of(frameSequence, executionContext);
             return cursor;
         } catch (Throwable th) {
-            // On a mid-reopen breach, close() drains the partially reopened atom and resets isOpen
-            // so the cached factory stays reusable.
-            cursor.close();
+            // On a mid-reopen breach, closeUnderlyingBestEffort drains the partially reopened atom
+            // and resets isOpen so the cached factory stays reusable without masking the failure.
+            cursor.closeUnderlyingBestEffort(th);
             throw th;
         }
     }

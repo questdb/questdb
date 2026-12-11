@@ -150,9 +150,11 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     /**
      * Returns true when {@code view} came from {@link #newSymbolTableView()} of the reader that
      * {@code symbolTable} reads, unwrapping any {@link NullIncludingSymbolTable} wrappers on
-     * either side. A view reads its reader's current state on every call, so a caller can keep
-     * it across executions for as long as its symbol table stays on the same reader, and create
-     * a new one only when the reader changes.
+     * either side. Null-inclusion wrapper asymmetry between {@code view} and {@code symbolTable}
+     * is intentionally ignored here — this checks only backing reader identity. A view reads its
+     * reader's current state on every call, so a caller can keep it across executions for as long
+     * as its symbol table stays on the same reader, and create a new one only when the reader
+     * changes.
      */
     public static boolean isViewOfSameReader(@Nullable SymbolTable view, @Nullable SymbolTable symbolTable) {
         SymbolTable unwrappedView = view;

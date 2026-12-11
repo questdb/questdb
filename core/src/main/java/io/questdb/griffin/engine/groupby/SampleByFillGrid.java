@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Numbers;
+import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.millitime.Dates;
@@ -128,43 +129,43 @@ final class SampleByFillGrid {
      * grid is unbounded.
      */
     long firstBucket(long firstTs) {
-        final boolean currentBucketIsFirstTs = (fromTs == Numbers.LONG_NULL || firstTs < fromTs);
-        long bucket = currentBucketIsFirstTs ? firstTs : fromTs;
-        if (fromTs == Numbers.LONG_NULL && (calendarOffset != 0 || tzRules != null)) {
-            // No FROM: align grid to the offset so round() matches
-            // timestamp_floor_utc buckets. A zoned grid cannot anchor at
-            // the first bucket instead, as a bucket that starts at a DST
-            // transition does not sit on the local grid.
-            timestampSampler.setOffset(calendarOffset);
-            bucket = timestampSampler.round(bucket);
-        } else if (calendarOffset != 0 && currentBucketIsFirstTs) {
-            // firstTs already sits on the floor grid (anchored at
-            // fromTs+calendarOffset). setLocalAnchor forwards untranslated
-            // because fromTs+calendarOffset is local-grid space (matches
-            // timestamp_floor_utc's raw-modulus treatment).
-            timestampSampler.setLocalAnchor(fromTs + calendarOffset);
-        } else {
-            // firstTs path (calendarOffset == 0) OR fromTs path (any offset).
-            // Anchor at effectiveOffset = bucket + calendarOffset to match
-            // timestamp_floor_utc's grid.
-            //
-            // setStart vs anchorAtLocal tracks the origin of the bucket:
-            //  - firstTs path: a GROUP BY bucket label on the local grid;
-            //    setStart applies UTC->local conversion. (Here calendarOffset
-            //    is 0, so effectiveOffset == firstTs.)
-            //  - fromTs path: a raw user FROM in local-grid space;
-            //    anchorAtLocal forwards it untranslated.
-            //  Using setStart on the fromTs path would shift the grid by
-            //  tzOffset and trip the grid-drift guard on super-day strides.
-            final long effectiveOffset = bucket + calendarOffset;
-            final long anchor;
-            if (currentBucketIsFirstTs) {
-                timestampSampler.setStart(effectiveOffset);
-                anchor = effectiveOffset;
+        long bucket;
+        if (fromTs == Numbers.LONG_NULL) {
+            if (!CommonUtils.isSubDayUnit(samplingIntervalUnit) && (calendarOffset != 0 || tzRules != null)) {
+                // No FROM on a calendar stride with an offset or time zone: align grid to
+                // the offset so round() matches timestamp_floor_utc buckets. Anchoring at
+                // firstTs would break negative month/year offsets (startDay) and zoned
+                // grids whose first bucket sits at a DST transition.
+                timestampSampler.setOffset(calendarOffset);
+                bucket = timestampSampler.round(firstTs);
             } else {
-                anchor = timestampSampler.anchorAtLocal(effectiveOffset);
+                // Sub-day strides use a uniform UTC sampler and firstTs already sits on the
+                // upstream (offset - tzOffset) grid; day+ strides without offset or time
+                // zone (including ALIGN TO FIRST OBSERVATION) anchor directly at firstTs.
+                timestampSampler.setStart(firstTs);
+                bucket = firstTs;
             }
-            bucket = timestampSampler.roundFromAnchor(anchor, bucket);
+        } else if (firstTs < fromTs) {
+            bucket = firstTs;
+            if (calendarOffset != 0) {
+                // firstTs already sits on the floor grid (anchored at
+                // fromTs+calendarOffset). setLocalAnchor forwards untranslated
+                // because fromTs+calendarOffset is local-grid space (matches
+                // timestamp_floor_utc's raw-modulus treatment).
+                timestampSampler.setLocalAnchor(fromTs + calendarOffset);
+            } else {
+                // firstTs is a GROUP BY bucket label on the local grid;
+                // setStart applies UTC->local conversion.
+                timestampSampler.setStart(firstTs);
+                bucket = timestampSampler.roundFromAnchor(firstTs, firstTs);
+            }
+        } else {
+            // fromTs path (any offset): fromTs is a raw user FROM in local-grid
+            // space, so anchorAtLocal forwards it untranslated.
+            // Using setStart on the fromTs path would shift the grid by
+            // tzOffset and trip the grid-drift guard on super-day strides.
+            final long anchor = timestampSampler.anchorAtLocal(fromTs + calendarOffset);
+            bucket = timestampSampler.roundFromAnchor(anchor, fromTs);
         }
         if (maxTimestamp == Numbers.LONG_NULL) {
             maxTimestamp = Long.MAX_VALUE;

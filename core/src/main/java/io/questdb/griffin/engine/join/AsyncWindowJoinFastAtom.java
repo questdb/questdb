@@ -116,8 +116,8 @@ public class AsyncWindowJoinFastAtom extends AsyncWindowJoinAtom {
                 workerCount
         );
 
-        final int slotCount = Math.min(workerCount, configuration.getPageFrameReduceQueueCapacity());
         try {
+            final int slotCount = Math.min(workerCount, configuration.getPageFrameReduceQueueCapacity());
             this.masterSymbolIndex = masterSymbolIndex;
             this.slaveSymbolIndex = slaveSymbolIndex;
             this.slaveSymbolLookupMap = new DirectIntIntHashMap(

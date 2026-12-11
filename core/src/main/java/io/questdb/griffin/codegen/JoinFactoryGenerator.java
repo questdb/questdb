@@ -946,16 +946,20 @@ final class JoinFactoryGenerator implements Mutable {
             int slaveSequenceIndex
     ) {
         final RecordSink slaveSink;
+        final int columnSplit;
         try {
+            columnSplit = master.getMetadata().getColumnCount();
             slaveSink = CodegenSupport.wholeRowSink(configuration, asm, entityColumnFilter, slave.getMetadata());
         } catch (Throwable th) {
             Misc.free(metadata, th);
             Misc.free(master, th);
-            Misc.free(slave, th);
+            if (slave != master) {
+                Misc.free(slave, th);
+            }
             throw th;
         }
         return new MarkoutHorizonRecordCursorFactory(configuration, metadata, master, slave,
-                master.getMetadata().getColumnCount(), masterTimestampIndex, slaveSequenceIndex, slaveSink);
+                columnSplit, masterTimestampIndex, slaveSequenceIndex, slaveSink);
     }
 
     /**

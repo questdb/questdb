@@ -1840,7 +1840,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 4u64 << 32,
             ptr: absent_vals_be.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -1854,7 +1854,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 3u64 << 32,
             ptr: present_vals_be.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -1932,7 +1932,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 4u64 << 32,
             ptr: absent_vals_be.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -1946,7 +1946,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 3u64 << 32,
             ptr: present_vals_be.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2022,7 +2022,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 4u64 << 32,
             ptr: absent_vals_be.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2036,7 +2036,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 3u64 << 32,
             ptr: present_vals_be.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2112,7 +2112,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 4u64 << 32,
             ptr: absent_vals_be.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2126,7 +2126,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 3u64 << 32,
             ptr: present_vals_be.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2221,7 +2221,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 4u64 << 32,
             ptr: absent_vals_flat.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2240,7 +2240,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 3u64 << 32,
             ptr: present_vals_flat.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2303,7 +2303,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 4u64 << 32,
             ptr: outside_vals.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2315,7 +2315,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 3u64 << 32,
             ptr: inside_vals.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2376,7 +2376,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 4u64 << 32,
             ptr: outside_vals.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2388,7 +2388,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 3u64 << 32,
             ptr: inside_vals.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2449,7 +2449,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 4u64 << 32,
             ptr: outside_vals.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2461,7 +2461,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 3u64 << 32,
             ptr: inside_vals.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2522,7 +2522,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 4u64 << 32,
             ptr: outside_vals.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2534,7 +2534,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 3u64 << 32,
             ptr: inside_vals.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2610,7 +2610,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 4u64 << 32,
             ptr: outside_vals_flat.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)
@@ -2625,7 +2625,7 @@ mod tests {
         let filters = [ColumnFilterPacked {
             col_idx_and_count: 3u64 << 32,
             ptr: inside_vals_flat.as_ptr() as u64,
-            column_type: 0,
+            column_type: decimal_type.code() as u64,
         }];
         let can_skip = decoder
             .can_skip_row_group(0, &data, &filters, u64::MAX)

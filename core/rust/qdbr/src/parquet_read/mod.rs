@@ -1617,15 +1617,21 @@ mod tests {
 
     #[test]
     fn skip_row_group_is_null_no_nulls() -> ParquetResult<()> {
-        // All non-null: null_count=0 → IS NULL should skip
+        // All non-null: null_count=0 and bounds exclude i64::MIN → IS NULL should skip
         let data: Vec<i64> = (100..110).collect();
         let buf = gen_i64_parquet_with_stats(&data)?;
         let decoder = read_decoder(&buf)?;
 
-        let filters = [make_filter_with_op(0, 0, 0, FILTER_OP_IS_NULL)];
+        let filters = [make_filter_with_op_and_type(
+            0,
+            0,
+            0,
+            FILTER_OP_IS_NULL,
+            ColumnTypeTag::Long as i32,
+        )];
         assert!(
             decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
-            "IS NULL should skip when null_count=0"
+            "IS NULL should skip when null_count=0 and bounds exclude sentinel"
         );
         Ok(())
     }
@@ -1638,7 +1644,13 @@ mod tests {
         let buf = gen_nullable_i64_parquet(&data, &def_levels)?;
         let decoder = read_decoder(&buf)?;
 
-        let filters = [make_filter_with_op(0, 0, 0, FILTER_OP_IS_NULL)];
+        let filters = [make_filter_with_op_and_type(
+            0,
+            0,
+            0,
+            FILTER_OP_IS_NULL,
+            ColumnTypeTag::Long as i32,
+        )];
         assert!(
             !decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
             "IS NULL should not skip when nulls exist"
@@ -1767,7 +1779,7 @@ mod tests {
         //
         // This covers ParquetDecoder::can_skip_row_group, the arm read_parquet() takes. Its twin in
         // parquet_metadata::skip is what a CONVERT PARTITION TO PARQUET table reads, and the two
-        // must agree - see writer_undercounts_nulls.
+        // must agree - see has_no_sql_nulls.
         let buf = gen_i32_parquet_with_stats(&[0, 97, 98])?;
         let decoder = read_decoder(&buf)?;
 
@@ -3581,6 +3593,231 @@ mod tests {
             decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
             "a zero null count must keep pruning the NULL sentinel"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn no_skip_is_null_and_eq_null_on_external_sentinel_values() -> ParquetResult<()> {
+        // PyArrow external file: null_count=0 on every column, row 1 holds i=i32::MIN, l=i64::MIN,
+        // f=NaN, d=NaN, and id holds [1, 2].
+        let buf = std::fs::read(format!(
+            "{}/../../src/test/resources/sqllogictest/data/parquet-testing/null_sentinel_values.parquet",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let decoder = read_decoder(&buf)?;
+
+        // Map column names to indices so the test doesn't depend on column ordering.
+        let col_idx = |name: &str| -> u32 {
+            decoder
+                .metadata
+                .schema_descr
+                .columns()
+                .iter()
+                .position(|c| c.base_type.get_field_info().name == name)
+                .unwrap_or_else(|| panic!("column {name} not found")) as u32
+        };
+
+        let i_col = col_idx("i");
+        let l_col = col_idx("l");
+        let f_col = col_idx("f");
+        let d_col = col_idx("d");
+        let id_col = col_idx("id");
+
+        for (col, tag) in [
+            (i_col, ColumnTypeTag::Int),
+            (l_col, ColumnTypeTag::Long),
+            (f_col, ColumnTypeTag::Float),
+            (d_col, ColumnTypeTag::Double),
+        ] {
+            let is_null = [make_filter_with_op_and_type(
+                col,
+                0,
+                0,
+                FILTER_OP_IS_NULL,
+                tag as i32,
+            )];
+            assert!(
+                !decoder.can_skip_row_group(0, &buf, &is_null, 0)?,
+                "IS NULL must not skip external sentinel row group for {tag:?}"
+            );
+        }
+
+        // EQ [999, NULL_SENTINEL] must not skip either.
+        let i_vals = [999i32, i32::MIN];
+        let l_vals = [999i64, i64::MIN];
+        let f_vals = [999.0f32, f32::NAN];
+        let d_vals = [999.0f64, f64::NAN];
+        for (col, tag, ptr, end) in [
+            (
+                i_col,
+                ColumnTypeTag::Int,
+                i_vals.as_ptr() as u64,
+                i_vals.as_ptr_range().end as u64,
+            ),
+            (
+                l_col,
+                ColumnTypeTag::Long,
+                l_vals.as_ptr() as u64,
+                l_vals.as_ptr_range().end as u64,
+            ),
+            (
+                f_col,
+                ColumnTypeTag::Float,
+                f_vals.as_ptr() as u64,
+                f_vals.as_ptr_range().end as u64,
+            ),
+            (
+                d_col,
+                ColumnTypeTag::Double,
+                d_vals.as_ptr() as u64,
+                d_vals.as_ptr_range().end as u64,
+            ),
+        ] {
+            let eq = [make_filter_with_op_and_type(
+                col,
+                2,
+                ptr,
+                FILTER_OP_EQ,
+                tag as i32,
+            )];
+            assert!(
+                !decoder.can_skip_row_group(0, &buf, &eq, end)?,
+                "EQ with NULL sentinel must not skip external row group for {tag:?}"
+            );
+        }
+
+        // Positive control: `id` has [1, 2] with null_count=0, so bounds exclude i64::MIN.
+        let id_type = decoder.columns[id_col as usize].column_type.unwrap().code();
+        let is_null_id = [make_filter_with_op_and_type(
+            id_col,
+            0,
+            0,
+            FILTER_OP_IS_NULL,
+            id_type,
+        )];
+        assert!(
+            decoder.can_skip_row_group(0, &buf, &is_null_id, 0)?,
+            "IS NULL should still skip external column whose bounds exclude the sentinel"
+        );
+
+        // External INT32 with bloom filter containing [1, 2, i32::MIN] and null_count=0:
+        // EQ [999, i32::MIN] must NOT skip via bloom filter!
+        let buf_bloom = gen_nullable_i32_parquet(&[1, 2, i32::MIN], &[1, 1, 1], true)?;
+        let decoder_bloom = read_decoder(&buf_bloom)?;
+        let eq_i32 = [make_filter_with_op_and_type(
+            0,
+            2,
+            i_vals.as_ptr() as u64,
+            FILTER_OP_EQ,
+            ColumnTypeTag::Int as i32,
+        )];
+        assert!(!decoder_bloom.can_skip_row_group(
+            0,
+            &buf_bloom,
+            &eq_i32,
+            i_vals.as_ptr_range().end as u64,
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn deprecated_float_and_double_bounds_never_prune() -> ParquetResult<()> {
+        use parquet::data_type::{DoubleType, FloatType};
+
+        let f_buf = gen_typed_parquet::<FloatType>(
+            PhysicalType::FLOAT,
+            None,
+            -1,
+            &[1.0f32, 2.0f32, 3.0f32],
+            Some(ColumnTypeTag::Float.into_type()),
+        )?;
+        let d_buf = gen_typed_parquet::<DoubleType>(
+            PhysicalType::DOUBLE,
+            None,
+            -1,
+            &[1.0f64, 2.0f64, 3.0f64],
+            Some(ColumnTypeTag::Double.into_type()),
+        )?;
+
+        let f_bound = 100.0f32.to_le_bytes();
+        let d_bound = 100.0f64.to_le_bytes();
+
+        for (buf, tag, bound) in [
+            (&f_buf, ColumnTypeTag::Float, &f_bound[..]),
+            (&d_buf, ColumnTypeTag::Double, &d_bound[..]),
+        ] {
+            let end = bound.as_ptr_range().end as u64;
+            let gt = [make_filter_with_op_and_type(
+                0,
+                1,
+                bound.as_ptr() as u64,
+                FILTER_OP_GT,
+                tag as i32,
+            )];
+            let eq = [make_filter_with_op_and_type(
+                0,
+                1,
+                bound.as_ptr() as u64,
+                FILTER_OP_EQ,
+                tag as i32,
+            )];
+
+            // Control: current min_value/max_value prunes normally.
+            let decoder = read_decoder(buf)?;
+            assert!(decoder.can_skip_row_group(0, buf, &gt, end)?, "{tag:?} GT");
+            assert!(decoder.can_skip_row_group(0, buf, &eq, end)?, "{tag:?} EQ");
+
+            // Strip min_value/max_value leaving only deprecated min/max (PARQUET-1222):
+            // must NOT prune.
+            let mut legacy = read_decoder(buf)?;
+            override_statistics(&mut legacy, |s| {
+                if s.min.is_none() {
+                    s.min = s.min_value.clone();
+                }
+                if s.max.is_none() {
+                    s.max = s.max_value.clone();
+                }
+                s.min_value = None;
+                s.max_value = None;
+            });
+            assert!(
+                !legacy.can_skip_row_group(0, buf, &gt, end)?,
+                "{tag:?} deprecated min/max must not prune GT"
+            );
+            assert!(
+                !legacy.can_skip_row_group(0, buf, &eq, end)?,
+                "{tag:?} deprecated min/max must not prune EQ"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn questdb_written_def_level_null_types_prune_is_null_without_bounds() -> ParquetResult<()> {
+        // QuestDB writes every INT / LONG / IPv4 SQL NULL at def-level 0, so `null_count == 0`
+        // suffices to skip IS NULL even when min/max bounds are absent.
+        let ints: Vec<u8> = [1i32, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let buf = gen_questdb_parquet(ColumnTypeTag::Int.into_type(), &ints, 3)?;
+        let mut decoder = read_decoder(&buf)?;
+        override_statistics(&mut decoder, |s| {
+            s.min = None;
+            s.max = None;
+            s.min_value = None;
+            s.max_value = None;
+        });
+        let is_null = [make_filter_with_op_and_type(
+            0,
+            0,
+            0,
+            FILTER_OP_IS_NULL,
+            ColumnTypeTag::Int as i32,
+        )];
+        assert!(decoder.can_skip_row_group(0, &buf, &is_null, 0)?);
+
+        // Once created_by is cleared (external file), missing bounds must decline.
+        decoder.metadata.created_by = None;
+        assert!(!decoder.can_skip_row_group(0, &buf, &is_null, 0)?);
         Ok(())
     }
 

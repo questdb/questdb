@@ -27,32 +27,47 @@ package io.questdb.test.griffin.engine.table;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.FullPartitionFrameCursorFactory;
+import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.DelegatingRecord;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.table.AbstractPageFrameRecordCursor;
+import io.questdb.griffin.engine.table.FilterOnValuesRecordCursorFactory;
 import io.questdb.griffin.engine.table.KeyOrderedDecodeModel;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
+import io.questdb.griffin.plan.logical.IndexOrder;
+import io.questdb.griffin.plan.logical.SortDirection;
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -1276,6 +1291,102 @@ public class KeyOrderedPageFrameRecordCursorTest extends AbstractCairoTest {
                 final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
                 Assert.assertEquals("the passes of the keys read the rows", ParquetDecodeHint.SCATTERED, pool.getDecodeHint());
                 Assert.assertEquals(40, pool.getDecodeCount());
+            }
+        });
+    }
+
+    @Test
+    public void testHybridNativeAndParquetDayKeyPassModelSkipsNativeFrames() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        node1.setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        node1.setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, 4 * 1024L);
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 128 * 1024L);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE w (id LONG, s SYMBOL INDEX, payload VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // Day 1 (native): 4,000 rows in 40 native page frames with clustered keys (1 key per frame).
+            execute("""
+                    INSERT INTO w
+                    SELECT x + 10_000, ('k' || ((x - 1) / 500))::SYMBOL, rpad('w', 64, 'w')::VARCHAR,
+                        timestamp_sequence('2020-01-01T00:00:00.000000Z', 10_000_000L)
+                    FROM long_sequence(4_000)
+                    """);
+            // Day 2 (Parquet after conversion): 4,000 rows in 40 Parquet row groups with all 8 keys interleaved.
+            execute("""
+                    INSERT INTO w
+                    SELECT x, ('k' || (x % 8))::SYMBOL, rpad('w', 64, 'w')::VARCHAR,
+                        timestamp_sequence('2020-01-02T00:00:00.000000Z', 10_000_000L)
+                    FROM long_sequence(4_000)
+                    """);
+            execute("INSERT INTO w VALUES (0, 'other', 'x', '2020-01-03T00:00:00.000000Z')");
+            drainWalQueue();
+            execute("ALTER TABLE w CONVERT PARTITION TO PARQUET LIST '2020-01-02'");
+            drainWalQueue();
+            final TableToken tableToken = engine.verifyTableName("w");
+            final GenericRecordMetadata metadata;
+            final TableDescriptor descriptor;
+            final long metadataVersion;
+            try (TableReader reader = engine.getReader(tableToken)) {
+                final var txReader = reader.getTxFile();
+                Assert.assertEquals(3, reader.getPartitionCount());
+                Assert.assertFalse("day 1 must be native", txReader.isPartitionParquet(0));
+                Assert.assertTrue("day 2 must be Parquet", txReader.isPartitionParquet(1));
+                metadata = GenericRecordMetadata.copyOf(reader.getMetadata());
+                descriptor = TableDescriptor.of(reader.getMetadata());
+                metadataVersion = reader.getMetadataVersion();
+            }
+            final StringSink expected = new StringSink();
+            printSql(
+                    "SELECT /*+ no_index(w) */ id, s, payload, ts FROM w"
+                            + " WHERE s IN ('k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7') AND id > 0 ORDER BY s, ts",
+                    expected
+            );
+            // KeyOrderedPageFrameRecordCursor walks the 40 native frames of day 1 before the 40 Parquet row groups
+            // of day 2. isKeyPassCheaper() must skip the native frames rather than exhausting uncountedFrameCount
+            // on them; seeing the interleaved Parquet row groups chooses windowed gather (MONOTONIC, <= 200 decodes)
+            // over key passes (320+ decodes).
+            final IntList columnIndexes = new IntList();
+            final IntList columnSizeShifts = new IntList();
+            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                columnIndexes.add(i);
+                columnSizeShifts.add(ColumnType.pow2SizeOf(metadata.getColumnType(i)));
+            }
+            final ObjList<Function> keyValues = new ObjList<>();
+            for (int i = 0; i < 8; i++) {
+                keyValues.add(new StrConstant("k" + i));
+            }
+            final Function filter = new BooleanFunction() {
+                @Override
+                public boolean getBool(Record rec) {
+                    return rec.getLong(0) > 0;
+                }
+            };
+            try (
+                    FilterOnValuesRecordCursorFactory factory = new FilterOnValuesRecordCursorFactory(
+                            configuration,
+                            metadata,
+                            new FullPartitionFrameCursorFactory(
+                                    tableToken,
+                                    metadataVersion,
+                                    descriptor,
+                                    PartitionFrameCursorFactory.ORDER_ASC,
+                                    null,
+                                    false
+                            ),
+                            keyValues,
+                            1,
+                            filter,
+                            IndexOrder.KEY,
+                            SortDirection.ASCENDING,
+                            IndexReader.DIR_FORWARD,
+                            columnIndexes,
+                            columnSizeShifts
+                    );
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                final PageFrameMemoryPool pool = ((AbstractPageFrameRecordCursor) cursor).getFrameMemoryPool();
+                Assert.assertEquals(ParquetDecodeHint.MONOTONIC, pool.getDecodeHint());
+                Assert.assertTrue("decodes: " + pool.getDecodeCount(), pool.getDecodeCount() <= 200);
             }
         });
     }

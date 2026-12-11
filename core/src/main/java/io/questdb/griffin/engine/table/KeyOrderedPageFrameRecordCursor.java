@@ -1929,6 +1929,9 @@ final class KeyOrderedPageFrameRecordCursor extends PageFrameRecordCursorImpl {
                 final PageFrame frame = frameCursor.next();
                 assert frame != null : "a read ordered by keys scans one partition, whose page frames isGatherRequired() counted";
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                if (!isDecodedFrame(frame)) {
+                    continue;
+                }
                 uncountedFrameCount--;
                 long lastWindow = -1;
                 int lastKey = -1;

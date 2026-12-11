@@ -731,11 +731,11 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
                 gridSampler = zonedSampler;
             }
 
-            if (rules == null && tzOffset == 0 && fixedOffset == Long.MIN_VALUE) {
+            if (!timezone.isCalendarAligned() && sampleFromFunc == timestampDriver.getTimestampConstantNull()) {
                 // this is the default path, we align time intervals to the first observation
                 gridSampler.setStart(timestamp);
-            } else if (sampleFromFunc != timestampDriver.getTimestampConstantNull()) {
-                gridSampler.setLocalAnchor(from != Long.MIN_VALUE ? from : 0);
+            } else if (sampleFromFunc != timestampDriver.getTimestampConstantNull() && from != Long.MIN_VALUE) {
+                gridSampler.setLocalAnchor(from);
             } else {
                 gridSampler.setOffset(offset);
             }

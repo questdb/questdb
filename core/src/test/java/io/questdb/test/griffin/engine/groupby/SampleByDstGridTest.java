@@ -24,6 +24,34 @@
 
 package io.questdb.test.griffin.engine.groupby;
 
+import io.questdb.cairo.ArrayColumnTypes;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.EntityColumnFilter;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.ListColumnFilter;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SingleSymbolFilter;
+import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.StrFunction;
+import io.questdb.griffin.engine.functions.columns.IntColumn;
+import io.questdb.griffin.engine.functions.columns.LongColumn;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.functions.groupby.SumLongGroupByFunction;
+import io.questdb.griffin.engine.groupby.SampleByFillNoneNotKeyedRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.SampleByFillNoneRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.SampleByFirstLastRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.SampleByInterpolateRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
+import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -36,6 +64,255 @@ public class SampleByDstGridTest extends AbstractCairoTest {
     private static final String[] WINDOWS = {
             "2026-03-06T18:00", "2026-03-27T12:00", "2026-04-03T06:00", "2026-10-02T06:00", "2026-10-23T12:00", "2026-10-30T18:00"
     };
+
+    @Test
+    public void testNamedTimezoneWithNullOffsetStaysCalendarAligned() throws Exception {
+        // Named TIME ZONE on a day+ stride with a null offsetFunc (both constant StrConstant.NULL
+        // and runtime-null StrFunction) must keep calendar alignment to local midnight across DST,
+        // rather than falling back to ALIGN TO FIRST OBSERVATION.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL INDEX, k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // America/New_York springs forward on 2026-03-08 02:00 EST -> 03:00 EDT:
+            //   2026-03-07 00:00 EST = 2026-03-07T05:00:00Z
+            //   2026-03-08 00:00 EST = 2026-03-08T05:00:00Z
+            //   2026-03-09 00:00 EDT = 2026-03-09T04:00:00Z
+            execute("""
+                    INSERT INTO t VALUES
+                    ('a', 1, 10, '2026-03-07T14:30:00.000000Z'),
+                    ('a', 1, 20, '2026-03-07T20:15:00.000000Z'),
+                    ('a', 1, 30, '2026-03-09T14:30:00.000000Z')
+                    """);
+
+            final Function nullTs = MicrosTimestampDriver.INSTANCE.getTimestampConstantNull();
+            final String expectedNotKeyed = """
+                    ts\ts
+                    2026-03-07T05:00:00.000000Z\t30
+                    2026-03-09T04:00:00.000000Z\t30
+                    """;
+            final String expectedKeyed = """
+                    ts\tk\ts
+                    2026-03-07T05:00:00.000000Z\t1\t30
+                    2026-03-09T04:00:00.000000Z\t1\t30
+                    """;
+            final String expectedFirstLast = """
+                    ts\tf\tl
+                    2026-03-07T05:00:00.000000Z\t10\t20
+                    2026-03-09T04:00:00.000000Z\t30\t30
+                    """;
+            final String expectedInterpolate = """
+                    ts\tk\ts
+                    2026-03-07T05:00:00.000000Z\t1\t30
+                    2026-03-08T05:00:00.000000Z\t1\t30
+                    2026-03-09T04:00:00.000000Z\t1\t30
+                    """;
+
+            for (int mode = 0; mode < 2; mode++) {
+                final boolean runtimeNullOffset = mode == 1;
+
+                // 1. SampleByFillNoneNotKeyedRecordCursorFactory
+                {
+                    final GenericRecordMetadata meta = new GenericRecordMetadata();
+                    meta.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                    meta.add(new TableColumnMetadata("s", ColumnType.LONG));
+                    meta.setTimestampIndex(0);
+                    final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+                    final SumLongGroupByFunction sumFn = new SumLongGroupByFunction(LongColumn.newInstance(2));
+                    sumFn.initValueTypes(valueTypes);
+                    final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+                    groupByFunctions.add(sumFn);
+                    final ObjList<Function> recordFunctions = new ObjList<>();
+                    recordFunctions.add(null);
+                    recordFunctions.add(sumFn);
+                    try (RecordCursorFactory factory = new SampleByFillNoneNotKeyedRecordCursorFactory(
+                            new BytecodeAssembler(),
+                            configuration,
+                            unwrapBaseFactory("t"),
+                            TimestampSamplerFactory.getInstance(MicrosTimestampDriver.INSTANCE, "1d", 0),
+                            meta,
+                            groupByFunctions,
+                            recordFunctions,
+                            valueTypes.getColumnCount(),
+                            3,
+                            ColumnType.TIMESTAMP,
+                            new StrConstant("America/New_York"),
+                            0,
+                            nullOffsetFunction(runtimeNullOffset),
+                            0,
+                            nullTs,
+                            0,
+                            nullTs,
+                            0,
+                            'd'
+                    )) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertCursorTwoPass(expectedNotKeyed, cursor, factory.getMetadata());
+                        }
+                    }
+                }
+
+                // 2. SampleByFillNoneRecordCursorFactory (keyed)
+                {
+                    final GenericRecordMetadata meta = new GenericRecordMetadata();
+                    meta.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                    meta.add(new TableColumnMetadata("k", ColumnType.INT));
+                    meta.add(new TableColumnMetadata("s", ColumnType.LONG));
+                    meta.setTimestampIndex(0);
+                    final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+                    valueTypes.add(ColumnType.LONG); // BUCKET_SLOT
+                    final SumLongGroupByFunction sumFn = new SumLongGroupByFunction(LongColumn.newInstance(2));
+                    sumFn.initValueTypes(valueTypes);
+                    final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+                    groupByFunctions.add(sumFn);
+                    final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+                    keyTypes.add(ColumnType.INT);
+                    final ListColumnFilter listColumnFilter = new ListColumnFilter();
+                    listColumnFilter.add(2); // 1-based index of column k (index 1)
+                    final ObjList<Function> recordFunctions = new ObjList<>();
+                    recordFunctions.add(null);
+                    recordFunctions.add(IntColumn.newInstance(valueTypes.getColumnCount()));
+                    recordFunctions.add(sumFn);
+                    try (RecordCursorFactory factory = new SampleByFillNoneRecordCursorFactory(
+                            new BytecodeAssembler(),
+                            configuration,
+                            unwrapBaseFactory("t"),
+                            meta,
+                            groupByFunctions,
+                            recordFunctions,
+                            TimestampSamplerFactory.getInstance(MicrosTimestampDriver.INSTANCE, "1d", 0),
+                            listColumnFilter,
+                            keyTypes,
+                            valueTypes,
+                            3,
+                            ColumnType.TIMESTAMP,
+                            new StrConstant("America/New_York"),
+                            0,
+                            nullOffsetFunction(runtimeNullOffset),
+                            0,
+                            nullTs,
+                            0,
+                            nullTs,
+                            0,
+                            'd'
+                    )) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertCursorTwoPass(expectedKeyed, cursor, factory.getMetadata());
+                        }
+                    }
+                }
+
+                // 3. SampleByFirstLastRecordCursorFactory
+                {
+                    final RecordCursorFactory base = unwrapBaseFactory("t");
+                    final GenericRecordMetadata meta = new GenericRecordMetadata();
+                    meta.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                    meta.add(new TableColumnMetadata("f", ColumnType.LONG));
+                    meta.add(new TableColumnMetadata("l", ColumnType.LONG));
+                    meta.setTimestampIndex(0);
+                    final IntList inputIndexes = new IntList();
+                    inputIndexes.add(3);
+                    inputIndexes.add(2);
+                    inputIndexes.add(2);
+                    final IntList kinds = new IntList();
+                    kinds.add(SampleByFirstLastRecordCursorFactory.KEY);
+                    kinds.add(SampleByFirstLastRecordCursorFactory.FIRST);
+                    kinds.add(SampleByFirstLastRecordCursorFactory.LAST);
+                    final IntList positions = new IntList();
+                    positions.add(0);
+                    positions.add(0);
+                    positions.add(0);
+                    final SingleSymbolFilter symbolFilter = new SingleSymbolFilter() {
+                        @Override
+                        public int getColumnIndex() {
+                            return 0;
+                        }
+
+                        @Override
+                        public int getSymbolFilterKey() {
+                            return TableUtils.toIndexKey(0);
+                        }
+                    };
+                    try (RecordCursorFactory factory = new SampleByFirstLastRecordCursorFactory(
+                            configuration,
+                            base,
+                            TimestampSamplerFactory.getInstance(MicrosTimestampDriver.INSTANCE, "1d", 0),
+                            meta,
+                            inputIndexes,
+                            kinds,
+                            positions,
+                            base.getMetadata(),
+                            new StrConstant("America/New_York"),
+                            0,
+                            nullOffsetFunction(runtimeNullOffset),
+                            0,
+                            3,
+                            symbolFilter,
+                            16,
+                            nullTs,
+                            0,
+                            nullTs,
+                            0,
+                            'd'
+                    )) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertCursorTwoPass(expectedFirstLast, cursor, factory.getMetadata());
+                        }
+                    }
+                }
+
+                // 4. SampleByInterpolateRecordCursorFactory
+                {
+                    final GenericRecordMetadata meta = new GenericRecordMetadata();
+                    meta.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                    meta.add(new TableColumnMetadata("k", ColumnType.INT));
+                    meta.add(new TableColumnMetadata("s", ColumnType.LONG));
+                    meta.setTimestampIndex(0);
+                    final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+                    valueTypes.add(ColumnType.BYTE);
+                    final SumLongGroupByFunction sumFn = new SumLongGroupByFunction(LongColumn.newInstance(2));
+                    sumFn.initValueTypes(valueTypes);
+                    final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+                    groupByFunctions.add(sumFn);
+                    final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+                    keyTypes.add(ColumnType.INT);
+                    final ListColumnFilter listColumnFilter = new ListColumnFilter();
+                    listColumnFilter.add(2); // 1-based index of column k (index 1)
+                    final IntList groupByFunctionPositions = new IntList();
+                    groupByFunctionPositions.add(0);
+                    final ObjList<Function> recordFunctions = new ObjList<>();
+                    recordFunctions.add(null);
+                    recordFunctions.add(IntColumn.newInstance(valueTypes.getColumnCount()));
+                    recordFunctions.add(sumFn);
+                    try (RecordCursorFactory factory = new SampleByInterpolateRecordCursorFactory(
+                            new BytecodeAssembler(),
+                            configuration,
+                            unwrapBaseFactory("t"),
+                            meta,
+                            groupByFunctions,
+                            recordFunctions,
+                            TimestampSamplerFactory.getInstance(MicrosTimestampDriver.INSTANCE, "1d", 0),
+                            'd',
+                            listColumnFilter,
+                            keyTypes,
+                            valueTypes,
+                            new EntityColumnFilter(),
+                            groupByFunctionPositions,
+                            3,
+                            ColumnType.TIMESTAMP,
+                            new StrConstant("America/New_York"),
+                            0,
+                            nullOffsetFunction(runtimeNullOffset),
+                            0,
+                            nullTs,
+                            nullTs
+                    )) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertCursorTwoPass(expectedInterpolate, cursor, factory.getMetadata());
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     @Test
     public void testOffsetInsideTransitionWindow() throws Exception {
@@ -232,6 +509,33 @@ public class SampleByDstGridTest extends AbstractCairoTest {
                 execute("DROP TABLE gx");
             }
         });
+    }
+
+    private static Function nullOffsetFunction(boolean runtimeNull) {
+        if (!runtimeNull) {
+            return StrConstant.NULL;
+        }
+        return new StrFunction() {
+            @Override
+            public CharSequence getStrA(Record rec) {
+                return null;
+            }
+
+            @Override
+            public CharSequence getStrB(Record rec) {
+                return null;
+            }
+
+            @Override
+            public boolean isRuntimeConstant() {
+                return true;
+            }
+        };
+    }
+
+    private static RecordCursorFactory unwrapBaseFactory(String tableName) throws Exception {
+        final RecordCursorFactory factory = select("SELECT * FROM " + tableName);
+        return factory instanceof QueryProgress ? ((QueryProgress) factory).getBaseFactory() : factory;
     }
 
     private static void createTable(String type) throws Exception {

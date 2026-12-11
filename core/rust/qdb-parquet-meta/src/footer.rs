@@ -466,6 +466,24 @@ impl<'a> Footer<'a> {
         self.raw.parquet_footer_length
     }
 
+    /// Total parquet file size derived from the footer:
+    /// `parquet_footer_offset + parquet_footer_length + 8`
+    /// (4-byte footer length + 4-byte `PAR1` magic).
+    pub fn parquet_file_size(&self) -> ParquetMetaResult<u64> {
+        self.raw
+            .parquet_footer_offset
+            .checked_add(self.raw.parquet_footer_length as u64)
+            .and_then(|size| size.checked_add(8))
+            .ok_or_else(|| {
+                parquet_meta_err!(
+                    ParquetMetaErrorKind::InvalidValue,
+                    "parquet file size overflow [footer_offset={}, footer_length={}]",
+                    self.raw.parquet_footer_offset,
+                    self.raw.parquet_footer_length
+                )
+            })
+    }
+
     pub fn row_group_count(&self) -> u32 {
         self.raw.row_group_count
     }
@@ -1658,5 +1676,40 @@ mod tests {
             0
         );
         assert_eq!(stale_footer.index_row_count(), Some(500));
+    }
+
+    #[test]
+    fn parquet_file_size_computes_and_rejects_overflow() {
+        let fb = FooterBuilder::new(4096, 256);
+        let mut buf = Vec::new();
+        let start = fb.write_to(&mut buf);
+        let footer = parse_footer(&buf, start);
+        assert_eq!(footer.parquet_file_size().unwrap(), 4096 + 256 + 8);
+
+        for (offset, length) in [
+            (u64::MAX, 0u32),
+            (u64::MAX - 7, 0u32),
+            (u64::MAX - 8, 1u32),
+            (u64::MAX - 10, u32::MAX),
+        ] {
+            let fb = FooterBuilder::new(offset, length);
+            let mut buf = Vec::new();
+            let start = fb.write_to(&mut buf);
+            let footer = parse_footer(&buf, start);
+            let err = footer.parquet_file_size().unwrap_err();
+            assert_eq!(err.kind, ParquetMetaErrorKind::InvalidValue);
+            assert!(
+                err.msg.contains("parquet file size overflow"),
+                "unexpected error for offset={offset}, length={length}: {}",
+                err.msg
+            );
+        }
+
+        // Exact u64::MAX fits without overflow.
+        let fb = FooterBuilder::new(u64::MAX - 8, 0);
+        let mut buf = Vec::new();
+        let start = fb.write_to(&mut buf);
+        let footer = parse_footer(&buf, start);
+        assert_eq!(footer.parquet_file_size().unwrap(), u64::MAX);
     }
 }

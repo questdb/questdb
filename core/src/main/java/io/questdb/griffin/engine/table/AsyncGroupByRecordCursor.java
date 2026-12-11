@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.table;
 import io.questdb.MessageBus;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.ShardedMapCursor;
@@ -59,6 +60,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.tasks.GroupByLongTopKTask;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -114,18 +116,8 @@ class AsyncGroupByRecordCursor implements RecordCursor {
 
     @Override
     public void close() {
-        handover.clear();
-        if (isOpen) {
-            try {
-                if (frameSequence != null) {
-                    frameSequence.await();
-                    frameSequence.reset();
-                }
-            } finally {
-                mapCursor = Misc.free(mapCursor);
-                Function.cursorClosed(nonGroupByFunctions);
-                isOpen = false;
-            }
+        if (handover.releasePrimary()) {
+            closeUnderlying();
         }
     }
 
@@ -388,6 +380,37 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         if (!isDataMapBuilt) {
             buildMap();
         }
+    }
+
+    void closeUnderlying() {
+        CairoException.rethrowCleanupFailure(closeUnderlyingBestEffort(null));
+    }
+
+    @Nullable Throwable closeUnderlyingBestEffort(@Nullable Throwable failure) {
+        if (isOpen) {
+            isOpen = false;
+            isDataMapBuilt = false;
+            if (frameSequence != null) {
+                try {
+                    frameSequence.await();
+                    frameSequence.reset();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+            final MapRecordCursor mapCursor = this.mapCursor;
+            this.mapCursor = null;
+            ownerMap = null;
+            shards = null;
+            failure = Misc.freeBestEffort(failure, mapCursor);
+            failure = Function.cursorClosedBestEffort(failure, nonGroupByFunctions);
+        }
+        return failure;
+    }
+
+    @Nullable Throwable forceCloseBestEffort(@Nullable Throwable failure) {
+        handover.clear();
+        return closeUnderlyingBestEffort(failure);
     }
 
     MapRecordCursor initSharedMapCursor(ShardedMapCursor reusableSharded, MapRecordCursor cachedNonSharded) {

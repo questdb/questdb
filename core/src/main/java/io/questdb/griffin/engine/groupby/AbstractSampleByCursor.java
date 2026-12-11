@@ -105,10 +105,8 @@ public abstract class AbstractSampleByCursor implements NoRandomAccessRecordCurs
             final long from = sampleFromFunc.getTimestamp(null);
             if (from != Long.MIN_VALUE) {
                 gridAnchor = timestampSampler.anchorAtLocal(localAnchor(from));
-            } else {
-                timestampSampler.setLocalAnchor(0);
+                return from;
             }
-            return from;
         }
         timestampSampler.setOffset(fixedOffset != Long.MIN_VALUE ? fixedOffset : 0);
         return Long.MIN_VALUE;
@@ -127,6 +125,10 @@ public abstract class AbstractSampleByCursor implements NoRandomAccessRecordCurs
         failure = Function.cursorClosedBestEffort(failure, offsetFunc);
         failure = Function.cursorClosedBestEffort(failure, sampleFromFunc);
         return Function.cursorClosedBestEffort(failure, sampleToFunc);
+    }
+
+    protected boolean isCalendarAligned() {
+        return timezone.isCalendarAligned() || sampleFromFunc != timestampDriver.getTimestampConstantNull();
     }
 
     // The grid line timestamp_floor_utc anchors at: FROM plus OFFSET.
