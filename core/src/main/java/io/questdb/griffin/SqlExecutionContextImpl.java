@@ -106,12 +106,15 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private CharSequence expiryMaterializingViewName;
     private TableToken expiryRawReadTable;
     private ExpiryReadPolicy expiryReadPolicy = ExpiryReadPolicy.FILTER;
+    // Number of rows the client is expected to read first from the next cursor; see getFirstReadRows().
+    private long firstReadRows = Long.MAX_VALUE;
     // See hasViewSqlGeneratedColumnNames(): true, positional copy, until the parser reports.
     private boolean hasViewSqlGeneratedColumnNames = true;
     private int intervalFunctionType;
     private long intervalPlanGeneration;
     private long intervalPlanGenerationCounter;
     private boolean isMetadataProbe;
+    private boolean isParallelHashJoinEnabled;
     private boolean isViewCompile;
     private boolean isViewMetadataSubquery;
     private boolean isViewSqlCompile;
@@ -160,6 +163,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         jitMode = cairoConfiguration.getSqlJitMode();
         parallelFilterEnabled = cairoConfiguration.isSqlParallelFilterEnabled() && sharedQueryWorkerCount > 0;
         parallelGroupByEnabled = cairoConfiguration.isSqlParallelGroupByEnabled() && sharedQueryWorkerCount > 0;
+        isParallelHashJoinEnabled = cairoConfiguration.isSqlParallelHashJoinEnabled() && sharedQueryWorkerCount > 0;
         parallelHashJoinGroupByEnabled = cairoConfiguration.isSqlParallelHashJoinGroupByEnabled();
         parallelTopKEnabled = cairoConfiguration.isSqlParallelTopKEnabled() && sharedQueryWorkerCount > 0;
         parallelHorizonJoinEnabled = cairoConfiguration.isSqlParallelHorizonJoinEnabled() && sharedQueryWorkerCount > 0;
@@ -350,6 +354,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public @Nullable ExecutionState getExecutionState() {
         return executionState;
+    }
+
+    @Override
+    public long getFirstReadRows() {
+        return firstReadRows;
     }
 
     @Override
@@ -552,6 +561,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public boolean isParallelGroupByEnabled() {
         return parallelGroupByEnabled;
+    }
+
+    @Override
+    public boolean isParallelHashJoinEnabled() {
+        return isParallelHashJoinEnabled;
     }
 
     @Override
@@ -771,6 +785,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void setFirstReadRows(long rows) {
+        this.firstReadRows = rows;
+    }
+
+    @Override
     public void setIntervalFunctionType(int intervalType) {
         this.intervalFunctionType = intervalType;
     }
@@ -832,6 +851,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public void setParallelGroupByEnabled(boolean parallelGroupByEnabled) {
         this.parallelGroupByEnabled = parallelGroupByEnabled;
+    }
+
+    @Override
+    public void setParallelHashJoinEnabled(boolean isEnabled) {
+        this.isParallelHashJoinEnabled = isEnabled;
     }
 
     @Override

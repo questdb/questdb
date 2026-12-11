@@ -869,6 +869,106 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHashJoinOverAsyncFilterCopiesCoveredVarcharKeys() throws Exception {
+        // A light hash join hashes the rows of an Async Filter over single-key covered frames, keyed
+        // on a covered VARCHAR. The join's key map keeps a pointer to a stable VARCHAR instead of
+        // copying it, while a reduce task frees its covered decode once the join collects the task.
+        // The task's pool must report such frames as unstable, or the map reads keys from freed
+        // buffers and the join loses matches. Expected counts come from a model of the data below.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 4);
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.execute(pool, (engine, compiler, ctx) -> {
+                engine.execute(
+                        "CREATE TABLE cov (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING INCLUDE (vk), vk VARCHAR) " +
+                                "TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        ctx
+                );
+                // sym = 'A' with a non-NULL vk: k0 x11, k1 x10, k2 x11, k3 x11.
+                engine.execute(
+                        """
+                                INSERT INTO cov SELECT '2024-01-01'::TIMESTAMP + x * 3_600_000_000L,
+                                    CASE x % 3 WHEN 0 THEN 'A' WHEN 1 THEN 'B' ELSE 'C' END,
+                                    CASE WHEN x % 7 = 0 THEN NULL ELSE 'k' || (x % 4) END
+                                FROM long_sequence(150)
+                                """,
+                        ctx
+                );
+                engine.execute("CREATE TABLE l (k INT, vk VARCHAR)", ctx);
+                // k0 x5, k1 x6, k2 x5, NULL x4, no k3.
+                engine.execute(
+                        "INSERT INTO l SELECT x::INT, CASE WHEN x % 5 = 0 THEN NULL ELSE 'k' || (x % 3) END FROM long_sequence(20)",
+                        ctx
+                );
+                engine.releaseAllWriters();
+
+                final String filteredCov = "(SELECT * FROM cov WHERE sym = 'A' AND vk IS NOT NULL)";
+                assertHashJoinOverCoveredAsyncFilter(
+                        compiler,
+                        ctx,
+                        "SELECT r.vk, count(), count(l.k) FROM l RIGHT JOIN " + filteredCov + " r ON l.vk = r.vk ORDER BY r.vk",
+                        "Hash Right Outer Join Light",
+                        false,
+                        """
+                                vk\tcount\tcount1
+                                k0\t55\t55
+                                k1\t60\t60
+                                k2\t55\t55
+                                k3\t11\t0
+                                """
+                );
+                assertHashJoinOverCoveredAsyncFilter(
+                        compiler,
+                        ctx,
+                        "SELECT l.vk, count(), count(r.ts) FROM l LEFT JOIN " + filteredCov + " r ON l.vk = r.vk ORDER BY l.vk",
+                        "Hash Left Outer Join Light",
+                        false,
+                        """
+                                vk\tcount\tcount1
+                                \t4\t0
+                                k0\t55\t55
+                                k1\t60\t60
+                                k2\t55\t55
+                                """
+                );
+                assertHashJoinOverCoveredAsyncFilter(
+                        compiler,
+                        ctx,
+                        "SELECT r.vk, count() FROM l JOIN " + filteredCov + " r ON l.vk = r.vk ORDER BY r.vk",
+                        "Hash Join Light",
+                        false,
+                        """
+                                vk\tcount
+                                k0\t55
+                                k1\t60
+                                k2\t55
+                                """
+                );
+                // The covering cursor materializes multi-key frames at production, and they live until
+                // the cursor closes, so the task's pool keeps reporting them as stable.
+                assertHashJoinOverCoveredAsyncFilter(
+                        compiler,
+                        ctx,
+                        """
+                                SELECT r.vk, count(), count(l.k)
+                                FROM l RIGHT JOIN (SELECT * FROM cov WHERE sym IN ('A', 'B') AND vk IS NOT NULL) r ON l.vk = r.vk
+                                ORDER BY r.vk
+                                """,
+                        "Hash Right Outer Join Light",
+                        true,
+                        """
+                                vk\tcount\tcount1
+                                k0\t110\t110
+                                k1\t126\t126
+                                k2\t110\t110
+                                k3\t21\t0
+                                """
+                );
+            }, configuration, LOG);
+        });
+    }
+
+    @Test
     public void testMultiKeyCoveredAggregationMatchesReference() throws Exception {
         // Task 7 multi-key arm stays correct: a `sym IN (...)` covered aggregation
         // (which the worker covered arm SKIPS, relying on the eager merge buffers)
@@ -2262,6 +2362,30 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                     e.isInterruption() || e.isCancellation()
             );
         }
+    }
+
+    // Checks that the join hashes an Async Filter over the covering index, and whether the covering
+    // cursor materializes the frames at production or leaves them for the frame memory pools to decode.
+    // Then runs the query a few times: which freed buffer a stale key pointer reads varies by run.
+    private static void assertHashJoinOverCoveredAsyncFilter(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String query,
+            String joinName,
+            boolean isMaterialized,
+            String expected
+    ) throws Exception {
+        final StringSink sink = new StringSink();
+        TestUtils.printSql(compiler, context, "EXPLAIN " + query, sink);
+        TestUtils.assertContains(sink, joinName);
+        TestUtils.assertContains(sink, "Async Filter");
+        TestUtils.assertContains(sink, "CoveringIndex on: sym with:");
+        CoveringIndexRecordCursorFactory.resetCoveredRowsWrittenForTesting();
+        for (int i = 0; i < 3; i++) {
+            TestUtils.printSql(compiler, context, query, sink);
+            TestUtils.assertEquals(expected, sink);
+        }
+        assertEquals(isMaterialized, CoveringIndexRecordCursorFactory.getCoveredRowsWrittenForTesting() > 0);
     }
 
     private static long countRows(SqlCompiler compiler, SqlExecutionContext context, String countQuery) throws Exception {

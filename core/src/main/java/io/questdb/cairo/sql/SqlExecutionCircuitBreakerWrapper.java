@@ -145,6 +145,11 @@ public class SqlExecutionCircuitBreakerWrapper implements SqlExecutionCircuitBre
         return delegate.getTimeout();
     }
 
+    @Override
+    public long getTimerStart() {
+        return delegate.getTimerStart();
+    }
+
     @TestOnly
     public boolean hasLocalAtomicCircuitBreaker() {
         return atomicBooleanCircuitBreaker != null;

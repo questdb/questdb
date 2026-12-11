@@ -1425,15 +1425,33 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         .assertsPlan("SelectedRecord\n" +
                                 "    Hash Join Light\n" +
                                 "      condition: y2.LAST=y1.ts\n" +
-                                "        Hash #JOIN_TYPE Outer Join Light\n".replaceAll("#JOIN_TYPE", Character.toUpperCase(joinType.charAt(0)) + joinType.substring(1)) +
-                                "          condition: y1.x=y.x\n" +
-                                "            PageFrame\n" +
-                                "                Row forward scan\n" +
-                                "                Frame forward scan on: y\n" +
-                                "            Hash\n" +
-                                "                PageFrame\n" +
-                                "                    Row forward scan\n" +
-                                "                    Frame forward scan on: y1\n" +
+                                // The parallel hash join runs the LEFT join; the join to y2, keyed on y1,
+                                // stays serial over it.
+                                ("left".equals(joinType)
+                                        ? """
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: y
+                                            Build
+                                              joinType: left outer
+                                              condition: y1.x=y.x
+                                              buildPayload: copied when the probe is large enough
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: y1
+                                        """.indent(8)
+                                        : "        Hash #JOIN_TYPE Outer Join Light\n".replaceAll("#JOIN_TYPE", Character.toUpperCase(joinType.charAt(0)) + joinType.substring(1)) +
+                                          "          condition: y1.x=y.x\n" +
+                                          "            PageFrame\n" +
+                                          "                Row forward scan\n" +
+                                          "                Frame forward scan on: y\n" +
+                                          "            Hash\n" +
+                                          "                PageFrame\n" +
+                                          "                    Row forward scan\n" +
+                                          "                    Frame forward scan on: y1\n") +
                                 "        Hash\n" +
                                 "            SelectedRecord\n" +
                                 "                Async Top K lo: 1 workers: 1\n" +
@@ -1843,12 +1861,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Encode sort
                               keys: [a, b]
                                 SelectedRecord
-                                    Hash Join Light
-                                      condition: tab2.id=tab1.id
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tab1
-                                        Hash
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tab1
+                                        Build
+                                          joinType: inner
+                                          condition: tab2.id=tab1.id
+                                          inputSwap: when the left input is smaller
+                                          buildPayload: copied when the probe is large enough
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: tab2
@@ -1882,12 +1905,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Hash Join Light
-                                  condition: tab2.id=tab1.id
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: tab1
-                                    Hash
+                                Async Hash Join workers: 1
+                                  stages: 1
+                                    Probe
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab1
+                                    Build
+                                      joinType: inner
+                                      condition: tab2.id=tab1.id
+                                      buildPayload: copied when the probe is large enough
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: tab2
@@ -1921,12 +1948,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Hash Join Light
-                                  condition: tab2.id=tab1.id
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: tab1
-                                    Hash
+                                Async Hash Join workers: 1
+                                  stages: 1
+                                    Probe
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab1
+                                    Build
+                                      joinType: inner
+                                      condition: tab2.id=tab1.id
+                                      buildPayload: copied when the probe is large enough
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: tab2
@@ -1960,12 +1991,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Encode sort lo: 10
                               keys: [a desc]
                                 SelectedRecord
-                                    Hash Join Light
-                                      condition: tab2.id=tab1.id
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tab1
-                                        Hash
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tab1
+                                        Build
+                                          joinType: inner
+                                          condition: tab2.id=tab1.id
+                                          inputSwap: when the left input is smaller
+                                          buildPayload: copied when the probe is large enough
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: tab2
@@ -2001,12 +2037,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 Encode sort lo: 10
                                   keys: [a desc, ts]
                                     SelectedRecord
-                                        Hash Join Light
-                                          condition: tab2.id=tab1.id
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: tab1
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab1
+                                            Build
+                                              joinType: inner
+                                              condition: tab2.id=tab1.id
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: tab2
@@ -2063,23 +2104,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1]
-                                Hash Left Outer Join Light
-                                  condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
-                                  filter: ep.ActionTypeId=8
-                                    Hash Left Outer Join Light
+                                Async JIT Hash Join workers: 1
+                                  stages: 2
+                                  filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
+                                    Probe
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: WorkflowEvent
+                                              intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
+                                    Build
+                                      joinType: left outer
                                       condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
-                                      filter: (ep0.ActionTypeId=13 and ep0.Message='2')
-                                        Async JIT Filter workers: 1
-                                          filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: WorkflowEvent
-                                                  intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: WorkflowEventAction
-                                    Hash
+                                      onFilter: (ep0.ActionTypeId=13 and ep0.Message='2')
+                                      buildOnFilter: (ActionTypeId=13 and Message='2')
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: WorkflowEventAction
+                                    Build
+                                      joinType: left outer
+                                      condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
+                                      buildPayload: copied when the probe is large enough
+                                      onFilter: ep.ActionTypeId=8
+                                      buildOnFilter: ActionTypeId=8
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: WorkflowEventAction
@@ -3180,14 +3226,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Encode sort lo: 1000000
                               keys: [s, ts, ts1]
                                 SelectedRecord
-                                    Hash Join Light
-                                      condition: t2.s=t1.s
-                                      symbolKeyJoin: true
-                                        PageFrame
-                                            Row forward scan
-                                            Interval forward scan on: t1
-                                              intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
-                                        Hash
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: t1
+                                                  intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
+                                        Build
+                                          joinType: inner
+                                          condition: t2.s=t1.s
+                                          symbolKeyJoin: true
+                                          buildPayload: copied when the probe is large enough
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: t2
@@ -3318,6 +3368,130 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             column
                             1970-01-01T00:00:00.100001Z
                             1970-01-01T00:00:00.100002Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testOrderByNonProjectedColumnUnderNonColumnProjection() throws Exception {
+        // ORDER BY a column the projection does not select puts a choose model under the projection.
+        // The choose model selects the columns that the projection reads, and nothing else: a constant,
+        // a bind variable or an array expression whose alias matches a column, in any letter case,
+        // used to take that column's place in the choose model.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, j INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        (0, 10, ARRAY[1.5, 2.5], '2024-01-01T00:00:00.000000Z'),
+                        (-2, 20, ARRAY[3.5], '2024-01-02T00:00:00.000000Z'),
+                        (NULL, 30, NULL, '2024-01-03T00:00:00.000000Z')
+                    """);
+
+            assertQuery("SELECT CASE k WHEN 0 THEN 'zero' WHEN -2 THEN 'neg' END c, 'K' FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c\tK
+                            \tK
+                            neg\tK
+                            zero\tK
+                            """);
+            // the CASE has the type of NULL, as SELECT NULL does
+            assertQuery("SELECT CASE k WHEN 0 THEN NULL END c, 'K' FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c\tK
+                            null\tK
+                            null\tK
+                            null\tK
+                            """);
+
+            final String constantQuery = "SELECT abs(k) a, j, 1 AS k FROM t ORDER BY ts DESC";
+            assertQuery(constantQuery)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                VirtualRecord
+                                  functions: [abs(k),j,1,ts]
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: t
+                            """);
+            assertQuery(constantQuery)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tj\tk
+                            null\t30\t1
+                            2\t20\t1
+                            0\t10\t1
+                            """);
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "B");
+            assertQuery("SELECT abs(k) a, $1 AS k FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tk
+                            null\tB
+                            2\tB
+                            0\tB
+                            """);
+            bindVariableService.clear();
+            bindVariableService.setStr("k", "N");
+            assertQuery("SELECT abs(k) a, :k AS K FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tK
+                            null\tN
+                            2\tN
+                            0\tN
+                            """);
+
+            assertQuery("SELECT abs(k) a, arr[1] e FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\te
+                            null\tnull
+                            2\t3.5
+                            0\t1.5
+                            """);
+            assertQuery("SELECT arr[1] AS k, abs(k) a FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\ta
+                            null\tnull
+                            3.5\t2
+                            1.5\t0
+                            """);
+            assertQuery("SELECT ARRAY[j, j + 1] a FROM t ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a
+                            [30.0,31.0]
+                            [20.0,21.0]
+                            [10.0,11.0]
+                            """);
+
+            // under a filter and a LIMIT, as a CTE and as a sub-query
+            assertQuery("WITH q AS (SELECT abs(k) a, 'K' FROM t WHERE j > 10 ORDER BY ts DESC LIMIT 1) SELECT * FROM q")
+                    .noLeakCheck()
+                    .returns("""
+                            a\tK
+                            null\tK
+                            """);
+            assertQuery("SELECT * FROM (SELECT abs(k) a, 'K' FROM t ORDER BY ts DESC LIMIT -1)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tK
+                            0\tK
                             """);
         });
     }
@@ -3536,12 +3710,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             SelectedRecord
                                 Hash Join Light
                                   condition: y2.LAST=y1.ts
-                                    Hash Left Outer Join Light
-                                      condition: y1.x=y.x
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
-                                        Hash
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: y
+                                        Build
+                                          joinType: left outer
+                                          condition: y1.x=y.x
+                                          buildPayload: copied when the probe is large enough
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: y1

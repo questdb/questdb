@@ -158,7 +158,7 @@ public final class HashJoinGroupByCandidate {
      * on which the holder of the factory compiles the query again. A reused RIGHT join factory
      * therefore keeps building the table before the join while that table holds between one and
      * two times the rows of the preserved table. An execution whose context tolerates row count
-     * changes keeps the compile-time choice; see {@link io.questdb.griffin.engine.table.AsyncHashJoinGroupByAtom}.
+     * changes keeps the compile-time choice; see {@link io.questdb.griffin.engine.table.HashJoinBuildStage}.
      * An outer join's ON condition on the build alone that reads a build column outside
      * {@link #isSupportedValueType(int)}, and does more than compare columns, constants and bind
      * variables, qualifies only where this holds, and so does one that passes a STRING, VARCHAR,
@@ -543,24 +543,6 @@ public final class HashJoinGroupByCandidate {
     }
 
     /**
-     * True when the resolved node is, or holds, a literal, which resolution turns into a column.
-     */
-    private static boolean hasColumn(ExpressionNode node) {
-        if (node == null) {
-            return false;
-        }
-        if (node.type == ExpressionNode.LITERAL || hasColumn(node.lhs) || hasColumn(node.rhs)) {
-            return true;
-        }
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            if (hasColumn(node.args.getQuick(i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
      * Mirrors generateFill(): the first fill stride on the nested chain wraps the GROUP BY, or
      * fails compilation, unless its value list is empty or a lone NONE.
      */
@@ -599,7 +581,7 @@ public final class HashJoinGroupByCandidate {
      * True when the node is AND, OR, NOT or a comparison that isComparison() accepts: an operation
      * that returns BOOLEAN whatever the types of its operands.
      */
-    private static boolean isBooleanOperation(ExpressionNode node) {
+    static boolean isBooleanOperation(ExpressionNode node) {
         final CharSequence token = node.token;
         return node.type == ExpressionNode.OPERATION && (SqlKeywords.isAndKeyword(token) || SqlKeywords.isOrKeyword(token)
                 || SqlKeywords.isNotKeyword(token) || isComparison(token));
@@ -614,7 +596,7 @@ public final class HashJoinGroupByCandidate {
      * function call. An implicit operand conversion has no node in the expression, so it passes: in
      * {@code b.vc = 5}, FunctionParser converts the VARCHAR to INT on each row.
      */
-    private static boolean isCheapShaped(ExpressionNode node) {
+    static boolean isCheapShaped(ExpressionNode node) {
         if (node == null || node.type != ExpressionNode.OPERATION) {
             return false;
         }
@@ -728,6 +710,9 @@ public final class HashJoinGroupByCandidate {
         private boolean hasRowDependentConjunct;
         private boolean hasRuntimeConstantConjunct;
         private boolean hasUndefinedBindVariable;
+        // Whether the ON condition on the build alone passes a variable-size value computed from a
+        // column to a non-boolean operation, recorded during checkBuildOnFilter()'s single parse.
+        private boolean hasVarSizeBuildOnArgument;
         // Whether the ON condition on the build alone reads a build column outside the payload type
         // set, which keeps the ordinary plan when the build table holds more rows than the probe table,
         // unless the condition only compares; see analyse().
@@ -800,6 +785,7 @@ public final class HashJoinGroupByCandidate {
                 return true;
             }
             hasVarSizeFrameFilterColumn = false;
+            hasVarSizeBuildOnArgument = false;
             if (!checkFilter(node, join, -1, false) || (usedSources != 0 && usedSources != (1 << buildIndex))) {
                 return false;
             }
@@ -869,7 +855,13 @@ public final class HashJoinGroupByCandidate {
             if (deferredBindVariableCount > deferredCount) {
                 return true;
             }
-            try (Function function = parser.parseFunction(expression, metadata, executionContext)) {
+            final boolean isBuildOnFilter = source == -1 && !isPostJoin;
+            try (Function function = isBuildOnFilter
+                    ? parser.parseFunctionTrackingVarSizeArgument(expression, metadata, executionContext)
+                    : parser.parseFunction(expression, metadata, executionContext)) {
+                if (isBuildOnFilter) {
+                    hasVarSizeBuildOnArgument = parser.hasVarSizeArgument();
+                }
                 if (function.getType() != ColumnType.BOOLEAN) {
                     return false;
                 }
@@ -941,43 +933,6 @@ public final class HashJoinGroupByCandidate {
             return ExpressionNode.FACTORY.newInstance().of(ExpressionNode.LITERAL, metadata.getColumnName(index), 0, position);
         }
 
-        /**
-         * Whether a function or an operator in the resolved node takes as an argument a STRING,
-         * VARCHAR, BINARY or ARRAY value that a function or an operator computes from a column, as
-         * in lower(sym) ~ 'x', sym::VARCHAR LIKE 'x%' or length(lower(sym)) > 0. Such a function
-         * or operator reads the value on each row, as a regular expression over a variable-size
-         * column does. The nodes that isBooleanOperation() accepts, AND, OR, NOT and the
-         * comparisons, do not count: the rule treats a comparison of such a value, as in
-         * lower(sym) = 'x', as cheap, as isCheapShaped() treats a comparison of a variable-size
-         * column, and takes the per-row cost of computing the value; see analyse().
-         * A column is no such value: column() notes a variable-size one. isArgument tells whether
-         * a function or an operator that counts takes the node as an argument. The check parses
-         * only such an argument, and only one that reads a column, so it takes a copy that
-         * nothing else parses: FunctionParser regroups the constants of the tree it parses.
-         */
-        private boolean hasVarSizeArgument(ExpressionNode node, boolean isArgument) throws SqlException {
-            if (node == null || node.type == ExpressionNode.LITERAL) {
-                return false;
-            }
-            final boolean isBooleanOperation = isBooleanOperation(node);
-            if (isArgument && !isBooleanOperation && hasColumn(node)) {
-                try (Function function = parser.parseFunction(node, metadata, executionContext)) {
-                    if (ColumnType.isVarSize(function.getType())) {
-                        return true;
-                    }
-                }
-            }
-            if (hasVarSizeArgument(node.lhs, !isBooleanOperation) || hasVarSizeArgument(node.rhs, !isBooleanOperation)) {
-                return true;
-            }
-            for (int i = 0, n = node.args.size(); i < n; i++) {
-                if (hasVarSizeArgument(node.args.getQuick(i), !isBooleanOperation)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
         private boolean isBindVariableTypeDefined(CharSequence token) {
             final BindVariableService bindVariables = executionContext.getBindVariableService();
             if (bindVariables == null || token.length() < 2) {
@@ -1004,12 +959,13 @@ public final class HashJoinGroupByCandidate {
          * hash insert it spares, so that it qualifies only when the probe table holds at least as
          * many rows as the build table; see analyse(). Such a condition fails isCheapShaped(), and
          * it reads a variable-size column, or it passes a variable-size value that it computes
-         * from a column to anything but a comparison; see hasVarSizeArgument(). A condition that
-         * passes isCheapShaped() calls no function, so it computes no such value.
+         * from a column to anything but a comparison, as recorded by
+         * {@link FunctionParser#parseFunctionTrackingVarSizeArgument}. A condition that passes
+         * isCheapShaped() calls no function, so it computes no such value.
          */
-        private boolean isExpensiveBuildOnFilter() throws SqlException {
+        private boolean isExpensiveBuildOnFilter() {
             return resolvedBuildOnFilter != null && !isCheapShaped(resolvedBuildOnFilter)
-                    && (hasVarSizeBuildOnColumn || hasVarSizeArgument(resolveFrameFilter(buildOnFilter, join, -1), false));
+                    && (hasVarSizeBuildOnColumn || hasVarSizeBuildOnArgument);
         }
 
         private ExpressionNode resolve(ExpressionNode node, IQueryModel model, int source, int depth) {

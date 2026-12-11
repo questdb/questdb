@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.fuzz;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlExecutionContext;
@@ -56,19 +57,22 @@ public final class QueryFuzzDriver {
     // working planner runs on the fused hash join GROUP BY, as runFuzz's guard models it. The share
     // is well below 100% because the generator sends a minority of its queries through features the
     // fused planner refuses, and a RIGHT join takes the fused plan only under the conditions that
-    // HashJoinGroupByClause describes. Sixty default runs, each on its own random schema, measured
-    // 44% over 1_872 completed comparisons, with per-run shares from 21% to 62% over 16 to 46
-    // comparisons that scatter around the mean as binomial draws do; eight 5_000-query runs measured
-    // 42% to 52%. The baseline sits below the measured share, so that a small drift in the
-    // generator's mix does not raise the guard's false-alarm rate.
-    private static final double FUSED_SHARE_BASELINE = 0.4;
+    // HashJoinGroupByClause describes. One of them, a build table that holds no more rows than the
+    // preserved one, holds for about half of the table pairs, because a run's tables differ in size
+    // (see FuzzConfig.getTableRows()). Twenty-five default runs, each on its own random schema,
+    // measured 33% over 540 completed comparisons, with per-run shares from 12% to 56% over 11 to 31
+    // comparisons that scatter around the mean as binomial draws do; fifteen 40_000-query runs
+    // measured 29% to 35% over about 900 comparisons each. The baseline sits below the measured
+    // share, so that a small drift in the generator's mix does not raise the guard's false-alarm
+    // rate.
+    private static final double FUSED_SHARE_BASELINE = 0.3;
     // Chance, at FUSED_SHARE_BASELINE, that a run's fused count falls low enough for runFuzz's guard
-    // to fail it. No fixed percentage floor stays both safe and useful over the default budget's 20
-    // to 45 comparisons: the old 15% floor failed about one run in 3_000 at the measured share, and
-    // CI ran into it with 2 fused of 26. The exact binomial tail fails a run at the measured share
-    // less than once in a million, still fails every guarded run of a planner that stops fusing
-    // (0.6^25 = 2.8e-6 at the smallest guarded sample), and on a 5_000-query soak of about 170
-    // comparisons fails a share of 24% or less.
+    // to fail it. The guard tests the exact binomial tail rather than a fixed percentage floor: an
+    // old 15% floor failed about one run in 3_000 at the share measured then, and CI ran into it
+    // with 2 fused of 26. The tail fails a run at the measured share less than three times in a
+    // million, still fails every guarded run of a planner that stops fusing (0.7^33 = 7.7e-6 at the
+    // smallest guarded sample, MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD), and on a 40_000-query
+    // soak of about 900 comparisons fails a share of about 23% or less.
     private static final double FUSED_SHARE_FALSE_ALARM = 1e-5;
     private static final Log LOG = LogFactory.getLog(QueryFuzzDriver.class);
     // Lowest share, in percent, of a shape's differential queries that must actually run rather
@@ -92,6 +96,12 @@ public final class QueryFuzzDriver {
     // measured per-arm fire rates run 49-88% by type, so at a pessimistic 30% it takes 20 arms for
     // an all-miss run to drop below 1e-3. See the guard in runFuzz.
     private static final int MIN_FAULT_QUERIES_PER_TYPE_FOR_FIRE_FLOOR = 20;
+    // Completed comparisons of the fused on/off axis from which run()'s guard holds a run to
+    // FUSED_SHARE_BASELINE: the smallest sample, MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR or more, on
+    // which a planner that fuses none of them fails. At the 30% baseline that is 33
+    // (0.7^32 = 1.1e-5 passes, 0.7^33 = 7.7e-6 fails). Below it no fused count can fail the run,
+    // so run() logs the run as not guarded.
+    static final int MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD = minFusedAxisComparisonsForShareGuard();
     // Differential queries a run needs before runFuzz asserts that a shape it could draw generated
     // at least one query. The rarest such shape takes ~4% of the differential queries, so at this
     // sample size an all-miss run sits below 1e-8; under it a zero is small-sample noise and
@@ -111,19 +121,52 @@ public final class QueryFuzzDriver {
     // guards it: no budget lifts POSTING off zero, because it needs the run's random schema to
     // carry a posting-indexed SYMBOL.
     static final int MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR = 25;
+    // Share of the parallel join axis's completed comparisons that a working planner runs on the
+    // parallel hash join, as run()'s guard models it. The share is below 100% because the
+    // generator sends a minority of its queries through inputs the operator refuses, LIMIT barriers
+    // and sorted right inputs, and the optimiser keeps the ordinary plan for some filters. A default
+    // run of 1_000 queries measured 19 of 27, and a 20_000-query run 414 of 589, both 70%. The
+    // baseline sits well below that, and the guard fails a run with the fused axis's false-alarm
+    // rate, FUSED_SHARE_FALSE_ALARM, while it still fails every guarded run of a planner that stops
+    // running the operator (0.5^25 = 3e-8 at the smallest guarded sample).
+    private static final double PARALLEL_JOIN_SHARE_BASELINE = 0.5;
     // Per-query chance, in percent, of generating a bind-variable variant.
     private static final int QUERY_BIND_PROBABILITY_PCT = 20;
     private static final int SERIAL_PROBABILITY_PCT = 5;
+    // Share of the comparisons that ran the parallel hash join in which the operator stacked two
+    // joins or more, as run()'s guard models it. About half of the equi-join queries are stars,
+    // and the operator stacks a star's later join unless the join keeps the ordinary plan: a
+    // snowflake key, an input that exposes no page frames, a residual the workers cannot run. Two
+    // 20_000-query runs measured 155 of 383 and 163 of 453, 36% to 40%. The baseline sits below
+    // that, and the guard fails a run with the fused axis's false-alarm rate, while it fails a
+    // planner that stops stacking from 33 operator runs on (0.7^33 = 7.7e-6), which a default run of
+    // 1_000 queries reaches only now and then and a large run always.
+    private static final double STACKED_SHARE_BASELINE = 0.3;
 
     private QueryFuzzDriver() {
     }
 
-    public static void run(CairoEngine engine, SqlExecutionContext sqlExecutionContext, FuzzConfig config, Rnd rnd,
-                           ObjList<FuzzTable> tables, String queryWorkerNamePrefix, Phase phase, Consumer<Rnd> querySetup) throws Exception {
+    /**
+     * Runs the campaign with no runner setup and returns its runner. Callers outside this module,
+     * such as Enterprise's fuzz tests, use this overload.
+     */
+    public static QueryRunner run(CairoEngine engine, SqlExecutionContext sqlExecutionContext, FuzzConfig config, Rnd rnd,
+                                  ObjList<FuzzTable> tables, String queryWorkerNamePrefix, Phase phase, Consumer<Rnd> querySetup) throws Exception {
+        return run(engine, sqlExecutionContext, config, rnd, tables, queryWorkerNamePrefix, phase, querySetup, runner -> {
+        });
+    }
+
+    /**
+     * Runs the campaign and returns its runner, whose counters tell what the run met. The runner
+     * setup runs once, on the runner, before the first query.
+     */
+    public static QueryRunner run(CairoEngine engine, SqlExecutionContext sqlExecutionContext, FuzzConfig config, Rnd rnd,
+                                  ObjList<FuzzTable> tables, String queryWorkerNamePrefix, Phase phase, Consumer<Rnd> querySetup,
+                                  Consumer<QueryRunner> runnerSetup) throws Exception {
         for (int i = 0; i < tables.size(); i++) {
-            logSchema(tables.getQuick(i));
+            logSchema(tables.getQuick(i), config.getTableRows(i));
             if (tables.getQuick(i).getShadow() != null) {
-                logSchema(tables.getQuick(i).getShadow());
+                logSchema(tables.getQuick(i).getShadow(), config.getTableRows(i));
             }
         }
         QueryRunner runner = new QueryRunner(
@@ -132,20 +175,27 @@ public final class QueryFuzzDriver {
                 config.isDiffJitEnabled(),
                 config.isDiffShadowEnabled(),
                 config.isDiffFusedEnabled(),
+                config.isDiffParallelJoinEnabled(),
                 config.isDiffStreamEnabled(),
                 config.isDiffMapPageEnabled() ? AbstractCairoTest.staticOverrides : null,
+                AbstractCairoTest.staticOverrides,
                 config.isVerifyCursorEnabled(),
                 tables,
                 queryWorkerNamePrefix
         );
+        runnerSetup.accept(runner);
         // Snapshot the parallel-execution flags so the per-query serial
         // override can restore them. Snapshotting once outside the loop also
         // preserves any global override the user passed via system properties.
-        // HORIZON JOIN and WINDOW JOIN must be included: without them the
-        // serial control arm still runs those joins in parallel, defeating the
-        // determinism the serial arm exists to provide.
+        // HORIZON JOIN, WINDOW JOIN and the fused hash join GROUP BY must be
+        // included: without them the serial control arm still runs those joins
+        // in parallel, defeating the determinism the serial arm exists to
+        // provide. isParallelHashJoinGroupByEnabled() also requires parallel
+        // GROUP BY and query workers, both on at this point, so the snapshot
+        // reads the context's own flag.
         final boolean savedParallelFilter = sqlExecutionContext.isParallelFilterEnabled();
         final boolean savedParallelGroupBy = sqlExecutionContext.isParallelGroupByEnabled();
+        final boolean savedParallelHashJoin = sqlExecutionContext.isParallelHashJoinEnabled();
         final boolean savedParallelHashJoinGroupBy = sqlExecutionContext.isParallelHashJoinGroupByEnabled();
         final boolean savedParallelHorizonJoin = sqlExecutionContext.isParallelHorizonJoinEnabled();
         final boolean savedParallelReadParquet = sqlExecutionContext.isParallelReadParquetEnabled();
@@ -166,6 +216,8 @@ public final class QueryFuzzDriver {
         int budget = phase == Phase.FAULTS
                 ? Math.max(1, config.getNumQueries() * config.getFaultProbabilityPct() / 100)
                 : config.getNumQueries();
+        // True when the run injects faults at all.
+        final boolean isFaultPhase = phase == Phase.FAULTS || (phase == Phase.MIXED && config.isFaultInjectionEnabled());
         try (BufferedWriter dump = openDump(config.getDumpPath())) {
             for (int q = 0; q < budget; q++) {
                 querySetup.accept(rnd);
@@ -178,7 +230,7 @@ public final class QueryFuzzDriver {
                 boolean injectFaultFn = faultType == FaultType.FUNCTION;
                 long preGenS0 = rnd.getSeed0();
                 long preGenS1 = rnd.getSeed1();
-                GeneratedQuery query = QueryGenerator.generate(rnd, tables, null, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isGroupingSetsEnabled(), config);
+                GeneratedQuery query = QueryGenerator.generate(rnd, tables, null, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isGroupingSetsEnabled(), config.isEquiJoinEnabled(), config);
                 QueryRunner.Result result;
                 if (faultType != null) {
                     // Fault queries use a crash-and-recover oracle, not the
@@ -197,18 +249,35 @@ public final class QueryFuzzDriver {
                     if (!runFaultParallel) {
                         sqlExecutionContext.setParallelFilterEnabled(false);
                         sqlExecutionContext.setParallelGroupByEnabled(false);
+                        sqlExecutionContext.setParallelHashJoinEnabled(false);
                         sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
                         sqlExecutionContext.setParallelHorizonJoinEnabled(false);
                         sqlExecutionContext.setParallelReadParquetEnabled(false);
                         sqlExecutionContext.setParallelTopKEnabled(false);
                         sqlExecutionContext.setParallelWindowJoinEnabled(false);
                     }
+                    final boolean isPressured = query.shape() == QueryShape.EQUI_JOIN;
+                    applyParallelJoinPressure(sqlExecutionContext, config, isPressured);
                     try {
                         result = runner.runFault(query, faultType, rnd, runFaultParallel);
+                        // A query that its own fault left whole also runs under a cancellation,
+                        // which draws nothing from the run's generator. A cancelled query that
+                        // fails the fault's oracle fails the run; any other outcome leaves the
+                        // result of the query's own fault as it is.
+                        if (!result.isFailed() && !result.isSkipped() && runner.isFaultTypeAvailable(FaultType.CANCEL)) {
+                            final QueryRunner.Result cancelResult = runner.runCancelFault(query, runFaultParallel);
+                            if (cancelResult.isFailed()) {
+                                result = cancelResult;
+                            }
+                        }
                     } finally {
+                        if (isPressured) {
+                            applyParallelJoinPressure(sqlExecutionContext, config, false);
+                        }
                         if (!runFaultParallel) {
                             sqlExecutionContext.setParallelFilterEnabled(savedParallelFilter);
                             sqlExecutionContext.setParallelGroupByEnabled(savedParallelGroupBy);
+                            sqlExecutionContext.setParallelHashJoinEnabled(savedParallelHashJoin);
                             sqlExecutionContext.setParallelHashJoinGroupByEnabled(savedParallelHashJoinGroupBy);
                             sqlExecutionContext.setParallelHorizonJoinEnabled(savedParallelHorizonJoin);
                             sqlExecutionContext.setParallelReadParquetEnabled(savedParallelReadParquet);
@@ -225,7 +294,7 @@ public final class QueryFuzzDriver {
                     final long postGenS0 = rnd.getSeed0();
                     final long postGenS1 = rnd.getSeed1();
                     rnd.reset(preGenS0, preGenS1);
-                    final String spellingSql = QueryGenerator.generate(rnd, tables, BindContext.plainSpelling(), injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isGroupingSetsEnabled(), config).sql();
+                    final String spellingSql = QueryGenerator.generate(rnd, tables, BindContext.plainSpelling(), injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isGroupingSetsEnabled(), config.isEquiJoinEnabled(), config).sql();
                     Assert.assertTrue(
                             "plain spelling drew a different rnd stream for: " + query.sql(),
                             rnd.getSeed0() == postGenS0 && rnd.getSeed1() == postGenS1
@@ -254,9 +323,9 @@ public final class QueryFuzzDriver {
                         long bindS1 = rnd.nextLong();
                         rnd.reset(preGenS0, preGenS1);
                         BindContext ctx = new BindContext(new Rnd(bindS0, bindS1), CONSTANT_BIND_PROBABILITY_PCT);
-                        GeneratedQuery bindForm = QueryGenerator.generate(rnd, tables, ctx, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isGroupingSetsEnabled(), config);
-                        if (ctx.getBindValues().size() > 0) {
-                            query = query.withBind(bindForm.sql(), ctx.getBindNames(), ctx.getBindValues());
+                        GeneratedQuery bindForm = QueryGenerator.generate(rnd, tables, ctx, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isGroupingSetsEnabled(), config.isEquiJoinEnabled(), config);
+                        if (ctx.getBindValues().size() > 0 || ctx.getLimitValue() != null) {
+                            query = query.withBind(bindForm.sql(), ctx.getBindNames(), ctx.getBindValues(), ctx.getLimitValue());
                             bindGen++;
                             LOG.info().$("fuzz bind: ").$safe(query.bindSql()).$();
                         }
@@ -267,6 +336,7 @@ public final class QueryFuzzDriver {
                         serial++;
                         sqlExecutionContext.setParallelFilterEnabled(false);
                         sqlExecutionContext.setParallelGroupByEnabled(false);
+                        sqlExecutionContext.setParallelHashJoinEnabled(false);
                         sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
                         sqlExecutionContext.setParallelHorizonJoinEnabled(false);
                         sqlExecutionContext.setParallelReadParquetEnabled(false);
@@ -274,12 +344,32 @@ public final class QueryFuzzDriver {
                         sqlExecutionContext.setParallelWindowJoinEnabled(false);
                         LOG.info().$("fuzz serial: ").$safe(query.sql()).$();
                     }
+                    final boolean isPressured = query.shape() == QueryShape.EQUI_JOIN;
+                    applyParallelJoinPressure(sqlExecutionContext, config, isPressured);
                     try {
                         result = runner.run(query);
+                        // Every equi-join query that the axes found whole also runs under a
+                        // cancellation, so that the run cancels the parallel hash join far more
+                        // often than the fault queries, one in twenty of which is an equi-join,
+                        // would: in its builds, its probe tasks, its continuations and its
+                        // counts, alone, stacked and swapped. A cancelled query that fails the
+                        // fault's oracle fails the run; any other outcome leaves the result of the
+                        // comparisons as it is.
+                        if (isPressured && isFaultPhase && !result.isFailed() && !result.isSkipped()
+                                && runner.isFaultTypeAvailable(FaultType.CANCEL)) {
+                            final QueryRunner.Result cancelResult = runner.runCancelFault(query, !disableParallel);
+                            if (cancelResult.isFailed()) {
+                                result = cancelResult;
+                            }
+                        }
                     } finally {
+                        if (isPressured) {
+                            applyParallelJoinPressure(sqlExecutionContext, config, false);
+                        }
                         if (disableParallel) {
                             sqlExecutionContext.setParallelFilterEnabled(savedParallelFilter);
                             sqlExecutionContext.setParallelGroupByEnabled(savedParallelGroupBy);
+                            sqlExecutionContext.setParallelHashJoinEnabled(savedParallelHashJoin);
                             sqlExecutionContext.setParallelHashJoinGroupByEnabled(savedParallelHashJoinGroupBy);
                             sqlExecutionContext.setParallelHorizonJoinEnabled(savedParallelHorizonJoin);
                             sqlExecutionContext.setParallelReadParquetEnabled(savedParallelReadParquet);
@@ -308,16 +398,18 @@ public final class QueryFuzzDriver {
         }
         LOG.info().$("fuzz done: ").$(budget).$(" queries, ")
                 .$(serial).$(" serial, ")
-                .$(faultGen).$(" with fault injection (").$(runner.getFaultsFired()).$(" fired), ")
+                .$(faultGen).$(" with fault injection (").$(runner.getFaultsFired() - runner.getFaultsFired(FaultType.CANCEL)).$(" fired), ")
                 .$(bindGen).$(" with bind variant, ")
                 .$(spellingGen).$(" with plain spelling (").$(runner.getSpellingAxisRuns()).$(" compared), ")
                 .$(skipped).$(" skipped on expected errors, ")
                 .$(failures.size()).$(" failures")
                 .$();
         LOG.info().$("fuzz faults by type: ")
-                .$("FILE ").$(runner.getFaultsFired(FaultType.FILE)).$('/').$(runner.getFaultsArmed(FaultType.FILE))
+                .$("CANCEL ").$(runner.getFaultsFired(FaultType.CANCEL)).$('/').$(runner.getFaultsArmed(FaultType.CANCEL))
+                .$(", FILE ").$(runner.getFaultsFired(FaultType.FILE)).$('/').$(runner.getFaultsArmed(FaultType.FILE))
                 .$(", MALLOC ").$(runner.getFaultsFired(FaultType.MALLOC)).$('/').$(runner.getFaultsArmed(FaultType.MALLOC))
                 .$(", FUNCTION ").$(runner.getFaultsFired(FaultType.FUNCTION)).$('/').$(runner.getFaultsArmed(FaultType.FUNCTION))
+                .$(", QUERY_MEMORY_LIMIT ").$(runner.getFaultsFired(FaultType.QUERY_MEMORY_LIMIT)).$('/').$(runner.getFaultsArmed(FaultType.QUERY_MEMORY_LIMIT))
                 .$(" (fired/armed)")
                 .$();
         LogRecord shapeLog = LOG.info().$("fuzz shapes (compared/accepted/generated): ");
@@ -332,6 +424,49 @@ public final class QueryFuzzDriver {
                 .$(runner.getFusedAxisRuns()).$(" comparisons across ")
                 .$(generatedByShape[QueryShape.HASH_JOIN_GROUP_BY.ordinal()]).$(" equi-join GROUP BY queries; ")
                 .$(runner.getBuildChoiceRuns()).$(" runs picked the build per execution")
+                .$();
+        LOG.info().$("fuzz parallel join axis: ").$(runner.getParallelJoinAxisSelected()).$(" of ")
+                .$(runner.getParallelJoinAxisCompletedRuns()).$(" completed comparisons used the parallel hash join, ")
+                .$(runner.getParallelJoinAxisStacked()).$(" of them stacking two joins or more (at most ")
+                .$(runner.getParallelJoinAxisMaxStages()).$("), ")
+                .$(runner.getParallelJoinAxisSwapCandidates()).$(" whose first join may swap its inputs, ")
+                .$(runner.getParallelJoinAxisSwapped()).$(" whose execution swapped them; ")
+                .$(runner.getParallelJoinAxisRuns()).$(" comparisons across ")
+                .$(generatedByShape[QueryShape.EQUI_JOIN.ordinal()]).$(" equi-join queries; ")
+                .$(runner.getUntypedLimitAxisRuns()).$(" comparisons of bind forms whose LIMIT and SELECT list share an untyped $1")
+                .$();
+        LOG.info().$("fuzz parallel join pressure: ").$(runner.getParallelJoinAliasedRuns()).$(" executions with more frames than ring entries, ")
+                .$(runner.getParallelJoinNarrowedWindowRuns()).$(" with a window that narrowed, ")
+                .$(runner.getParallelJoinSingleFrameWindowRuns()).$(" ending with a window of one frame; ")
+                .$(runner.getParallelJoinPartialReadChecks()).$(" partial reads checked (")
+                .$(runner.getParallelJoinPartialReadStacked()).$(" stacked, ")
+                .$(runner.getParallelJoinPartialReadSwapped()).$(" swapped, ")
+                .$(runner.getParallelJoinPartialReadContinued()).$(" continued); ")
+                .$(runner.getParallelJoinReexecutionChecks()).$(" factories executed again (")
+                .$(runner.getParallelJoinReexecutionAbandoned()).$(" after an execution left part of the way); ")
+                .$(runner.getParallelJoinFirstReadRuns()).$(" executions under the rows a client reads first, ")
+                .$(runner.getParallelJoinFirstReadFormRuns()).$(" of which reached the join through an operator over it, ")
+                .$(runner.getParallelJoinLimitFormRuns()).$(" whose LIMIT reached the join from outside its own query; ")
+                .$(runner.getParallelJoinStepperCopyRuns()).$(" queries ran the stages' stepper copies (")
+                .$(runner.getParallelJoinStepperCopyStackedRuns()).$(" stacked in the query's orientation, ")
+                .$(runner.getParallelJoinStepperCopySwappedRuns()).$(" swapped on copies defined as they compiled, ")
+                .$(runner.getParallelJoinStepperCopySwappedStackedRuns()).$(" of them stacked), ")
+                .$(runner.getParallelJoinStepperSwitchRuns()).$(" of them defined after the compile (")
+                .$(runner.getParallelJoinStepperSwitchSwappedRuns()).$(" swapped, ")
+                .$(runner.getParallelJoinStepperFirstPassSwitchRuns()).$(" switched within the first pass); ")
+                .$(runner.getParallelJoinTimerRearmChecks()).$(" reads paused past the query timeout (")
+                .$(runner.getParallelJoinTimerRearmFrames()).$(" dispatched frames after the pause, ")
+                .$(runner.getParallelJoinTimerRearmContinued()).$(" continued a frame, ")
+                .$(runner.getParallelJoinTimerRearmRounds()).$(" ran a build's round, ")
+                .$(runner.getParallelJoinTimerRearmFusedBuilds()).$(" built a fused GROUP BY; ")
+                .$(runner.getParallelJoinTimerRearmCrossJoinSlaves()).$(" as a CROSS JOIN slave, ")
+                .$(runner.getParallelJoinTimerRearmIntersectSides()).$(" as INTERSECT side A)")
+                .$();
+        LOG.info().$("fuzz parallel join storage: ").$(runner.getParallelJoinOverColumnTopKeys()).$(" executions over a column top join key, ")
+                .$(runner.getParallelJoinOverParquetColumnTops()).$(" over column tops in Parquet tables, ")
+                .$(runner.getParallelJoinOverNonPartitioned()).$(" over non-partitioned tables, ")
+                .$(runner.getParallelJoinOverNonWal()).$(" over non-WAL tables, ")
+                .$(runner.getParallelJoinOverDroppedColumns()).$(" over tables with a dropped column")
                 .$();
         LOG.info().$("fuzz map page axis: ").$(runner.getMapPageAxisRuns()).$(" comparisons").$();
         LOG.info().$("fuzz stream axis: ").$(runner.getStreamAxisRuns()).$(" comparisons against the hash GROUP BY").$();
@@ -402,23 +537,43 @@ public final class QueryFuzzDriver {
         // completed comparisons: the serial arm and the fault branch never run the axis, and a
         // query that fails to compile fails in both plans. The guard fails a run only when a working
         // planner would select the fused plan this rarely with a chance below FUSED_SHARE_FALSE_ALARM.
-        // It holds the run to the same sample floor as the accepted rate above, and logs below it.
+        // It holds a run from MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD completed comparisons
+        // on, the accept floor or the smallest sample on which a planner that stops fusing fails,
+        // whichever is larger, and logs below it.
         final int fusedCompleted = runner.getFusedAxisCompletedRuns();
         if (config.isDiffFusedEnabled() && generatedByShape[QueryShape.HASH_JOIN_GROUP_BY.ordinal()] > 0) {
-            if (fusedCompleted < MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
-                LOG.info().$("fuzz fused axis below the sample size, NOT guarded this run: ")
-                        .$(fusedCompleted).$('/').$(MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR)
+            assertFusedAxisShare(runner.getFusedAxisSelected(), fusedCompleted);
+        }
+        // Guard the parallel join axis against going vacuous, as the fused axis is guarded above: it
+        // compares two different plans only when the pivot selected the parallel hash join.
+        final int parallelJoinCompleted = runner.getParallelJoinAxisCompletedRuns();
+        if (config.isDiffParallelJoinEnabled() && generatedByShape[QueryShape.EQUI_JOIN.ordinal()] > 0) {
+            if (parallelJoinCompleted < MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+                LOG.info().$("fuzz parallel join axis below the sample size, NOT guarded this run: ")
+                        .$(parallelJoinCompleted).$('/').$(MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR)
                         .$(" completed comparisons; raise -D").$(FuzzConfig.QUERIES_PROP).$(" to guard it")
                         .$();
             } else {
-                final int fusedSelected = runner.getFusedAxisSelected();
+                final int parallelJoinSelected = runner.getParallelJoinAxisSelected();
                 Assert.assertFalse(
-                        "the fused hash join GROUP BY ran on only " + fusedSelected + " of " + fusedCompleted
-                                + " completed comparisons, which a planner that fuses " + Math.round(100 * FUSED_SHARE_BASELINE)
+                        "the parallel hash join ran on only " + parallelJoinSelected + " of " + parallelJoinCompleted
+                                + " completed comparisons, which a planner that runs it on " + Math.round(100 * PARALLEL_JOIN_SHARE_BASELINE)
                                 + "% of them does with probability "
-                                + binomialLowerTail(fusedSelected, fusedCompleted, FUSED_SHARE_BASELINE)
-                                + "; the fused on/off axis looks vacuous",
-                        isFusedShareImplausible(fusedSelected, fusedCompleted)
+                                + binomialLowerTail(parallelJoinSelected, parallelJoinCompleted, PARALLEL_JOIN_SHARE_BASELINE)
+                                + "; the parallel join axis looks vacuous",
+                        isParallelJoinShareImplausible(parallelJoinSelected, parallelJoinCompleted)
+                );
+                // The same for the stacking: a planner that stops absorbing a star's later joins runs
+                // every one of them as an ordinary join over a one-stage operator, which the axis
+                // still finds equal to the ordinary plan.
+                final int parallelJoinStacked = runner.getParallelJoinAxisStacked();
+                Assert.assertFalse(
+                        "the parallel hash join stacked two joins or more in only " + parallelJoinStacked + " of its "
+                                + parallelJoinSelected + " runs, which a planner that stacks " + Math.round(100 * STACKED_SHARE_BASELINE)
+                                + "% of them does with probability "
+                                + binomialLowerTail(parallelJoinStacked, parallelJoinSelected, STACKED_SHARE_BASELINE)
+                                + "; the star joins look unstacked",
+                        isStackedShareImplausible(parallelJoinStacked, parallelJoinSelected)
                 );
             }
         }
@@ -459,7 +614,7 @@ public final class QueryFuzzDriver {
         // engine's FilesFacade is not a FailureFileFacade - so it reads as "armed 0, fired 0" and no
         // fire-count floor can see it. Assert the type is on offer instead.
         if (phase == Phase.DIFFERENTIAL || (phase == Phase.MIXED && !config.isFaultInjectionEnabled())) {
-            return;
+            return runner;
         }
         for (FaultType type : FaultType.values()) {
             Assert.assertTrue(
@@ -468,9 +623,11 @@ public final class QueryFuzzDriver {
             );
         }
         if (faultGen >= MIN_FAULT_QUERIES_FOR_FIRE_FLOOR) {
+            // The cancellations, which run next to the fault that each of these queries drew, do
+            // not stand in for it.
             Assert.assertTrue(
                     "fault injection ran on " + faultGen + " queries but no fault fired; the injector looks disarmed",
-                    runner.getFaultsFired() > 0
+                    runner.getFaultsFired() - runner.getFaultsFired(FaultType.CANCEL) > 0
             );
         }
         // The aggregate floor above cannot tell a live FUNCTION injector from a dead FILE one: a single
@@ -492,6 +649,31 @@ public final class QueryFuzzDriver {
                 );
             }
         }
+        return runner;
+    }
+
+    /**
+     * run()'s guard of the fused on/off axis, over the run's counts: it logs a run of fewer than
+     * MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD completed comparisons as not guarded, and fails a
+     * run of that many or more whose fused count isFusedShareImplausible() rejects.
+     * testFusedShareGuard calls it directly, on counts that no seeded run can be steered to.
+     */
+    static void assertFusedAxisShare(int fusedSelected, int fusedCompleted) {
+        if (!isFusedAxisGuarded(fusedCompleted)) {
+            LOG.info().$("fuzz fused axis below the sample size, NOT guarded this run: ")
+                    .$(fusedCompleted).$('/').$(MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD)
+                    .$(" completed comparisons; raise -D").$(FuzzConfig.QUERIES_PROP).$(" to guard it")
+                    .$();
+        } else {
+            Assert.assertFalse(
+                    "the fused hash join GROUP BY ran on only " + fusedSelected + " of " + fusedCompleted
+                            + " completed comparisons, which a planner that fuses " + Math.round(100 * FUSED_SHARE_BASELINE)
+                            + "% of them does with probability "
+                            + binomialLowerTail(fusedSelected, fusedCompleted, FUSED_SHARE_BASELINE)
+                            + "; the fused on/off axis looks vacuous",
+                    isFusedShareImplausible(fusedSelected, fusedCompleted)
+            );
+        }
     }
 
     /**
@@ -512,12 +694,39 @@ public final class QueryFuzzDriver {
     }
 
     /**
+     * Says whether run()'s guard holds a run of {@code completed} comparisons of the fused on/off
+     * axis to FUSED_SHARE_BASELINE, which it does from MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD
+     * on. Below that no fused count can fail the run, and run() logs the axis as not guarded.
+     */
+    static boolean isFusedAxisGuarded(int completed) {
+        return completed >= MIN_FUSED_AXIS_COMPARISONS_FOR_SHARE_GUARD;
+    }
+
+    /**
      * Says whether a working planner, one that runs FUSED_SHARE_BASELINE of the completed
      * comparisons on the fused plan, would run {@code selected} or fewer of {@code completed} on it
      * with a chance below FUSED_SHARE_FALSE_ALARM.
      */
     static boolean isFusedShareImplausible(int selected, int completed) {
         return binomialLowerTail(selected, completed, FUSED_SHARE_BASELINE) < FUSED_SHARE_FALSE_ALARM;
+    }
+
+    /**
+     * Says whether a working planner, one that runs PARALLEL_JOIN_SHARE_BASELINE of the completed
+     * comparisons on the parallel hash join, would run {@code selected} or fewer of
+     * {@code completed} on it with a chance below FUSED_SHARE_FALSE_ALARM.
+     */
+    static boolean isParallelJoinShareImplausible(int selected, int completed) {
+        return binomialLowerTail(selected, completed, PARALLEL_JOIN_SHARE_BASELINE) < FUSED_SHARE_FALSE_ALARM;
+    }
+
+    /**
+     * Says whether a working planner, one that stacks two joins or more into STACKED_SHARE_BASELINE
+     * of the parallel hash joins it runs, would stack {@code stacked} or fewer of {@code selected}
+     * with a chance below FUSED_SHARE_FALSE_ALARM.
+     */
+    static boolean isStackedShareImplausible(int stacked, int selected) {
+        return binomialLowerTail(stacked, selected, STACKED_SHARE_BASELINE) < FUSED_SHARE_FALSE_ALARM;
     }
 
     static AssertionError buildFailure(ObjList<QueryRunner.Result> failures) {
@@ -532,6 +741,24 @@ public final class QueryFuzzDriver {
         }
         // Chain the first cause so the stack trace still points at real source.
         return new AssertionError(sb.toString(), failures.getQuick(0).getFailure());
+    }
+
+    // Puts the run's equi-join queries under the frame pressure that the config picked, or lifts it.
+    private static void applyParallelJoinPressure(SqlExecutionContext sqlExecutionContext, FuzzConfig config, boolean isOn) {
+        if (config.getParallelJoinFrameMaxRows() > 0) {
+            if (isOn) {
+                sqlExecutionContext.changePageFrameSizes(1, config.getParallelJoinFrameMaxRows());
+            } else {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        }
+        if (config.getParallelJoinDispatchLimit() > -1) {
+            if (isOn) {
+                AbstractCairoTest.staticOverrides.setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, config.getParallelJoinDispatchLimit());
+            } else {
+                AbstractCairoTest.staticOverrides.setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, (String) null);
+            }
+        }
     }
 
     /**
@@ -555,7 +782,13 @@ public final class QueryFuzzDriver {
      * compiling until whoever adds it declares whether a zero-query run is legitimate for it.
      */
     private static String describeUngeneratableShape(QueryShape shape, FuzzConfig config, ObjList<FuzzTable> tables) {
+        if (config.isEquiJoinFocusEnabled() && shape != QueryShape.EQUI_JOIN && shape != QueryShape.HASH_JOIN_GROUP_BY) {
+            return "-D" + FuzzConfig.EQUI_JOIN_FOCUS_PROP + "=true";
+        }
         return switch (shape) {
+            case EQUI_JOIN -> config.isEquiJoinEnabled()
+                    ? describeMissingJoinTables(tables)
+                    : "-D" + FuzzConfig.EQUI_JOIN_PROP + "=false";
             case GROUP_BY, SAMPLE_BY, SIMPLE -> null;
             case GROUPING_SETS -> config.isGroupingSetsEnabled()
                     ? null
@@ -642,15 +875,17 @@ public final class QueryFuzzDriver {
         }
     }
 
-    static void logSchema(FuzzTable t) {
+    static void logSchema(FuzzTable t, int rows) {
         StringBuilder sb = new StringBuilder("fuzz schema ").append(t.getName())
-                .append(" (parquet=").append(t.getParquetMode());
+                .append(" (rows=").append(rows)
+                .append(" parquet=").append(t.getParquetMode());
         if (t.getParquetPartitions() != null) {
             sb.append(" partitions=[").append(t.getParquetPartitions()).append(']');
         }
         if (t.getCompositeDay() != null) {
             sb.append(" composite=").append(t.getCompositeDay());
         }
+        sb.append(" storage=").append(t.getStorage().describe());
         sb.append("):");
         for (int j = 0, n = t.getColumnCount(); j < n; j++) {
             FuzzColumn c = t.getColumn(j);
@@ -661,6 +896,14 @@ public final class QueryFuzzDriver {
         }
         String message = sb.toString();
         LOG.info().$safe(message).$();
+    }
+
+    private static int minFusedAxisComparisonsForShareGuard() {
+        int completed = MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR;
+        while (!isFusedShareImplausible(0, completed)) {
+            completed++;
+        }
+        return completed;
     }
 
     private static BufferedWriter openDump(String path) throws IOException {

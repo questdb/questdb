@@ -28,8 +28,10 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
-import io.questdb.cairo.vm.NullMemoryCMR;
+import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
+import io.questdb.cairo.arr.BorrowedArray;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -42,6 +44,8 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.vm.NullMemoryCMR;
+import io.questdb.cairo.vm.Vm;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.join.FrozenHashJoinBuild;
@@ -49,6 +53,7 @@ import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
+import io.questdb.std.DirectByteSequenceView;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -58,16 +63,24 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.CharSink;
+import io.questdb.std.str.DirectString;
+import io.questdb.std.str.StableStringSource;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8SplitString;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
+
+import java.util.Arrays;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
+import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
 
 /**
  * The page frames of a fused hash join's build input for one execution, and the payload source
@@ -80,20 +93,24 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
  * Matches land on build rows in no particular order, so consecutive matches often sit in
  * different frames, and a reader cannot afford to rebind a record per match. The owner therefore
  * lays out the page address of every payload column of every native frame in one flat table, once
- * per execution, and every reader's fixed-size and SYMBOL getters read through it, returning the
- * nulls a page frame record returns for a column the frame lacks. A Parquet frame, and a getter
- * without such a path, reads through the reader's own page frame memory pool and record over the
- * shared, read-only address cache. That pool decodes the payload columns of a Parquet frame alone:
+ * per execution, with the aux page address and both page sizes of a STRING, VARCHAR, BINARY or
+ * ARRAY column, and every reader's fixed-size, SYMBOL and var-size getters read through it,
+ * returning the nulls a page frame record returns for a column the frame lacks. A Parquet frame,
+ * and a getter without such a path, a wide decimal or a LONG256 read where it lives, reads through
+ * the reader's own page frame memory pool and record over the shared, read-only address cache.
+ * That pool decodes the payload columns of a Parquet frame alone:
  * no reader reads another column of the build scan, such as a key, which the key table holds, or a
  * column that only the build's own filters read. Every reader of the execution decodes and caches
  * the row groups that its own matches land on, so the readers share the configured Parquet decode
  * cache budget, see {@link #HashJoinBuildFrames(CairoConfiguration, IntList, RecordMetadata, int)},
  * and a reader whose matches alternate between more row groups than its share holds decodes them
- * again. To spare the readers that cost, the owner copies a payload that fits the copy whenever
+ * again. A parallel hash join's output reader, which reads the payload of every joined row, takes
+ * the whole budget instead, as the serial hash join's reader of its build does; see
+ * {@link #setOutputReaders(boolean)}. To spare the readers that cost, the owner copies a payload that fits the copy whenever
  * the build's Parquet frames decode past a reader's share, see
  * {@link #isReaderCacheExceeded(long)}, for a probe whose matches can land on as many of those
  * frames as the copy decodes, and otherwise when the probe repays the copy; see
- * {@code AsyncHashJoinGroupByAtom.maybeCopyPayload()}. A payload that the copy cannot hold keeps
+ * {@code HashJoinBuildStage.maybeCopyPayload()}. A payload that the copy cannot hold keeps
  * that cost.
  * <p>
  * Reading a column where it lives costs a cache line per payload column per match, which a probe
@@ -108,9 +125,12 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
  * its thread, see {@link #beginCopy}. Only fixed-size payload columns copy; a build with any other
  * payload column keeps reading where the columns live.
  */
-public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCloseable {
+public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable, QuietCloseable {
     // The copy pass checks the breaker once per this many rows; a power of two.
     private static final int COPY_ROWS_PER_CHECK = 64 * 1024;
+    // The source of the strings that a reader reads from a native frame, whose pages stay mapped
+    // until the execution ends.
+    private static final StableStringSource STABLE = () -> true;
     private final PageFrameAddressCache addressCache = new PageFrameAddressCache();
     private final CairoConfiguration configuration;
     // Byte offset of each payload column within a copied row; empty when the payload cannot be copied.
@@ -123,9 +143,18 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
     // the planner admits as fixed-size alone; see isReaderCacheExceeded().
     private final int decodedRowSize;
     private final LongList frameRowCounts = new LongList();
+    // True when a payload column is a STRING, VARCHAR, BINARY or ARRAY, whose native reads need the
+    // aux page and both page sizes as well; see payloadAuxAddresses.
+    private final boolean hasVarSizePayload;
     // Page address of payload column c of native frame f at f * payloadColumns.length + c; zero for a
     // column the frame lacks, and for every column of a Parquet frame, which the readers decode.
     private final LongList payloadAddresses = new LongList();
+    // For a payload with a var-size column, laid out as payloadAddresses: the aux page address and
+    // the sizes of both pages of each column of each native frame, zero for a fixed-size column, a
+    // column the frame lacks and a Parquet frame; empty for a payload of fixed-size columns alone.
+    private final LongList payloadAuxAddresses = new LongList();
+    private final LongList payloadAuxSizes = new LongList();
+    private final LongList payloadSizes = new LongList();
     // The build scan columns of the payload, the only columns of a Parquet frame that a reader's pool
     // decodes; every pool reads it, and none changes it.
     private final IntHashSet payloadColumnSet = new IntHashSet();
@@ -134,13 +163,31 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
     private final boolean[] payloadSymbols;
     // Column type tag of each payload column, in payload order.
     private final int[] payloadTypes;
+    // Build scan columns that probe readers decode from Parquet frames; equal to payloadColumnSet
+    // when no narrower probe projection was provided.
+    private final IntHashSet probeColumnSet;
+    // Per-payload-column decode mask for narrowed probe readers, or null when probe readers decode
+    // every payload column.
+    @Nullable
+    private final boolean[] probeDecodedPayload;
+    // Bytes a row that a worker probe reader decodes a Parquet frame to: the size of the distinct
+    // fixed-size columns in probeColumnSet, zero when probe readers decode no build column.
+    private final int probeDecodedRowSize;
     // The most probe readers that one execution reads through, which share the Parquet decode cache budget.
     private final int readerCount;
     // The copied payload of this execution, or zero while readers read the columns where they live.
     // The owner writes it before the probes are dispatched, which publishes it to their workers.
     private long copyAddress;
     private long copyCapacity;
+    // The rows of the copy, which a reader's positioning asserts its locators against.
+    private long copyRowCount;
     private PageFrameCursor frameCursor;
+    // True while the readers that newReader() creates read a parallel hash join's output, which take
+    // the whole Parquet decode cache budget; see setOutputReaders().
+    private boolean isOutputReaders;
+    // The bits of a locator that hold the row within its frame, as many as the largest frame of the
+    // execution needs; the frame index takes the bits above them. See Reader.locator().
+    private int locatorRowBits;
     @Nullable
     private MemoryTracker memoryTracker;
     // The copy that copyRows() fills until publishCopy() hands it to the readers; zero otherwise.
@@ -164,13 +211,31 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
      * cursor that walks its frames in order: the readers of an execution hold at most
      * max(budget, readerCount * budget / 4) between them, and a reader whose matches land on more
      * row groups than its share holds decodes them again, see {@link #isReaderCacheExceeded(long)}.
-     * The copy readers walk the build's frames in order, and keep the configured budget.
+     * The copy readers walk the build's frames in order, and keep the configured budget, and so does
+     * a parallel hash join's output reader, one of the {@code readerCount}; see
+     * {@link #setOutputReaders(boolean)}.
      */
     public HashJoinBuildFrames(
             CairoConfiguration configuration,
             IntList payloadColumns,
             RecordMetadata buildMetadata,
             int readerCount
+    ) {
+        this(configuration, payloadColumns, buildMetadata, readerCount, null);
+    }
+
+    /**
+     * Frames whose probe readers, at most {@code readerCount} of them per execution, share the
+     * configured Parquet decode cache budget and decode only {@code probeColumnSet} from Parquet
+     * frames (a subset of {@code payloadColumns}, or all payload columns when null), while copy
+     * readers and parallel hash join output readers decode every column of {@code payloadColumns}.
+     */
+    public HashJoinBuildFrames(
+            CairoConfiguration configuration,
+            IntList payloadColumns,
+            RecordMetadata buildMetadata,
+            int readerCount,
+            @Nullable IntHashSet probeColumnSet
     ) {
         assert readerCount > 0;
         this.configuration = configuration;
@@ -181,6 +246,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
         this.payloadTypes = new int[n];
         final int[] offsets = new int[n];
         boolean isCopyable = n > 0;
+        boolean hasVarSizePayload = false;
         int decodedRowSize = 0;
         int offset = 0;
         int rowAlignment = 1;
@@ -191,8 +257,10 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
             this.payloadColumns[i] = column;
             this.payloadSymbols[i] = type == ColumnType.SYMBOL;
             this.payloadTypes[i] = type;
-            payloadColumnSet.add(column);
-            decodedRowSize += Math.max(ColumnType.sizeOf(columnType), 0);
+            if (payloadColumnSet.add(column)) {
+                decodedRowSize += Math.max(ColumnType.sizeOf(columnType), 0);
+            }
+            hasVarSizePayload |= isVarSize(type);
             final int size = getCopySize(type);
             if (size < 0) {
                 isCopyable = false;
@@ -205,9 +273,94 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
                 rowAlignment = Math.max(rowAlignment, alignment);
             }
         }
+        if (probeColumnSet == null) {
+            this.probeColumnSet = payloadColumnSet;
+            this.probeDecodedPayload = null;
+            this.probeDecodedRowSize = decodedRowSize;
+        } else {
+            int probeDecodedRowSize = 0;
+            this.probeColumnSet = new IntHashSet();
+            for (int i = 0, m = probeColumnSet.size(); i < m; i++) {
+                final int column = probeColumnSet.get(i);
+                assert payloadColumnSet.contains(column);
+                this.probeColumnSet.add(column);
+                probeDecodedRowSize += Math.max(ColumnType.sizeOf(buildMetadata.getColumnType(column)), 0);
+            }
+            boolean[] decoded = null;
+            for (int i = 0; i < n; i++) {
+                if (!this.probeColumnSet.contains(this.payloadColumns[i])) {
+                    if (decoded == null) {
+                        decoded = new boolean[n];
+                        Arrays.fill(decoded, 0, i, true);
+                    }
+                } else if (decoded != null) {
+                    decoded[i] = true;
+                }
+            }
+            this.probeDecodedPayload = decoded;
+            this.probeDecodedRowSize = probeDecodedRowSize;
+        }
         this.copyOffsets = isCopyable ? offsets : new int[0];
         this.copyRowSize = isCopyable ? (offset + rowAlignment - 1) & -rowAlignment : 0;
         this.decodedRowSize = decodedRowSize;
+        this.hasVarSizePayload = hasVarSizePayload;
+    }
+
+    /**
+     * The times that a reader bound its page frame record to another frame, for a read that the
+     * reader's address table cannot serve: a read of a Parquet frame, or of a wide decimal or a
+     * LONG256 that the reader does not copy. Every other read of a native frame, var-size columns
+     * included, goes through the table, so a test reads it to see that it binds none for them.
+     */
+    @TestOnly
+    public static long getRecordBindCount(HashJoinPayloadSource.Reader reader) {
+        return ((Reader) reader).recordBindCount;
+    }
+
+    /**
+     * The bytes of decoded Parquet row groups that a reader's cache holds now.
+     */
+    @TestOnly
+    public static long getReaderCachedBytes(HashJoinPayloadSource.Reader reader) {
+        return ((Reader) reader).pool.getCachedBytes();
+    }
+
+    /**
+     * The bytes of the Parquet decode cache that a reader caches decoded row groups in: a probe
+     * reader's share of the configured budget, see {@link #getReaderCacheSize()}, or, for an output
+     * reader, the whole budget; see {@link #setOutputReaders(boolean)}.
+     */
+    @TestOnly
+    public static long getReaderCacheSize(HashJoinPayloadSource.Reader reader) {
+        return ((Reader) reader).cacheSize;
+    }
+
+    /**
+     * The Parquet frames that a reader decoded since the execution bound it: a frame counts once for
+     * each time the reader decodes it, again after its cache evicted it, and not for a match that its
+     * cache serves. A copy decodes nothing through the probes' readers.
+     */
+    @TestOnly
+    public static long getReaderFrameDecodeCount(HashJoinPayloadSource.Reader reader) {
+        return ((Reader) reader).pool.getRecordFrameDecodeCount();
+    }
+
+    /**
+     * The build-scan frame columns that a reader's pool decodes from Parquet frames: the probe
+     * projection for a probe reader, or all payload columns for an output or copy reader.
+     */
+    @TestOnly
+    public static IntHashSet getReaderProjection(HashJoinPayloadSource.Reader reader) {
+        return ((Reader) reader).decodeColumns;
+    }
+
+    /**
+     * True when the reader checks a per-payload-column decode mask rather than decoding every
+     * payload column.
+     */
+    @TestOnly
+    public static boolean hasReaderDecodeMask(HashJoinPayloadSource.Reader reader) {
+        return ((Reader) reader).decodedPayload != null;
     }
 
     /**
@@ -240,7 +393,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
             // A copy reader walks its frames in order, and the MONOTONIC hint caps its cache at four
             // row groups and a quarter of its budget, so it keeps the configured budget rather than
             // a probe reader's share.
-            copyReaders.add(new Reader(configuration.getSqlParquetCacheMemorySize()));
+            copyReaders.add(new Reader(configuration.getSqlParquetCacheMemorySize(), payloadColumnSet, null));
         }
         pendingCopyAddress = Unsafe.malloc(size, MemoryTag.NATIVE_JOIN_MAP, memoryTracker);
         pendingCopySize = size;
@@ -253,11 +406,13 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
     /**
      * Closes the execution's frame cursor. Only call once every probe and reader of the execution is closed.
      */
+    @Override
     public void clear() {
         Throwable failure = Misc.freeObjListAndKeepObjectsBestEffort(null, copyReaders);
         if (copyAddress != 0) {
             copyAddress = Unsafe.free(copyAddress, copyCapacity, MemoryTag.NATIVE_JOIN_MAP, memoryTracker);
             copyCapacity = 0;
+            copyRowCount = 0;
         }
         if (pendingCopyAddress != 0) {
             pendingCopyAddress = Unsafe.free(pendingCopyAddress, pendingCopySize, MemoryTag.NATIVE_JOIN_MAP, memoryTracker);
@@ -268,7 +423,11 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
         failure = Misc.freeBestEffort(failure, addressCache);
         frameRowCounts.clear();
         payloadAddresses.clear();
+        payloadAuxAddresses.clear();
+        payloadAuxSizes.clear();
+        payloadSizes.clear();
         rowCount = 0;
+        locatorRowBits = 0;
         memoryTracker = null;
         CairoException.rethrowCleanupFailure(failure);
     }
@@ -321,13 +480,20 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
             if ((ordinal & (COPY_ROWS_PER_CHECK - 1)) == 0) {
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             }
-            copyReader.positionRow(build.getRowId(ordinal));
+            copyReader.positionRowId(build.getRowId(ordinal));
             copyRow(copyReader, row);
         }
     }
 
     public PageFrameAddressCache getAddressCache() {
         return addressCache;
+    }
+
+    /**
+     * Bytes of the execution's payload copy, zero without one.
+     */
+    public long getCopySize() {
+        return copyCapacity;
     }
 
     public int getFrameCount() {
@@ -356,6 +522,33 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
     }
 
     /**
+     * The id of the build row that a locator of a reader that reads the payload where it lives
+     * names, see {@link HashJoinPayloadSource.Reader#locator()}: {@link Rows#toRowID(int, long)} of
+     * its frame and its row within the frame.
+     */
+    @TestOnly
+    public long getLocatorRowId(long locator) {
+        assert copyAddress == 0;
+        return Rows.toRowID((int) (locator >>> locatorRowBits), locator & ((1L << locatorRowBits) - 1));
+    }
+
+    /**
+     * A bound on the locators that the execution's readers may hand out, see
+     * {@link HashJoinPayloadSource.Reader#locator()}: the copy's last ordinal, or, while the readers
+     * read the payload where it lives, the frame count shifted past the row bits, less one, since
+     * every frame's rows fit the row bits, which the last row of a last frame as large as the largest
+     * reaches; -1 for a build scan without frames. A caller that keeps locators in fewer bits than a
+     * LONG's checks that this one fits. Call it once the frames are loaded and the copy, if any,
+     * published.
+     */
+    public long getMaxLocator() {
+        if (copyAddress != 0) {
+            return copyRowCount - 1;
+        }
+        return ((long) frameRowCounts.size() << locatorRowBits) - 1;
+    }
+
+    /**
      * The open frame cursor, which serves the build input's symbol tables.
      */
     public SymbolTableSource getSymbolTableSource() {
@@ -372,22 +565,29 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
     }
 
     /**
-     * True when Parquet frames of this many rows in all decode to more than a probe reader's share
-     * of the decode cache, {@link #getReaderCacheSize()}. A reader decodes the payload columns of a
-     * frame for all its rows, and keeps the frames it decoded until they fill its share, after which
-     * it evicts the least recently used one, so a reader whose matches keep moving between more
-     * frames than its share holds decodes them again and again.
+     * True when Parquet frames of this many rows in all decode past a reader's decode cache: either
+     * the columns in {@code probeColumnSet} exceed a probe reader's share
+     * ({@link #getReaderCacheSize()}) when worker probe readers decode build columns, or the full
+     * payload exceeds the output reader's full budget
+     * ({@code cairo.sql.parquet.cache.memory.size}). A reader decodes its columns of a frame for
+     * all its rows, and keeps the frames it decoded until they fill its cache, after which it
+     * evicts the least recently used one, so a reader whose matches keep moving between more frames
+     * than its cache holds decodes them again and again.
      * <p>
      * A reader decodes no other column of the build scan: neither a join key, which the key table
      * holds, nor a column that only the build's own filters read, its scan's WHERE filter and an
      * outer join's ON condition on the build alone, which the build decodes once per frame through
      * pools of its own. The planner admits only fixed-size payload columns, so a frame decodes to the
-     * payload's size a row, which the share's budget counts. A payload column that a type change
-     * turned from a var-size type into a fixed-size one after its partition became Parquet decodes
-     * from the stored text instead, which this count misses.
+     * payload's size a row, which the budget counts. A payload column that a type change turned
+     * from a var-size type into a fixed-size one after its partition became Parquet decodes from
+     * the stored text instead, which this count misses.
      */
     public boolean isReaderCacheExceeded(long parquetFrameRows) {
-        return parquetFrameRows > getReaderCacheSize() / Math.max(decodedRowSize, 1);
+        final long cacheSize = configuration.getSqlParquetCacheMemorySize();
+        if (probeDecodedRowSize > 0 && parquetFrameRows > getReaderCacheSize() / probeDecodedRowSize) {
+            return true;
+        }
+        return parquetFrameRows > cacheSize / Math.max(decodedRowSize, 1);
     }
 
     /**
@@ -400,26 +600,47 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
         assert frameCursor != null && frameRowCounts.size() == 0 && rowCount == 0;
         PageFrame frame;
         int frameIndex = 0;
+        long maxFrameRows = 1;
         while ((frame = frameCursor.next()) != null) {
             final long frameRows = frame.getPartitionHi() - frame.getPartitionLo();
             frameRowCounts.add(frameRows);
             addressCache.add(frameIndex++, frame);
             rowCount += frameRows;
+            maxFrameRows = Math.max(maxFrameRows, frameRows);
         }
+        locatorRowBits = Long.SIZE - Long.numberOfLeadingZeros(maxFrameRows - 1);
         final DirectLongList pageAddresses = addressCache.getPageAddresses();
+        final DirectLongList auxPageAddresses = addressCache.getAuxPageAddresses();
+        final DirectLongList pageSizes = addressCache.getPageSizes();
+        final DirectLongList auxPageSizes = addressCache.getAuxPageSizes();
         for (int f = 0; f < frameIndex; f++) {
             final boolean isNative = addressCache.getFrameFormat(f) == PartitionFormat.NATIVE
                     && addressCache.getPartitionFrameState(f) == 0;
             final int columnOffset = addressCache.toColumnOffset(f);
-            for (int column : payloadColumns) {
-                payloadAddresses.add(isNative ? pageAddresses.get(columnOffset + column) : 0);
+            for (int c = 0, n = payloadColumns.length; c < n; c++) {
+                final long index = columnOffset + payloadColumns[c];
+                payloadAddresses.add(isNative ? pageAddresses.get(index) : 0);
+                if (hasVarSizePayload) {
+                    final boolean isDirectVarSize = isNative && isVarSize(payloadTypes[c]);
+                    payloadAuxAddresses.add(isDirectVarSize ? auxPageAddresses.get(index) : 0);
+                    payloadSizes.add(isDirectVarSize ? pageSizes.get(index) : 0);
+                    payloadAuxSizes.add(isDirectVarSize ? auxPageSizes.get(index) : 0);
+                }
             }
         }
     }
 
+    /**
+     * A reader whose cache takes a probe reader's share of the Parquet decode cache budget and
+     * decodes {@code probeColumnSet}, see {@link #getReaderCacheSize()}, or, while
+     * {@link #setOutputReaders(boolean)} says so, takes the whole budget and decodes
+     * {@code payloadColumnSet}.
+     */
     @Override
     public HashJoinPayloadSource.Reader newReader() {
-        return new Reader(getReaderCacheSize());
+        return isOutputReaders
+                ? new Reader(configuration.getSqlParquetCacheMemorySize(), payloadColumnSet, null)
+                : new Reader(getReaderCacheSize(), probeColumnSet, probeDecodedPayload);
     }
 
     /**
@@ -433,8 +654,23 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
         Misc.freeObjListAndKeepObjects(copyReaders);
         copyAddress = pendingCopyAddress;
         copyCapacity = pendingCopySize;
+        copyRowCount = pendingCopySize / copyRowSize;
         pendingCopyAddress = 0;
         pendingCopySize = 0;
+    }
+
+    /**
+     * Makes the readers that {@link #newReader()} creates from here on, until a call with false, the
+     * readers of a parallel hash join's output, which take the whole Parquet decode cache budget
+     * rather than a probe reader's share of it. The join's consumer positions its output reader on
+     * the match of every row it returns, in the probe's order, so the reader decodes the row groups
+     * that the matches land on as the serial hash join's reader of its build does, with the budget
+     * that one has: a share of it would decode a build whose payload outgrew the share again and
+     * again. The probe slots' readers keep their shares, and so do the readers of the fused GROUP BY,
+     * which has no output reader. A reader keeps its budget for the life of the frames.
+     */
+    public void setOutputReaders(boolean isOutputReaders) {
+        this.isOutputReaders = isOutputReaders;
     }
 
     /**
@@ -445,25 +681,64 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
     }
 
     /**
-     * Opens the build scan's page frame cursor for an execution and walks its frames:
-     * {@link #open} and {@link #loadFrames()} in one call. On failure the caller's cleanup path
-     * calls {@link #clear()}.
+     * Opens the build scan's page frame cursor in {@code ORDER_ASC} for an execution and walks its
+     * frames: {@link #open(RecordCursorFactory, SqlExecutionContext)} and {@link #loadFrames()} in
+     * one call. On failure the caller's cleanup path calls {@link #clear()}.
      */
+    @TestOnly
     public void of(RecordCursorFactory buildFactory, SqlExecutionContext executionContext) throws SqlException {
         open(buildFactory, executionContext);
         loadFrames();
     }
 
     /**
-     * Opens the build scan's page frame cursor for an execution and reads no frame of it. The
-     * cursor serves the build input's symbol tables from here on; {@link #loadFrames()} walks its
-     * frames. On failure the caller's cleanup path calls {@link #clear()}.
+     * {@link #open(RecordCursorFactory, int, SqlExecutionContext)} in {@code ORDER_ASC}.
      */
+    @TestOnly
     public void open(RecordCursorFactory buildFactory, SqlExecutionContext executionContext) throws SqlException {
-        assert frameCursor == null;
-        memoryTracker = executionContext.getMemoryTracker();
-        frameCursor = buildFactory.getPageFrameCursor(executionContext, ORDER_ASC);
-        addressCache.of(buildFactory.getMetadata(), frameCursor);
+        open(buildFactory, ORDER_ASC, executionContext);
+    }
+
+    /**
+     * Opens the build scan's page frame cursor for an execution, in the build input's order, and
+     * reads no frame of it. The cursor serves the build input's symbol tables from here on;
+     * {@link #loadFrames()} walks its frames, in the cursor's order: an {@code ORDER_DESC} scan hands
+     * over its last frame first. A build that has to chain each key's rows as the serial hash join
+     * chains them for the input's cursor opens the frames in the order of the input's scan and walks
+     * each frame's rows in it too; see {@code IntHashJoinBuild.appendFrame()}. On failure the
+     * caller's cleanup path calls {@link #clear()}.
+     *
+     * @param order {@code ORDER_ASC} or {@code ORDER_DESC}
+     */
+    public void open(RecordCursorFactory buildFactory, int order, SqlExecutionContext executionContext) throws SqlException {
+        assert order == ORDER_ASC || order == ORDER_DESC;
+        // The tracker of the execution as it stood before the cursor opened: opening a query's
+        // outermost factory registers the query, which may bind a tracker of its own.
+        final MemoryTracker memoryTracker = executionContext.getMemoryTracker();
+        open0(buildFactory.getPageFrameCursor(executionContext, order), buildFactory.getMetadata(), memoryTracker);
+    }
+
+    /**
+     * Adopts the build scan's page frame cursor, which the caller opened, for an execution and reads
+     * no frame of it, as {@link #open(RecordCursorFactory, int, SqlExecutionContext)} does with the
+     * cursor it opens. The frames own the cursor from here on, whether this returns or throws:
+     * {@link #clear()} closes it, which the caller's cleanup path calls on failure. A caller that has
+     * to read a cursor before it knows which role the cursor takes, such as a hash join that decides
+     * which input to build from by the inputs' sizes, opens the cursor itself and hands it over.
+     *
+     * @param frameCursor   the open page frame cursor of the build scan, which the frames adopt
+     * @param buildMetadata the metadata of the factory that opened the cursor
+     */
+    public void open(PageFrameCursor frameCursor, RecordMetadata buildMetadata, SqlExecutionContext executionContext) {
+        open0(frameCursor, buildMetadata, executionContext.getMemoryTracker());
+    }
+
+    // A type whose values live in a data page that an aux page indexes.
+    private static boolean isVarSize(int type) {
+        return switch (type) {
+            case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.BINARY, ColumnType.ARRAY -> true;
+            default -> false;
+        };
     }
 
     /**
@@ -536,6 +811,14 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
         }
     }
 
+    // Adopts the open cursor, and the tracker that the execution's copy is charged to.
+    private void open0(PageFrameCursor frameCursor, RecordMetadata buildMetadata, @Nullable MemoryTracker memoryTracker) {
+        assert this.frameCursor == null : "clear() the frames before opening them again";
+        this.frameCursor = frameCursor;
+        this.memoryTracker = memoryTracker;
+        addressCache.of(buildMetadata, frameCursor);
+    }
+
     private static final class BuildRecord extends PageFrameMemoryRecord {
         BuildRecord() {
             super(RECORD_A_LETTER);
@@ -550,19 +833,41 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
     /**
      * One probe's view of the build rows: payload column {@code i} reads build scan column
-     * {@code payloadColumns[i]} of the row that {@link #position(long)} selected.
+     * {@code payloadColumns[i]} of the row that {@link #position(long, long)} or
+     * {@link #positionLocator(long)} selected. Its locator is the build row's frame index above its
+     * row within the frame, in as few bits as the execution's largest frame needs, see
+     * {@link #getMaxLocator()}, while it reads the columns where they live, and the copied row's
+     * ordinal once the execution's copy is published.
      */
     private final class Reader implements HashJoinPayloadSource.Reader {
+        // The flyweights that the var-size getters return for a native frame, one per var-size
+        // payload column, and a second set for the B getters of STRING and VARCHAR; null for other
+        // columns. A native frame's pages stay mapped until the execution ends, so the strings are
+        // stable, as a page frame record's are over a native frame.
+        private final ObjList<BorrowedArray> arrays = new ObjList<>();
+        private final ObjList<DirectByteSequenceView> binaries = new ObjList<>();
+        // The bytes of the Parquet decode cache that the reader's pool caches decoded row groups in.
+        private final long cacheSize;
         // Scratch sinks of the copy pass, which reads the two wide decimals through a sink alone;
         // null for a payload without them.
         private final Decimal128 decimal128;
         private final Decimal256 decimal256;
+        // Build scan columns that this reader's pool decodes from Parquet frames.
+        private final IntHashSet decodeColumns;
+        // Per-payload-column decode mask for narrowed probe readers, or null when the reader decodes
+        // every payload column.
+        @Nullable
+        private final boolean[] decodedPayload;
         // One flyweight per LONG256 column over the copy, and a second set for getLong256B(), whose
         // contract is that it survives a getLong256A() on the same column; null for other columns.
-        private final Long256Impl[] long256A;
-        private final Long256Impl[] long256B;
+        private final ObjList<Long256Impl> long256A = new ObjList<>();
+        private final ObjList<Long256Impl> long256B = new ObjList<>();
         private final PageFrameMemoryPool pool;
         private final BuildRecord record = new BuildRecord();
+        private final ObjList<DirectString> stringsA = new ObjList<>();
+        private final ObjList<DirectString> stringsB = new ObjList<>();
+        private final ObjList<Utf8SplitString> varcharsA = new ObjList<>();
+        private final ObjList<Utf8SplitString> varcharsB = new ObjList<>();
         // Where the current frame's payload addresses start in the shared table.
         private int addressBase;
         // The copied row of the current match, or zero while the reader reads the columns where they live.
@@ -570,25 +875,49 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
         private int frameIndex = -1;
         // True while the current frame is native, so that getters read the shared address table.
         private boolean isDirect;
+        // The current row's locator: its ordinal while the reader reads the copy, its id otherwise.
+        private long locator;
+        // The times the record bound to another frame; see getRecordBindCount().
+        private long recordBindCount;
         // The frame the record is bound to; the record binds only for a read the table cannot serve.
         private int recordFrameIndex = -1;
         private long row;
 
-        private Reader(long cacheSize) {
+        private Reader(long cacheSize, IntHashSet decodeColumns, @Nullable boolean[] decodedPayload) {
+            assert decodedPayload == null || decodedPayload.length == payloadColumns.length;
+            this.cacheSize = cacheSize;
+            this.decodeColumns = decodeColumns;
+            this.decodedPayload = decodedPayload;
             pool = new PageFrameMemoryPool(configuration, cacheSize);
             final int n = payloadTypes.length;
-            long256A = new Long256Impl[n];
-            long256B = new Long256Impl[n];
+            long256A.setPos(n);
+            long256B.setPos(n);
+            arrays.setPos(n);
+            binaries.setPos(n);
+            stringsA.setPos(n);
+            stringsB.setPos(n);
+            varcharsA.setPos(n);
+            varcharsB.setPos(n);
             boolean hasDecimal128 = false;
             boolean hasDecimal256 = false;
             for (int i = 0; i < n; i++) {
                 switch (payloadTypes[i]) {
                     case ColumnType.LONG256 -> {
-                        long256A[i] = new Long256Impl();
-                        long256B[i] = new Long256Impl();
+                        long256A.setQuick(i, new Long256Impl());
+                        long256B.setQuick(i, new Long256Impl());
                     }
                     case ColumnType.DECIMAL128 -> hasDecimal128 = true;
                     case ColumnType.DECIMAL256 -> hasDecimal256 = true;
+                    case ColumnType.STRING -> {
+                        stringsA.setQuick(i, new DirectString(STABLE));
+                        stringsB.setQuick(i, new DirectString(STABLE));
+                    }
+                    case ColumnType.VARCHAR -> {
+                        varcharsA.setQuick(i, new Utf8SplitString(STABLE));
+                        varcharsB.setQuick(i, new Utf8SplitString(STABLE));
+                    }
+                    case ColumnType.BINARY -> binaries.setQuick(i, new DirectByteSequenceView());
+                    case ColumnType.ARRAY -> arrays.setQuick(i, new BorrowedArray());
                     default -> {
                     }
                 }
@@ -604,27 +933,66 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
             recordFrameIndex = -1;
             isDirect = false;
             record.of(null);
-            // A closed pool releases its buffers and takes the next execution's address cache in reopen().
-            Misc.free(pool);
+            // The pool frees its decoded buffers and the rest of its native memory, and takes the next
+            // execution's address cache in reopen(). clear() rather than close(): it keeps the closed
+            // buffer shells, which hold no native memory, so that the next execution decodes into
+            // them rather than allocating new ones on the heap for every row group.
+            pool.clear();
         }
 
         @Override
         public ArrayView getArray(int col, int columnType) {
+            assert decodedPayload == null || decodedPayload[col];
+            if (isDirect) {
+                // As a page frame record reads it: the aux page, absent for a column top, says NULL.
+                final BorrowedArray array = arrays.getQuick(col);
+                final int index = addressBase + col;
+                final long auxAddress = payloadAuxAddresses.getQuick(index);
+                if (auxAddress != 0) {
+                    final long dataAddress = payloadAddresses.getQuick(index);
+                    array.of(
+                            columnType,
+                            auxAddress,
+                            auxAddress + payloadAuxSizes.getQuick(index),
+                            dataAddress,
+                            dataAddress + payloadSizes.getQuick(index),
+                            row
+                    );
+                } else {
+                    array.ofNull();
+                }
+                return array;
+            }
             return record().getArray(payloadColumns[col], columnType);
         }
 
         @Override
         public BinarySequence getBin(int col) {
+            assert decodedPayload == null || decodedPayload[col];
+            if (isDirect) {
+                final long address = varSizeValueAddress(col);
+                if (address != 0) {
+                    final long len = Unsafe.getLong(address);
+                    return len != TableUtils.NULL_LEN ? binaries.getQuick(col).of(address + Long.BYTES, len) : null;
+                }
+                return NullMemoryCMR.INSTANCE.getBin(0);
+            }
             return record().getBin(payloadColumns[col]);
         }
 
         @Override
         public long getBinLen(int col) {
+            assert decodedPayload == null || decodedPayload[col];
+            if (isDirect) {
+                final long address = varSizeValueAddress(col);
+                return address != 0 ? Unsafe.getLong(address) : NullMemoryCMR.INSTANCE.getBinLen(0);
+            }
             return record().getBinLen(payloadColumns[col]);
         }
 
         @Override
         public boolean getBool(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getByte(copied(col)) == 1;
             }
@@ -637,6 +1005,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public byte getByte(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getByte(copied(col));
             }
@@ -649,6 +1018,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public char getChar(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getChar(copied(col));
             }
@@ -661,6 +1031,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public long getDate(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col));
             }
@@ -673,6 +1044,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public void getDecimal128(int col, Decimal128 sink) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 final long address = copied(col);
                 sink.ofRaw(Unsafe.getLong(address), Unsafe.getLong(address + Long.BYTES));
@@ -683,6 +1055,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public short getDecimal16(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getShort(copied(col));
             }
@@ -695,6 +1068,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public void getDecimal256(int col, Decimal256 sink) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 sink.ofRawAddress(copied(col));
                 return;
@@ -704,6 +1078,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public int getDecimal32(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getInt(copied(col));
             }
@@ -716,6 +1091,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public long getDecimal64(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col));
             }
@@ -728,6 +1104,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public byte getDecimal8(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getByte(copied(col));
             }
@@ -740,6 +1117,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public double getDouble(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getDouble(copied(col));
             }
@@ -752,6 +1130,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public float getFloat(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getFloat(copied(col));
             }
@@ -764,6 +1143,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public byte getGeoByte(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getByte(copied(col));
             }
@@ -776,6 +1156,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public int getGeoInt(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getInt(copied(col));
             }
@@ -788,6 +1169,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public long getGeoLong(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col));
             }
@@ -800,6 +1182,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public short getGeoShort(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getShort(copied(col));
             }
@@ -812,6 +1195,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public int getIPv4(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getInt(copied(col));
             }
@@ -824,6 +1208,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public int getInt(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getInt(copied(col));
             }
@@ -836,6 +1221,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public long getLong(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col));
             }
@@ -848,6 +1234,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public long getLong128Hi(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col) + Long.BYTES);
             }
@@ -860,6 +1247,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public long getLong128Lo(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col));
             }
@@ -872,6 +1260,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public void getLong256(int col, CharSink<?> sink) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 Numbers.appendLong256FromUnsafe(copied(col), sink);
                 return;
@@ -881,6 +1270,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public Long256 getLong256A(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return copiedLong256(long256A, col);
             }
@@ -889,6 +1279,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public Long256 getLong256B(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return copiedLong256(long256B, col);
             }
@@ -897,6 +1288,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public short getShort(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getShort(copied(col));
             }
@@ -909,50 +1301,67 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public CharSequence getStrA(int col) {
+            assert decodedPayload == null || decodedPayload[col];
+            if (isDirect) {
+                return directStr(col, stringsA.getQuick(col));
+            }
             return record().getStrA(payloadColumns[col]);
         }
 
         @Override
         public CharSequence getStrB(int col) {
+            assert decodedPayload == null || decodedPayload[col];
+            if (isDirect) {
+                return directStr(col, stringsB.getQuick(col));
+            }
             return record().getStrB(payloadColumns[col]);
         }
 
         @Override
         public int getStrLen(int col) {
+            assert decodedPayload == null || decodedPayload[col];
+            if (isDirect) {
+                final long address = varSizeValueAddress(col);
+                return address != 0 ? Unsafe.getInt(address) : NullMemoryCMR.INSTANCE.getStrLen(0);
+            }
             return record().getStrLen(payloadColumns[col]);
         }
 
         @Override
         public CharSequence getSymA(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
-                return getSymbolTable(col).valueOf(Unsafe.getInt(copied(col)));
+                return record.getSymbolTable(payloadColumns[col]).valueOf(Unsafe.getInt(copied(col)));
             }
             if (isDirect) {
                 final long address = payloadAddresses.getQuick(addressBase + col);
-                return address != 0 ? getSymbolTable(col).valueOf(Unsafe.getInt(address + (row << 2))) : null;
+                return address != 0 ? record.getSymbolTable(payloadColumns[col]).valueOf(Unsafe.getInt(address + (row << 2))) : null;
             }
             return record().getSymA(payloadColumns[col]);
         }
 
         @Override
         public CharSequence getSymB(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
-                return getSymbolTable(col).valueBOf(Unsafe.getInt(copied(col)));
+                return record.getSymbolTable(payloadColumns[col]).valueBOf(Unsafe.getInt(copied(col)));
             }
             if (isDirect) {
                 final long address = payloadAddresses.getQuick(addressBase + col);
-                return address != 0 ? getSymbolTable(col).valueBOf(Unsafe.getInt(address + (row << 2))) : null;
+                return address != 0 ? record.getSymbolTable(payloadColumns[col]).valueBOf(Unsafe.getInt(address + (row << 2))) : null;
             }
             return record().getSymB(payloadColumns[col]);
         }
 
         @Override
         public SymbolTable getSymbolTable(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             return record.getSymbolTable(payloadColumns[col]);
         }
 
         @Override
         public long getTimestamp(int col) {
+            assert decodedPayload == null || decodedPayload[col];
             if (copyRow != 0) {
                 return Unsafe.getLong(copied(col));
             }
@@ -965,17 +1374,35 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
 
         @Override
         public Utf8Sequence getVarcharA(int col) {
+            assert decodedPayload == null || decodedPayload[col];
+            if (isDirect) {
+                return directVarchar(col, varcharsA.getQuick(col));
+            }
             return record().getVarcharA(payloadColumns[col]);
         }
 
         @Override
         public Utf8Sequence getVarcharB(int col) {
+            assert decodedPayload == null || decodedPayload[col];
+            if (isDirect) {
+                return directVarchar(col, varcharsB.getQuick(col));
+            }
             return record().getVarcharB(payloadColumns[col]);
         }
 
         @Override
         public int getVarcharSize(int col) {
+            assert decodedPayload == null || decodedPayload[col];
+            if (isDirect) {
+                final long auxAddress = payloadAuxAddresses.getQuick(addressBase + col);
+                return auxAddress != 0 ? VarcharTypeDriver.getValueSize(auxAddress, row) : TableUtils.NULL_LEN;
+            }
             return record().getVarcharSize(payloadColumns[col]);
+        }
+
+        @Override
+        public long locator() {
+            return locator;
         }
 
         @Override
@@ -988,9 +1415,27 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
             final long copy = copyAddress;
             if (copy != 0) {
                 copyRow = copy + ordinal * copyRowSize;
+                locator = ordinal;
                 return;
             }
-            positionRow(Unsafe.getLong(rowIdAddress));
+            positionRowId(Unsafe.getLong(rowIdAddress));
+        }
+
+        @Override
+        public void positionLocator(long locator) {
+            final long copy = copyAddress;
+            if (copy != 0) {
+                assert locator >= 0 && locator < copyRowCount;
+                copyRow = copy + locator * copyRowSize;
+                this.locator = locator;
+                return;
+            }
+            final int rowBits = locatorRowBits;
+            final int frameIndex = (int) (locator >>> rowBits);
+            final long row = locator & ((1L << rowBits) - 1);
+            // A row of a frame that loadFrames() walked for this execution.
+            assert locator >= 0 && frameIndex < frameRowCounts.size() && row < frameRowCounts.getQuick(frameIndex);
+            positionRow(frameIndex, row);
         }
 
         @Override
@@ -998,36 +1443,53 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
             // Matches land on build rows in no particular order, so the pool caches for scattered access.
             reopen(ParquetDecodeHint.SCATTERED);
             // Symbol tables come from the build input, so this slot takes its own here, on the
-            // owner, rather than on first use from a worker.
+            // owner, rather than on first use from a worker. Only pre-load symbol columns that
+            // this reader decodes.
             for (int i = 0; i < payloadColumns.length; i++) {
-                if (payloadSymbols[i]) {
+                if (payloadSymbols[i] && (decodedPayload == null || decodedPayload[i])) {
                     record.getSymbolTable(payloadColumns[i]);
                 }
             }
         }
 
-        // Positions the reader at the build row with this id, where its columns live.
-        private void positionRow(long rowId) {
-            final int frameIndex = Rows.toPartitionIndex(rowId);
+        // The address of the length that starts a native frame's STRING or BINARY value at the current
+        // row, which the aux page indexes; zero for a column top.
+        private long varSizeValueAddress(int col) {
+            final int index = addressBase + col;
+            final long dataAddress = payloadAddresses.getQuick(index);
+            if (dataAddress != 0) {
+                return dataAddress + Unsafe.getLong(payloadAuxAddresses.getQuick(index) + (row << 3));
+            }
+            return 0;
+        }
+
+        // Positions the reader at a row of a frame, where its columns live.
+        private void positionRow(int frameIndex, long row) {
             if (frameIndex != this.frameIndex) {
                 this.frameIndex = frameIndex;
                 addressBase = frameIndex * payloadColumns.length;
                 isDirect = addressCache.getFrameFormat(frameIndex) == PartitionFormat.NATIVE
                         && addressCache.getPartitionFrameState(frameIndex) == 0;
             }
-            row = Rows.toLocalRowID(rowId);
+            this.row = row;
+            locator = ((long) frameIndex << locatorRowBits) | row;
+        }
+
+        // Positions the reader at the build row with this id, where its columns live.
+        private void positionRowId(long rowId) {
+            positionRow(Rows.toPartitionIndex(rowId), Rows.toLocalRowID(rowId));
         }
 
         // Rebinds the reader to the current execution without taking symbol tables: the copy pass
-        // copies a SYMBOL's key and never resolves it. The reader reads payload columns alone, so its
-        // pool decodes no other column of a Parquet frame.
+        // copies a SYMBOL's key and never resolves it. The reader decodes decodeColumns alone, so
+        // its pool skips unreferenced columns of a Parquet frame.
         private void reopen(ParquetDecodeHint hint) {
             copyRow = 0;
             frameIndex = -1;
             recordFrameIndex = -1;
             isDirect = false;
             pool.setMemoryTracker(memoryTracker);
-            pool.of(addressCache, hint, payloadColumnSet);
+            pool.of(addressCache, hint, decodeColumns);
             record.of(frameCursor);
         }
 
@@ -1036,8 +1498,38 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
             return copyRow + copyOffsets[col];
         }
 
-        private Long256 copiedLong256(Long256Impl[] flyweights, int col) {
-            final Long256Impl value = flyweights[col];
+        // A native frame's STRING, as a page frame record reads it: NULL for a column top.
+        @Nullable
+        private CharSequence directStr(int col, DirectString view) {
+            final long address = varSizeValueAddress(col);
+            if (address != 0) {
+                final int len = Unsafe.getInt(address);
+                return len != TableUtils.NULL_LEN ? view.of(address + Vm.STRING_LENGTH_BYTES, len) : null;
+            }
+            return NullMemoryCMR.INSTANCE.getStrA(0);
+        }
+
+        // A native frame's VARCHAR, as a page frame record reads it: NULL for a column top.
+        @Nullable
+        private Utf8Sequence directVarchar(int col, Utf8SplitString view) {
+            final int index = addressBase + col;
+            final long auxAddress = payloadAuxAddresses.getQuick(index);
+            if (auxAddress != 0) {
+                final long dataAddress = payloadAddresses.getQuick(index);
+                return VarcharTypeDriver.getSplitValue(
+                        auxAddress,
+                        auxAddress + payloadAuxSizes.getQuick(index),
+                        dataAddress,
+                        dataAddress + payloadSizes.getQuick(index),
+                        row,
+                        view
+                );
+            }
+            return null;
+        }
+
+        private Long256 copiedLong256(ObjList<Long256Impl> flyweights, int col) {
+            final Long256Impl value = flyweights.getQuick(col);
             final long address = copied(col);
             value.setAll(
                     Unsafe.getLong(address),
@@ -1055,6 +1547,7 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, QuietCl
             if (recordFrameIndex != frameIndex) {
                 pool.navigateTo(frameIndex, record);
                 recordFrameIndex = frameIndex;
+                recordBindCount++;
             }
             record.setRowIndex(row);
             return record;

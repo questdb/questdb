@@ -52,31 +52,31 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             final String named = "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = :v";
             bindVariableService.clear();
             bindVariableService.setStr("v", "42");
-            assertQuery(named).noLeakCheck().noRandomAccess().withPlanContaining("filter: :v::string=vk").returns(expected);
+            assertQuery(named).noLeakCheck().noRandomAccess().withPlanContaining("buildFilter: :v::string=vk").returns(expected);
             bindVariableService.clear();
             bindVariableService.setVarchar("v", new Utf8String("42"));
-            assertQuery(named).noLeakCheck().noRandomAccess().withPlanContaining("filter: vk=:v::varchar").returns(expected);
+            assertQuery(named).noLeakCheck().noRandomAccess().withPlanContaining("buildFilter: vk=:v::varchar").returns(expected);
 
             // A CHAR compares as text too; no row holds 'x'.
             bindVariableService.clear();
             bindVariableService.setChar("v", 'x');
-            assertQuery(named).noLeakCheck().noRandomAccess().withPlanContaining("filter: :v::char=vk").returns("sym\tvk\n");
+            assertQuery(named).noLeakCheck().noRandomAccess().withPlanContaining("buildFilter: :v::char=vk").returns("sym\tvk\n");
 
             // An INT converts the VARCHAR, which fails on 's2', so the copy stays out.
             bindVariableService.clear();
             bindVariableService.setInt("v", 42);
-            assertQuery(named).noLeakCheck().noRandomAccess().withPlanNotContaining("filter: vk", "=vk").returns(expected);
+            assertQuery(named).noLeakCheck().noRandomAccess().withPlanNotContaining("buildFilter:", "buildJitFilter:", "filter: vk", "=vk").returns(expected);
 
             // An indexed bind variable without a type takes STRING from the comparison with a text column.
             final String indexed = "SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = $1";
             bindVariableService.clear();
-            assertQuery(indexed).noLeakCheck().assertsPlanContaining("filter: $0::string=vk");
+            assertQuery(indexed).noLeakCheck().assertsPlanContaining("buildFilter: $0::string=vk");
             bindVariableService.clear();
             bindVariableService.setStr(0, "42");
-            assertQuery(indexed).noLeakCheck().noRandomAccess().withPlanContaining("filter: $0::string=vk").returns(expected);
+            assertQuery(indexed).noLeakCheck().noRandomAccess().withPlanContaining("buildFilter: $0::string=vk").returns(expected);
             bindVariableService.clear();
             bindVariableService.setLong(0, 42);
-            assertQuery(indexed).noLeakCheck().noRandomAccess().withPlanNotContaining("filter: vk", "=vk").returns(expected);
+            assertQuery(indexed).noLeakCheck().noRandomAccess().withPlanNotContaining("buildFilter:", "buildJitFilter:", "filter: vk", "=vk").returns(expected);
         });
     }
 
@@ -135,41 +135,45 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlan("SelectedRecord\n" +
-                                "    Hash Join Light\n" +
-                                "      condition: r.sym=l.sym\n" +
-                                "      symbolKeyJoin: true\n" +
-                                "        Async JIT Filter workers: 1\n" +
-                                "          filter: sym='" + literal + "'\n" +
+                                "    Async JIT Hash Join workers: 1\n" +
+                                "      stages: 1\n" +
+                                "      filter: sym='" + literal + "'\n" +
+                                "        Probe\n" +
                                 "            PageFrame\n" +
                                 "                Row forward scan\n" +
                                 "                Frame forward scan on: l\n" +
-                                "        Hash\n" +
-                                "            Async JIT Filter workers: 1\n" +
-                                "              filter: sym='" + literal + "'\n" +
-                                "                PageFrame\n" +
-                                "                    Row forward scan\n" +
-                                "                    Frame forward scan on: r\n")
+                                "        Build\n" +
+                                "          joinType: inner\n" +
+                                "          condition: r.sym=l.sym\n" +
+                                "          symbolKeyJoin: true\n" +
+                                "          buildPayload: copied when the probe is large enough\n" +
+                                "          buildJitFilter: sym='" + literal + "'\n" +
+                                "            PageFrame\n" +
+                                "                Row forward scan\n" +
+                                "                Frame forward scan on: r\n")
                         .returns(expected);
                 if (literal.charAt(0) == '-') {
-                    // Unary minus is an OPERATION node, so r_idx falls back to Async JIT Filter rather than index scan.
+                    // Unary minus is an OPERATION node, so r_idx falls back to buildJitFilter rather than index scan.
                     assertQuery("SELECT l.sym, r_idx.sym FROM l JOIN r_idx ON l.sym = r_idx.sym WHERE l.sym = " + literal)
                             .noLeakCheck()
                             .noRandomAccess()
                             .withPlan("SelectedRecord\n" +
-                                    "    Hash Join Light\n" +
-                                    "      condition: r_idx.sym=l.sym\n" +
-                                    "      symbolKeyJoin: true\n" +
-                                    "        Async JIT Filter workers: 1\n" +
-                                    "          filter: sym='" + literal + "'\n" +
+                                    "    Async JIT Hash Join workers: 1\n" +
+                                    "      stages: 1\n" +
+                                    "      filter: sym='" + literal + "'\n" +
+                                    "        Probe\n" +
                                     "            PageFrame\n" +
                                     "                Row forward scan\n" +
                                     "                Frame forward scan on: l\n" +
-                                    "        Hash\n" +
-                                    "            Async JIT Filter workers: 1\n" +
-                                    "              filter: sym='" + literal + "'\n" +
-                                    "                PageFrame\n" +
-                                    "                    Row forward scan\n" +
-                                    "                    Frame forward scan on: r_idx\n")
+                                    "        Build\n" +
+                                    "          joinType: inner\n" +
+                                    "          condition: r_idx.sym=l.sym\n" +
+                                    "          symbolKeyJoin: true\n" +
+                                    "          buildPayload: copied when the probe is large enough\n" +
+                                    "          buildJitFilter: sym='" + literal + "'\n" +
+                                    "            PageFrame\n" +
+                                    "                Row forward scan\n" +
+                                    "                Frame forward scan on: r_idx\n")
                             .returns(expected);
                 } else {
                     assertQuery("SELECT l.sym, r_idx.sym FROM l JOIN r_idx ON l.sym = r_idx.sym WHERE l.sym = " + literal)
@@ -195,8 +199,12 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     {"~41", "-42\t-42\n"},
                     {"-(40 + 2)", "-42\t-42\n"}
             };
-            final String unfilteredHashBranch = """
-                            Hash
+            final String unfilteredBuildBranch = """
+                            Build
+                              joinType: inner
+                              condition: r_idx.sym=l.sym
+                              symbolKeyJoin: true
+                              buildPayload: copied when the probe is large enough
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: r_idx
@@ -207,7 +215,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                 assertQuery("SELECT l.sym, r_idx.sym FROM l JOIN r_idx ON l.sym = r_idx.sym WHERE l.sym = " + literal)
                         .noLeakCheck()
                         .noRandomAccess()
-                        .withPlanContaining(unfilteredHashBranch)
+                        .withPlanContaining(unfilteredBuildBranch)
                         .returns(expected);
             }
             assertExceptionNoLeakCheck(
@@ -240,19 +248,21 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Hash Join Light
-                                  condition: r.k=l.k
-                                    Async JIT Filter workers: 1
-                                      filter: k=1
+                                Async JIT Hash Join workers: 1
+                                  stages: 1
+                                  filter: k=1
+                                    Probe
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: l
-                                    Hash
-                                        Async JIT Filter workers: 1
-                                          filter: k=1
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: r
+                                    Build
+                                      joinType: inner
+                                      condition: r.k=l.k
+                                      buildPayload: copied when the probe is large enough
+                                      buildJitFilter: k=1
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: r
                             """)
                     .returns("""
                             k\tk1
@@ -266,13 +276,17 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlan("""
                             SelectedRecord
-                                Hash Join Light
-                                  condition: r.ts=l.ts
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: l
-                                          intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T00:00:00.000000Z")]
-                                    Hash
+                                Async Hash Join workers: 1
+                                  stages: 1
+                                    Probe
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: l
+                                              intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T00:00:00.000000Z")]
+                                    Build
+                                      joinType: inner
+                                      condition: r.ts=l.ts
+                                      buildPayload: copied when the probe is large enough
                                         PageFrame
                                             Row forward scan
                                             Interval forward scan on: r
@@ -287,7 +301,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = 's2'")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("filter: sym='s2'", "filter: vk='s2'")
+                    .withPlanContaining("filter: sym='s2'", "buildFilter: vk='s2'")
                     .returns("""
                             sym\tvk
                             s2\ts2
@@ -295,7 +309,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = 'x'")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("filter: sym='x'", "filter: vk='x'")
+                    .withPlanContaining("filter: sym='x'", "buildFilter: vk='x'")
                     .returns("sym\tvk\n");
 
             // A regular expression matches the text of every text type the same way, including on
@@ -303,7 +317,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym ~ '4'")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("filter: sym ~ 4", "filter: vk ~ 4")
+                    .withPlanContaining("filter: sym ~ 4", "buildFilter: vk ~ 4")
                     .returns("""
                             sym\tvk
                             -42\t-42
@@ -561,14 +575,16 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .withPlan("SelectedRecord\n" +
-                                    "    Hash Join Light\n" +
-                                    "      condition: r." + rc + "=l." + lc + "\n" +
-                                    "        Async Filter workers: 1\n" +
-                                    "          filter: " + lc + "=-42\n" +
+                                    "    Async Hash Join workers: 1\n" +
+                                    "      stages: 1\n" +
+                                    "      filter: " + lc + "=-42\n" +
+                                    "        Probe\n" +
                                     "            PageFrame\n" +
                                     "                Row forward scan\n" +
                                     "                Frame forward scan on: l\n" +
-                                    "        Hash\n" +
+                                    "        Build\n" +
+                                    "          joinType: inner\n" +
+                                    "          condition: r." + rc + "=l." + lc + "\n" +
                                     "            PageFrame\n" +
                                     "                Row forward scan\n" +
                                     "                Frame forward scan on: r\n")
@@ -595,14 +611,16 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlan("SelectedRecord\n" +
-                                "    Hash Join Light\n" +
-                                "      condition: r." + rc + "=l.sym\n" +
-                                "        Async JIT Filter workers: 1\n" +
-                                "          filter: sym='-42'\n" +
+                                "    Async JIT Hash Join workers: 1\n" +
+                                "      stages: 1\n" +
+                                "      filter: sym='-42'\n" +
+                                "        Probe\n" +
                                 "            PageFrame\n" +
                                 "                Row forward scan\n" +
                                 "                Frame forward scan on: l\n" +
-                                "        Hash\n" +
+                                "        Build\n" +
+                                "          joinType: inner\n" +
+                                "          condition: r." + rc + "=l.sym\n" +
                                 "            PageFrame\n" +
                                 "                Row forward scan\n" +
                                 "                Frame forward scan on: r\n")
@@ -843,30 +861,36 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                                 Hash Join
                                   condition: y.k=a.k
                                     SelectedRecord
-                                        Hash Join Light
-                                          condition: y.id=x.id
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
-                                            Hash
-                                                Async JIT Filter workers: 1
-                                                  filter: k=1
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: y
-                                    Hash
-                                        SelectedRecord
-                                            Hash Join Light
-                                              condition: y.id=x.id
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: x
-                                                Hash
-                                                    Async JIT Filter workers: 1
-                                                      filter: k=1
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: y
+                                            Build
+                                              joinType: inner
+                                              condition: y.id=x.id
+                                              buildPayload: copied when the probe is large enough
+                                              buildJitFilter: k=1
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: y
+                                    Hash
+                                        SelectedRecord
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: x
+                                                Build
+                                                  joinType: inner
+                                                  condition: y.id=x.id
+                                                  buildPayload: copied when the probe is large enough
+                                                  buildJitFilter: k=1
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: y
                             """)
                     .returns("""
                             k\tk1
@@ -977,17 +1001,17 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = cast('42' as STRING)")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("filter: vk='42'")
+                    .withPlanContaining("buildFilter: vk='42'")
                     .returns(expected);
             assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = '42'::VARCHAR")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("filter: vk='42'")
+                    .withPlanContaining("buildFilter: vk='42'")
                     .returns(expected);
             assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = 'x'::CHAR")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("filter: vk='x'")
+                    .withPlanContaining("buildFilter: vk='x'")
                     .returns("sym\tvk\n");
         });
     }
@@ -1077,7 +1101,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = cast('42' as STRING)")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("filter: vk='42'")
+                    .withPlanContaining("buildFilter: vk='42'")
                     .returns("""
                             sym\tvk
                             42\t42
@@ -1104,13 +1128,17 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlan("""
                             SelectedRecord
-                                Hash Join Light
-                                  condition: r.ts=l.ts
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: l
-                                          intervals: [("1970-01-01T00:00:00.001000Z","1970-01-01T00:00:00.001000Z")]
-                                    Hash
+                                Async Hash Join workers: 1
+                                  stages: 1
+                                    Probe
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: l
+                                              intervals: [("1970-01-01T00:00:00.001000Z","1970-01-01T00:00:00.001000Z")]
+                                    Build
+                                      joinType: inner
+                                      condition: r.ts=l.ts
+                                      buildPayload: copied when the probe is large enough
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: r
@@ -1442,7 +1470,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     WHERE r_ns.ts = 1_000_000""")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("filter: 1000000=ts_ns")
+                    .withPlanContaining("buildJitFilter: 1000000=ts_ns")
                     .returns("""
                             ts\tts1
                             1970-01-01T00:00:00.001000000Z\t1970-01-01T00:00:00.001000000Z
@@ -1648,7 +1676,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                 assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = " + expr)
                         .noLeakCheck()
                         .noRandomAccess()
-                        .withPlanContaining("filter: vk='42'")
+                        .withPlanContaining("buildFilter: vk='42'")
                         .returns(expected);
                 assertQuery("SELECT l.sym, r_sym.sym FROM l JOIN r_sym ON l.sym = r_sym.sym WHERE l.sym = " + expr)
                         .noLeakCheck()
@@ -1664,7 +1692,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = 'x'::CHAR")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("filter: vk='x'")
+                    .withPlanContaining("buildFilter: vk='x'")
                     .returns("sym\tvk\n");
 
             // Cast of a bind variable to VARCHAR copies even when the bind variable is INT.
@@ -1673,7 +1701,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = $1::VARCHAR")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("filter: vk=$0::int::varchar")
+                    .withPlanContaining("buildFilter: vk=$0::int::varchar")
                     .returns(expected);
 
             // Runtime-constant text functions current_user() and session_user() copy onto the slave.
@@ -1681,7 +1709,7 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                 assertQuery("SELECT l.sym, r.vk FROM l JOIN r ON l.sym = r.vk WHERE l.sym = " + fn)
                         .noLeakCheck()
                         .noRandomAccess()
-                        .withPlanContaining("filter: " + fn + "=vk")
+                        .withPlanContaining("buildFilter: " + fn + "=vk")
                         .returns("sym\tvk\n");
             }
 
@@ -1726,15 +1754,18 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Hash Join Light
-                                  condition: r.sym=l.sym
-                                  symbolKeyJoin: true
-                                    Async Filter workers: 1
-                                      filter: sym=2024-01-01T00:00:00.000000Z
+                                Async Hash Join workers: 1
+                                  stages: 1
+                                  filter: sym=2024-01-01T00:00:00.000000Z
+                                    Probe
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: l
-                                    Hash
+                                    Build
+                                      joinType: inner
+                                      condition: r.sym=l.sym
+                                      symbolKeyJoin: true
+                                      buildPayload: copied when the probe is large enough
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: r

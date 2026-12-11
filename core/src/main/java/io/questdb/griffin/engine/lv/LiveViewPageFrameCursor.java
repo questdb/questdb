@@ -177,15 +177,20 @@ public class LiveViewPageFrameCursor implements TablePageFrameCursor {
     // covered within that band. Kept apart from the slotBand* pair so a lead-scoped walk
     // leaves the mode's own walk exactly where it found it.
     private int leadBandIdx;
+    private long leadBandRowCount;
     private long leadBandRowsEmitted;
     // Rows per synthetic frame over the lead band, sized in of() by the same helper - and so
     // by the same bounds - a disk partition holding that many rows gets. Always >= 1.
     private long leadRowLimit;
+    private int pageFrameMaxRows;
+    private int pageFrameMinRows;
+    private int sharedQueryWorkerCount;
     private LiveViewInMemoryBuffer slot;
     // Index of the band in slotBands the frames are currently tiling. Moves up under an
     // ascending walk and down under a descending one; out of range means the slot side is
     // exhausted.
     private int slotBandIdx;
+    private long slotBandRowCount;
     // Slot rows covered by the frames returned so far WITHIN the current band. Reset on
     // every band change; slotRowsEmitted carries the total across bands.
     private long slotBandRowsEmitted;
@@ -493,22 +498,27 @@ public class LiveViewPageFrameCursor implements TablePageFrameCursor {
         // engine's hard cap on a frame's row count (Map.BATCH_ROW_INDEX_MASK + 1, the width
         // of the frame-relative row index a batched GROUP BY packs into its entries), which
         // a slot published as one frame would breach for a wide enough IN MEMORY window.
+        this.pageFrameMinRows = executionContext.getPageFrameMinRows();
+        this.pageFrameMaxRows = executionContext.getPageFrameMaxRows();
+        this.sharedQueryWorkerCount = executionContext.getSharedQueryWorkerCount();
+        this.slotBandRowCount = LiveViewIntervalBands.countRows(slotBands);
+        this.leadBandRowCount = LiveViewIntervalBands.countRows(leadBands);
         this.slotRowLimit = FwdTableReaderPageFrameCursor.calculatePageFrameRowLimit(
                 0,
-                LiveViewIntervalBands.countRows(slotBands),
-                executionContext.getPageFrameMinRows(),
-                executionContext.getPageFrameMaxRows(),
-                executionContext.getSharedQueryWorkerCount()
+                slotBandRowCount,
+                pageFrameMinRows,
+                pageFrameMaxRows,
+                sharedQueryWorkerCount
         );
         // Sized off the LEAD band's own row count rather than shared with slotRowLimit: the
         // seam's band is the whole slot, so its limit answers to a bigger partition than the
         // lead-scoped walk actually tiles.
         this.leadRowLimit = FwdTableReaderPageFrameCursor.calculatePageFrameRowLimit(
                 0,
-                LiveViewIntervalBands.countRows(leadBands),
-                executionContext.getPageFrameMinRows(),
-                executionContext.getPageFrameMaxRows(),
-                executionContext.getSharedQueryWorkerCount()
+                leadBandRowCount,
+                pageFrameMinRows,
+                pageFrameMaxRows,
+                sharedQueryWorkerCount
         );
         // The overlay resolves against the slot this cursor pins, for as long as it pins
         // it - which is exactly the cursor's life, and the life of every frame it hands
@@ -532,6 +542,28 @@ public class LiveViewPageFrameCursor implements TablePageFrameCursor {
     @Override
     public void releaseOpenPartitions() {
         base.releaseOpenPartitions();
+    }
+
+    @Override
+    public void setPageFrameMaxRows(long maxRows) {
+        assert maxRows > 0;
+        base.setPageFrameMaxRows(maxRows);
+        slotRowLimit = FwdTableReaderPageFrameCursor.calculatePageFrameRowLimit(
+                0,
+                slotBandRowCount,
+                pageFrameMinRows,
+                pageFrameMaxRows,
+                sharedQueryWorkerCount,
+                maxRows
+        );
+        leadRowLimit = FwdTableReaderPageFrameCursor.calculatePageFrameRowLimit(
+                0,
+                leadBandRowCount,
+                pageFrameMinRows,
+                pageFrameMaxRows,
+                sharedQueryWorkerCount,
+                maxRows
+        );
     }
 
     @Override

@@ -123,13 +123,20 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     // dangle those pointers. So we cache one CoveringBuffers per frame and free
     // them all only at a query boundary (of / clear / close), mirroring the
     // eager production path, which allocates fresh per-frame buffers and frees
-    // them at cursor close. The pool is per reduce slot, owned by one worker.
+    // them at cursor close. A reduce task's pool is the exception: the task
+    // clears it when its owner collects the task, so isFrameStable() reports
+    // these frames unstable there (see isCoveredDecodeQueryScoped).
     private final IntObjHashMap<CoveringBuffers> coveringByFrame = new IntObjHashMap<>();
     private final IntList declaredFrameRowCounts = new IntList(16);
     private final PageFrameMemoryImpl frameMemory;
     // Bounded LIFO of closed DecodedFrameBuffers shells, reused by acquireBuffer on the
     // async-parquet per-frame release path so the wrapper object doesn't churn.
     private final ObjList<DecodedFrameBuffers> freeDecodedFrameBufferShells = new ObjList<>();
+    // False for a reduce task's pool. PageFrameReduceTask.collected() clears the pool, freeing
+    // the covered frames it decoded, while the cursor that collected the task can still hold
+    // pointers to their strings, e.g. in a hash join's key map. So isFrameStable() reports those
+    // frames unstable, and their readers copy the strings they keep.
+    private final boolean isCoveredDecodeQueryScoped;
     private final ParquetFileDecoder legacyDecoder;
     private final long maxCacheBytes;
     // Contains [parquet_column_index, column_type] pairs.
@@ -215,12 +222,20 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     @Nullable
     private IntHashSet projection;
     private DirectLongList recordAtRows;
+    // Number of Parquet frames that navigateTo(int, PageFrameMemoryRecord) decoded on a cache miss
+    // since the last of() call; see getRecordFrameDecodeCount().
+    private long recordFrameDecodeCount;
     private int sortedTieGroupHi = -1;
     private int sortedTieGroupLo = -1;
     private DecodedFrameBuffers sortedTieGroupOwner;
 
     public PageFrameMemoryPool(CairoConfiguration configuration, long maxCacheBytes) {
+        this(configuration, maxCacheBytes, true);
+    }
+
+    public PageFrameMemoryPool(CairoConfiguration configuration, long maxCacheBytes, boolean isCoveredDecodeQueryScoped) {
         try {
+            this.isCoveredDecodeQueryScoped = isCoveredDecodeQueryScoped;
             this.maxCacheBytes = Math.max(maxCacheBytes, 0L);
             this.effectiveBudgetBytes = decodeHint.applyTo(this.maxCacheBytes);
             // Passing the MONOTONIC cap floors to the map's 16-slot minimum; SCATTERED
@@ -497,6 +512,20 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     /**
+     * Returns the number of Parquet frames that {@link #navigateTo(int, PageFrameMemoryRecord)}
+     * decoded on a cache miss since the pool was last bound with {@code of()}. A frame counts each
+     * time the pool decodes it, so a frame decoded again after eviction counts twice, while a
+     * navigation served from the cache does not count.
+     * <p>
+     * Re-decoding a frame that a windowed navigation left partially decoded does not count either;
+     * a pool navigated only by records never holds such a frame.
+     */
+    @TestOnly
+    public long getRecordFrameDecodeCount() {
+        return recordFrameDecodeCount;
+    }
+
+    /**
      * Navigates to the given frame, potentially deserializing it to in-memory format
      * (for Parquet partitions). After this call, the input record can be used to access
      * any row within the frame.
@@ -591,6 +620,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                     } else {
                         decodeAndAccount(frameIndex, parquetBuffers);
                     }
+                    recordFrameDecodeCount++;
                 } catch (Throwable th) {
                     // tryHit() unpinned the record's prior buffer, so any failure here leaves
                     // it evictable. Drop the stale binding so the fast path can't read freed
@@ -1106,6 +1136,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         this.decodeHint = hint;
         this.projection = projection;
         this.effectiveBudgetBytes = hint.applyTo(maxCacheBytes);
+        recordFrameDecodeCount = 0;
         Misc.free(parquetMetaDecoder);
         // A later query can reuse the same addresses for different partition mappings.
         partitionFrameWindowContext = Misc.free(partitionFrameWindowContext);
@@ -1504,20 +1535,11 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
      */
     @Nullable
     private CoveringBuffers decodeCoveredFrame(int frameIndex) {
-        if (!addressCache.isFrameCovered(frameIndex)) {
+        if (!isCoveredFrameDecodedByPool(frameIndex)) {
             return null;
         }
         final int key = addressCache.getCoveredKey(frameIndex);
-        if (key == SymbolTable.VALUE_NOT_FOUND) {
-            // Multi-key (merged) covered frame: cannot be reproduced from a single
-            // detached cursor.
-            return null;
-        }
         final IndexReader reader = addressCache.getCoveredIndexReader(frameIndex);
-        if (reader == null) {
-            // The producer already materialized this covered frame.
-            return null;
-        }
         final long rowLo = addressCache.getCoveredRowLo(frameIndex);
         final long rowHi = addressCache.getCoveredRowHi(frameIndex);
         final int[] includeIndices = addressCache.getCoveredIncludeIndices(frameIndex);
@@ -1796,6 +1818,15 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     // cache, so they skip the per-decode byte sum: cachedBytes is unused for them.
     private boolean isAccountingEnabled() {
         return effectiveBudgetBytes != 0;
+    }
+
+    // A single-key covered frame arrives metadata-only, and decodeCoveredFrame() decodes it into
+    // this pool's CoveringBuffers. The producer materializes the others: a multi-key (merged) frame,
+    // which a single detached cursor cannot reproduce, and a frame whose index reader it released.
+    private boolean isCoveredFrameDecodedByPool(int frameIndex) {
+        return addressCache.isFrameCovered(frameIndex)
+                && addressCache.getCoveredKey(frameIndex) != SymbolTable.VALUE_NOT_FOUND
+                && addressCache.getCoveredIndexReader(frameIndex) != null;
     }
 
     // Fast path for repeat visits: a native binding covers any window; a parquet
@@ -2403,7 +2434,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
     boolean isFrameStable(int frameIndex) {
         return addressCache.getFrameFormat(frameIndex) == PartitionFormat.NATIVE
-                && !usesCustomDecode(frameIndex);
+                && !usesCustomDecode(frameIndex)
+                && (isCoveredDecodeQueryScoped || !isCoveredFrameDecodedByPool(frameIndex));
     }
 
     /**
@@ -2415,7 +2447,9 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
      * a covered VARCHAR/STRING is stable: zero-copy first()/last() aggregates
      * store the raw buffer pointer for the merge phase, so the buffer must not be
      * reused for another frame or freed mid-query. The eager production path has
-     * the same lifetime (fresh per-frame buffers, freed at cursor close).
+     * the same lifetime (fresh per-frame buffers, freed at cursor close). A reduce
+     * task's pool frees them when its owner collects the task, so there they are
+     * not stable (see {@link #isFrameStable}).
      * <p>
      * {@link #decode} opens a DETACHED covering cursor that this worker owns
      * outright (see {@code PostingIndexFwdReader#getDetachedCursor}), drains it
