@@ -58,11 +58,13 @@ import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
 import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.NumericException;
 import io.questdb.std.Numbers;
@@ -75,10 +77,6 @@ import io.questdb.test.cairo.fuzz.FailureFileFacade;
 import io.questdb.test.griffin.fuzz.FuzzTableFactory.ParquetMode;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.ArrayDeque;
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.Iterator;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -165,8 +163,9 @@ import java.util.regex.Pattern;
  * two, the storage diff compares the second and third. Either divergence
  * fails the query, and the failure message names the axis.
  * <p>
- * Row-set comparison is a multiset (line-sorted) so parallel iteration
- * order does not produce false positives. {@code deterministic=false}
+ * Row-set comparison is a multiset comparison of row hashes (see
+ * {@link RowSetDigest}) so parallel iteration order does not produce false
+ * positives. {@code deterministic=false}
  * queries (LIMIT over parallel GROUP BY / hash join etc.) compare row
  * counts only.
  * <p>
@@ -200,6 +199,11 @@ import java.util.regex.Pattern;
  * </ul>
  */
 public class QueryRunner {
+    // Page sizes the map page axis tries on an equi-join GROUP BY query, against one on any other
+    // query. A RIGHT or FULL hash join grows its key map on the probe only when the build left the
+    // heap all but full, which happens at one build key count per doubling of the heap, so a page
+    // size catches it on roughly one build of N keys in N. Each page size moves those counts.
+    static final int MAP_PAGE_VARIANTS_HASH_JOIN = 12;
     // FP-column mask of an Outcome that never produced a projection (it threw).
     // reconcilePair only consults the masks when both sides succeeded, so this
     // is never read; it keeps the record's accessor total.
@@ -227,11 +231,6 @@ public class QueryRunner {
     // of a small heap, so the next lookup grows the map whatever the entry count.
     private static final int MAP_PAGE_SIZE_MIN = 8;
     private static final int MAP_PAGE_SIZE_RANGE = 505;
-    // Page sizes the map page axis tries on an equi-join GROUP BY query, against one on any other
-    // query. A RIGHT or FULL hash join grows its key map on the probe only when the build left the
-    // heap all but full, which happens at one build key count per doubling of the heap, so a page
-    // size catches it on roughly one build of N keys in N. Each page size moves those counts.
-    private static final int MAP_PAGE_VARIANTS_HASH_JOIN = 12;
     // A map page that cannot hold one entry fails the query with a configuration error. The axis
     // doubles the page up to this many times, so it runs with a page just above the entry size.
     private static final int MAP_PAGE_MAX_DOUBLINGS = 10;
@@ -286,19 +285,20 @@ public class QueryRunner {
     // Worker-thread name prefix of the query pool, used to scope a parallel FILE
     // fault to the query execution (test thread + query workers). See runFault.
     private final String queryWorkerNamePrefix;
-    private final StringSink rowsA = new StringSink();
-    private final StringSink rowsB = new StringSink();
-    private final StringSink rowsC = new StringSink();
-    private final StringSink rowsD = new StringSink();
-    private final StringSink rowsE = new StringSink();
-    private final StringSink rowsF = new StringSink();
-    private final StringSink rowsG = new StringSink();
-    // Scratch sink for the serial WINDOW JOIN run that places a decimal overflow
+    private final LongList retainedRowsAtRuns = new LongList();
+    private final RowSetDigest rowsA = new RowSetDigest();
+    private final RowSetDigest rowsB = new RowSetDigest();
+    private final RowSetDigest rowsC = new RowSetDigest();
+    private final RowSetDigest rowsD = new RowSetDigest();
+    private final RowSetDigest rowsE = new RowSetDigest();
+    private final RowSetDigest rowsF = new RowSetDigest();
+    private final RowSetDigest rowsG = new RowSetDigest();
+    // Scratch rows for the serial WINDOW JOIN run that places a decimal overflow
     // inside or past a LIMIT, see isCleanWithSerialWindowJoin().
-    private final StringSink rowsSerial = new StringSink();
-    // Scratch sink for the toTop() re-iteration pass; compared against the
+    private final RowSetDigest rowsSerial = new RowSetDigest();
+    // Scratch rows for the toTop() re-iteration pass; compared against the
     // first pass to confirm the cursor reproduces its result set on rewind.
-    private final StringSink rowsToTop = new StringSink();
+    private final RowSetDigest rowsToTop = new RowSetDigest();
     private final boolean shadowHasAnyParquet;
     private final String[] shadowReplacements;
     private final boolean verifyCursor;
@@ -442,6 +442,13 @@ public class QueryRunner {
     }
 
     /**
+     * The rows that results of earlier runs of the last query held when each run of it started.
+     */
+    LongList getRetainedRowsAtRuns() {
+        return retainedRowsAtRuns;
+    }
+
+    /**
      * Reports whether {@code type} can be armed at all this run. FILE needs the engine's FilesFacade
      * to be a {@link FailureFileFacade}; without it the constructor drops FILE from {@link #faultTypes}
      * and the fuzzer never arms one. That disarm reads as "armed 0, fired 0", so no fire-count floor
@@ -457,6 +464,7 @@ public class QueryRunner {
     }
 
     public Result run(GeneratedQuery query) {
+        retainedRowsAtRuns.clear();
         // A per-cursor self-consistency violation detected by any runOnce pass
         // surfaces as a CursorCheckException so it can short-circuit the
         // per-axis reconciliation in runQuery; catch it here and report it as a
@@ -471,6 +479,17 @@ public class QueryRunner {
                 return Result.skipped(e.getMessage());
             }
             return Result.failed(query.sql(), e);
+        } finally {
+            // drop the arrays of a large result before the next query
+            rowsA.clear();
+            rowsB.clear();
+            rowsC.clear();
+            rowsD.clear();
+            rowsE.clear();
+            rowsF.clear();
+            rowsG.clear();
+            rowsSerial.clear();
+            rowsToTop.clear();
         }
     }
 
@@ -688,15 +707,18 @@ public class QueryRunner {
      * visible; the {@code size()} / {@code calculateSize()} checks pass null
      * since they compare a count against a single materialization.
      */
-    private static String cursorFailureMessage(String reason, String sql, CharSequence firstPass, int firstRowsRead,
-                                               CharSequence secondPass, int secondRowsRead) {
-        String base = reason + ":\n"
-                + "  sql: " + sql + "\n"
-                + "  first pass (" + firstRowsRead + " rows):\n" + firstPass;
-        if (secondPass == null) {
-            return base;
+    private static String cursorFailureMessage(String reason, String sql, RowSetDigest firstPass, int firstRowsRead,
+                                               RowSetDigest secondPass, int secondRowsRead) {
+        final StringSink sink = new StringSink();
+        sink.put(reason).put(":\n").put("  sql: ").put(sql).put('\n');
+        if (secondPass != null) {
+            RowSetDigest.appendDiff(sink, firstPass, "first pass", secondPass, "second pass");
         }
-        return base + "  second pass (" + secondRowsRead + " rows):\n" + secondPass;
+        sink.put("  first pass (").put(firstRowsRead).put(" rows):\n").put(firstPass);
+        if (secondPass != null) {
+            sink.put("  second pass (").put(secondRowsRead).put(" rows):\n").put(secondPass);
+        }
+        return sink.toString();
     }
 
     /**
@@ -788,6 +810,22 @@ public class QueryRunner {
         Outcome erroring = a.failure != null ? a : b;
         Outcome succeeding = a.failure != null ? b : a;
         if (erroring.failure == null || succeeding.failure != null) {
+            return false;
+        }
+        return erroring.failure instanceof ImplicitCastException;
+    }
+
+    /**
+     * Erroring side threw a per-row runtime cast error on a non-fused plan while the
+     * succeeding side ran a fused INNER hash join GROUP BY whose chosen build was empty.
+     * {@code AsyncHashJoinGroupByRecordCursor} skips probing when an INNER build produces
+     * zero rows ({@code !atom.isProbeNeeded()}), so a probe-side filter that throws
+     * {@link ImplicitCastException} never runs on the fused plan, whereas the ordinary plan
+     * still scans that input and throws. Requiring {@code !erroring.hasFusedHashJoin} keeps
+     * two fused runs (for example JIT on vs. JIT off) from hiding a build-side divergence.
+     */
+    private static boolean isFusedEmptyInnerBuildAsymmetry(Outcome erroring, Outcome succeeding) {
+        if (succeeding.failure != null || !succeeding.hasFusedEmptyInnerBuild || erroring.hasFusedHashJoin) {
             return false;
         }
         return erroring.failure instanceof ImplicitCastException;
@@ -1098,43 +1136,29 @@ public class QueryRunner {
     }
 
     /**
-     * Appends one materialized cell with its own tabs, newlines, carriage returns and backslashes
-     * escaped. The comparisons split rows on newlines and cells on tabs, so a CHAR of code 9 or 10,
-     * or a string holding one, would otherwise shift every cell after it, and the floating-point
-     * tolerance would compare a DOUBLE cell against an integer column's exact rule. Both sides of a
-     * comparison escape alike, so exact comparisons do not change.
+     * Iterates {@code cursor} to exhaustion into {@code rows}, each FLOAT/DOUBLE cell as its value
+     * and each other cell as {@link CursorPrinter#printColumn} prints it, and returns the row count.
+     * Shared by the first pass and the {@link #checkToTop} re-iteration so both materialize
+     * identically.
      */
-    static void appendCell(StringSink rows, CharSequence cell) {
-        for (int i = 0, n = cell.length(); i < n; i++) {
-            final char c = cell.charAt(i);
-            switch (c) {
-                case '\t' -> rows.put("\\t");
-                case '\n' -> rows.put("\\n");
-                case '\r' -> rows.put("\\r");
-                case '\\' -> rows.put("\\\\");
-                default -> rows.put(c);
-            }
-        }
-    }
-
-    /**
-     * Iterates {@code cursor} to exhaustion, appending one tab-separated line per
-     * row to {@code rows} via {@link CursorPrinter#printColumn}, and returns the
-     * row count. Shared by the first pass and the {@link #checkToTop} re-iteration
-     * so both materialize identically. Each cell goes through {@link #appendCell}.
-     */
-    private static int materialize(RecordCursor cursor, RecordMetadata metadata, int columnCount, StringSink rows) {
+    private static int materialize(RecordCursor cursor, RecordMetadata metadata, int columnCount, RowSetDigest rows) {
+        rows.of(buildFpColumnMask(metadata, columnCount));
         Record record = cursor.getRecord();
         final StringSink cell = new StringSink();
         int rowsRead = 0;
         while (cursor.hasNext()) {
             for (int i = 0; i < columnCount; i++) {
-                cell.clear();
-                CursorPrinter.printColumn(record, metadata, i, cell, false);
-                appendCell(rows, cell);
-                rows.put('\t');
+                switch (metadata.getColumnType(i)) {
+                    case ColumnType.DOUBLE -> rows.addDouble(record.getDouble(i));
+                    case ColumnType.FLOAT -> rows.addFloat(record.getFloat(i));
+                    default -> {
+                        cell.clear();
+                        CursorPrinter.printColumn(record, metadata, i, cell, false);
+                        rows.addCell(cell);
+                    }
+                }
             }
-            rows.put('\n');
+            rows.endRow();
             rowsRead++;
         }
         return rowsRead;
@@ -1286,24 +1310,11 @@ public class QueryRunner {
         return false;
     }
 
-    /**
-     * Detects whether the consumption spine of {@code factory} streams a LIMIT
-     * down to an operator that {@code isTarget} matches: walking the
-     * base-factory chain from the root meets a {@link LimitRecordCursorFactory} and
-     * then the target, with only row-by-row wrappers in between. Any other factory
-     * on the way, such as a sort, may drain the target before the LIMIT applies.
-     */
-    private static boolean factoryHasLimitOver(RecordCursorFactory factory, Predicate<RecordCursorFactory> isTarget) {
-        boolean hasLimit = false;
+    static boolean factoryHasFusedHashJoin(RecordCursorFactory factory) {
         for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
-            if (isTarget.test(f)) {
-                return hasLimit;
-            }
-            if (f instanceof LimitRecordCursorFactory) {
-                hasLimit = true;
-            } else if (!(f instanceof QueryProgress || f instanceof SelectedRecordCursorFactory
-                    || f instanceof VirtualRecordCursorFactory || f instanceof FilteredRecordCursorFactory)) {
-                return false;
+            if (f instanceof AsyncHashJoinGroupByRecordCursorFactory
+                    || f instanceof HashJoinGroupByBuildChoiceRecordCursorFactory) {
+                return true;
             }
         }
         return false;
@@ -1329,91 +1340,53 @@ public class QueryRunner {
                 || f instanceof AsyncStreamGroupByRecordCursorFactory);
     }
 
-    private static String renderOutcome(Outcome outcome, CharSequence rows) {
-        if (outcome.failure == null) {
-            return "ok, " + outcome.rowsRead + " rows:\n" + rows;
+    /**
+     * Detects whether the executed fused hash join GROUP BY factory on the spine skipped probing
+     * because its INNER join build was empty. Must run while the cursor is still open, before
+     * {@code cursor.close()} clears the atom's frozen build.
+     */
+    static boolean factorySkippedFusedProbe(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; ) {
+            if (f instanceof HashJoinGroupByBuildChoiceRecordCursorFactory choice) {
+                f = choice.isAlternateChosen() ? choice.getAlternate() : choice.getPrimary();
+            } else if (f instanceof AsyncHashJoinGroupByRecordCursorFactory fused) {
+                return fused.getAtom().isProbeSkipped();
+            } else {
+                f = f.getBaseFactory();
+            }
         }
-        return outcome.exceptionClass + ": " + outcome.exceptionMessage;
+        return false;
     }
 
     /**
-     * Returns true iff every cell in {@code a} either matches the
-     * corresponding cell in {@code b} exactly or, for a FLOAT/DOUBLE-typed
-     * column (per {@code fpColumnMask}), both parse as finite doubles within
-     * a small relative tolerance. Used as a fallback for floating-point
-     * aggregates whose last-digit value depends on the order of summation,
-     * which legitimately differs between an indexed scan and a full scan or
-     * between parquet and native partitions. Cells in non-FP columns are
-     * compared exactly even when both parse as doubles, so a genuine integer
-     * COUNT/SUM divergence is never absorbed as FP drift.
+     * Detects whether the consumption spine of {@code factory} streams a LIMIT
+     * down to an operator that {@code isTarget} matches: walking the
+     * base-factory chain from the root meets a {@link LimitRecordCursorFactory} and
+     * then the target, with only row-by-row wrappers in between. Any other factory
+     * on the way, such as a sort, may drain the target before the LIMIT applies.
      */
-    static boolean rowEqualsWithFpTolerance(String a, String b, boolean[] fpColumnMask) {
-        if (a.equals(b)) {
-            return true;
-        }
-        String[] tokensA = a.split("\t", -1);
-        String[] tokensB = b.split("\t", -1);
-        if (tokensA.length != tokensB.length) {
-            return false;
-        }
-        for (int i = 0; i < tokensA.length; i++) {
-            if (tokensA[i].equals(tokensB[i])) {
-                continue;
+    private static boolean factoryHasLimitOver(RecordCursorFactory factory, Predicate<RecordCursorFactory> isTarget) {
+        boolean hasLimit = false;
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (isTarget.test(f)) {
+                return hasLimit;
             }
-            // A differing cell in a non-FP column is a real divergence: only
-            // FLOAT/DOUBLE columns carry reduction-order drift, so everything
-            // else must match exactly. The trailing empty token (materialize
-            // appends a tab after the last column) has no mask entry but is
-            // always equal on both sides, so it never reaches here.
-            if (i >= fpColumnMask.length || !fpColumnMask[i]) {
-                return false;
-            }
-            double da;
-            double db;
-            try {
-                da = Double.parseDouble(tokensA[i]);
-                db = Double.parseDouble(tokensB[i]);
-            } catch (NumberFormatException e) {
-                return false;
-            }
-            if (!Double.isFinite(da) || !Double.isFinite(db)) {
-                return false;
-            }
-            // 1e-12 relative is loose enough for DOUBLE reduction-order drift
-            // and tight enough to flag a real arithmetic divergence; the
-            // 1e-15 floor handles values near zero where relative error
-            // is ill-defined.
-            double scale = Math.max(Math.abs(da), Math.abs(db));
-            double doubleEps = Math.max(1e-15, scale * 1e-12);
-            if (Math.abs(da - db) <= doubleEps) {
-                continue;
-            }
-            // Parallel/storage-partitioned SUM/AVG over FLOAT (or DOUBLE
-            // columns whose values were promoted from FLOAT) drifts at
-            // single-precision relative scale: per-frame partial sums merge
-            // in an order set by the worker/frame partition, which
-            // legitimately differs between an indexed scan and a full scan,
-            // between parquet and native partitions, and even run to run
-            // under work stealing. The drift is a small multiple of FLOAT
-            // epsilon relative to the magnitude - a HORIZON JOIN sum over a
-            // FLOAT slave column drifted ~32x FLOAT epsilon between a native
-            // and a parquet shadow - so allow 64x to cover the tail with
-            // margin. This stays far below the shift a real row-set error
-            // produces (dropping or adding even one FLOAT term moves the sum
-            // by thousands of FLOAT epsilons). The mask check above already
-            // restricted this tolerance to FLOAT/DOUBLE columns, so an integer
-            // COUNT or LONG SUM that diverges by even one unit is flagged
-            // regardless of magnitude.
-            //
-            // scale * Math.ulp(1f) is the relative ulp at the magnitude;
-            // unlike Math.ulp((float) scale) it does not quantize to the
-            // bottom of the binade, where the bare ulp runs up to 2x tight.
-            double floatEps = Math.max(1e-15, scale * (Math.ulp(1f) * 64.0));
-            if (Math.abs(da - db) > floatEps) {
+            if (f instanceof LimitRecordCursorFactory) {
+                hasLimit = true;
+            } else if (!(f instanceof QueryProgress || f instanceof SelectedRecordCursorFactory
+                    || f instanceof VirtualRecordCursorFactory || f instanceof FilteredRecordCursorFactory)) {
                 return false;
             }
         }
-        return true;
+        return false;
+    }
+
+    private static void renderOutcome(StringSink sink, Outcome outcome, RowSetDigest rows) {
+        if (outcome.failure == null) {
+            sink.put("ok, ").put(outcome.rowsRead).put(" rows:\n").put(rows);
+        } else {
+            sink.put(outcome.exceptionClass).put(": ").put(outcome.exceptionMessage);
+        }
     }
 
     /**
@@ -1446,7 +1419,7 @@ public class QueryRunner {
      * Leaves the cursor exhausted. Call after the first pass has set
      * {@code firstRowsRead}.
      */
-    private void checkCalculateSize(String sql, RecordCursor cursor, StringSink firstPass, int firstRowsRead,
+    private void checkCalculateSize(String sql, RecordCursor cursor, RowSetDigest firstPass, int firstRowsRead,
                                     boolean isLimitOverAsyncWindowJoin) {
         long declaredSize = cursor.size();
         if (declaredSize >= 0 && declaredSize != firstRowsRead) {
@@ -1562,7 +1535,7 @@ public class QueryRunner {
      * {@link CursorCheckException}. Leaves the cursor exhausted.
      */
     private void checkToTop(String sql, RecordCursor cursor, RecordMetadata metadata, int columnCount,
-                            StringSink firstPass, int firstRowsRead, boolean deterministic, boolean isLimitOverAsyncWindowJoin) {
+                            RowSetDigest firstPass, int firstRowsRead, boolean deterministic, boolean isLimitOverAsyncWindowJoin) {
         // The first pass has fully iterated the cursor, so any lazily built state
         // is in place; toTop() must rewind without discarding it.
         long stateBefore = cursor.preComputedStateSize();
@@ -1596,7 +1569,7 @@ public class QueryRunner {
                     sql, firstPass, firstRowsRead, null, -1), null);
         }
         if (deterministic) {
-            if (!rowsetEquals(firstPass, rowsToTop)) {
+            if (!RowSetDigest.rowsetEquals(firstPass, rowsToTop)) {
                 throw new CursorCheckException(cursorFailureMessage(
                         "toTop re-iteration changed the row set", sql, firstPass, firstRowsRead, rowsToTop, secondRowsRead), null);
             }
@@ -1604,107 +1577,24 @@ public class QueryRunner {
             throw new CursorCheckException(cursorFailureMessage(
                     "toTop re-iteration changed the row count", sql, firstPass, firstRowsRead, rowsToTop, secondRowsRead), null);
         }
+        rowsToTop.clear();
     }
 
     private AssertionError divergence(String diffName, Outcome a, Outcome b,
-                                      CharSequence rowsA, CharSequence rowsB,
+                                      RowSetDigest rowsA, RowSetDigest rowsB,
                                       String labelA, String labelB) {
-        String msg = diffName + ":\n"
-                + "  " + labelA + ": " + renderOutcome(a, rowsA) + "\n"
-                + "  " + labelB + ": " + renderOutcome(b, rowsB);
+        final StringSink sink = new StringSink();
+        sink.put(diffName).put(":\n");
+        if (a.failure == null && b.failure == null) {
+            RowSetDigest.appendDiff(sink, rowsA, labelA, rowsB, labelB, intersectFpColumnMasks(a.fpColumnMask, b.fpColumnMask));
+        }
+        sink.put("  ").put(labelA).put(": ");
+        renderOutcome(sink, a, rowsA);
+        sink.put("\n  ").put(labelB).put(": ");
+        renderOutcome(sink, b, rowsB);
+        final String msg = sink.toString();
         Throwable cause = a.failure != null ? a.failure : b.failure;
         return cause == null ? new AssertionError(msg) : new AssertionError(msg, cause);
-    }
-
-    /**
-     * Multiset comparison: the two row sets are equal iff they contain the same
-     * lines, regardless of order. Parallel operators (GROUP BY, etc.) do not
-     * guarantee a stable iteration order across runs, but neither toggle
-     * affects which rows are produced -- only the per-row evaluation. So
-     * order divergence is normal; element-set divergence is a real bug.
-     */
-    private static boolean rowsetEquals(StringSink a, StringSink b) {
-        // Fast path: identical text.
-        if (a.length() == b.length() && a.toString().contentEquals(b)) {
-            return true;
-        }
-        String[] linesA = a.toString().split("\n", -1);
-        String[] linesB = b.toString().split("\n", -1);
-        if (linesA.length != linesB.length) {
-            return false;
-        }
-        Arrays.sort(linesA);
-        Arrays.sort(linesB);
-        for (int i = 0; i < linesA.length; i++) {
-            if (!linesA[i].equals(linesB[i])) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * The cells of {@code line} that must match exactly: every cell outside
-     * {@code fpColumnMask}. Two rows that {@link #rowEqualsWithFpTolerance}
-     * accepts always share this key, so it narrows the candidates for a row
-     * without changing which rows match.
-     */
-    private static String exactCellsOf(String line, boolean[] fpColumnMask) {
-        final String[] tokens = line.split("\t", -1);
-        final StringBuilder key = new StringBuilder();
-        for (int i = 0; i < tokens.length; i++) {
-            if (i >= fpColumnMask.length || !fpColumnMask[i]) {
-                key.append(tokens[i]);
-            }
-            // Cells escape their tabs (see appendCell), so the separator is unambiguous.
-            key.append('\t');
-        }
-        return key.toString();
-    }
-
-    /**
-     * Multiset comparison with floating-point tolerance: the two row sets
-     * are equivalent iff each line in {@code a} can be paired with a
-     * distinct line in {@code b} that matches under
-     * {@link #rowEqualsWithFpTolerance(String, String, boolean[])}. Used after a
-     * strict {@link #rowsetEquals} fails to absorb FP-reduction-order
-     * drift in {@code SUM}/{@code AVG} aggregates whose last digits depend
-     * on the access path the planner picks.
-     * <p>
-     * Each line of {@code a} takes the first unmatched line of {@code b} that
-     * matches it. Only lines with the same exact cells can match, so the
-     * lines of {@code b} are grouped by those cells and a line of {@code a}
-     * searches its own group alone. Comparing every line with every other
-     * took over a minute on a 125k-row result and stalled the concurrent test.
-     */
-    static boolean rowsetEqualsWithFpTolerance(CharSequence a, CharSequence b, boolean[] fpColumnMask) {
-        String[] linesA = a.toString().split("\n", -1);
-        String[] linesB = b.toString().split("\n", -1);
-        if (linesA.length != linesB.length) {
-            return false;
-        }
-        final HashMap<String, ArrayDeque<String>> unmatchedB = new HashMap<>();
-        for (String lineB : linesB) {
-            unmatchedB.computeIfAbsent(exactCellsOf(lineB, fpColumnMask), k -> new ArrayDeque<>()).add(lineB);
-        }
-        for (String lineA : linesA) {
-            final ArrayDeque<String> candidates = unmatchedB.get(exactCellsOf(lineA, fpColumnMask));
-            if (candidates == null) {
-                return false;
-            }
-            boolean matched = false;
-            for (Iterator<String> it = candidates.iterator(); it.hasNext(); ) {
-                if (rowEqualsWithFpTolerance(lineA, it.next(), fpColumnMask)) {
-                    it.remove();
-                    matched = true;
-                    break;
-                }
-            }
-            if (!matched) {
-                return false;
-            }
-        }
-        return true;
     }
 
     /**
@@ -1717,11 +1607,11 @@ public class QueryRunner {
      * (modulo per-row message variance on non-deterministic queries) when
      * both throw.
      */
-    private Result reconcilePair(String sql, Outcome a, Outcome b, StringSink rowsA, StringSink rowsB,
-                                 boolean deterministic, String diffName, String labelA, String labelB) {
+    Result reconcilePair(String sql, Outcome a, Outcome b, RowSetDigest rowsA, RowSetDigest rowsB,
+                         boolean deterministic, String diffName, String labelA, String labelB) {
         // Both succeeded.
         if (a.failure == null && b.failure == null) {
-            if (rowsetEquals(rowsA, rowsB)) {
+            if (RowSetDigest.rowsetEquals(rowsA, rowsB)) {
                 return Result.ok();
             }
             // Non-deterministic queries (LIMIT without fully-disambiguating
@@ -1742,7 +1632,7 @@ public class QueryRunner {
             // the intersection of the two projections' FP masks, so a column
             // either side types as an integer is compared exactly.
             if (a.rowsRead == b.rowsRead
-                    && rowsetEqualsWithFpTolerance(rowsA, rowsB, intersectFpColumnMasks(a.fpColumnMask, b.fpColumnMask))) {
+                    && RowSetDigest.rowsetEqualsWithFpTolerance(rowsA, rowsB, intersectFpColumnMasks(a.fpColumnMask, b.fpColumnMask))) {
                 return Result.skipped("rowset matches with floating-point tolerance");
             }
             return Result.failed(sql, divergence(diffName, a, b, rowsA, rowsB, labelA, labelB));
@@ -1805,6 +1695,15 @@ public class QueryRunner {
         if (isParquetFilteredAsymmetry(a, b) || isParquetFilteredAsymmetry(b, a)) {
             return Result.skipped("parquet-filtered " + exceptionClass);
         }
+        // One side ran a fused INNER hash join GROUP BY whose chosen build was
+        // empty, so AsyncHashJoinGroupByRecordCursor skipped probing the other
+        // input (returning 0 rows for keyed GROUP BY or 1 empty-aggregate row
+        // for non-keyed GROUP BY) without evaluating a probe-side filter that
+        // throws ImplicitCastException. The non-fused side still scanned that
+        // input and threw.
+        if (isFusedEmptyInnerBuildAsymmetry(a, b) || isFusedEmptyInnerBuildAsymmetry(b, a)) {
+            return Result.skipped("fused-empty-inner-build " + exceptionClass);
+        }
         // One side overflowed a per-row decimal aggregate of an async WINDOW JOIN
         // in a row past its LIMIT, the other returned its rows. Only that side's
         // workers reduced the row's frame before the LIMIT stopped the sequence;
@@ -1853,7 +1752,14 @@ public class QueryRunner {
             return runOnce(sql, rowsSerial, usesParquet, deterministic).failure == null;
         } finally {
             executionContext.setParallelWindowJoinEnabled(isParallelWindowJoinEnabled);
+            rowsSerial.clear();
         }
+    }
+
+    private long retainedRows() {
+        return (long) rowsA.getRowCount() + rowsB.getRowCount() + rowsC.getRowCount() + rowsD.getRowCount()
+                + rowsE.getRowCount() + rowsF.getRowCount() + rowsG.getRowCount() + rowsSerial.getRowCount()
+                + rowsToTop.getRowCount();
     }
 
     private String rewriteForShadow(String sql) {
@@ -1950,7 +1856,7 @@ public class QueryRunner {
      * page size derives from the SQL text and {@code salt}, so a replayed seed reruns every query
      * with the same pages, and each run of one query gets its own.
      */
-    private Result runMapPageVariant(GeneratedQuery query, Outcome reference, StringSink referenceRows, boolean isFusedOff, int salt) {
+    private Result runMapPageVariant(GeneratedQuery query, Outcome reference, RowSetDigest referenceRows, boolean isFusedOff, int salt) {
         final String sql = query.sql();
         long pageSize = mapPageSize(sql, salt);
         executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
@@ -1974,7 +1880,7 @@ public class QueryRunner {
             }
         }
         mapPageAxisRuns++;
-        return reconcilePair(
+        final Result result = reconcilePair(
                 sql,
                 reference,
                 small,
@@ -1985,6 +1891,8 @@ public class QueryRunner {
                 "default page",
                 "page of " + pageSize + "B"
         );
+        rowsF.clear();
+        return result;
     }
 
     /**
@@ -2059,16 +1967,20 @@ public class QueryRunner {
         }
     }
 
-    private Outcome runOnce(String sql, StringSink rows, boolean usesParquet, boolean deterministic) {
+    private Outcome runOnce(String sql, RowSetDigest rows, boolean usesParquet, boolean deterministic) {
         rows.clear();
+        retainedRowsAtRuns.add(retainedRows());
+        boolean hasFusedHashJoin = false;
         // Set before the cursor opens, so that the catch below can place an overflow the run throws.
         boolean isLimitOverAsyncWindowJoin = false;
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = engine.select(compiler, sql, executionContext)
         ) {
+            hasFusedHashJoin = factoryHasFusedHashJoin(factory);
             int rowsRead;
             boolean[] fpColumnMask;
+            boolean hasFusedEmptyInnerBuild;
             // A Parquet export asks a plan for its direction before it opens the cursor, and only once the plan answered
             // that a table scan orders its timestamp, so a hash join keeps the sides its open picks here as well.
             final int streamedTimestampDirection = verifyCursor
@@ -2092,6 +2004,7 @@ public class QueryRunner {
                 // a genuine one-unit integer divergence.
                 fpColumnMask = buildFpColumnMask(metadata, columnCount);
                 rowsRead = materialize(cursor, metadata, columnCount, rows);
+                hasFusedEmptyInnerBuild = factorySkippedFusedProbe(factory);
                 // toTop() must rewind without re-executing, and size() /
                 // calculateSize() must agree with the materialized row count.
                 // These hold for every cursor, so a violation is a real bug;
@@ -2113,18 +2026,19 @@ public class QueryRunner {
                 buildChoiceRuns++;
             }
             return Outcome.ok(rowsRead, planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
+                    hasFusedEmptyInnerBuild,
                     Chars.indexOf(plan, 0, plan.length(), "Stream Group By") >= 0, fpColumnMask);
         } catch (CursorCheckException e) {
             throw e;
         } catch (SqlException e) {
-            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet);
+            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet, hasFusedHashJoin, false);
         } catch (ImplicitCastException e) {
-            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet);
+            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet, hasFusedHashJoin, false);
         } catch (NumericException e) {
             // Snapshot the flyweight message now: the thread-local instance is
             // reused and cleared, so it is unreadable by the time the oracle
             // renders the failure.
-            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet);
+            return Outcome.error(e, e.getFlyweightMessage().toString(), usesParquet, hasFusedHashJoin, false);
         } catch (Exception t) {
             // Errors (OOME, StackOverflow, AssertionError, VirtualMachineError) deliberately
             // propagate: catching them would let the fuzzer keep iterating in a degraded JVM.
@@ -2132,7 +2046,7 @@ public class QueryRunner {
             // The factory has closed, so the serial run can compile its own; its plan has no async WINDOW JOIN.
             final boolean isOverflowPastLimit = isLimitOverAsyncWindowJoin && isReduceTimeDecimalOverflow(t)
                     && isCleanWithSerialWindowJoin(sql, usesParquet, deterministic);
-            return Outcome.error(t, msg == null ? "" : msg, usesParquet, isOverflowPastLimit);
+            return Outcome.error(t, msg == null ? "" : msg, usesParquet, hasFusedHashJoin, isOverflowPastLimit);
         }
     }
 
@@ -2150,25 +2064,29 @@ public class QueryRunner {
         } finally {
             executionContext.setStreamGroupByEnabled(true);
         }
-        streamAxisRuns++;
-        if (bS.hasStreamGroupBy) {
-            return Result.failed(query.sql(), new AssertionError(
-                    "the stream GROUP BY is disabled but the plan still uses it: " + query.sql()));
+        try {
+            streamAxisRuns++;
+            if (bS.hasStreamGroupBy) {
+                return Result.failed(query.sql(), new AssertionError(
+                        "the stream GROUP BY is disabled but the plan still uses it: " + query.sql()));
+            }
+            if (bS.failure instanceof ImplicitCastException && isLimitOverStream(query.sql())) {
+                return Result.skipped("stream early exit " + bS.exceptionClass);
+            }
+            return reconcilePair(
+                    query.sql(),
+                    bJ,
+                    bS,
+                    rowsB,
+                    rowsE,
+                    query.deterministic(),
+                    "stream GROUP BY divergence",
+                    "stream on ",
+                    "stream off"
+            );
+        } finally {
+            rowsE.clear();
         }
-        if (bS.failure instanceof ImplicitCastException && isLimitOverStream(query.sql())) {
-            return Result.skipped("stream early exit " + bS.exceptionClass);
-        }
-        return reconcilePair(
-                query.sql(),
-                bJ,
-                bS,
-                rowsB,
-                rowsE,
-                query.deterministic(),
-                "stream GROUP BY divergence",
-                "stream on ",
-                "stream off"
-        );
     }
 
     private Result runQuery(GeneratedQuery query) {
@@ -2195,6 +2113,10 @@ public class QueryRunner {
                 aJ = runOnce(sql, rowsA, primaryHasAnyParquet, query.deterministic());
                 jitResult = reconcilePair(sql, aJ, bJ, rowsA, rowsB, query.deterministic(),
                         "JIT divergence", "jit on ", "jit off");
+                // only the bind axis compares the JIT-on rows again
+                if (!query.hasBind()) {
+                    rowsA.clear();
+                }
                 if (jitResult.isFailed()) {
                     return jitResult;
                 }
@@ -2218,6 +2140,7 @@ public class QueryRunner {
                         "primary",
                         "shadow "
                 );
+                rowsC.clear();
                 if (storageResult.isFailed()) {
                     return storageResult;
                 }
@@ -2251,6 +2174,8 @@ public class QueryRunner {
                     }
                 }
             }
+            // the fused-off rows were the reference of the map page axis only
+            rowsE.clear();
 
             if (diffStream && bJ.hasStreamGroupBy) {
                 Result streamResult = runStreamVariant(query, bJ);
@@ -2299,7 +2224,7 @@ public class QueryRunner {
      * fault oracle sees exactly one clean execution attempt. Errors (OOME, etc.)
      * propagate as elsewhere.
      */
-    private Outcome runRaw(String sql, StringSink rows) {
+    private Outcome runRaw(String sql, RowSetDigest rows) {
         rows.clear();
         try (RecordCursorFactory factory = engine.select(sql, executionContext)) {
             // Render the plan before opening the cursor: the marker is read by the
@@ -2343,7 +2268,7 @@ public class QueryRunner {
      * caller classifies as "fault not reached". {@code slack} is the pre-drawn
      * random headroom above the post-compile usage at which the limit is armed.
      */
-    private Outcome runRawMallocFault(String sql, StringSink rows, long slack) {
+    private Outcome runRawMallocFault(String sql, RowSetDigest rows, long slack) {
         rows.clear();
         try (RecordCursorFactory factory = engine.select(sql, executionContext)) {
             // Render the plan before arming the RSS limit so the swallow check's
@@ -2380,32 +2305,36 @@ public class QueryRunner {
     private Result runReferenceVariant(GeneratedQuery query, Outcome bJ) {
         executionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
         Outcome reference = runOnce(query.referenceSql(), rowsG, primaryHasAnyParquet, query.deterministic());
-        final boolean isGuardedFilter = query.shape() == QueryShape.GUARDED_FILTER;
-        if (isGuardedFilter && bJ.failure != null && reference.failure == null) {
-            // The guard runs before the condition it guards, so the query fails nowhere its CASE
-            // spelling runs; a runtime error here is a filter that ran the condition first.
-            return Result.failed(query.sql(), new AssertionError(
-                    "guarded filter failed where its CASE spelling ran: " + bJ.exceptionClass + ": "
-                            + bJ.exceptionMessage + ", CASE spelling: " + query.referenceSql()));
+        try {
+            final boolean isGuardedFilter = query.shape() == QueryShape.GUARDED_FILTER;
+            if (isGuardedFilter && bJ.failure != null && reference.failure == null) {
+                // The guard runs before the condition it guards, so the query fails nowhere its CASE
+                // spelling runs; a runtime error here is a filter that ran the condition first.
+                return Result.failed(query.sql(), new AssertionError(
+                        "guarded filter failed where its CASE spelling ran: " + bJ.exceptionClass + ": "
+                                + bJ.exceptionMessage + ", CASE spelling: " + query.referenceSql()));
+            }
+            if (bJ.failure != null || reference.failure != null) {
+                return null;
+            }
+            referenceAxisRuns++;
+            if (isGuardedFilter) {
+                guardedReferenceAxisRuns++;
+            }
+            return reconcilePair(
+                    query.sql(),
+                    bJ,
+                    reference,
+                    rowsB,
+                    rowsG,
+                    query.deterministic(),
+                    isGuardedFilter ? "guarded filter reference divergence" : "grouping sets reference divergence",
+                    isGuardedFilter ? "guarded filter" : "grouping sets",
+                    isGuardedFilter ? "case spelling " : "union all    "
+            );
+        } finally {
+            rowsG.clear();
         }
-        if (bJ.failure != null || reference.failure != null) {
-            return null;
-        }
-        referenceAxisRuns++;
-        if (isGuardedFilter) {
-            guardedReferenceAxisRuns++;
-        }
-        return reconcilePair(
-                query.sql(),
-                bJ,
-                reference,
-                rowsB,
-                rowsG,
-                query.deterministic(),
-                isGuardedFilter ? "guarded filter reference divergence" : "grouping sets reference divergence",
-                isGuardedFilter ? "guarded filter" : "grouping sets",
-                isGuardedFilter ? "case spelling " : "union all    "
-        );
     }
 
     /**
@@ -2419,7 +2348,7 @@ public class QueryRunner {
         if (bJ.failure == null && spelling.failure == null) {
             spellingAxisRuns++;
         }
-        return reconcilePair(
+        final Result result = reconcilePair(
                 query.sql(),
                 bJ,
                 spelling,
@@ -2430,6 +2359,8 @@ public class QueryRunner {
                 "keyword ",
                 "plain   "
         );
+        rowsG.clear();
+        return result;
     }
 
     /**
@@ -2479,7 +2410,7 @@ public class QueryRunner {
      * is true when the run threw a decimal overflow from a WINDOW JOIN row past its
      * LIMIT, see {@link #isCleanWithSerialWindowJoin}.
      */
-    private record Outcome(
+    record Outcome(
             int rowsRead,
             boolean hasIndex,
             boolean hasPushedLimit,
@@ -2487,6 +2418,7 @@ public class QueryRunner {
             boolean hasBlockingAggregation,
             boolean usesParquet,
             boolean hasFusedHashJoin,
+            boolean hasFusedEmptyInnerBuild,
             boolean hasStreamGroupBy,
             boolean isOverflowPastLimit,
             boolean[] fpColumnMask,
@@ -2496,19 +2428,19 @@ public class QueryRunner {
     ) {
 
         static Outcome error(Throwable t, String message, boolean usesParquet) {
-            return error(t, message, usesParquet, false);
+            return error(t, message, usesParquet, false, false);
         }
 
-        static Outcome error(Throwable t, String message, boolean usesParquet, boolean isOverflowPastLimit) {
-            return new Outcome(0, false, false, false, false, usesParquet, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
+        static Outcome error(Throwable t, String message, boolean usesParquet, boolean hasFusedHashJoin, boolean isOverflowPastLimit) {
+            return new Outcome(0, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
         }
 
         static Outcome ok(int rowsRead, boolean hasIndex, boolean hasPushedLimit, boolean hasEarlyExitGroupBy, boolean hasBlockingAggregation, boolean usesParquet) {
-            return new Outcome(rowsRead, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, EMPTY_FP_MASK, null, null, null);
+            return new Outcome(rowsRead, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, false, EMPTY_FP_MASK, null, null, null);
         }
 
-        static Outcome ok(int rowsRead, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
-            return new Outcome(rowsRead, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasStreamGroupBy, false, fpColumnMask, null, null, null);
+        static Outcome ok(int rowsRead, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
+            return new Outcome(rowsRead, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, false, fpColumnMask, null, null, null);
         }
     }
 

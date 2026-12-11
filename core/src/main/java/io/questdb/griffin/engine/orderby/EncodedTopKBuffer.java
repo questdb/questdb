@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.orderby;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.Reopenable;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.std.DirectLongList;
@@ -337,6 +338,12 @@ public class EncodedTopKBuffer implements QuietCloseable, Reopenable {
             SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, !hasRowCopies);
         }
         entryMem.setCapacity(entries * longsPerEntry);
+    }
+
+    public void presize(RecordCursor baseCursor) {
+        if (!SortKeyEncoder.presizeEntries(baseCursor, entryMem, maxEntries, longsPerEntry)) {
+            SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, !hasRowCopies);
+        }
     }
 
     /**
