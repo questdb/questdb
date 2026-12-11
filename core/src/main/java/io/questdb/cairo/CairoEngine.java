@@ -3150,10 +3150,11 @@ public class CairoEngine implements Closeable, WriterSource {
         if (viewState.getWalAppliedSeqTxn() >= seqTxn) {
             return true;
         }
-        if (tableSequencerAPI.getTxnTracker(viewToken).getWriterTxn() >= seqTxn) {
+        final long writerTxn = tableSequencerAPI.getTxnTracker(viewToken).getWriterTxn();
+        if (writerTxn >= seqTxn) {
             return true;
         }
-        return readMatViewAppliedSeqTxn(viewToken) >= seqTxn;
+        return writerTxn == SeqTxnTracker.UNINITIALIZED_TXN && readMatViewAppliedSeqTxn(viewToken) >= seqTxn;
     }
 
     /**

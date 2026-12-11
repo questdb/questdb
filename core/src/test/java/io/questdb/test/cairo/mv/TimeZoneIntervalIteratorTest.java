@@ -648,6 +648,107 @@ public class TimeZoneIntervalIteratorTest extends AbstractIntervalIteratorTest {
     }
 
     @Test
+    public void testMultiYearSparseRangeUsesConstantLocalOffsetLookupsPerBoundary() throws Exception {
+        // M8: bucketFloor(), snapToCluster(), and clampToInterval() must binary-search localShifts
+        // and invoke tzRules.getLocalOffset() O(1) times per call rather than scanning all prior DST shifts.
+        final TimeZoneRules delegate = timestampDriver.getTimezoneRules(DateLocaleFactory.EN_LOCALE, "Europe/Berlin");
+        final int[] localOffsetCalls = new int[1];
+        final TimeZoneRules countingRules = new TimeZoneRules() {
+            @Override
+            public long getDstGapOffset(long localEpoch) {
+                return delegate.getDstGapOffset(localEpoch);
+            }
+
+            @Override
+            public long getLocalOffset(long localEpoch) {
+                localOffsetCalls[0]++;
+                return delegate.getLocalOffset(localEpoch);
+            }
+
+            @Override
+            public long getLocalOffset(long localEpoch, int year) {
+                localOffsetCalls[0]++;
+                return delegate.getLocalOffset(localEpoch, year);
+            }
+
+            @Override
+            public long getNextDST(long utcEpoch) {
+                return delegate.getNextDST(utcEpoch);
+            }
+
+            @Override
+            public long getNextDST(long utcEpoch, int year) {
+                return delegate.getNextDST(utcEpoch, year);
+            }
+
+            @Override
+            public long getOffset(long utcEpoch) {
+                return delegate.getOffset(utcEpoch);
+            }
+
+            @Override
+            public long getOffset(long utcEpoch, int year) {
+                return delegate.getOffset(utcEpoch, year);
+            }
+
+            @Override
+            public long getStandardOffset() {
+                return delegate.getStandardOffset();
+            }
+
+            @Override
+            public boolean hasFixedOffset() {
+                return delegate.hasFixedOffset();
+            }
+        };
+
+        final long minTs = timestampDriver.parseFloorLiteral("2005-01-01T00:00:00.000000Z");
+        final long maxTs = timestampDriver.parseFloorLiteral("2025-01-01T00:00:00.000000Z");
+        final TimestampSampler sampler = TimestampSamplerFactory.getInstance(timestampDriver, 1, 'd', 0);
+
+        // Build 20 sparse 1-day intervals (one winter + one summer day per year across 10 years, 40 DST shifts total)
+        final LongList intervals = new LongList();
+        final LongList expectedGroups = new LongList();
+        final LongList steps = new LongList();
+        for (int year = 2005; year <= 2024; year++) {
+            // Winter day in CET (+1h): local midnight is 23:00Z of previous day
+            final long winterStartUtc = timestampDriver.parseFloorLiteral(year + "-01-14T23:00:00.000000Z");
+            final long winterEndUtc = timestampDriver.parseFloorLiteral(year + "-01-15T23:00:00.000000Z");
+            intervals.add(winterStartUtc + timestampDriver.fromHours(1), winterStartUtc + timestampDriver.fromHours(2));
+            expectedGroups.add(winterStartUtc, winterEndUtc);
+            steps.add(10L);
+
+            // Summer day in CEST (+2h): local midnight is 22:00Z of previous day
+            final long summerStartUtc = timestampDriver.parseFloorLiteral(year + "-07-14T22:00:00.000000Z");
+            final long summerEndUtc = timestampDriver.parseFloorLiteral(year + "-07-15T22:00:00.000000Z");
+            intervals.add(summerStartUtc + timestampDriver.fromHours(1), summerStartUtc + timestampDriver.fromHours(2));
+            expectedGroups.add(summerStartUtc, summerEndUtc);
+            steps.add(10L);
+        }
+
+        final TimeZoneIntervalIterator iterator = new TimeZoneIntervalIterator();
+        iterator.of(timestampDriver, sampler, countingRules, 0, intervals, minTs, maxTs, steps);
+
+        // 1. bucketFloor() across all 40 intervals: strictly 1 getLocalOffset() call per bucketFloor()
+        localOffsetCalls[0] = 0;
+        for (int i = 0, n = intervals.size(); i < n; i += 2) {
+            final long actualFloor = iterator.bucketFloor(intervals.getQuick(i));
+            Assert.assertEquals(expectedGroups.getQuick(i), actualFloor);
+        }
+        final int intervalCount = intervals.size() / 2;
+        Assert.assertEquals(intervalCount, localOffsetCalls[0]);
+
+        // 2. Full iteration with snap + clamp across 20 years (~40 DST shifts): O(1) getLocalOffset() per interval
+        localOffsetCalls[0] = 0;
+        assertStepGroups(iterator, expectedGroups);
+        // Each interval does at most 1 snap/floor lookup + 1 ceil anchorHi lookup + 1 next0 shift check (no O(Y) rescan)
+        Assert.assertTrue(
+                "expected O(1) getLocalOffset calls per interval across 40 DST shifts, got " + localOffsetCalls[0],
+                localOffsetCalls[0] <= intervalCount * 4
+        );
+    }
+
+    @Test
     public void testStepGroupCapsAtIntervalCeilUtc() throws Exception {
         // UTC analogue of FixedOffsetIntervalIteratorTest.testStepGroupCapsAtIntervalCeilAcrossGap:
         // two day-wide intervals [0h, 24h) and [48h, 72h) with a 10 one-hour-bucket step cap the

@@ -5739,7 +5739,6 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
                     + (maxPartitionsInOnePage - 1) + ")");
             drainWalQueue();
 
-            isEntryTypeUnknown.set(isRenameBackFailing);
             try {
                 isTxnExtendFailing.set(true);
                 isRenameBackBlocked.set(isRenameBackFailing);
@@ -5755,6 +5754,7 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
                     Assert.assertFalse(java.nio.file.Files.exists(attachableDir));
 
                     isTxnExtendFailing.set(false);
+                    isEntryTypeUnknown.set(true);
                     execute("ALTER TABLE tab RESUME WAL");
                     drainWalQueue();
                     Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(tableToken));

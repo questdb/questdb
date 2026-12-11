@@ -6239,6 +6239,158 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPromoteDefinitionWaitDoesNotPollTxnFileOnDisk() throws Exception {
+        // M5: waiting in MatViewAlter.awaitPendingDefinitionOrRefuse() on a post-promote pending
+        // MAT_VIEW_DEFINITION must not poll _txn on disk on every spin iteration.
+        final AtomicBoolean isCounting = new AtomicBoolean();
+        final AtomicInteger txnOpenCount = new AtomicInteger();
+        final FilesFacade countingFf = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (isCounting.get() && Utf8s.containsAscii(name, "price_1h") && Utf8s.endsWithAscii(name, TableUtils.TXN_FILE_NAME)) {
+                    txnOpenCount.incrementAndGet();
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(countingFf, () -> {
+            createBase("('a', 1.0, '2024-09-13T12:05'), ('a', 9.0, '2024-09-13T12:15')");
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+
+            // 1. Initialized writerTxn (< pendingPromoteSeqTxn): 0 _txn disk opens across multiple wait spins.
+            execute("ALTER MATERIALIZED VIEW price_1h AS (SELECT sym, max(price) AS price, ts FROM base_price SAMPLE BY 1h)");
+            demote();
+            promote();
+            Assert.assertTrue(viewState().getPendingPromoteDefinitionSeqTxn() > 0);
+            Assert.assertTrue(engine.getTableSequencerAPI().getTxnTracker(viewToken()).getWriterTxn() >= 0);
+
+            final AtomicInteger spinCount = new AtomicInteger();
+            final Runnable[] seamHolder = new Runnable[1];
+            txnOpenCount.set(0);
+            isCounting.set(true);
+            seamHolder[0] = () -> {
+                if (spinCount.incrementAndGet() >= 5) {
+                    isCounting.set(false);
+                    drainWalQueue();
+                } else {
+                    viewState().setOnDefinitionWaitForTesting(seamHolder[0]);
+                }
+            };
+            viewState().setOnDefinitionWaitForTesting(seamHolder[0]);
+            try {
+                execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-13T12:00:00' TO '2024-09-13T13:00:00'");
+            } finally {
+                viewState().setOnDefinitionWaitForTesting(null);
+                isCounting.set(false);
+            }
+            Assert.assertEquals(5, spinCount.get());
+            Assert.assertEquals(0, txnOpenCount.get());
+            Assert.assertEquals(-1, viewState().getPendingPromoteDefinitionSeqTxn());
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t9.0\t2024-09-13T12:00:00.000000Z
+                    """);
+
+            // 2. Uninitialized writerTxn (e.g. after notifyWalTxnRepublisher): at most 1 _txn disk open on loop entry,
+            // 0 during wait spins, and wakes cleanly once WAL applies.
+            execute("ALTER MATERIALIZED VIEW price_1h AS (SELECT sym, min(price) AS price, ts FROM base_price SAMPLE BY 1h)");
+            demote();
+            promote();
+            Assert.assertTrue(viewState().getPendingPromoteDefinitionSeqTxn() > 0);
+            engine.getTableSequencerAPI().updateWriterTxns(viewToken(), SeqTxnTracker.UNINITIALIZED_TXN, SeqTxnTracker.UNINITIALIZED_TXN);
+            Assert.assertEquals(SeqTxnTracker.UNINITIALIZED_TXN, engine.getTableSequencerAPI().getTxnTracker(viewToken()).getWriterTxn());
+
+            spinCount.set(0);
+            txnOpenCount.set(0);
+            isCounting.set(true);
+            seamHolder[0] = () -> {
+                if (spinCount.incrementAndGet() >= 5) {
+                    isCounting.set(false);
+                    drainWalQueue();
+                } else {
+                    viewState().setOnDefinitionWaitForTesting(seamHolder[0]);
+                }
+            };
+            viewState().setOnDefinitionWaitForTesting(seamHolder[0]);
+            try {
+                execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-13T12:00:00' TO '2024-09-13T13:00:00'");
+            } finally {
+                viewState().setOnDefinitionWaitForTesting(null);
+                isCounting.set(false);
+            }
+            Assert.assertEquals(5, spinCount.get());
+            Assert.assertEquals(1, txnOpenCount.get());
+            Assert.assertEquals(-1, viewState().getPendingPromoteDefinitionSeqTxn());
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-13T12:00:00.000000Z
+                    """);
+
+            // 3. Uninitialized writerTxn when WAL already applied on disk (Window P2 + republisher reset):
+            // the single entry check reads _txn, sees applied seqTxn >= pendingPromoteSeqTxn, and does not deadlock.
+            execute("ALTER MATERIALIZED VIEW price_1h AS (SELECT sym, max(price) AS price, ts FROM base_price SAMPLE BY 1h)");
+            demote();
+            final MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine);
+            engine.hydrateMatViewStateStore(target);
+            drainWalQueue();
+            install(target);
+            engine.getTableSequencerAPI().updateWriterTxns(viewToken(), SeqTxnTracker.UNINITIALIZED_TXN, SeqTxnTracker.UNINITIALIZED_TXN);
+            execute("ALTER MATERIALIZED VIEW price_1h SUSPEND WAL");
+
+            txnOpenCount.set(0);
+            isCounting.set(true);
+            try {
+                execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-13T12:00:00' TO '2024-09-13T13:00:00'");
+            } finally {
+                isCounting.set(false);
+            }
+            Assert.assertEquals(1, txnOpenCount.get());
+            Assert.assertEquals(-1, viewState().getPendingPromoteDefinitionSeqTxn());
+            execute("ALTER MATERIALIZED VIEW price_1h RESUME WAL");
+            drainMatViewQueue(engine);
+            drainWalQueue();
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t9.0\t2024-09-13T12:00:00.000000Z
+                    """);
+
+            // 4. Loop wakes when writerTxn advances to pendingPromoteSeqTxn even if walAppliedSeqTxn has not yet
+            // been recorded on viewState (e.g. ApplyWal2TableJob updated SeqTxnTracker before recordMatViewWalApplied).
+            execute("ALTER MATERIALIZED VIEW price_1h AS (SELECT sym, min(price) AS price, ts FROM base_price SAMPLE BY 1h)");
+            demote();
+            promote();
+            final long pendingTxn4 = viewState().getPendingPromoteDefinitionSeqTxn();
+            Assert.assertTrue(pendingTxn4 > 0);
+            spinCount.set(0);
+            txnOpenCount.set(0);
+            isCounting.set(true);
+            seamHolder[0] = () -> {
+                if (spinCount.incrementAndGet() >= 2) {
+                    engine.getTableSequencerAPI().updateWriterTxns(viewToken(), pendingTxn4, pendingTxn4);
+                } else {
+                    viewState().setOnDefinitionWaitForTesting(seamHolder[0]);
+                }
+            };
+            viewState().setOnDefinitionWaitForTesting(seamHolder[0]);
+            try {
+                execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-09-13T12:00:00' TO '2024-09-13T13:00:00'");
+            } finally {
+                viewState().setOnDefinitionWaitForTesting(null);
+                isCounting.set(false);
+            }
+            Assert.assertEquals(2, spinCount.get());
+            Assert.assertEquals(0, txnOpenCount.get());
+            Assert.assertEquals(-1, viewState().getPendingPromoteDefinitionSeqTxn());
+            drainWalAndMatViewQueues();
+        });
+    }
+
+    @Test
     public void testReconcilePendingRefreshWalHandlesUncommittedStateFile() throws Exception {
         // B8: reconcilePendingRefreshWal() must use BlockFileReader.ofCommitted() so a 0-byte or version-0
         // uncommitted _mv.s alongside a queued SQL (boot) or MAT_VIEW_DEFINITION (promote) clears

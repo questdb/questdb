@@ -157,16 +157,26 @@ public class TimeZoneIntervalIterator extends SampleByIntervalIterator {
     // Sets the high boundary of the current step-group to the given local timestamp, and the shift tracking
     // to the shifts that lie before it, so that the next next0() resumes its DST scan with the right offset.
     private void anchorHi(long localTs) {
-        shiftLoIndex = 0;
-        shiftOffset = tzRules.getLocalOffset(localTs);
-        for (int n = localShifts.size(); shiftLoIndex < n; shiftLoIndex += 2) {
-            if (localTs <= localShifts.getQuick(shiftLoIndex)) {
-                break;
-            }
-            shiftOffset = tzRules.getLocalOffset(localShifts.getQuick(shiftLoIndex + 1));
-        }
+        shiftLoIndex = findShiftLoIndex(localTs);
+        shiftOffset = shiftOffsetAt(localTs, shiftLoIndex);
         localTimestampHi = localTs;
-        utcTimestampHi = localToUtc(localTs);
+        utcTimestampHi = localToUtcWithOffset(localTs, shiftOffset);
+    }
+
+    // Returns the smallest even index in localShifts whose shiftLo >= localTs,
+    // or localShifts.size() when every shiftLo is strictly less than localTs.
+    private int findShiftLoIndex(long localTs) {
+        int lo = 0;
+        int hi = localShifts.size() >>> 1;
+        while (lo < hi) {
+            final int mid = (lo + hi) >>> 1;
+            if (localShifts.getQuick(mid << 1) < localTs) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo << 1;
     }
 
     // Local bucket floor of the given UTC timestamp, where snapToCluster() anchors the iterator.
@@ -184,24 +194,37 @@ public class TimeZoneIntervalIterator extends SampleByIntervalIterator {
             final long gapStart = localTs - gapOffset;
             return gapStart - tzRules.getLocalOffset(gapStart);
         }
-        long offset = tzRules.getLocalOffset(localTs);
-        for (int i = 0, n = localShifts.size(); i < n; i += 2) {
-            if (localTs <= localShifts.getQuick(i)) {
-                break;
-            }
-            offset = tzRules.getLocalOffset(localShifts.getQuick(i + 1));
+        return localTs - shiftOffsetAt(localTs, findShiftLoIndex(localTs));
+    }
+
+    private long localToUtcWithOffset(long localTs, long offset) {
+        final long gapOffset = tzRules.getDstGapOffset(localTs);
+        if (gapOffset != 0) {
+            final long gapStart = localTs - gapOffset;
+            return gapStart - tzRules.getLocalOffset(gapStart);
         }
         return localTs - offset;
+    }
+
+    private long shiftOffsetAt(long localTs, int shiftIdx) {
+        return shiftIdx > 0 ? tzRules.getLocalOffset(localShifts.getQuick(shiftIdx - 1)) : tzRules.getLocalOffset(localTs);
     }
 
     @Override
     protected boolean clampToInterval(long intervalLoUtc, long intervalHiUtc) {
         // The iterator walks local time, while the txn intervals are in UTC, so both interval
         // boundaries are rounded to their buckets in local time.
-        if (utcTimestampLo < bucketFloor(intervalLoUtc)) {
+        final long floorLocal = localBucketFloor(intervalLoUtc);
+        final int floorShiftIdx = findShiftLoIndex(floorLocal);
+        final long floorOffset = shiftOffsetAt(floorLocal, floorShiftIdx);
+        final long floorUtc = localToUtcWithOffset(floorLocal, floorOffset);
+        if (utcTimestampLo < floorUtc) {
             // The step-group starts in the gap before the interval's first bucket. Snap to that
             // bucket, so that the next step-group starts there.
-            snapToCluster(intervalLoUtc);
+            shiftLoIndex = floorShiftIdx;
+            shiftOffset = floorOffset;
+            localTimestampHi = floorLocal;
+            utcTimestampHi = floorUtc;
             return false;
         }
         // The step-group starts inside the interval's buckets. End it no later than the ceiling

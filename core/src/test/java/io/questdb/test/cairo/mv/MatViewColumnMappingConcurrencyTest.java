@@ -1160,6 +1160,99 @@ public class MatViewColumnMappingConcurrencyTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSyncAndUpdateViewDefinitionAdvanceAppliedColumnMappingWaterline() throws Exception {
+        // Window P2 / promote can construct a MatViewState from an older MatViewDefinition (sqlDefinitionSeqTxn = -1)
+        // and later advance its definition via syncViewDefinition() or updateViewDefinition() (e.g. SET REFRESH LIMIT).
+        // Both paths must advance appliedDefinitionSeqTxn so a subsequent RESUME WAL FROM TRANSACTION does not treat
+        // the active definition as skipped and freeze materialized_views() column mapping.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            execute("INSERT INTO base VALUES ('a', 10.0, 5, '2024-01-01T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertMapping("mv", "", "");
+
+            final TableToken mvToken = engine.verifyTableName("mv");
+            final MatViewDefinition initialDef = engine.getDependentViewGraph().getViewDefinition(mvToken);
+            Assert.assertNotNull(initialDef);
+            Assert.assertEquals(-1, initialDef.getSqlDefinitionSeqTxn());
+
+            // 1. syncViewDefinition() path (Window P2 promote)
+            try (MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine)) {
+                engine.hydrateMatViewStateStore(target);
+                final MatViewState promotedState = target.getViewState(mvToken);
+                Assert.assertNotNull(promotedState);
+                Assert.assertSame(initialDef, promotedState.getViewDefinition());
+
+                // First sync a definition with sqlDefinitionSeqTxn == -1 (e.g. SET REFRESH LIMIT before any ALTER ... AS)
+                execute("ALTER MATERIALIZED VIEW mv SET REFRESH LIMIT 4 HOURS");
+                drainWalQueue();
+                final MatViewDefinition limitOnlyDef = engine.getDependentViewGraph().getViewDefinition(mvToken);
+                Assert.assertNotNull(limitOnlyDef);
+                Assert.assertEquals(-1, limitOnlyDef.getSqlDefinitionSeqTxn());
+                target.syncViewDefinition(mvToken, promotedState, initialDef, limitOnlyDef);
+                Assert.assertSame(limitOnlyDef, promotedState.getViewDefinition());
+
+                // Apply ALTER ... AS while promotedState still holds limitOnlyDef (sqlDefinitionSeqTxn = -1)
+                execute("ALTER MATERIALIZED VIEW mv AS (SELECT ts, k, max(px) AS px, sum(sz) AS sz, count() AS extra_sync FROM base SAMPLE BY 1h)");
+                drainWalQueue();
+                final MatViewDefinition alteredDef = engine.getDependentViewGraph().getViewDefinition(mvToken);
+                Assert.assertNotNull(alteredDef);
+                final long appliedDefSeqTxn = alteredDef.getSqlDefinitionSeqTxn();
+                Assert.assertTrue(appliedDefSeqTxn >= 0);
+
+                // syncViewDefinition advances viewDefinition and appliedDefinitionSeqTxn
+                target.syncViewDefinition(mvToken, promotedState, limitOnlyDef, alteredDef);
+                Assert.assertSame(alteredDef, promotedState.getViewDefinition());
+
+                // A later WAL skip past appliedDefSeqTxn must not reject refresh summaries for alteredDef
+                promotedState.recordSkippedColumnMappingDefinition(appliedDefSeqTxn + 10);
+                try (
+                        RecordCursorFactory qf = select(alteredDef.getMatViewSql());
+                        WalWriter walWriter = engine.getWalWriter(mvToken)
+                ) {
+                    final MatViewColumnMapping.Summary expected = MatViewColumnMapping.summarize(qf.getMetadata(), walWriter.getMetadata(), false);
+                    Assert.assertTrue(
+                            promotedState.updateColumnMappingSummary(expected, appliedDefSeqTxn, walWriter.getMetadata().getMetadataVersion())
+                    );
+                    Assert.assertSame(expected, promotedState.getColumnMappingSummary());
+                    Assert.assertEquals("", promotedState.getColumnMappingSummary().getUnmappedViewColumns());
+                    Assert.assertEquals("extra_sync", promotedState.getColumnMappingSummary().getIgnoredQueryColumns());
+                }
+            }
+
+            // 2. updateViewDefinition() path (e.g. SET REFRESH LIMIT carrying sqlDefinitionSeqTxn onto stale state)
+            try (MatViewStateStoreImpl target = new MatViewStateStoreImpl(engine)) {
+                final MatViewState staleState = target.addViewState(initialDef);
+                Assert.assertNotNull(staleState);
+
+                execute("ALTER MATERIALIZED VIEW mv SET REFRESH LIMIT 2 HOURS");
+                drainWalQueue();
+                final MatViewDefinition limitDef = engine.getDependentViewGraph().getViewDefinition(mvToken);
+                Assert.assertNotNull(limitDef);
+                final long appliedDefSeqTxn = limitDef.getSqlDefinitionSeqTxn();
+                Assert.assertTrue(appliedDefSeqTxn >= 0);
+
+                target.updateViewDefinition(mvToken, limitDef);
+                Assert.assertSame(limitDef, staleState.getViewDefinition());
+
+                staleState.recordSkippedColumnMappingDefinition(appliedDefSeqTxn + 10);
+                try (
+                        RecordCursorFactory qf = select(limitDef.getMatViewSql());
+                        WalWriter walWriter = engine.getWalWriter(mvToken)
+                ) {
+                    final MatViewColumnMapping.Summary expected = MatViewColumnMapping.summarize(qf.getMetadata(), walWriter.getMetadata(), false);
+                    Assert.assertTrue(
+                            staleState.updateColumnMappingSummary(expected, appliedDefSeqTxn, walWriter.getMetadata().getMetadataVersion())
+                    );
+                    Assert.assertSame(expected, staleState.getColumnMappingSummary());
+                    Assert.assertEquals("", staleState.getColumnMappingSummary().getUnmappedViewColumns());
+                    Assert.assertEquals("extra_sync", staleState.getColumnMappingSummary().getIgnoredQueryColumns());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRestartReopenStartsUnknownAndHandlesUnappliedDefinition() throws Exception {
         assertMemoryLeak(() -> {
             final String dbRoot = temp.newFolder().getAbsolutePath();

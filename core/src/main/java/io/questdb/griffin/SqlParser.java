@@ -8997,6 +8997,7 @@ public class SqlParser {
 
                 QueryColumn col;
                 final int colPosition = lexer.lastTokenPosition();
+                final int exprEndLimit = tok != null ? colPosition : lexer.getPosition();
 
                 // ExpressionParser now handles window functions (func(...) OVER (...)) as part of
                 // expression parsing. When windowContext is set, the OVER clause has already been
@@ -9053,10 +9054,10 @@ public class SqlParser {
                     col.setAlias(alias, aliasPosition);
                 }
                 if (isRecordingColumnExprEnds) {
-                    // The expression ends before the token that follows it. The select lists of a materialized
-                    // view's SQL, the only ones recorded, are followed by FROM or by the ')' of a sub-query.
+                    // The expression ends before the token that follows it, or at the end of input
+                    // when no token follows (e.g., an unparenthesized set-operation branch without FROM).
                     col.setExprStartPosition(exprLo);
-                    col.setExprEndPosition(findTokensEnd(lexer.getContent(), exprLo, colPosition));
+                    col.setExprEndPosition(findTokensEnd(lexer.getContent(), exprLo, exprEndLimit));
                 }
 
                 accumulatedColumns.add(col);

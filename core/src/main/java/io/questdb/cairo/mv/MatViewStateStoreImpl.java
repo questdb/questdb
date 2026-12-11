@@ -599,6 +599,10 @@ public class MatViewStateStoreImpl implements MatViewStateStore {
         // state.getViewDefinition() == updated can see a missing base-table notification entry.
         lastNotifiedTxnByTableName.computeIfAbsent(updated.getBaseTableName(), createLastNotifiedTxn);
         if (state.compareAndSetViewDefinition(expected, updated)) {
+            final long sqlDefinitionSeqTxn = updated.getSqlDefinitionSeqTxn();
+            if (sqlDefinitionSeqTxn >= 0) {
+                state.recordAppliedColumnMappingDefinition(sqlDefinitionSeqTxn);
+            }
             final MatViewTimerTask timerTask = tlTimerTask.get();
             timerTaskQueue.enqueue(timerTask.ofUpdate(matViewToken));
         }
@@ -622,6 +626,10 @@ public class MatViewStateStoreImpl implements MatViewStateStore {
         // ALTER MATERIALIZED VIEW ... WITH BASE moves the view to another base table, whose commits have to reach the
         // refresh job: an IMMEDIATE view on a base without other views would never refresh otherwise.
         lastNotifiedTxnByTableName.computeIfAbsent(newDefinition.getBaseTableName(), createLastNotifiedTxn);
+        final long sqlDefinitionSeqTxn = newDefinition.getSqlDefinitionSeqTxn();
+        if (sqlDefinitionSeqTxn >= 0) {
+            state.recordAppliedColumnMappingDefinition(sqlDefinitionSeqTxn);
+        }
         state.setViewDefinition(newDefinition);
         // Make sure to recreate all timers associated with the mat view.
         final MatViewTimerTask timerTask = tlTimerTask.get();

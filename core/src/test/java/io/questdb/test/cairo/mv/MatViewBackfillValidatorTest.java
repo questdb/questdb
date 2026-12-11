@@ -509,6 +509,32 @@ public class MatViewBackfillValidatorTest extends AbstractCairoTest {
         Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(micros, microsAnchor, -300_000 * 12));
         Assert.assertEquals(Long.MAX_VALUE, MatViewBackfillValidator.safeBackfillAnchor(micros, microsAnchor, -600_000 * 12));
 
+        // Year clamping band right at the minimum representable year:
+        // Nanos.yearNanos(<=1677) and Micros.yearMicros(<=-290308) clamp to Long.MIN_VALUE before addMonths()
+        // adds month/day offsets. Every year in the clamping band must saturate monotonically to Long.MIN_VALUE.
+        final long nanosMid2026 = nanos.parseFloorLiteral("2026-06-15T00:00:00.000000000Z");
+        final long nanosFeb2026 = nanos.parseFloorLiteral("2026-02-01T00:00:00.000000000Z");
+        final long nanosJan2026 = nanos.parseFloorLiteral("2026-01-01T00:00:00.000000000Z");
+        Assert.assertEquals(
+                nanos.parseFloorLiteral("1678-06-15T00:00:00.000000000Z"),
+                MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosMid2026, -348 * 12)
+        );
+        Assert.assertEquals(
+                nanos.parseFloorLiteral("1678-02-01T00:00:00.000000000Z"),
+                MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosFeb2026, -348 * 12)
+        );
+        for (int years = 349; years <= 355; years++) {
+            Assert.assertEquals("nanos mid-2026 years=" + years, Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosMid2026, -years * 12));
+            Assert.assertEquals("nanos feb-2026 years=" + years, Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosFeb2026, -years * 12));
+            Assert.assertEquals("nanos jan-2026 years=" + years, Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, nanosJan2026, -years * 12));
+        }
+        final long microsMid2026 = micros.parseFloorLiteral("2026-06-15T00:00:00.000000Z");
+        Assert.assertTrue(MatViewBackfillValidator.boundaryFromAnchor(micros, microsMid2026, -292_276 * 12) > Long.MIN_VALUE);
+        for (int years = 292_334; years <= 292_500; years += 10) {
+            Assert.assertEquals("micros years=" + years, Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(micros, microsMid2026, -years * 12));
+        }
+        Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(micros, microsMid2026, -292_500 * 12));
+
         // Saturation / edge anchors
         Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, Long.MIN_VALUE, 1));
         Assert.assertEquals(Long.MIN_VALUE, MatViewBackfillValidator.boundaryFromAnchor(nanos, Long.MIN_VALUE + nanos.fromHours(1), 2));

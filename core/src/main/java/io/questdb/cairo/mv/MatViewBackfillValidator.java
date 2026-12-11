@@ -479,8 +479,16 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
             if (boundary < Long.MIN_VALUE + minDelta) {
                 return Long.MIN_VALUE;
             }
+            final long expectedYear = Math.floorDiv(
+                    driver.getYear(boundary) * 12L + (driver.getMonthOfYear(boundary) - 1) - step,
+                    12L
+            );
             final long next = driver.addMonths(boundary, -step);
-            if (next > boundary || boundary - next < minDelta) {
+            // yearNanos()/yearMicros() clamp underflowing years to Long.MIN_VALUE and addMonths() then
+            // adds month/day/time offsets on top, which moves the year away from expectedYear and/or
+            // shifts the sub-day remainder (Long.MIN_VALUE is not day-aligned).
+            if (driver.getYear(next) != expectedYear
+                    || Math.floorMod(next, oneDay) != Math.floorMod(boundary, oneDay)) {
                 return Long.MIN_VALUE;
             }
             boundary = next;

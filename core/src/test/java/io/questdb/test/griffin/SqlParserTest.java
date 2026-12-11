@@ -2652,6 +2652,39 @@ public class SqlParserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testCreateOrAlterMatViewUnaliasedColumnAtEndOfInput() throws Exception {
+        final String[][] shapes = {
+                {"SELECT ts, ts", "ts", "column 'ts' requires an explicit alias. Use: ts AS your_column_name"},
+                {"SELECT ts, 1", "1", "column '1' requires an explicit alias. Use: 1 AS your_column_name"},
+                {"SELECT ts, x + 1", "x + 1", "column 'x + 1' requires an explicit alias. Use: x + 1 AS your_column_name"},
+                {"SELECT ts, max(x)", "max(x)", "column 'max(x)' requires an explicit alias. Use: max(x) AS your_column_name"},
+        };
+        final String[] prefixes = {
+                "CREATE MATERIALIZED VIEW v2 AS SELECT ts, x FROM t UNION ALL ",
+                "ALTER MATERIALIZED VIEW v AS SELECT ts, x FROM t UNION ALL ",
+        };
+        final String[] suffixes = {
+                "",
+                "   ",
+                " -- trailing comment",
+                ";",
+        };
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW v AS (SELECT ts, max(x) AS x FROM t SAMPLE BY 1h) PARTITION BY DAY");
+            for (String prefix : prefixes) {
+                for (String[] shape : shapes) {
+                    for (String suffix : suffixes) {
+                        final String sql = prefix + shape[0] + suffix;
+                        final int pos = prefix.length() + shape[0].lastIndexOf(shape[1]);
+                        assertExceptionNoLeakCheck(sql, pos, shape[2]);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCreateNameDot() throws Exception {
         assertSyntaxError(
                 "create table . as ( select a, b, c from tab )",
