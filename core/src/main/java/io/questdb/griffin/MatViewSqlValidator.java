@@ -47,7 +47,7 @@ import io.questdb.std.str.StringSink;
  * The validation borrows a compiler of its own, so a statement can validate the view's SQL in the middle of its own
  * compile.
  */
-public final class MatViewSqlValidator implements Mutable {
+public final class MatViewSqlValidator implements MatViewSqlValidation, Mutable {
     private final LowerCaseCharSequenceHashSet bareSelectNames = new LowerCaseCharSequenceHashSet();
     private final StringSink error = new StringSink();
     private final GenericRecordMetadata queryMetadata = new GenericRecordMetadata();
@@ -70,6 +70,7 @@ public final class MatViewSqlValidator implements Mutable {
      * {@link SqlCompiler#collectMatViewBareSelectNames}: for a validation that reads bare names as columns, as for
      * RESUME, of a view that is not passthrough; empty otherwise. Names compare without regard to case.
      */
+    @Override
     public LowerCaseCharSequenceHashSet getBareSelectNames() {
         assert isParsed;
         return bareSelectNames;
@@ -78,6 +79,7 @@ public final class MatViewSqlValidator implements Mutable {
     /**
      * Returns the error of the parse or the compile that failed.
      */
+    @Override
     public CharSequence getError() {
         return error;
     }
@@ -85,6 +87,7 @@ public final class MatViewSqlValidator implements Mutable {
     /**
      * Returns the columns the view's query produces, once {@link #isCompiled()}.
      */
+    @Override
     public RecordMetadata getQueryMetadata() {
         assert isCompiled;
         return queryMetadata;
@@ -94,11 +97,13 @@ public final class MatViewSqlValidator implements Mutable {
      * Returns true when the view's SQL relies on generated column names, once {@link #isParsed()}. Refresh copies
      * such a view's query columns into its columns by position.
      */
+    @Override
     public boolean hasGeneratedColumnNames() {
         assert isParsed;
         return hasGeneratedColumnNames;
     }
 
+    @Override
     public boolean isCompiled() {
         return isCompiled;
     }
@@ -123,6 +128,7 @@ public final class MatViewSqlValidator implements Mutable {
      *
      * @throws io.questdb.cairo.CairoException an authorization error, a cancellation or a timeout
      */
+    @Override
     public void validate(
             MatViewDefinition viewDefinition,
             boolean isCompiling,

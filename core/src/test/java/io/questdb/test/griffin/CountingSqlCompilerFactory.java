@@ -25,10 +25,12 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.BatchCallback;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.LegacyPlanner;
+import io.questdb.griffin.MatViewSqlValidator;
 import io.questdb.griffin.SqlCompilerFactory;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -54,6 +56,7 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public final class CountingSqlCompilerFactory implements SqlCompilerFactory {
     private final AtomicInteger legacyCompiles = new AtomicInteger();
+    private final AtomicInteger legacyMatViewSqlReads = new AtomicInteger();
     private final AtomicInteger newPlannerCompiles = new AtomicInteger();
     private final AtomicReference<Throwable> newPlannerFailure = new AtomicReference<>();
 
@@ -107,6 +110,18 @@ public final class CountingSqlCompilerFactory implements SqlCompilerFactory {
                 enterNewPlanner();
                 return super.generateViewExecutionModel(viewSql, executionContext, outDependencies);
             }
+
+            @Override
+            public void validateMatViewSql(
+                    MatViewDefinition viewDefinition,
+                    boolean isCompiling,
+                    boolean isReadingBareNamesAsColumns,
+                    SqlExecutionContext executionContext,
+                    MatViewSqlValidator validator
+            ) throws SqlException {
+                enterNewPlanner();
+                super.validateMatViewSql(viewDefinition, isCompiling, isReadingBareNamesAsColumns, executionContext, validator);
+            }
         };
     }
 
@@ -115,6 +130,13 @@ public final class CountingSqlCompilerFactory implements SqlCompilerFactory {
      */
     public int getLegacyCompiles() {
         return legacyCompiles.get();
+    }
+
+    /**
+     * The count of the materialized view SQL validations and bare select-list name collections the legacy planner ran.
+     */
+    public int getLegacyMatViewSqlReads() {
+        return legacyMatViewSqlReads.get();
     }
 
     /**
@@ -136,6 +158,16 @@ public final class CountingSqlCompilerFactory implements SqlCompilerFactory {
             }
 
             @Override
+            public void collectMatViewBareSelectNames(
+                    MatViewDefinition viewDefinition,
+                    SqlExecutionContext executionContext,
+                    LowerCaseCharSequenceHashSet sink
+            ) throws SqlException {
+                legacyMatViewSqlReads.incrementAndGet();
+                super.collectMatViewBareSelectNames(viewDefinition, executionContext, sink);
+            }
+
+            @Override
             public void compileBatch(
                     @NotNull CharSequence batchText,
                     @NotNull SqlExecutionContext executionContext,
@@ -150,6 +182,18 @@ public final class CountingSqlCompilerFactory implements SqlCompilerFactory {
             public RecordCursorFactory generateViewFactory(CharSequence viewSql, SqlExecutionContext executionContext) throws SqlException {
                 legacyCompiles.incrementAndGet();
                 return super.generateViewFactory(viewSql, executionContext);
+            }
+
+            @Override
+            public void validateMatViewSql(
+                    MatViewDefinition viewDefinition,
+                    boolean isCompiling,
+                    boolean isReadingBareNamesAsColumns,
+                    SqlExecutionContext executionContext,
+                    io.questdb.legacy.griffin.MatViewSqlValidator validator
+            ) throws SqlException {
+                legacyMatViewSqlReads.incrementAndGet();
+                super.validateMatViewSql(viewDefinition, isCompiling, isReadingBareNamesAsColumns, executionContext, validator);
             }
         });
     }

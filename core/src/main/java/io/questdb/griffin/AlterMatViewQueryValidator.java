@@ -38,6 +38,8 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
+import io.questdb.std.Numbers;
+import io.questdb.std.datetime.millitime.Dates;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -46,8 +48,7 @@ import org.jetbrains.annotations.Nullable;
  * <ul>
  *     <li>the bucket grid of the view's: the interval, unit, time zone and offset that CREATE MATERIALIZED VIEW reads
  *     from the bound query, see {@link CreateMatViewOperationImpl.SamplingGrid}, or, for a non-aggregating passthrough
- *     view, a passthrough SQL without one; the parse checks the time zone and offset of the outermost SAMPLE BY first,
- *     at their tokens;</li>
+ *     view, a passthrough SQL without one;</li>
  *     <li>the view's designated timestamp produced under its name and type, as the query's designated timestamp;</li>
  *     <li>for a passthrough view, that timestamp taken from the designated timestamp of the new definition's base table
  *     without transformation, through aliases and nested selects, as CREATE MATERIALIZED VIEW requires, see
@@ -81,40 +82,33 @@ final class AlterMatViewQueryValidator implements MatViewQueryValidator {
     private RecordMetadata viewMetadata;
     private TableToken viewToken;
 
-    // Fails unless a SAMPLE BY grid of the query has the time zone and the offset of the view's, ignoring case: the grid
-    // of an aggregating view stays across ALTER ... AS. The error points at the time zone, or at the offset when only
-    // that differs.
-    static void checkAlignmentKept(
-            MatViewDefinition viewDefinition,
-            @Nullable CharSequence timeZone,
-            int timeZonePosition,
-            @Nullable CharSequence timeZoneOffset,
-            int timeZoneOffsetPosition
-    ) throws SqlException {
-        final boolean isTimeZoneKept = isSameNullableName(timeZone, viewDefinition.getTimeZone());
-        if (!isTimeZoneKept || !isSameNullableName(timeZoneOffset, viewDefinition.getTimeZoneOffset())) {
-            throw SqlException.$(isTimeZoneKept ? timeZoneOffsetPosition : timeZonePosition, "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=")
-                    .put(nullToEmpty(viewDefinition.getTimeZone()))
-                    .put(", offset=").put(nullToEmpty(viewDefinition.getTimeZoneOffset()))
-                    .put(']');
-        }
-    }
-
     private static boolean isSameNullableName(@Nullable CharSequence l, @Nullable CharSequence r) {
         return l == null ? r == null : r != null && Chars.equalsIgnoreCase(l, r);
+    }
+
+    // Offsets compare by the minutes they shift the grid by, as the view's refresh reads them: no offset shifts it by
+    // none, and '+00:15' is '00:15'.
+    private static boolean isSameOffset(@Nullable CharSequence l, @Nullable CharSequence r) {
+        final long minutes = offsetMinutes(l);
+        return minutes != Numbers.LONG_NULL && minutes == offsetMinutes(r);
     }
 
     private static CharSequence nullToEmpty(@Nullable CharSequence value) {
         return value != null ? value : "";
     }
 
+    private static long offsetMinutes(@Nullable CharSequence offset) {
+        if (offset == null) {
+            return 0;
+        }
+        final long encoded = Dates.parseOffset(offset);
+        return encoded != Numbers.LONG_NULL ? Numbers.decodeLowInt(encoded) : Numbers.LONG_NULL;
+    }
+
     @Override
     public void validateMetadata(RecordMetadata queryMetadata, boolean hasGeneratedColumnNames) throws SqlException {
         // as CREATE MATERIALIZED VIEW, once the compile has rejected a non-deterministic TIME ZONE or WITH OFFSET
-        if (grid.getNonConstantAlignmentPosition() > -1) {
-            throw SqlException.position(grid.getNonConstantAlignmentPosition())
-                    .put("SAMPLE BY in a materialized view requires a constant offset and time zone");
-        }
+        grid.checkConstantAlignment(query.sqlPosition);
         final int viewTimestampIndex = viewMetadata.getTimestampIndex();
         final CharSequence viewTimestampName = viewMetadata.getColumnName(viewTimestampIndex);
         final int viewTimestampType = viewMetadata.getColumnType(viewTimestampIndex);
@@ -202,7 +196,9 @@ final class AlterMatViewQueryValidator implements MatViewQueryValidator {
 
     @Override
     public void validatePlan(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException {
-        final boolean hasGrid = grid.find(root);
+        // the grid buckets the view's timestamp, which ALTER keeps, see checkTimestampFromBase(); a passthrough view takes
+        // no grid at all
+        final boolean hasGrid = grid.find(root, viewDefinition.isPassthrough() ? null : viewMetadata.getColumnName(viewMetadata.getTimestampIndex()));
         if (viewDefinition.isPassthrough()) {
             if (hasGrid) {
                 throw SqlException.$(query.sqlPosition + grid.getIntervalPosition(), "materialized view without a sampling interval takes no SAMPLE BY or GROUP BY timestamp_floor() [view=")
@@ -226,18 +222,26 @@ final class AlterMatViewQueryValidator implements MatViewQueryValidator {
                     .put(", queryInterval=").put(grid.getInterval()).put(grid.getUnit())
                     .put(']');
         }
-        // The parse checked the outermost SAMPLE BY's; the grid may come from timestamp_floor() or a nested SAMPLE BY.
-        // A TIME ZONE or WITH OFFSET that is not a constant fails in validateMetadata().
-        if (grid.getNonConstantAlignmentPosition() < 0) {
-            checkAlignmentKept(
-                    viewDefinition,
-                    grid.getTimeZone(),
-                    query.sqlPosition + grid.getTimeZonePosition(),
-                    grid.getTimeZoneOffset(),
-                    query.sqlPosition + grid.getTimeZoneOffsetPosition()
-            );
+        // The grid may come from the outermost SAMPLE BY, a nested one or timestamp_floor(). A TIME ZONE or WITH OFFSET
+        // that is not a constant fails in validateMetadata().
+        if (grid.hasConstantAlignment()) {
+            checkAlignmentKept();
         }
         checkTimestampFromBase(root);
+    }
+
+    // Fails unless the grid of the query has the time zone of the view's, ignoring case, and its offset: the grid of an
+    // aggregating view stays across ALTER ... AS. The error points at the time zone, or at the offset when only that
+    // differs.
+    private void checkAlignmentKept() throws SqlException {
+        final boolean isTimeZoneKept = isSameNullableName(grid.getTimeZone(), viewDefinition.getTimeZone());
+        if (!isTimeZoneKept || !isSameOffset(grid.getTimeZoneOffset(), viewDefinition.getTimeZoneOffset())) {
+            final int position = isTimeZoneKept ? grid.getTimeZoneOffsetPosition() : grid.getTimeZonePosition();
+            throw SqlException.$(query.sqlPosition + position, "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=")
+                    .put(nullToEmpty(viewDefinition.getTimeZone()))
+                    .put(", offset=").put(nullToEmpty(viewDefinition.getTimeZoneOffset()))
+                    .put(']');
+        }
     }
 
     // Tells whether the query column under the view's timestamp name takes the base table's designated timestamp, as
@@ -249,13 +253,14 @@ final class AlterMatViewQueryValidator implements MatViewQueryValidator {
         final int index = columns.getColumnIndexQuiet(viewTimestampName);
         if (index > -1) {
             try (TableMetadata baseTableMetadata = engine.getTableMetadata(baseTableToken)) {
+                final int columnId = columns.getColumnId(index);
                 isTimestampFromBase = CreateMatViewOperationImpl.isBaseTimestampColumn(
                         root,
-                        columns.getColumnId(index),
+                        columnId,
                         baseTableToken,
                         baseTableMetadata,
                         viewDefinition.isPassthrough()
-                );
+                ) && (viewDefinition.isPassthrough() || grid.isBucketedByGrid(columnId));
             }
         }
     }

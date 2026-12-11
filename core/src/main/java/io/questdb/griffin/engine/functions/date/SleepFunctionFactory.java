@@ -103,7 +103,15 @@ public class SleepFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new SleepCursorFunction(new SleepRecordCursorFactory(args.getQuick(0), argPositions.getQuick(0)));
+        return new SleepCursorFunction(newSleepCursorFactory(args.getQuick(0), argPositions.getQuick(0)));
+    }
+
+    /**
+     * Builds the cursor of {@code sleep()}, which parks a fiber for the given seconds. TestFiberSleepFunctionFactory
+     * reuses it for a deterministic variant.
+     */
+    protected static RecordCursorFactory newSleepCursorFactory(Function seconds, int secondsPosition) {
+        return new SleepRecordCursorFactory(seconds, secondsPosition);
     }
 
     private static class SleepCursorFunction extends CursorFunction {

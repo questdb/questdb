@@ -4688,6 +4688,69 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testValidationOfGridOfDeclaredTimestamp() throws Exception {
+        // The grid is the bucketing of the view's timestamp, not the first timestamp_floor() of the query.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts2 TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES (1, '2024-02-28T07:20:00Z', '2024-03-01T00:10:00Z'), (2, '2024-02-28T09:40:00Z', '2024-03-01T05:00:00Z')");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW hv AS (SELECT timestamp_floor('1h', ts2) a, timestamp_floor('1d', ts) ts, sum(x) s FROM t GROUP BY 1, 2) TIMESTAMP(ts) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            final String sameGrid = "SELECT timestamp_floor('1h', ts2) a, timestamp_floor('1d', ts) ts, max(x)::LONG s FROM t GROUP BY 1, 2 ORDER BY ts";
+            execute("ALTER MATERIALIZED VIEW hv AS (" + sameGrid + ")");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO t VALUES (32, '2024-02-28T10:30:00Z', '2024-03-01T10:30:00Z')");
+            drainWalAndMatViewQueues();
+            assertSqlCursors("SELECT * FROM (" + sameGrid + ") ORDER BY ts, a", "SELECT * FROM hv ORDER BY ts, a");
+
+            final String otherGrid = "ALTER MATERIALIZED VIEW hv AS (SELECT timestamp_floor('1d', ts2) a, timestamp_floor('1h', ts) ts, max(x) s FROM t GROUP BY 1, 2 ORDER BY ts)";
+            assertExceptionNoLeakCheck(otherGrid, otherGrid.indexOf("'1h'"), "materialized view query must keep the view's sampling interval [interval=1d, queryInterval=1h]");
+        });
+    }
+
+    @Test
+    public void testValidationOfGridReadFromTheBoundQuery() throws Exception {
+        // The grid that CREATE reads from the bound query, which ALTER ... AS keeps: the arguments of a
+        // timestamp_floor(), a nested SAMPLE BY or timestamp_floor(), or a TIME ZONE that folds to a constant. Offsets compare by the minutes
+        // they shift the grid by.
+        assertMemoryLeak(() -> {
+            createBase("base");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0, 1.0, '2024-01-01T00:10:00.000000Z'),
+                    ('a', 2.0, 2.0, '2024-01-01T00:20:00.000000Z'),
+                    ('b', 3.0, 3.0, '2024-01-01T01:40:00.000000Z'),
+                    ('a', 4.0, 4.0, '2024-03-31T00:50:00.000000Z'),
+                    ('b', 5.0, 5.0, '2024-03-31T01:20:00.000000Z')
+                    """);
+            drainWalQueue();
+            final String[][] views = {
+                    {"floor_offset", "SELECT timestamp_floor('1h', ts, null, '%1$s', null) AS ts, sym, %2$s(price) AS price FROM base ORDER BY ts"},
+                    {"floor_utc_zone", "SELECT timestamp_floor_utc('1h', ts, null, '%1$s', 'Europe/Berlin') AS ts, sym, %2$s(price) AS price FROM base ORDER BY ts"},
+                    {"nested_offset", "SELECT ts, sym, price FROM (SELECT ts, sym, %2$s(price) AS price FROM base SAMPLE BY 1h ALIGN TO CALENDAR WITH OFFSET '%1$s')"},
+                    {"folded_zone", "SELECT ts, sym, %2$s(price) AS price FROM base SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE concat('Europe/', 'Berlin') WITH OFFSET '%1$s'"},
+                    {"nested_floor", "SELECT timestamp_floor('15m', d) AS ts, sym, %2$s(p) AS price FROM (SELECT timestamp_floor_utc('1d', ts, null, '%1$s', null) AS d, sym, sum(price) AS p FROM base GROUP BY 1, 2) ORDER BY ts"},
+            };
+            for (String[] view : views) {
+                final String name = view[0];
+                execute("CREATE MATERIALIZED VIEW " + name + " AS (" + view[1].formatted("00:15", "sum") + ") PARTITION BY DAY");
+                drainWalAndMatViewQueues();
+
+                final String otherGrid = "ALTER MATERIALIZED VIEW " + name + " AS (" + view[1].formatted("00:30", "max") + ")";
+                assertExceptionNoLeakCheck(otherGrid, otherGrid.indexOf("'00:30'"), "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=");
+
+                final String sameGrid = view[1].formatted("+00:15", "max");
+                execute("ALTER MATERIALIZED VIEW " + name + " AS (" + sameGrid + ")");
+                drainWalAndMatViewQueues();
+                Assert.assertEquals(sameGrid, engine.getDependentViewGraph().getViewDefinition(engine.verifyTableName(name)).getMatViewSql());
+                execute("REFRESH MATERIALIZED VIEW " + name + " FULL");
+                drainWalAndMatViewQueues();
+                assertSqlCursors("SELECT ts, sym, price FROM (" + sameGrid + ") ORDER BY ts, sym", "SELECT ts, sym, price FROM " + name + " ORDER BY ts, sym");
+            }
+        });
+    }
+
+    @Test
     public void testValidationOfGridAndTimestamp() throws Exception {
         // The SAMPLE BY interval, its unit, time zone and offset of the view's, and its designated timestamp under its
         // type and as the query's designated timestamp.
@@ -4705,7 +4768,7 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                     "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=Europe/London, offset=00:15]");
             assertAlterFails("AS (SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Paris' WITH OFFSET '00:15')", "'Europe/Paris'",
                     "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=Europe/London, offset=00:15]");
-            assertAlterFails("AS (SELECT timestamp_floor('1h', ts) AS ts, sym, last(price) AS price FROM base)", "SELECT",
+            assertAlterFails("AS (SELECT timestamp_floor('1h', ts) AS ts, sym, last(price) AS price FROM base)", "'1h'",
                     "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=Europe/London, offset=00:15]");
             // the same time zone in another case, and a statement that ends with a semicolon
             execute(ALTER_PREFIX + "AS (SELECT ts, sym, max(price) AS price FROM base SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'europe/london' WITH OFFSET '00:15');");

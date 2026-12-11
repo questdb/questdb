@@ -871,9 +871,9 @@ public class CreateMatViewTest extends AbstractCairoTest {
     @Test
     public void testCreateMatViewGroupByTimestampFloorNotDesignatedTimestamp() throws Exception {
         // A timestamp_floor() that floors anything but the base table's designated timestamp, read as itself or, at a
-        // grid no finer than a millisecond, as a DATE, does not bucket the base timestamp: CREATE refuses it as it
-        // refuses such a SAMPLE BY, at the view's timestamp column. So does a floor of another floor, whose grid the
-        // view cannot carry.
+        // grid no finer than a millisecond, as a DATE, or through nested bucketings, does not bucket the base
+        // timestamp: CREATE refuses it as it refuses such a SAMPLE BY, at the view's timestamp column. So does a floor
+        // whose argument is another floor call rather than a column.
         assertMemoryLeak(() -> {
             createTable(TABLE1);
             execute("create table t (ts timestamp, ts2 timestamp, v long) timestamp(ts) partition by day wal");
@@ -888,7 +888,6 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     {"t", "select timestamp_floor('1d', to_timezone(ts, 'Europe/Berlin')) bucket, avg(v) avg from t"},
                     {"t", "select timestamp_floor('1d', ts) bucket, avg(v) avg from (select ts2 ts, v from t)"},
                     {"t", "select timestamp_floor('1h', p.ts) bucket, avg(t.v) avg from t join " + TABLE1 + " p on t.v = p.v"},
-                    {"t", "select timestamp_floor('1h', x) bucket, avg(v) avg from (select timestamp_floor('1d', ts) x, v from t)"},
                     {"t", "select timestamp_floor('1d', timestamp_floor('1h', ts)) bucket, avg(v) avg from t"}
             };
             for (String[] shape : refused) {
@@ -932,6 +931,97 @@ public class CreateMatViewTest extends AbstractCairoTest {
                 assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test" + i, queries[i], TABLE1, 1, units[i], timeZones[i], offsets[i]);
                 assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test" + i, queries[i], TABLE1, 1, units[i], timeZones[i], offsets[i]);
             }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorOfDeclaredTimestamp() throws Exception {
+        // A TIMESTAMP clause names the view's timestamp, whose bucketing is the grid, whichever bucketing comes first.
+        assertMemoryLeak(() -> {
+            execute("create table t (x int, ts2 timestamp, ts timestamp) timestamp(ts) partition by day wal");
+            final String hourOfOtherColumn = "select timestamp_floor('1h', ts2) a, timestamp_floor('1d', ts) ts, sum(x) s from t group by 1, 2";
+            execute("create materialized view hv as (" + hourOfOtherColumn + ") timestamp(ts) partition by day");
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "hv", hourOfOtherColumn, "t", 1, 'd', null, null);
+            final String monthOverDays = "select ts, timestamp_floor('1M', ts) m, sum(x) s from t sample by 1d";
+            execute("create materialized view mv as (" + monthOverDays + ") timestamp(m) partition by month");
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "mv", monthOverDays, "t", 1, 'M', null, null);
+
+            final String unbucketed = "select timestamp_floor('1h', ts2) a, ts, sum(x) s from t group by 1, 2";
+            final String sql = "create materialized view uv as (" + unbucketed + ") timestamp(ts) partition by day";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("timestamp(ts)") + "timestamp(".length(), AGGREGATING_TIMESTAMP_ERROR);
+            // the timestamp takes its days from below an explicit GROUP BY, out of the grid's reach
+            final String daysBelowGroupBy = "select timestamp_floor('1h', ts2) a, ts, sum(s) s from "
+                    + "(select timestamp_floor('1d', ts) ts, ts2, sum(x) s from t group by 1, 2) group by a, ts";
+            final String daysSql = "create materialized view dv as (" + daysBelowGroupBy + ") timestamp(ts) partition by day";
+            assertExceptionNoLeakCheck(daysSql, daysSql.indexOf("timestamp(ts)") + "timestamp(".length(), AGGREGATING_TIMESTAMP_ERROR);
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorOverNestedTimestampFloor() throws Exception {
+        // A timestamp_floor() of a column that a nested timestamp_floor() spells, as a grouping key or a projection,
+        // buckets the base timestamp as a timestamp_floor() over a nested SAMPLE BY does: the grid fits the nested
+        // buckets, or takes them when each of them holds whole grid buckets.
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String hourly = "(select timestamp_floor('1h', ts) t, sum(v) s from " + TABLE1 + " group by 1)";
+            final String[] queries = {
+                    "select timestamp_floor('1d', t) ts, sum(s) s from " + hourly + " order by ts",
+                    "select timestamp_floor('1h', t) ts, sum(s) s from (select timestamp_floor('1d', ts) t, sum(v) s from " + TABLE1 + " group by 1) order by ts",
+                    "select timestamp_floor('1h', x) ts, avg(v) avg from (select timestamp_floor('1d', ts) x, v from " + TABLE1 + ") order by ts",
+                    "select timestamp_floor_utc('1d', t, null, null, 'Europe/Berlin') ts, sum(s) s from " + hourly + " order by ts",
+                    "select timestamp_floor_utc('2h', t, null, '00:30', null) ts, sum(s) s from (select timestamp_floor_utc('1h', ts, null, '00:30', null) t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "select timestamp_floor('15m', t) ts, sum(s) s from (select timestamp_floor_utc('1d', ts, null, '+01:00', null) t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "select ts, sum(s) s from (select timestamp_floor('1h', ts) ts, sum(v) s from " + TABLE1 + " group by 1 order by 1) sample by 1d"
+            };
+            final int[] intervals = {1, 1, 1, 1, 2, 1, 1};
+            final char[] units = {'d', 'd', 'd', 'd', 'h', 'd', 'd'};
+            final String[] timeZones = {null, null, null, "Europe/Berlin", null, null, null};
+            final String[] offsets = {null, null, null, null, "00:30", "+01:00", null};
+            for (int i = 0; i < queries.length; i++) {
+                execute("create materialized view test" + i + " as (" + queries[i] + ") partition by day");
+                assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test" + i, queries[i], TABLE1, intervals[i], units[i], timeZones[i], offsets[i]);
+                assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test" + i, queries[i], TABLE1, intervals[i], units[i], timeZones[i], offsets[i]);
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorOverNestedTimestampFloorRejected() throws Exception {
+        // A nested timestamp_floor() carries its grid under the rules of the grid's own: aligned buckets, no from
+        // origin, and no local time zone.
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1d', t) ts, sum(s) s from (select timestamp_floor_utc('1h', ts, null, '00:30', null) t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "'1h'",
+                    "the materialized view's sampling interval and a nested timestamp_floor_utc() interval must have aligned buckets, one evenly dividing the other"
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor_utc('1d', t, null, null, 'Asia/Kolkata') ts, sum(s) s from (select timestamp_floor('1h', ts) t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "'1h'",
+                    "the materialized view's sampling interval and a nested timestamp_floor() interval must have aligned buckets, one evenly dividing the other"
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1d', t) ts, sum(s) s from (select timestamp_floor('1h', ts, '2024-01-01T00:20:00.000000Z', null, null) t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "'2024-01-01T00:20:00.000000Z'",
+                    "timestamp_floor() in a materialized view does not support a from origin, use the offset argument"
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1d', t) ts, sum(s) s from (select timestamp_floor('1h', ts, null, null, 'Europe/Berlin') t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "'Europe/Berlin'",
+                    "timestamp_floor() with a time zone floors to local time, use timestamp_floor_utc() in a materialized view"
+            );
         });
     }
 

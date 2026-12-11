@@ -14631,6 +14631,108 @@ public class MatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampFloorOfDeclaredTimestampRefreshesExistingBucket() throws Exception {
+        // Each late row lands in a bucket of the view's timestamp that the view holds. A refresh by the hour of ts2 or
+        // by the day of SAMPLE BY would miss the row or add a second one for the bucket.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts2 TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, '2024-02-28T07:20:00Z', '2024-03-01T00:10:00Z'),
+                    (2, '2024-02-28T09:40:00Z', '2024-03-01T05:00:00Z'),
+                    (8, '2024-02-28T09:10:00Z', '2024-03-15T02:00:00Z'),
+                    (4, '2024-02-28T07:50:00Z', '2024-04-02T01:00:00Z')
+                    """);
+            drainWalQueue();
+            final String hourOfOtherColumn = "SELECT timestamp_floor('1h', ts2) a, timestamp_floor('1d', ts) ts, sum(x) s FROM t GROUP BY 1, 2";
+            final String monthOverDays = "SELECT ts, timestamp_floor('1M', ts) m, sum(x) s FROM t SAMPLE BY 1d";
+            execute("CREATE MATERIALIZED VIEW hv AS (" + hourOfOtherColumn + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW mv AS (" + monthOverDays + ") TIMESTAMP(m) PARTITION BY MONTH");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO t VALUES (32, '2024-02-28T10:30:00Z', '2024-03-01T10:30:00Z'), (64, '2024-02-28T07:00:00Z', '2024-03-15T00:00:00Z')");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT * FROM hv ORDER BY ts, a").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    a\tts\ts
+                    2024-02-28T07:00:00.000000Z\t2024-03-01T00:00:00.000000Z\t1
+                    2024-02-28T09:00:00.000000Z\t2024-03-01T00:00:00.000000Z\t2
+                    2024-02-28T10:00:00.000000Z\t2024-03-01T00:00:00.000000Z\t32
+                    2024-02-28T07:00:00.000000Z\t2024-03-15T00:00:00.000000Z\t64
+                    2024-02-28T09:00:00.000000Z\t2024-03-15T00:00:00.000000Z\t8
+                    2024-02-28T07:00:00.000000Z\t2024-04-02T00:00:00.000000Z\t4
+                    """);
+            assertSqlCursors("SELECT * FROM (" + hourOfOtherColumn + ") ORDER BY ts, a", "SELECT * FROM hv ORDER BY ts, a");
+            assertQuery("SELECT * FROM mv ORDER BY m, ts").noLeakCheck().timestamp("m").expectSize().returns("""
+                    ts\tm\ts
+                    2024-03-01T00:00:00.000000Z\t2024-03-01T00:00:00.000000Z\t35
+                    2024-03-15T00:00:00.000000Z\t2024-03-01T00:00:00.000000Z\t72
+                    2024-04-02T00:00:00.000000Z\t2024-04-01T00:00:00.000000Z\t4
+                    """);
+            assertSqlCursors("SELECT * FROM (" + monthOverDays + ") ORDER BY m, ts", "SELECT * FROM mv ORDER BY m, ts");
+        });
+    }
+
+    @Test
+    public void testTimestampFloorOverNestedTimestampFloorRefreshesExistingBucket() throws Exception {
+        // The late row lands in an hour of its own but in a day the view holds: a refresh by the hour would replace
+        // the day's row with the late row's sum alone.
+        assertMemoryLeak(() -> {
+            final String[] dailyGrids = {
+                    "SELECT timestamp_floor('1d', h) ts, sum(s) s FROM (SELECT timestamp_floor('1h', ts) h, sum(x) s FROM t GROUP BY 1) ORDER BY ts",
+                    "SELECT timestamp_floor('1h', d) ts, sum(s) s FROM (SELECT timestamp_floor('1d', ts) d, sum(x) s FROM t GROUP BY 1) ORDER BY ts",
+                    "SELECT timestamp_floor('1h', d) ts, sum(x) s FROM (SELECT timestamp_floor('1d', ts) d, x FROM t) ORDER BY ts"
+            };
+            for (String query : dailyGrids) {
+                assertNestedSampleByRefresh(
+                        query,
+                        """
+                                ts\ts
+                                2024-03-01T00:00:00.000000Z\t23
+                                2024-03-02T00:00:00.000000Z\t8
+                                """,
+                        """
+                                ts\ts
+                                2024-03-01T00:00:00.000000Z\t55
+                                2024-03-02T00:00:00.000000Z\t8
+                                """
+                );
+            }
+            assertNestedSampleByRefresh(
+                    "SELECT timestamp_floor_utc('1d', h, null, null, 'Europe/Berlin') ts, sum(s) s FROM (SELECT timestamp_floor('1h', ts) h, sum(x) s FROM t GROUP BY 1) ORDER BY ts",
+                    """
+                            ts\ts
+                            2024-02-29T23:00:00.000000Z\t23
+                            2024-03-01T23:00:00.000000Z\t8
+                            """,
+                    """
+                            ts\ts
+                            2024-02-29T23:00:00.000000Z\t55
+                            2024-03-01T23:00:00.000000Z\t8
+                            """
+            );
+            assertNestedSampleByRefresh(
+                    "SELECT timestamp_floor_utc('2h', h, null, '00:30', null) ts, sum(s) s FROM "
+                            + "(SELECT timestamp_floor_utc('1h', ts, null, '00:30', null) h, sum(x) s FROM t GROUP BY 1) ORDER BY ts",
+                    """
+                            ts\ts
+                            2024-02-29T22:30:00.000000Z\t1
+                            2024-03-01T00:30:00.000000Z\t16
+                            2024-03-01T04:30:00.000000Z\t2
+                            2024-03-01T10:30:00.000000Z\t4
+                            2024-03-02T00:30:00.000000Z\t8
+                            """,
+                    """
+                            ts\ts
+                            2024-02-29T22:30:00.000000Z\t1
+                            2024-03-01T00:30:00.000000Z\t16
+                            2024-03-01T04:30:00.000000Z\t2
+                            2024-03-01T10:30:00.000000Z\t36
+                            2024-03-02T00:30:00.000000Z\t8
+                            """
+            );
+        });
+    }
+
+    @Test
     public void testTimestampFloorOverNestedSampleByRefreshesExistingBucket() throws Exception {
         assertMemoryLeak(() -> {
             assertNestedSampleByRefresh(

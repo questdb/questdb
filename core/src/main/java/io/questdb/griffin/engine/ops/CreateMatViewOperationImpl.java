@@ -78,6 +78,7 @@ import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Misc;
+import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -223,7 +224,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
      */
     public static @Nullable String findTimestampColumnName(@NotNull LogicalPlan root) {
         final SamplingGrid grid = new SamplingGrid();
-        return grid.find(root) ? grid.getTimestampColumnName() : null;
+        return grid.find(root, null) ? grid.getTimestampColumnName() : null;
     }
 
     /**
@@ -263,8 +264,9 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
      * Whether column {@code columnId} of a materialized view's bound query takes the designated timestamp of the base
      * table as the view's designated timestamp must: as itself, through aliases, nested selects, joins and set
      * operations, for a passthrough view, and bucketed, through the bucket of SAMPLE BY and the floored timestamp of
-     * timestamp_floor() too, for an aggregating view. Refresh replaces the base table's intervals of that timestamp in
-     * the view, or recomputes their buckets, so a view whose designated timestamp is another column, as under
+     * timestamp_floor() too, for an aggregating view, whose timestamp must also read through the view's grid first,
+     * see {@link SamplingGrid#isBucketedByGrid}. Refresh replaces the base table's intervals of that timestamp in the
+     * view, or recomputes their buckets, so a view whose designated timestamp is another column, as under
      * TIMESTAMP(ts2), would miss rows while it reports valid. ALTER MATERIALIZED VIEW ... AS applies the rule as
      * CREATE MATERIALIZED VIEW does.
      */
@@ -580,8 +582,8 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         }
 
         // Find sampling interval: a SAMPLE BY whose bucket the view selects, or else the timestamp_floor() that
-        // spells the view's timestamp.
-        grid.find(root);
+        // spells the view's timestamp, the declared one when there is one.
+        grid.find(root, timestamp);
         final GroupingPlan sampleBy = grid.sampleBy;
         final FunctionExpression floor = grid.floor;
         // Vanilla SAMPLE BY.
@@ -654,7 +656,9 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                 TimestampSamplerFactory.validateStride(baseTableMetadata.getTimestampType(), samplingInterval, samplingIntervalUnit, selectTextPosition + intervalPos);
             }
             for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
-                if (isBaseTimestampColumn(columnTrace, root, columns.getColumnId(i), baseTableToken, baseTableMetadata, passthrough)) {
+                final int columnId = columns.getColumnId(i);
+                if (isBaseTimestampColumn(columnTrace, root, columnId, baseTableToken, baseTableMetadata, passthrough)
+                        && (passthrough || grid.isBucketedByGrid(columnId))) {
                     baseTimestampColumnNames.add(Chars.toString(columns.getColumnName(i)));
                 }
             }
@@ -715,11 +719,8 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
             @NotNull TableReaderMetadata baseTableMetadata,
             int scanDirection
     ) throws SqlException {
-        if (grid.nonConstantAlignmentPosition > -1) {
-            throw SqlException.position(grid.nonConstantAlignmentPosition)
-                    .put("SAMPLE BY in a materialized view requires a constant offset and time zone");
-        }
         final int selectTextPosition = createTableOperation.getSelectTextPosition();
+        grid.checkConstantAlignment(selectTextPosition);
         // SELECT validation
         if (createTableOperation.getTimestampColumnName() == null
                 && (selectMetadata.getTimestampIndex() == -1 || scanDirection != RecordCursorFactory.SCAN_DIRECTION_FORWARD)) {
@@ -788,6 +789,14 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     private static BoundExpression bucketKey(GroupingPlan sampleBy) {
         final int index = sampleBy.getBucketKeyIndex();
         return index < 0 ? null : sampleBy.getGroupingExpressions().getQuick(index);
+    }
+
+    // Fails for a timestamp_floor() call that floors from an origin other than the epoch, which a view's grid cannot carry.
+    private static void checkFloorOrigin(FunctionExpression floor, int selectTextPosition) throws SqlException {
+        if (floor.getArgumentCount() > 2 && !isEpochOrNull(floor.argumentAt(2))) {
+            throw SqlException.position(selectTextPosition + floor.argumentAt(2).getPosition()).put(floor.getName())
+                    .put("() in a materialized view does not support a from origin, use the offset argument");
+        }
     }
 
     /**
@@ -944,6 +953,38 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
             return outerUnit == 'w' && outerStride % innerStride == 0;
         }
         return (outerUnit == 'M' || outerUnit == 'y') && (outerUnit == 'y' ? 12 * outerStride : outerStride) % (innerUnit == 'y' ? 12 * innerStride : innerStride) == 0;
+    }
+
+    // The position of the offset, 3, or time zone, 4, argument of a timestamp_floor() call, or the fallback without one.
+    private static int floorArgumentPosition(FunctionExpression floor, int index, int fallback) {
+        return floor.getArgumentCount() == 5 ? floor.argumentAt(index).getPosition() : fallback;
+    }
+
+    // The interval of a timestamp_floor() call, a constant by its signature.
+    private static CharSequence floorInterval(FunctionExpression floor) {
+        return GenericLexer.unquote(((ConstantExpression) floor.argumentAt(0)).getChars());
+    }
+
+    // The offset text of a timestamp_floor() call, null without one or for NULL; fails for one that is not a constant.
+    private static @Nullable String floorOffset(FunctionExpression floor, int selectTextPosition) throws SqlException {
+        return floor.getArgumentCount() == 5 ? timestampFloorArgument(floor, 3, selectTextPosition) : null;
+    }
+
+    // The time zone of a timestamp_floor() call, null without one or for NULL; fails for one that is not a constant, and
+    // for a timestamp_floor() that floors to the local time of a zone, which a view's grid cannot carry.
+    private static @Nullable String floorTimeZone(FunctionExpression floor, int selectTextPosition) throws SqlException {
+        if (floor.getArgumentCount() != 5) {
+            return null;
+        }
+        final String zone = timestampFloorArgument(floor, 4, selectTextPosition);
+        if (zone != null && TimestampFloorFunctionFactory.NAME.equals(floor.getName())) {
+            final TimeZoneRules rules = MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, zone);
+            if (!rules.hasFixedOffset() || rules.getOffset(0) != 0) {
+                throw SqlException.$(selectTextPosition + floor.argumentAt(4).getPosition(),
+                        "timestamp_floor() with a time zone floors to local time, use timestamp_floor_utc() in a materialized view");
+            }
+        }
+        return zone;
     }
 
     /**
@@ -1402,12 +1443,13 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
          * The scan whose column, left in {@link #scanColumnId}, column {@code id} of {@code plan} reads as a plain
          * column: through projections and grouping keys that copy it, the SAMPLE BY bucket key that floors the
          * timestamp, joins and set operations (the right branch first), and, with {@code isFloorFollowed}, the floored
-         * timestamp of the first timestamp_floor() call on the way, see {@link #flooredTimestamp}, as the grid reads
-         * one; null when a computation, another timestamp_floor() call included, defines the column.
-         * Each SAMPLE BY whose bucket the column reads through goes to {@code sampleBys}, unless it is null.
+         * timestamp of each timestamp_floor() call of a projection or a grouping key on the way, see
+         * {@link #flooredTimestamp}, as an aggregating view's buckets read it; null when a computation, a
+         * timestamp_floor() call without {@code isFloorFollowed} included, defines the column. Each SAMPLE BY whose
+         * bucket the column reads through, and each timestamp_floor() call it follows, goes to {@code nested} in the
+         * order the trace meets them, unless it is null.
          */
-        ScanPlan of(LogicalPlan plan, int id, @Nullable ObjList<GroupingPlan> sampleBys, boolean isFloorFollowed) {
-            boolean isFloorPending = isFloorFollowed;
+        ScanPlan of(LogicalPlan plan, int id, @Nullable NestedBucketings nested, boolean isFloorFollowed) {
             while (true) {
                 switch (plan) {
                     case ScanPlan scan -> {
@@ -1416,12 +1458,9 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                     }
                     case ProjectPlan project -> {
                         final BoundExpression expression = project.getExpressions().getQuick(project.getOutput().getColumnIndexById(id));
-                        if (isFloorPending && isTimestampFloor(expression)) {
-                            isFloorPending = false;
-                            id = flooredColumnId((FunctionExpression) expression);
-                        } else {
-                            id = readColumnId(expression);
-                        }
+                        id = isFloorFollowed && isTimestampFloor(expression)
+                                ? followedFloorColumnId((FunctionExpression) expression, nested)
+                                : readColumnId(expression);
                         if (id < 0) {
                             return null;
                         }
@@ -1433,18 +1472,15 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                             return null;
                         }
                         if (id == bucketColumnId(grouping)) {
-                            if (sampleBys != null) {
-                                sampleBys.add(grouping);
+                            if (nested != null) {
+                                nested.addSampleBy(grouping);
                             }
                             id = grouping.getTimestampColumnId();
                         } else {
                             final BoundExpression key = grouping.getGroupingExpressions().getQuick(index);
-                            if (isFloorPending && isTimestampFloor(key)) {
-                                isFloorPending = false;
-                                id = flooredColumnId((FunctionExpression) key);
-                            } else {
-                                id = readColumnId(key);
-                            }
+                            id = isFloorFollowed && isTimestampFloor(key)
+                                    ? followedFloorColumnId((FunctionExpression) key, nested)
+                                    : readColumnId(key);
                             if (id < 0) {
                                 return null;
                             }
@@ -1453,9 +1489,14 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                     }
                     case SetOperationPlan operation -> {
                         final int index = operation.getOutput().getColumnIndexById(id);
-                        final ScanPlan right = of(operation.getRight(), operation.getRight().getOutput().getColumnId(index), sampleBys, isFloorPending);
+                        final int nestedCount = nested != null ? nested.size() : 0;
+                        final ScanPlan right = of(operation.getRight(), operation.getRight().getOutput().getColumnId(index), nested, isFloorFollowed);
                         if (right != null) {
                             return right;
+                        }
+                        // the left branch is the one the column reads through
+                        if (nested != null) {
+                            nested.truncate(nestedCount);
                         }
                         id = operation.getLeft().getOutput().getColumnId(index);
                         plan = operation.getLeft();
@@ -1483,17 +1524,70 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         int scanColumnIndex(ScanPlan scan) {
             return scan.getOutput().getColumnIndexById(scanColumnId);
         }
+
+        private static int followedFloorColumnId(FunctionExpression floor, @Nullable NestedBucketings nested) {
+            if (nested != null) {
+                nested.addFloor(floor);
+            }
+            return flooredColumnId(floor);
+        }
+    }
+
+    /**
+     * The bucketings below a view's grid that its timestamp reads through, in the order a {@link ColumnTrace} meets
+     * them: at each index, a nested SAMPLE BY or a timestamp_floor() call.
+     */
+    private static final class NestedBucketings implements Mutable {
+        // at each index, the timestamp_floor() call, or null for a SAMPLE BY
+        private final ObjList<FunctionExpression> floors = new ObjList<>();
+        // at each index, the SAMPLE BY, or null for a timestamp_floor() call
+        private final ObjList<GroupingPlan> sampleBys = new ObjList<>();
+
+        @Override
+        public void clear() {
+            floors.clear();
+            sampleBys.clear();
+        }
+
+        void addFloor(FunctionExpression floor) {
+            floors.add(floor);
+            sampleBys.add(null);
+        }
+
+        void addSampleBy(GroupingPlan sampleBy) {
+            floors.add(null);
+            sampleBys.add(sampleBy);
+        }
+
+        @Nullable
+        FunctionExpression floorAt(int index) {
+            return floors.getQuick(index);
+        }
+
+        @Nullable
+        GroupingPlan sampleByAt(int index) {
+            return sampleBys.getQuick(index);
+        }
+
+        int size() {
+            return floors.size();
+        }
+
+        void truncate(int size) {
+            floors.setPos(size);
+            sampleBys.setPos(size);
+        }
     }
 
     /**
      * The bucket grid of a materialized view's bound query, which CREATE MATERIALIZED VIEW stores in the view's
      * definition and ALTER MATERIALIZED VIEW ... AS must keep: the SAMPLE BY whose bucket the query selects, or else
      * the timestamp_floor() that spells a column of the query, with its interval, time zone and offset, fitted to the
-     * nested SAMPLE BYs the view's timestamp reads through. A passthrough query has none. {@link #find} finds the grid,
+     * nested SAMPLE BYs and timestamp_floor() calls the view's timestamp reads through. A passthrough query has none. {@link #find} finds the grid,
      * and {@link #read} reads it. Positions count from the start of the query's text.
      */
     public static final class SamplingGrid {
-        private final ObjList<GroupingPlan> nestedSampleBys = new ObjList<>();
+        private final NestedBucketings nestedBucketings = new NestedBucketings();
         private final ColumnTrace trace = new ColumnTrace();
         // the index of the last root column that copies the bucket of the SAMPLE BY, or -1
         private int bucketIndex = -1;
@@ -1512,8 +1606,21 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         private int timeZonePosition;
         private char unit;
 
+        /**
+         * Fails unless the grid {@link #read} read {@link #hasConstantAlignment() has a constant alignment}, at the
+         * first TIME ZONE or WITH OFFSET that is not a constant.
+         *
+         * @param selectTextPosition the position of the query's text in the statement
+         */
+        public void checkConstantAlignment(int selectTextPosition) throws SqlException {
+            if (nonConstantAlignmentPosition > -1) {
+                throw SqlException.position(selectTextPosition + nonConstantAlignmentPosition)
+                        .put("SAMPLE BY in a materialized view requires a constant offset and time zone");
+            }
+        }
+
         public void clear() {
-            nestedSampleBys.clear();
+            nestedBucketings.clear();
             bucketIndex = -1;
             floor = null;
             floorIndex = 0;
@@ -1534,37 +1641,17 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
          * Finds the grid of the query whose bound plan {@code root} is, without reading it: the first SAMPLE BY, plain
          * select levels down from the root, whose bucket a root column copies, or else the first timestamp_floor() that
          * spells a visible column of such a level, unless it is the key of a SAMPLE BY whose bucket no root column
-         * copies. Returns false when the query has neither.
+         * copies. A refresh recomputes the view's rows by the buckets of its designated timestamp, so with
+         * {@code timestampName}, the root column that is to be that timestamp, a bucket or a timestamp_floor() that the
+         * column copies comes first; the view's timestamp must read through the grid, see {@link #isBucketedByGrid}.
+         * Returns false when the query has neither.
+         *
+         * @param timestampName the view's designated timestamp when the statement names it, or null to find the grid
+         *                      that names it, see {@link #getTimestampColumnName}
          */
-        public boolean find(LogicalPlan root) {
-            clear();
-            this.root = root;
-            sampleBy = findSampleBy(root);
-            bucketIndex = sampleBy != null ? copyingColumnIndex(root, sampleBy, bucketColumnId(sampleBy)) : -1;
-            if (bucketIndex < 0) {
-                for (LogicalPlan level = root; level != null && floor == null; level = nextLevel(level)) {
-                    if (level instanceof ProjectPlan project) {
-                        for (int i = 0, n = project.getExpressions().size(); i < n && floor == null; i++) {
-                            floor = timestampFloorCall(project, i);
-                            floorLevel = project;
-                            floorIndex = i;
-                        }
-                    }
-                }
-                if (sampleBy != null && floor == bucketKey(sampleBy)) {
-                    floor = null;
-                } else if (floor != null) {
-                    sampleBy = null;
-                }
-            }
-            if (sampleBy != null) {
-                intervalPosition = sampleBy.getPeriodPosition();
-            } else if (floor != null) {
-                intervalPosition = floor.argumentAt(0).getPosition();
-            }
-            timeZonePosition = intervalPosition;
-            timeZoneOffsetPosition = intervalPosition;
-            return sampleBy != null || floor != null;
+        public boolean find(LogicalPlan root, @Nullable CharSequence timestampName) {
+            final int timestampIndex = timestampName != null ? root.getOutput().getColumnIndexQuiet(timestampName) : -1;
+            return timestampIndex > -1 && find(root, timestampIndex) || find(root, -1);
         }
 
         public long getInterval() {
@@ -1573,10 +1660,6 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
 
         public int getIntervalPosition() {
             return intervalPosition;
-        }
-
-        public int getNonConstantAlignmentPosition() {
-            return nonConstantAlignmentPosition;
         }
 
         /**
@@ -1612,92 +1695,222 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         }
 
         /**
-         * Reads the interval, time zone and offset of the grid {@link #find} found, and fits them to the nested SAMPLE
-         * BYs, see {@link #fitNestedSampleBys}. Raises for a timestamp_floor() whose grid the view's definition cannot
-         * carry, see {@link #readTimestampFloorAlignment}, and for a nested SAMPLE BY that does not fit.
+         * Returns false when a TIME ZONE or WITH OFFSET of the grid, or of a nested SAMPLE BY it fits, is not a
+         * constant, once {@link #read} read the grid: its time zone and offset are then unknown.
+         */
+        public boolean hasConstantAlignment() {
+            return nonConstantAlignmentPosition < 0;
+        }
+
+        /**
+         * Whether column {@code columnId} of the root reads through the grid {@link #find} found before any other
+         * bucketing, see {@link ColumnTrace#of}. A refresh recomputes the view's rows by the grid's buckets, so the
+         * view's designated timestamp must take its buckets from the grid, which fits those beneath it, see
+         * {@link #read}; a timestamp bucketed otherwise, or not at all, would leave rows of a recomputed bucket behind.
+         */
+        public boolean isBucketedByGrid(int columnId) {
+            try {
+                trace.of(root, columnId, nestedBucketings, true);
+                if (nestedBucketings.size() == 0) {
+                    return false;
+                }
+                // the trace meets a SAMPLE BY by its bucket, which a grid floor found as the SAMPLE BY's key is
+                final GroupingPlan first = nestedBucketings.sampleByAt(0);
+                if (first != null) {
+                    return first == sampleBy || floor != null && bucketKey(first) == floor;
+                }
+                return nestedBucketings.floorAt(0) == floor;
+            } finally {
+                nestedBucketings.clear();
+            }
+        }
+
+        /**
+         * Reads the interval, time zone and offset of the grid {@link #find} found, and fits them to the nested
+         * bucketings, see {@link #fitNestedBucketings}. Raises for a timestamp_floor() whose grid the view's definition
+         * cannot carry, see {@link #readTimestampFloorAlignment}, and for a nested bucketing that does not fit.
          *
          * @param selectTextPosition the position of the query's text in the statement, for errors
          */
         public void read(SqlExecutionContext executionContext, TableToken baseTableToken, int selectTextPosition) throws SqlException {
             assert sampleBy != null || floor != null;
             if (floor != null) {
-                final CharSequence text = GenericLexer.unquote(((ConstantExpression) floor.argumentAt(0)).getChars());
+                final CharSequence text = floorInterval(floor);
                 interval = TimestampSamplerFactory.parsePeriodStride(text, selectTextPosition + intervalPosition);
                 unit = text.charAt(TimestampSamplerFactory.periodUnitIndex(text));
                 final LogicalPlan floorInput = floor == floorLevel.getExpressions().getQuick(floorIndex)
                         ? floorLevel.getChild()
                         : groupingBelow(floorLevel).getChild();
                 final int flooredColumnId = readTimestampFloorAlignment(executionContext, floorInput, baseTableToken, selectTextPosition);
-                fitNestedSampleBys(floorInput, flooredColumnId, selectTextPosition);
+                fitNestedBucketings(floorInput, flooredColumnId, selectTextPosition);
             } else {
                 interval = sampleBy.getStride();
                 unit = sampleBy.getPeriodUnit();
-                readSampleByAlignment(sampleBy, selectTextPosition);
-                fitNestedSampleBys(sampleBy.getChild(), sampleBy.getTimestampColumnId(), selectTextPosition);
+                readSampleByAlignment(sampleBy);
+                fitNestedBucketings(sampleBy.getChild(), sampleBy.getTimestampColumnId(), selectTextPosition);
             }
         }
 
         /**
-         * Fits the grid to the SAMPLE BYs whose bucket column {@code timestampId} of {@code input}, the view's
-         * timestamp, reads through, see {@link ColumnTrace#of}. A refresh recomputes whole grid buckets, so each nested
-         * bucket must lie within one of them, see {@link #fits}. A nested SAMPLE BY whose buckets each hold whole grid
-         * buckets becomes the grid instead, as the bucketing above it then keeps its bucket starts. Raises for a nested
-         * SAMPLE BY whose buckets do neither. Fits nothing once a time zone or offset of the grid or of a nested SAMPLE
-         * BY is not a constant, see {@link #sampleByAlignmentText}, and for a timestamp_floor() that does not floor the
-         * base table's designated timestamp, see {@link #readTimestampFloorAlignment}.
+         * Finds the grid as {@link #find(LogicalPlan, CharSequence)} does, among the bucketings that root column
+         * {@code timestampIndex} copies, or among all of them when it is -1.
          */
-        private void fitNestedSampleBys(LogicalPlan input, int timestampId, int selectTextPosition) throws SqlException {
+        private boolean find(LogicalPlan root, int timestampIndex) {
+            clear();
+            this.root = root;
+            final int timestampId = timestampIndex > -1 ? root.getOutput().getColumnId(timestampIndex) : -1;
+            sampleBy = findSampleBy(root);
+            if (sampleBy != null) {
+                if (timestampIndex < 0) {
+                    bucketIndex = copyingColumnIndex(root, sampleBy, bucketColumnId(sampleBy));
+                } else if (copiesColumn(root, timestampId, sampleBy, bucketColumnId(sampleBy))) {
+                    bucketIndex = timestampIndex;
+                }
+            }
+            if (bucketIndex < 0) {
+                for (LogicalPlan level = root; level != null && floor == null; level = nextLevel(level)) {
+                    if (level instanceof ProjectPlan project) {
+                        for (int i = 0, n = project.getExpressions().size(); i < n && floor == null; i++) {
+                            if (timestampIndex < 0 || copiesColumn(root, timestampId, project, project.getOutput().getColumnId(i))) {
+                                floor = timestampFloorCall(project, i);
+                                floorLevel = project;
+                                floorIndex = i;
+                            }
+                        }
+                    }
+                }
+                if (sampleBy != null && floor != null && floor == bucketKey(sampleBy)) {
+                    floor = null;
+                } else if (floor != null || timestampIndex > -1) {
+                    sampleBy = null;
+                }
+            }
+            if (sampleBy != null) {
+                intervalPosition = sampleBy.getPeriodPosition();
+            } else if (floor != null) {
+                intervalPosition = floor.argumentAt(0).getPosition();
+            }
+            timeZonePosition = intervalPosition;
+            timeZoneOffsetPosition = intervalPosition;
+            return sampleBy != null || floor != null;
+        }
+
+        /**
+         * Fits the grid to a nested bucketing: each of its buckets must lie within a grid bucket, as a refresh
+         * recomputes whole grid buckets, see {@link #fits}, or else it becomes the grid, when each of its buckets holds
+         * whole grid buckets, as the bucketing above it then keeps its bucket starts. Raises for a nested bucketing
+         * whose buckets do neither, and for an offset that is not one.
+         *
+         * @param kind the nested bucketing's name for the error: SAMPLE BY, or the timestamp_floor() call's
+         */
+        private void fitNested(
+                CharSequence kind,
+                long stride,
+                char nestedUnit,
+                @Nullable String zone,
+                @Nullable String offsetText,
+                int periodPosition,
+                int zonePosition,
+                int offsetPosition,
+                TimestampDriver driver,
+                int selectTextPosition
+        ) throws SqlException {
+            final long nestedOffset = offsetText != null ? Dates.parseOffset(offsetText) : 0;
+            final long gridOffset = Dates.parseOffset(timeZoneOffset);
+            if (nestedOffset != Numbers.LONG_NULL && gridOffset != Numbers.LONG_NULL) {
+                final int nestedMinutes = Numbers.decodeLowInt(nestedOffset);
+                final int gridMinutes = Numbers.decodeLowInt(gridOffset);
+                if (fits(stride, nestedUnit, zone, nestedMinutes, interval, unit, timeZone, gridMinutes, driver)) {
+                    return;
+                }
+                if (fits(interval, unit, timeZone, gridMinutes, stride, nestedUnit, zone, nestedMinutes, driver)) {
+                    interval = stride;
+                    unit = nestedUnit;
+                    timeZone = zone;
+                    timeZoneOffset = offsetText != null ? offsetText : ZERO_OFFSET;
+                    intervalPosition = periodPosition;
+                    timeZonePosition = zonePosition;
+                    timeZoneOffsetPosition = offsetPosition;
+                    return;
+                }
+            }
+            throw SqlException.position(selectTextPosition + periodPosition)
+                    .put("the materialized view's sampling interval and a nested ").put(kind)
+                    .put(" interval must have aligned buckets, one evenly dividing the other");
+        }
+
+        /**
+         * Fits the grid to the bucketings whose bucket column {@code timestampId} of {@code input}, the view's
+         * timestamp, reads through, see {@link ColumnTrace#of}: nested SAMPLE BYs and timestamp_floor() calls, each
+         * by {@link #fitNested}. Raises for a nested timestamp_floor() whose grid a view's definition cannot carry, as
+         * {@link #readTimestampFloorAlignment} does for the grid's own. Fits nothing once a time zone or offset of the
+         * grid or of a nested SAMPLE BY is not a constant, see {@link #sampleByAlignmentText}, and for a
+         * timestamp_floor() that does not floor the base table's designated timestamp, see
+         * {@link #readTimestampFloorAlignment}.
+         */
+        private void fitNestedBucketings(LogicalPlan input, int timestampId, int selectTextPosition) throws SqlException {
             if (nonConstantAlignmentPosition > -1 || timestampId < 0) {
                 return;
             }
             try {
-                trace.of(input, timestampId, nestedSampleBys, false);
-                for (int i = 0, n = nestedSampleBys.size(); i < n; i++) {
-                    final GroupingPlan nested = nestedSampleBys.getQuick(i);
-                    final String offsetText = sampleByAlignmentText(nested.getOffset(), selectTextPosition);
-                    final String zone = sampleByAlignmentText(nested.getTimezone(), selectTextPosition);
-                    if (nonConstantAlignmentPosition > -1) {
-                        return;
-                    }
-                    final long nestedOffset = offsetText != null ? Dates.parseOffset(offsetText) : 0;
-                    final long gridOffset = Dates.parseOffset(timeZoneOffset);
-                    if (nestedOffset != Numbers.LONG_NULL && gridOffset != Numbers.LONG_NULL) {
-                        final long stride = nested.getStride();
-                        final char nestedUnit = nested.getPeriodUnit();
-                        final TimestampDriver driver = ColumnType.getTimestampDriver(nested.getOutput().getColumnType(nested.getBucketKeyIndex()));
-                        final int nestedMinutes = Numbers.decodeLowInt(nestedOffset);
-                        final int gridMinutes = Numbers.decodeLowInt(gridOffset);
-                        if (fits(stride, nestedUnit, zone, nestedMinutes, interval, unit, timeZone, gridMinutes, driver)) {
-                            continue;
+                trace.of(input, timestampId, nestedBucketings, true);
+                for (int i = 0, n = nestedBucketings.size(); i < n; i++) {
+                    final GroupingPlan nestedSampleBy = nestedBucketings.sampleByAt(i);
+                    if (nestedSampleBy != null) {
+                        final String offsetText = sampleByAlignmentText(nestedSampleBy.getOffset());
+                        final String zone = sampleByAlignmentText(nestedSampleBy.getTimezone());
+                        if (nonConstantAlignmentPosition > -1) {
+                            return;
                         }
-                        if (fits(interval, unit, timeZone, gridMinutes, stride, nestedUnit, zone, nestedMinutes, driver)) {
-                            interval = stride;
-                            unit = nestedUnit;
-                            timeZone = zone;
-                            timeZoneOffset = offsetText != null ? offsetText : ZERO_OFFSET;
-                            intervalPosition = nested.getPeriodPosition();
-                            timeZonePosition = alignmentPosition(nested.getTimezone(), intervalPosition);
-                            timeZoneOffsetPosition = alignmentPosition(nested.getOffset(), intervalPosition);
-                            continue;
-                        }
+                        final int periodPosition = nestedSampleBy.getPeriodPosition();
+                        fitNested(
+                                "SAMPLE BY",
+                                nestedSampleBy.getStride(),
+                                nestedSampleBy.getPeriodUnit(),
+                                zone,
+                                offsetText,
+                                periodPosition,
+                                alignmentPosition(nestedSampleBy.getTimezone(), periodPosition),
+                                alignmentPosition(nestedSampleBy.getOffset(), periodPosition),
+                                ColumnType.getTimestampDriver(nestedSampleBy.getOutput().getColumnType(nestedSampleBy.getBucketKeyIndex())),
+                                selectTextPosition
+                        );
+                    } else {
+                        final FunctionExpression nestedFloor = nestedBucketings.floorAt(i);
+                        assert nestedFloor != null;
+                        checkFloorOrigin(nestedFloor, selectTextPosition);
+                        final String offsetText = floorOffset(nestedFloor, selectTextPosition);
+                        final String zone = floorTimeZone(nestedFloor, selectTextPosition);
+                        final CharSequence period = floorInterval(nestedFloor);
+                        final int periodPosition = nestedFloor.argumentAt(0).getPosition();
+                        fitNested(
+                                nestedFloor.getName() + "()",
+                                TimestampSamplerFactory.parsePeriodStride(period, selectTextPosition + periodPosition),
+                                period.charAt(TimestampSamplerFactory.periodUnitIndex(period)),
+                                zone,
+                                offsetText,
+                                periodPosition,
+                                floorArgumentPosition(nestedFloor, 4, periodPosition),
+                                floorArgumentPosition(nestedFloor, 3, periodPosition),
+                                ColumnType.getTimestampDriver(nestedFloor.getDataType()),
+                                selectTextPosition
+                        );
                     }
-                    throw SqlException.position(selectTextPosition + nested.getPeriodPosition())
-                            .put("the materialized view's sampling interval and a nested SAMPLE BY interval must have aligned buckets, one evenly dividing the other");
                 }
             } finally {
-                nestedSampleBys.clear();
+                nestedBucketings.clear();
             }
         }
 
         /**
          * Reads the TIME ZONE and WITH OFFSET of the SAMPLE BY the view samples by into the grid's time zone and offset.
          */
-        private void readSampleByAlignment(GroupingPlan sampleBy, int selectTextPosition) {
-            final String offsetText = sampleByAlignmentText(sampleBy.getOffset(), selectTextPosition);
+        private void readSampleByAlignment(GroupingPlan sampleBy) {
+            final String offsetText = sampleByAlignmentText(sampleBy.getOffset());
             if (offsetText != null) {
                 timeZoneOffset = offsetText;
             }
-            timeZone = sampleByAlignmentText(sampleBy.getTimezone(), selectTextPosition);
+            timeZone = sampleByAlignmentText(sampleBy.getTimezone());
             timeZonePosition = alignmentPosition(sampleBy.getTimezone(), intervalPosition);
             timeZoneOffsetPosition = alignmentPosition(sampleBy.getOffset(), intervalPosition);
         }
@@ -1706,7 +1919,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
          * Reads the bucket grid of the timestamp_floor call, whose arguments read {@code floorInput}, into the grid's
          * time zone and offset, the way SAMPLE BY carries TIME ZONE and WITH OFFSET, and returns the id of the column of
          * {@code floorInput} it floors: the base table's designated timestamp, read as itself, see
-         * {@link #flooredTimestamp}. Returns -1 for a call that floors anything else, which the view's timestamp then
+         * {@link #flooredTimestamp}, or through the nested bucketings {@link #fitNestedBucketings} fits. Returns -1 for a call that floors anything else, which the view's timestamp then
          * does not bucket, see {@link #isBaseTimestampColumn}: CREATE MATERIALIZED VIEW and ALTER MATERIALIZED VIEW ...
          * AS refuse it with {@link #AGGREGATING_TIMESTAMP_ERROR} once they know the query's designated timestamp. Raises
          * for a grid the definition cannot carry: a from origin other than the epoch, which every timestamp before it
@@ -1720,30 +1933,19 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                 int selectTextPosition
         ) throws SqlException {
             final int readId = flooredColumnId(floor);
-            final ScanPlan scan = readId > -1 ? trace.of(floorInput, readId, null, false) : null;
+            final ScanPlan scan = readId > -1 ? trace.of(floorInput, readId, null, true) : null;
             final boolean isBaseTimestamp = scan != null && scan.getTableToken().equals(baseTableToken)
                     && Chars.equalsIgnoreCase(scan.getOutput().getColumnName(trace.scanColumnIndex(scan)), baseTimestampName(sqlExecutionContext, baseTableToken));
-            final int argumentCount = floor.getArgumentCount();
-            if (isBaseTimestamp && argumentCount > 2 && !isEpochOrNull(floor.argumentAt(2))) {
-                throw SqlException.position(selectTextPosition + floor.argumentAt(2).getPosition()).put(floor.getName())
-                        .put("() in a materialized view does not support a from origin, use the offset argument");
+            if (isBaseTimestamp) {
+                checkFloorOrigin(floor, selectTextPosition);
             }
-            if (argumentCount == 5) {
-                final String offset = timestampFloorArgument(floor, 3, selectTextPosition);
-                if (offset != null) {
-                    timeZoneOffset = offset;
-                }
-                timeZone = timestampFloorArgument(floor, 4, selectTextPosition);
-                timeZoneOffsetPosition = floor.argumentAt(3).getPosition();
-                timeZonePosition = floor.argumentAt(4).getPosition();
-                if (timeZone != null && TimestampFloorFunctionFactory.NAME.equals(floor.getName())) {
-                    final TimeZoneRules rules = MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, timeZone);
-                    if (!rules.hasFixedOffset() || rules.getOffset(0) != 0) {
-                        throw SqlException.$(selectTextPosition + floor.argumentAt(4).getPosition(),
-                                "timestamp_floor() with a time zone floors to local time, use timestamp_floor_utc() in a materialized view");
-                    }
-                }
+            final String offset = floorOffset(floor, selectTextPosition);
+            if (offset != null) {
+                timeZoneOffset = offset;
             }
+            timeZone = floorTimeZone(floor, selectTextPosition);
+            timeZoneOffsetPosition = floorArgumentPosition(floor, 3, intervalPosition);
+            timeZonePosition = floorArgumentPosition(floor, 4, intervalPosition);
             return isBaseTimestamp ? readId : -1;
         }
 
@@ -1751,14 +1953,14 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
          * The text of the constant TIME ZONE or WITH OFFSET {@code value} of a SAMPLE BY, the grid's or a nested one;
          * null for none or NULL. The first value that is not a constant leaves its position in
          * {@link #nonConstantAlignmentPosition}, which CREATE MATERIALIZED VIEW and ALTER MATERIALIZED VIEW ... AS reject
-         * once the compiler has rejected a non-deterministic one.
+         * once the compiler has rejected a non-deterministic one, see {@link #checkConstantAlignment}.
          */
-        private String sampleByAlignmentText(BoundExpression value, int selectTextPosition) {
+        private String sampleByAlignmentText(BoundExpression value) {
             if (value instanceof ConstantExpression constant) {
                 return Chars.toString(constant.getChars());
             }
             if (value != null && nonConstantAlignmentPosition < 0) {
-                nonConstantAlignmentPosition = selectTextPosition + value.getPosition();
+                nonConstantAlignmentPosition = value.getPosition();
             }
             return null;
         }

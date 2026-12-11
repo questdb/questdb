@@ -264,8 +264,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // base table under CREATE MATERIALIZED VIEW, keyed by column name, see collectMatViewCreateFacts()
     private final LowerCaseCharSequenceObjHashMap<CreateTableColumnModel> matViewInheritedIndexes = new LowerCaseCharSequenceObjHashMap<>();
     private final MatViewSqlValidator matViewSqlValidator = new MatViewSqlValidator();
-    // MatViewResume is shared, and validates the view's SQL with the shared compiler
-    private final io.questdb.griffin.MatViewSqlValidator resumeSqlValidator = new io.questdb.griffin.MatViewSqlValidator();
     private final AlterMatViewQueryValidator alterMatViewQueryValidator = new AlterMatViewQueryValidator();
     private final int maxRecompileAttempts;
     private final MemoryMARW mem = Vm.getCMARWInstance();
@@ -3694,7 +3692,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         compiledQuery.clear();
         columnNames.clear();
         matViewSqlValidator.clear();
-        resumeSqlValidator.clear();
         isViewPlanOrderedForReader = false;
     }
 
@@ -5840,7 +5837,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
             final MatViewStateStore matViewStateStore = engine.getMatViewStateStore();
             if (isResume) {
-                MatViewResume.resume(engine, executionContext, matViewToken, matViewNamePosition, resumeSqlValidator, isSkipBacklog);
+                MatViewResume.resume(engine, executionContext, matViewToken, matViewNamePosition, matViewSqlValidator, isSkipBacklog);
                 compiledQuery.ofRefreshMatView();
                 return;
             }

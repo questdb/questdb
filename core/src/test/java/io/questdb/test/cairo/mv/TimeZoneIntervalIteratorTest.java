@@ -726,10 +726,11 @@ public class TimeZoneIntervalIteratorTest extends AbstractIntervalIteratorTest {
     public void testSecondClusterSnapsToDstGapEdgesAndFold() throws Exception {
         // Floors that exist next to a DST shift keep their snaps: a floor at the gap's start or end snaps to the
         // transition. A floor inside the fold of 2023-10-29, local 02:00-03:00 twice, snaps to the bucket before the
-        // fold: timestamp_floor_utc() puts the rows of both passes of local 02:00-02:30 into the bucket that starts
-        // at the first pass of 02:30, 00:30Z, so a step that starts at its second pass, 01:30Z, refreshes that bucket
-        // without them. The step joins the buckets of 2023-10-28 and 2023-10-29, as the walk does across a bucket
-        // line in the fold. The transitions and floors come from java.time.
+        // fold: timestamp_floor_utc() starts the bucket at the first pass of 02:30, 00:30Z, and keeps the second pass
+        // of local 02:00-02:30 in it, while the first pass stays in the bucket of 2023-10-28, so a step that starts at
+        // the second pass of 02:30, 01:30Z, refreshes that bucket without its rows of 00:30Z-01:30Z. The step joins
+        // the buckets of 2023-10-28 and 2023-10-29, as the walk does across a bucket line in the fold. The
+        // transitions and floors come from java.time.
         final LongList expected = new LongList();
         expected.add(timestampDriver.parseFloorLiteral("2023-03-20T01:00:00.000000Z"), timestampDriver.parseFloorLiteral("2023-03-21T01:00:00.000000Z"));
         expected.add(timestampDriver.parseFloorLiteral("2023-03-26T01:00:00.000000Z"), timestampDriver.parseFloorLiteral("2023-03-27T00:00:00.000000Z"));

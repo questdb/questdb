@@ -28,6 +28,7 @@ package io.questdb.griffin;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.NotNull;
@@ -50,6 +51,16 @@ public interface LegacySqlCompiler extends QuietCloseable {
             SqlExecutionContext executionContext,
             GenericRecordMetadata sqlColumns
     );
+
+    /**
+     * Adds the bare select-list names of a materialized view's SQL to the sink, as
+     * {@link SqlCompiler#collectMatViewBareSelectNames} does, parsing the SQL as the legacy planner refreshes the view.
+     */
+    void collectMatViewBareSelectNames(
+            MatViewDefinition viewDefinition,
+            SqlExecutionContext executionContext,
+            LowerCaseCharSequenceHashSet sink
+    ) throws SqlException;
 
     @NotNull
     CompiledQuery compile(@NotNull CharSequence sqlText, @NotNull SqlExecutionContext executionContext) throws SqlException;

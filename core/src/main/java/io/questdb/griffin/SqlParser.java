@@ -3922,28 +3922,6 @@ public class SqlParser {
         }
     }
 
-    // The SAMPLE BY time zone, or offset, of a materialized view's SQL, as CREATE MATERIALIZED VIEW stores it, or null.
-    private static @Nullable String getMatViewSampleBy(QueryModel queryModel, boolean isTimeZone) {
-        final ExpressionNode node = getMatViewSampleByNode(queryModel, isTimeZone);
-        return node != null ? unquote(node.token).toString() : null;
-    }
-
-    // A bare table name, a query with no select list of its own, parses to a model without a nested model.
-    private static @Nullable ExpressionNode getMatViewSampleByNode(QueryModel queryModel, boolean isTimeZone) {
-        final QueryModel nestedModel = queryModel.getNestedModel();
-        if (nestedModel == null) {
-            return null;
-        }
-        return isTimeZone ? nestedModel.getSampleByTimezoneName() : nestedModel.getSampleByOffset();
-    }
-
-    // The position of the SAMPLE BY time zone, or offset, of a materialized view's SQL, or the given default when the
-    // SQL has none.
-    private static int getMatViewSampleByPosition(QueryModel queryModel, boolean isTimeZone, int defaultPosition) {
-        final ExpressionNode node = getMatViewSampleByNode(queryModel, isTimeZone);
-        return node != null ? node.position : defaultPosition;
-    }
-
     private ExecutionModel parseCreateMatView(
             GenericLexer lexer,
             SqlExecutionContext executionContext,
@@ -10253,11 +10231,6 @@ public class SqlParser {
         result.baseTableReferencePosition = SqlUtil.findTableNamePosition(queryModel, baseTableName);
         // collectAllTableNames() above found the table on the same walk, with the same comparison
         assert result.baseTableReferencePosition > -1;
-        result.hasSelect = queryModel.getNestedModel() != null;
-        result.timeZone = getMatViewSampleBy(queryModel, true);
-        result.timeZoneOffset = getMatViewSampleBy(queryModel, false);
-        result.timeZonePosition = getMatViewSampleByPosition(queryModel, true, matViewQueryLo);
-        result.timeZoneOffsetPosition = getMatViewSampleByPosition(queryModel, false, matViewQueryLo);
         collectMatViewColumnPositions(queryModel, result.columnPositions);
 
         if (isMatViewQueryEnclosed) {
@@ -10268,21 +10241,14 @@ public class SqlParser {
 
     /**
      * The new SQL of {@code ALTER MATERIALIZED VIEW ... AS}, as {@link #parseAlterMatViewQuery} parsed it: its text and
-     * position in the statement, where it first references the base table, whether it has a SELECT of its own, which a
-     * SHOW does not, the time zone and offset of the SELECT's SAMPLE BY, which the view's must equal, with their
-     * positions, the SQL's when it has none, and where each named column of its outermost SELECT starts, keyed by the
-     * column's name.
+     * position in the statement, where it first references the base table, and where each named column of its outermost
+     * SELECT starts, keyed by the column's name.
      */
     public static final class AlterMatViewQuery {
         public final LowerCaseCharSequenceIntHashMap columnPositions = new LowerCaseCharSequenceIntHashMap();
         public int baseTableReferencePosition;
-        public boolean hasSelect;
         public String sql;
         public int sqlPosition;
-        public @Nullable String timeZone;
-        public @Nullable String timeZoneOffset;
-        public int timeZoneOffsetPosition;
-        public int timeZonePosition;
 
         // The position of the named column in the statement, or the position of the SQL when the SELECT does not name it.
         public int getColumnPosition(CharSequence columnName) {
@@ -10293,13 +10259,8 @@ public class SqlParser {
         private void clear() {
             columnPositions.clear();
             baseTableReferencePosition = 0;
-            hasSelect = false;
             sql = null;
             sqlPosition = 0;
-            timeZone = null;
-            timeZoneOffset = null;
-            timeZoneOffsetPosition = 0;
-            timeZonePosition = 0;
         }
     }
 

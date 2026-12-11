@@ -252,7 +252,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     private boolean closed = false;
     // Created on first use, see isColumnNamedInExpiryPolicy().
     private GenericLexer expiryPolicyLexer;
-    // Test switches of the code generator, kept here so that every legacy compiler this one leases runs with them.
+    // Test switches of the code generator, which legacyCompiler() passes on to every legacy compiler this one leases.
     private boolean isFullFatJoins = false;
     private boolean isJitNullChecksEnabled = true;
     private boolean isLastGeneratedSelectCacheable;
@@ -650,7 +650,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      * {@inheritDoc}
      * <p>
      * Parses the SQL as the view's refresh does, so that the SQL may read no view with a row-expiry policy, and
-     * walks the parsed query, see {@link MatViewBareSelectNames}.
+     * walks the parsed query, see {@link MatViewBareSelectNames}. Under {@code cairo.sql.legacy.planner.enabled}, the
+     * legacy planner's compiler answers, as the view's refresh compiles with it.
      */
     @Override
     public void collectMatViewBareSelectNames(
@@ -658,6 +659,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             SqlExecutionContext executionContext,
             LowerCaseCharSequenceHashSet sink
     ) throws SqlException {
+        if (configuration.isSqlLegacyPlannerEnabled()) {
+            legacyCompiler().collectMatViewBareSelectNames(viewDefinition, executionContext, sink);
+            return;
+        }
         final ExpiryReadPolicy previousExpiryReadPolicy = executionContext.getExpiryReadPolicy();
         final CharSequence previousMaterializingViewName = executionContext.getExpiryMaterializingViewName();
         executionContext.setExpiryReadPolicy(ExpiryReadPolicy.REJECT, viewDefinition.getMatViewToken().getTableName());
@@ -1602,20 +1607,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return sink;
     }
 
-    // True if both metadata have the same column names and types, in the same order, and the same
-    // designated timestamp.
-    private static boolean hasSameColumns(@Nullable RecordMetadata a, RecordMetadata b) {
-        if (a == null || a.getColumnCount() != b.getColumnCount() || a.getTimestampIndex() != b.getTimestampIndex()) {
-            return false;
-        }
-        for (int i = 0, n = a.getColumnCount(); i < n; i++) {
-            if (!Chars.equals(a.getColumnName(i), b.getColumnName(i)) || a.getColumnType(i) != b.getColumnType(i)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     // True when the token is the column's name, ignoring case, with or without double quotes, see
     // isColumnNamedInExpiryPolicy(). A quoted name in a policy that passed validation has its quotes at both ends.
     private static boolean isColumnToken(CharSequence tok, CharSequence columnName) {
@@ -2188,19 +2179,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 throw SqlException.unexpectedToken(lexer.lastTokenPosition(), tok);
             }
             lexer.unparseLast();
-        }
-        // The SAMPLE BY grid of the view stays: its time zone and offset here, its interval in the compile's checks. A
-        // SQL without a SELECT of its own, such as a SHOW, has no SAMPLE BY to read them from, and the compile refuses
-        // it for want of the interval. A non-aggregating view has no grid, and takes no SAMPLE BY, see
-        // AlterMatViewQueryValidator.
-        if (!viewDefinition.isPassthrough() && query.hasSelect) {
-            AlterMatViewQueryValidator.checkAlignmentKept(
-                    viewDefinition,
-                    query.timeZone,
-                    query.timeZonePosition,
-                    query.timeZoneOffset,
-                    query.timeZoneOffsetPosition
-            );
         }
         if (baseTableToken == null) {
             // Without WITH BASE, the view keeps its base table, which the view's refresh can use only while it exists.

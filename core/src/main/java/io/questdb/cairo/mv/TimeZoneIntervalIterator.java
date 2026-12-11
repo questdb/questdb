@@ -133,10 +133,12 @@ public class TimeZoneIntervalIterator extends SampleByIntervalIterator {
         return this;
     }
 
-    // Moves a bucket floor inside a backward shift, where local times repeat, to the floor of the shift's start, so
-    // that the bucket before the shift takes the repeated hour, as next0() does for a bucket line inside a shift. A
-    // floor on the shift's right edge stays put. A bucket that starts in a forward shift's gap starts at the shift
-    // instead, see localToUtc().
+    // Moves a bucket floor inside a backward shift, where local times repeat, to the floor of the shift's start, as
+    // next0() does for a bucket line inside a shift. SAMPLE BY starts the bucket at the line's first pass and keeps the
+    // second pass in it, as local time never steps back to an earlier bucket, so the two passes of the time before the
+    // line fall into different buckets. One local floor cannot name that start; the floor before the shift precedes
+    // every row of the bucket, and a step that starts early only recomputes more rows. A floor on the shift's right
+    // edge stays put. A bucket that starts in a forward shift's gap starts at the shift instead, see localToUtc().
     private long adjustFoldFloor(long localFloor) {
         final int idx = IntervalUtils.findInterval(localFolds, localFloor);
         if (idx != -1 && localFloor != IntervalUtils.decodeIntervalHi(localFolds, idx << 1)) {
@@ -198,9 +200,10 @@ public class TimeZoneIntervalIterator extends SampleByIntervalIterator {
         return lo << 1;
     }
 
-    // Local bucket floor of the given UTC timestamp, where snapToCluster() anchors the iterator. A floor inside the
-    // repeated hour of a backward shift moves before the shift, see adjustFoldFloor(): rows of both passes of that
-    // hour fall into the bucket that starts at its first pass, so a step that starts at the second pass misses rows.
+    // Local bucket floor of the given UTC timestamp, where snapToCluster() anchors the iterator. It never lies after the
+    // start of the bucket that SAMPLE BY puts the timestamp in: a timestamp in the second pass of a backward shift's
+    // repeated time stays in the bucket the first pass reached, which starts at or after its local floor, and a floor
+    // inside the repeated time moves before the shift, see adjustFoldFloor().
     private long localBucketFloor(long utcTs) {
         final long localTs = adjustLoBoundary(utcTs + tzRules.getOffset(utcTs));
         return Math.min(adjustFoldFloor(sampler.round(localTs)), localMaxTimestamp);

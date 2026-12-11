@@ -34,7 +34,7 @@ import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
-import io.questdb.griffin.MatViewSqlValidator;
+import io.questdb.griffin.MatViewSqlValidation;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -122,7 +122,7 @@ public final class MatViewResume {
             @NotNull SqlExecutionContext executionContext,
             @NotNull TableToken viewToken,
             int viewNamePosition,
-            @NotNull MatViewSqlValidator validator,
+            @NotNull MatViewSqlValidation validator,
             boolean isSkipBacklog
     ) throws SqlException {
         final MatViewStateStore stateStore = engine.getMatViewStateStore();
@@ -363,7 +363,7 @@ public final class MatViewResume {
             MatViewState viewState,
             SeqTxnTracker viewSeqTracker,
             int viewNamePosition,
-            MatViewSqlValidator validator,
+            MatViewSqlValidation validator,
             boolean isSkipBacklog
     ) throws SqlException {
         final MatViewStateStore stateStore = engine.getMatViewStateStore();
@@ -587,7 +587,7 @@ public final class MatViewResume {
             MatViewDefinition viewDefinition,
             TableRecordMetadata viewMetadata,
             int viewNamePosition,
-            MatViewSqlValidator validator
+            MatViewSqlValidation validator
     ) throws SqlException {
         final long definitionSeqTxn = viewDefinition.getSqlDefinitionSeqTxn();
         final long structureVersion = viewMetadata.getMetadataVersion();
