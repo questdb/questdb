@@ -876,6 +876,15 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * The read-ahead of a backward page-frame stream, bound to the frame
      * {@link #advanceToPageFrame} returned last.
      */
+    /**
+     * The service account the connection runs as, which the trailer of
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} reports; null when it
+     * runs as its principal. Valid between {@link #of} and {@link #clear()}.
+     */
+    public @Nullable CharSequence getAssumedServiceAccount() {
+        return securityContext.getAssumedServiceAccount();
+    }
+
     public QwpBackwardReadAhead getBackwardReadAhead() {
         return backwardReadAhead;
     }
@@ -1119,6 +1128,13 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      */
     public boolean isRowCountRequested() {
         return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS) != 0;
+    }
+
+    /**
+     * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}.
+     */
+    public boolean isServiceAccountRequested() {
+        return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) != 0;
     }
 
     /**

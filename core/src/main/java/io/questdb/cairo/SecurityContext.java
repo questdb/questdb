@@ -53,6 +53,22 @@ public interface SecurityContext extends Mutable {
         return AllowAllSecurityContext.INSTANCE;
     }
 
+    /**
+     * Runs as the service account from now on, as {@code ASSUME SERVICE ACCOUNT} does:
+     * {@link #getPrincipal()} returns the account, and the context checks permissions against it,
+     * until {@link #exitServiceAccount(CharSequence)}. Implementations check that the account exists
+     * and is enabled, and that the session principal may assume it.
+     * <p>
+     * The default refuses: service accounts are part of access control, which only QuestDB Enterprise
+     * has.
+     *
+     * @param serviceAccountName name of the service account to run as
+     * @throws CairoException when the context cannot run as the account
+     */
+    default void assumeServiceAccount(CharSequence serviceAccountName) {
+        throw CairoException.authorization().put("service accounts are only available in QuestDB Enterprise");
+    }
+
     void authorizeAlterMatViewSetRefreshLimit(TableToken tableToken);
 
     void authorizeAlterMatViewSetRefreshType(TableToken tableToken);
@@ -226,6 +242,20 @@ public interface SecurityContext extends Mutable {
     @Override
     default void clear() {
         // no-op
+    }
+
+    /**
+     * Stops running as the service account that {@link #assumeServiceAccount(CharSequence)} assumed, as
+     * {@code EXIT SERVICE ACCOUNT} does: {@link #getPrincipal()} returns the session principal again.
+     * <p>
+     * The default refuses, since the context never assumes an account, see
+     * {@link #assumeServiceAccount(CharSequence)}.
+     *
+     * @param serviceAccountName name of the assumed service account
+     * @throws CairoException when the context does not run as that account
+     */
+    default void exitServiceAccount(CharSequence serviceAccountName) {
+        throw CairoException.authorization().put("service accounts are only available in QuestDB Enterprise");
     }
 
     default CharSequence getAssumedServiceAccount() {

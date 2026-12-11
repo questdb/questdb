@@ -91,6 +91,8 @@ public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest
                 io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP);
         Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES,
                 io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES);
+        Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT,
+                io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT);
         Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION,
                 io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind.NO_ERROR_POSITION);
         Assert.assertEquals(QwpEgressMsgKind.STATS_FLAG_JIT_COMPILED,

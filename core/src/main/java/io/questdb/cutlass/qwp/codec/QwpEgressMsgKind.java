@@ -183,6 +183,40 @@ public final class QwpEgressMsgKind {
      */
     public static final int QUERY_FLAG_RESET_DICT = 0x01;
     /**
+     * {@code QUERY_REQUEST.query_flags} bit: run the query as the service
+     * account the request names, and report the account the connection runs as
+     * after the query. The request carries
+     * {@code service_account:varint_len+utf8} after {@code query_flags}, behind
+     * the fields of the lower flag bits: after {@code max_rows} when
+     * {@link #QUERY_FLAG_MAX_ROWS} is set too. An empty name runs the query as
+     * the principal the connection authenticated, leaving any service account
+     * it assumed. A name assumes that account, as
+     * {@code ASSUME SERVICE ACCOUNT} does, checking again that the principal
+     * may assume it; when it may not, the query fails with a
+     * {@code QUERY_ERROR}, and the connection runs as its principal. /exec
+     * applies the {@code qdbServiceAccount} cookie of every request the same
+     * way.
+     * <p>
+     * {@code RESULT_END}, {@code EXEC_DONE} and {@code QUERY_ERROR} then end
+     * with {@code service_account:varint_len+utf8}, after the trailers of the
+     * other flags: the account the connection runs as after the query, empty
+     * for its principal. {@code ASSUME SERVICE ACCOUNT} and
+     * {@code EXIT SERVICE ACCOUNT} change it, and so does the server, which
+     * switches back to the principal when the principal can no longer assume
+     * the account. A client sends the account with its next query, on whatever
+     * connection that runs, so the account holds across connections,
+     * reconnects and failover. A {@code QUERY_ERROR} that the server sends
+     * without having read the request's flags (see
+     * {@link #QUERY_FLAG_ERROR_POSITION}) carries no trailer: the request
+     * changed nothing.
+     * <p>
+     * Without this bit, a service account that {@code ASSUME SERVICE ACCOUNT}
+     * assumes lasts for the rest of the connection, and the server reports
+     * nothing. Clients set it only on a connection that negotiated version 3:
+     * servers that speak only version 1 do not know it.
+     */
+    public static final int QUERY_FLAG_SERVICE_ACCOUNT = 0x200;
+    /**
      * {@code QUERY_REQUEST.query_flags} bit: leave out the first
      * {@code skip_rows} rows of the result set. The request carries
      * {@code skip_rows:varint} after {@code query_flags}, behind the fields of

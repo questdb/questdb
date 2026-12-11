@@ -233,9 +233,10 @@ public final class QwpWireTestFixtures {
      * msg_kind(1) + request_id(8 LE) + sql_len(varint) + sql + initial_credit(varint,
      * 0 = unbounded) + bind_count(varint) and a LONG bind per {@code longBinds}
      * value, then, when {@code queryFlags} is not 0, the {@code query_flags}
-     * varint and the row-window fields its bits call for: {@code skipRows} with
+     * varint and the fields its bits call for: {@code skipRows} with
      * {@link QwpEgressMsgKind#QUERY_FLAG_SKIP_ROWS}, then {@code maxRows} with
-     * {@link QwpEgressMsgKind#QUERY_FLAG_MAX_ROWS}.
+     * {@link QwpEgressMsgKind#QUERY_FLAG_MAX_ROWS}, then an empty service
+     * account with {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}.
      */
     public static byte[] buildQueryRequest(
             long requestId,
@@ -246,8 +247,28 @@ public final class QwpWireTestFixtures {
             long maxRows,
             long... longBinds
     ) {
+        return buildQueryRequest(requestId, sql, initialCredit, queryFlags, skipRows, maxRows, "", longBinds);
+    }
+
+    /**
+     * As {@link #buildQueryRequest(long, String, long, long, long, long, long...)},
+     * with {@code serviceAccount} as the service account that
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} names: its UTF-8 length
+     * as a varint, then its UTF-8 bytes.
+     */
+    public static byte[] buildQueryRequest(
+            long requestId,
+            String sql,
+            long initialCredit,
+            long queryFlags,
+            long skipRows,
+            long maxRows,
+            String serviceAccount,
+            long... longBinds
+    ) {
         final byte[] sqlBytes = sql.getBytes(StandardCharsets.UTF_8);
-        final byte[] p = new byte[1 + 8 + 10 + sqlBytes.length + 10 + 10 + longBinds.length * 10 + 30];
+        final byte[] accountBytes = serviceAccount.getBytes(StandardCharsets.UTF_8);
+        final byte[] p = new byte[1 + 8 + 10 + sqlBytes.length + 10 + 10 + longBinds.length * 10 + 30 + accountBytes.length];
         int i = 0;
         p[i++] = QwpEgressMsgKind.QUERY_REQUEST;
         for (int s = 0; s < 8; s++) {
@@ -273,6 +294,11 @@ public final class QwpWireTestFixtures {
             }
             if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS) != 0) {
                 i = QwpVarint.encode(p, i, maxRows);
+            }
+            if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) != 0) {
+                i = QwpVarint.encode(p, i, accountBytes.length);
+                System.arraycopy(accountBytes, 0, p, i, accountBytes.length);
+                i += accountBytes.length;
             }
         }
         return Arrays.copyOf(p, i);

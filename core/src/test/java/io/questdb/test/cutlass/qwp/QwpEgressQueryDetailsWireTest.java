@@ -1641,8 +1641,9 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
     /**
      * Sends queries whose last and only batch takes, with its WebSocket header,
      * from 4 bytes less to 4 bytes more than the send buffer leaves beside the
-     * longest RESULT_END the request can get, with and without the trailers, and
-     * asserts that every one ends with that RESULT_END.
+     * longest RESULT_END the request can get, without the trailers, with those
+     * of the query details, and with the service account too, and asserts that
+     * every one ends with that RESULT_END.
      */
     private static void assertResultEndFollowsABatchThatFillsTheSendBuffer(int sendBufferSize) throws Exception {
         try (WireConnection conn = new WireConnection("")) {
@@ -1656,26 +1657,34 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
             calibration.resultEnd().assertEnd();
 
             long requestId = 2;
-            for (int withTrailers = 0; withTrailers < 2; withTrailers++) {
-                final long flags = withTrailers == 1
+            // 0: no trailers; 1: the query details; 2: the details and the
+            // service account, empty without service accounts
+            for (int withTrailers = 0; withTrailers < 3; withTrailers++) {
+                final boolean hasDetails = withTrailers > 0;
+                final boolean hasServiceAccount = withTrailers == 2;
+                final long flags = (hasDetails
                         ? QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS | DESIGNATED_TIMESTAMP
-                        : 0;
+                        : 0)
+                        | (hasServiceAccount ? QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT : 0);
                 final int resultEndMaxBytes = QwpEgressUpgradeProcessor.resultEndWorstCase(
-                        withTrailers == 1, withTrailers == 1, withTrailers == 1
+                        hasDetails, hasDetails, hasDetails, hasServiceAccount ? 1 : 0
                 );
                 // the batch frame takes a 10-byte WebSocket header and its QWP bytes
                 for (int frameSize = sendBufferSize - resultEndMaxBytes - 4; frameSize <= sendBufferSize - resultEndMaxBytes + 4; frameSize++) {
                     final int length = frameSize - 10 - overhead;
                     final Response r = conn.query(requestId++, valueOfLength(length), flags, 0, 0);
-                    final String msg = "frame=" + frameSize + ", trailers=" + (withTrailers == 1);
+                    final String msg = "frame=" + frameSize + ", trailers=" + withTrailers;
                     Assert.assertEquals(msg, 1, r.batches);
                     Assert.assertEquals(msg, length, r.strings.getQuick(0).length());
                     final ResultEnd end = r.resultEnd();
                     Assert.assertEquals(msg, 1, end.totalRows);
-                    if (withTrailers == 1) {
+                    if (hasDetails) {
                         Assert.assertEquals(msg, 1, end.readRowCount());
                         end.readStats().assertFrozen(false);
                         Assert.assertEquals(msg, QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, end.readDesignatedTimestamp());
+                    }
+                    if (hasServiceAccount) {
+                        Assert.assertEquals(msg, "", end.readServiceAccount());
                     }
                     end.assertEnd();
                 }
@@ -1839,7 +1848,8 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
         }
 
         int readDesignatedTimestamp() {
-            Assert.assertEquals("designated_timestamp is an i32", Integer.BYTES, rd.remaining());
+            // the last field before the service account; assertEnd() checks what follows
+            Assert.assertTrue("designated_timestamp is an i32", rd.remaining() >= Integer.BYTES);
             return rd.i32();
         }
 
@@ -1864,6 +1874,10 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
 
         void assertEnd() {
             Assert.assertEquals("bytes left after the last field", 0, rd.remaining());
+        }
+
+        String readServiceAccount() {
+            return rd.utf8((int) rd.varint());
         }
 
         Stats readStats() {
