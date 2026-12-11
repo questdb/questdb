@@ -119,8 +119,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     private static final Set<String> CONTROL_STATEMENTS = Set.of("catch", "for", "if", "switch", "synchronized", "try", "while");
     private static final String PLAN_SQL = "EXPLAIN SELECT t.x + 1 FROM t JOIN u ON t.x = u.v";
     // Every stability and determinism answer a shared function declares, which the legacy planner reads to plan and to
-    // accept materialized view SQL. A changed or new answer changes the legacy planner too, so it keeps master's answer
-    // the way the legacy planner keeps these three, or follows on purpose as for the last:
+    // accept materialized view SQL. A changed or new answer changes the legacy planner too, so the legacy planner keeps
+    // master's answer or follows the change on purpose, as for each of these:
     // - CursorFunction declares none, where master asked its factory; LegacyCursorFunction asks it.
     // - ScalarSubQueryTimestampFunction reports itself stable, where master asked its factory; the legacy
     //   WhereClauseParser asks the sub-query before wrapping it.
@@ -129,6 +129,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     //   them deterministic, so the legacy planner neither streams over them nor accepts them in a materialized view.
     // - cancel_query, IN on SYMBOL, geo_distance_meters, geo_within_radius_latlon, within_box, within_radius and
     //   json_extract propagate their arguments' determinism and within-execution stability.
+    // - sleep() reports itself non-deterministic, where master reported it deterministic; the legacy FunctionParser
+    //   wraps its CursorFunction in a LegacyCursorFunction, which keeps master's answer.
     private static final String SHARED_FUNCTION_STABILITY = """
             cairo.sql.Function.isNonDeterministic: return false;
             cairo.sql.Function.isStableWithinExecution: return !isNonDeterministic();
@@ -198,6 +200,7 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.date.NowFunctionFactory$Func.isStableWithinExecution: return true;
             griffin.engine.functions.date.NowNanoFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.date.NowNanoFunctionFactory$Func.isStableWithinExecution: return true;
+            griffin.engine.functions.date.SleepFunctionFactory$SleepCursorFunction.isNonDeterministic: return true;
             griffin.engine.functions.date.SysdateFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.date.SystimestampFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceFunction.isNonDeterministic: return true;
