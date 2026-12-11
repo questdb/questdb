@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Rnd;
 import io.questdb.std.Rosti;
@@ -2677,19 +2678,23 @@ public class GroupByTest extends AbstractCairoTest {
 
     @Test
     public void testGroupByVectorizedStartsAtConfiguredCapacity() throws Exception {
-        // A vectorized GROUP BY that runs starts with one hash table per worker, each of the
-        // configured capacity.
+        // A vectorized GROUP BY that runs starts with one hash table per worker of the configured
+        // capacity plus one minimized map for NULL-key column-top merges.
         assertMemoryLeak(() -> {
             createCursorSubQueryTables();
             setProperty(PropertyKey.CAIRO_SQL_GROUPBY_MAP_CAPACITY, 4096);
-            final long pRosti = Rosti.alloc(new ArrayColumnTypes().add(ColumnType.INT).add(ColumnType.INT), 4096);
+            final ArrayColumnTypes columnTypes = new ArrayColumnTypes().add(ColumnType.INT).add(ColumnType.INT);
+            final long pRosti = Rosti.alloc(columnTypes, 4096);
             final long tableSize = Rosti.getAllocMemory(pRosti);
             Rosti.free(pRosti);
+            final long pNullKeyRosti = Rosti.alloc(columnTypes, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
+            final long nullKeyTableSize = Rosti.getAllocMemory(pNullKeyRosti);
+            Rosti.free(pNullKeyRosti);
             final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 4);
             context.setParallelGroupByEnabled(true);
             final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);
             try (RecordCursorFactory factory = select("SELECT v, max(c1) m FROM tb2 GROUP BY v ORDER BY v", context)) {
-                Assert.assertEquals(4 * tableSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI) - before);
+                Assert.assertEquals(4 * tableSize + nullKeyTableSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI) - before);
                 final StringSink sink = new StringSink();
                 try (RecordCursor cursor = factory.getCursor(context)) {
                     println(factory.getMetadata(), cursor, sink);
