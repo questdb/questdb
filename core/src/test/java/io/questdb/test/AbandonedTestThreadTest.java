@@ -89,9 +89,11 @@ public class AbandonedTestThreadTest {
         static volatile boolean nextRan;
         static volatile CountDownLatch release;
         static volatile Thread stuckThread;
+        // Surefire also runs this class on its own, where testStuck only skips; as the first test
+        // of a fresh JVM, its setup and class loading can take longer than 500 ms.
         @Rule
         public final TestRule timeout = (base, description) -> Timeout.millis(
-                "testStuck".equals(description.getMethodName()) ? 500 : 60_000
+                enabled && "testStuck".equals(description.getMethodName()) ? 500 : 60_000
         ).apply(base, description);
 
         @Test

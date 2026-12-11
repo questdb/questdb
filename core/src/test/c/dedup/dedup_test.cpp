@@ -53,7 +53,8 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_questdb_std_Vect_mergeDedupTimestampW
         jlong tempIndexAddr,
         jint dedupKeyCount,
         jlong dedupColBuffs,
-        jboolean skipMode
+        jboolean skipMode,
+        jboolean srcKeyOrdered
 );
 
 namespace {
@@ -112,10 +113,10 @@ void put_record(uint8_t *record, const key_type &key, int64_t column_top, const 
     put_null(key, record + NULL_VALUE_OFFSET);
 }
 
-void assert_merge(const key_type &key, int key_count, int key_slot, size_t record_shift, bool skip_mode) {
+void assert_merge(const key_type &key, int key_count, int key_slot, size_t record_shift, bool skip_mode, bool src_key_ordered) {
     // print the case before running it: a SIGILL right after the line is the sanitizer trapping in that case
-    std::printf("%s key, key_count=%d, key_slot=%d, record_shift=%zu, skip_mode=%d\n",
-                key.name, key_count, key_slot, record_shift, skip_mode);
+    std::printf("%s key, key_count=%d, key_slot=%d, record_shift=%zu, skip_mode=%d, src_key_ordered=%d\n",
+                key.name, key_count, key_slot, record_shift, skip_mode, src_key_ordered);
     std::fflush(stdout);
 
     // existing rows: ts 10, 20, 20, 30; rows 0 and 1 are in the column top of the key, rows 2 and 3 hold key 1
@@ -161,7 +162,8 @@ void assert_merge(const key_type &key, int key_count, int key_slot, size_t recor
             reinterpret_cast<jlong>(merged),
             key_count,
             reinterpret_cast<jlong>(records_addr),
-            skip_mode
+            skip_mode,
+            src_key_ordered
     );
 
     // existing row 1 matches new row 1 on the null key and existing row 2 matches new row 2 on key 1:
@@ -205,8 +207,10 @@ int main() {
             for (int key_slot = 0; key_slot < key_count; key_slot++) {
                 for (size_t record_shift: {0, 8}) {
                     for (bool skip_mode: {false, true}) {
-                        assert_merge(key, key_count, key_slot, record_shift, skip_mode);
-                        case_count++;
+                        for (bool src_key_ordered: {false, true}) {
+                            assert_merge(key, key_count, key_slot, record_shift, skip_mode, src_key_ordered);
+                            case_count++;
+                        }
                     }
                 }
             }

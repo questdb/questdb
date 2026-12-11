@@ -8,6 +8,10 @@ on:
   # solely on a tag push.
   workflow_dispatch:
 
+env:
+  GRAALVM_RELEASE_TAG: graal-25.6.5.1
+  GRAALVM_ARCHIVE_VERSION: 25i6-25.0.5.1
+
 jobs:
   validate-tag:
     runs-on: ubuntu-latest
@@ -30,18 +34,16 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: true
-      - name: Install GraalVM Community 25.0.2
+      - name: Install GraalVM Community 25
         run: |
           set -eux
-          GRAAL_VERSION=25.0.2
-          TAG="jdk-${GRAAL_VERSION}"
-          FILENAME="graalvm-community-jdk-${GRAAL_VERSION}_linux-x64_bin.tar.gz"
-          BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${TAG}"
-          curl -L -o "${FILENAME}" "${BASE_URL}/${FILENAME}"
-          curl -L -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
-          HASH="$(cut -d ' ' -f1 "${FILENAME}.sha256")"
+          FILENAME="graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}_linux-x64_bin.tar.gz"
+          BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${GRAALVM_RELEASE_TAG}"
+          curl -fsSL --connect-timeout 10 --max-time 900 -o "${FILENAME}" "${BASE_URL}/${FILENAME}"
+          curl -fsSL --connect-timeout 10 --max-time 30 -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
+          HASH="$(awk '{sub(/\r$/, "")} NF {print $1; exit}' "${FILENAME}.sha256")"
           echo "${HASH}  ${FILENAME}" | sha256sum -c -
-          INSTALL_DIR="${HOME}/graalvm-community-jdk-${GRAAL_VERSION}"
+          INSTALL_DIR="${HOME}/graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}"
           mkdir -p "${INSTALL_DIR}"
           tar -xzf "${FILENAME}" -C "${INSTALL_DIR}" --strip-components=1
           echo "JAVA_HOME=${INSTALL_DIR}" >> "$GITHUB_ENV"
@@ -266,18 +268,16 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: true
-      - name: Install GraalVM Community 25.0.2
+      - name: Install GraalVM Community 25
         run: |
           set -eux
-          GRAAL_VERSION=25.0.2
-          TAG="jdk-${GRAAL_VERSION}"
-          FILENAME="graalvm-community-jdk-${GRAAL_VERSION}_linux-x64_bin.tar.gz"
-          BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${TAG}"
-          curl -L -o "${FILENAME}" "${BASE_URL}/${FILENAME}"
-          curl -L -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
-          HASH="$(cut -d ' ' -f1 "${FILENAME}.sha256")"
+          FILENAME="graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}_linux-x64_bin.tar.gz"
+          BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${GRAALVM_RELEASE_TAG}"
+          curl -fsSL --connect-timeout 10 --max-time 900 -o "${FILENAME}" "${BASE_URL}/${FILENAME}"
+          curl -fsSL --connect-timeout 10 --max-time 30 -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
+          HASH="$(awk '{sub(/\r$/, "")} NF {print $1; exit}' "${FILENAME}.sha256")"
           echo "${HASH}  ${FILENAME}" | sha256sum -c -
-          INSTALL_DIR="${HOME}/graalvm-community-jdk-${GRAAL_VERSION}"
+          INSTALL_DIR="${HOME}/graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}"
           mkdir -p "${INSTALL_DIR}"
           tar -xzf "${FILENAME}" -C "${INSTALL_DIR}" --strip-components=1
           echo "JAVA_HOME=${INSTALL_DIR}" >> "$GITHUB_ENV"
@@ -450,19 +450,19 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: true
-      - name: Install GraalVM Community 25.0.2
+      - name: Install GraalVM Community 25
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          $GRAAL_VERSION = "25.0.2"
-          $tag = "jdk-$GRAAL_VERSION"
-          $fileName = "graalvm-community-jdk-$GRAAL_VERSION`_windows-x64_bin.zip"
+          $tag = $env:GRAALVM_RELEASE_TAG
+          $archiveVersion = $env:GRAALVM_ARCHIVE_VERSION
+          $fileName = "graalvm-community-jdk-${archiveVersion}_windows-x64_bin.zip"
           $baseUrl = "https://github.com/graalvm/graalvm-ce-builds/releases/download/$tag"
           $zipPath = Join-Path $env:USERPROFILE $fileName
           $shaPath = "$zipPath.sha256"
           Invoke-WebRequest "$baseUrl/$fileName" -OutFile $zipPath
           Invoke-WebRequest "$baseUrl/$fileName.sha256" -OutFile $shaPath
-          $expected = (Get-Content $shaPath).Split(" ")[0].ToLower()
+          $expected = (Get-Content -Raw $shaPath).Trim().Split()[0].ToLower()
           $actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
           if ($expected -ne $actual) {
             throw "SHA256 mismatch for $fileName. Expected $expected but got $actual"
@@ -717,18 +717,16 @@ jobs:
           ref: ${{ github.sha }}
           submodules: true
 
-      - name: Install GraalVM Community 25.0.2
+      - name: Install GraalVM Community 25
         run: |
           set -eux
-          GRAAL_VERSION=25.0.2
-          TAG="jdk-${GRAAL_VERSION}"
-          FILENAME="graalvm-community-jdk-${GRAAL_VERSION}_linux-x64_bin.tar.gz"
-          BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${TAG}"
-          curl -L --connect-timeout 10 --max-time 900 -o "${FILENAME}" "${BASE_URL}/${FILENAME}"
-          curl -L --connect-timeout 10 --max-time 30 -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
-          HASH="$(cut -d ' ' -f1 "${FILENAME}.sha256")"
+          FILENAME="graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}_linux-x64_bin.tar.gz"
+          BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${GRAALVM_RELEASE_TAG}"
+          curl -fsSL --connect-timeout 10 --max-time 900 -o "${FILENAME}" "${BASE_URL}/${FILENAME}"
+          curl -fsSL --connect-timeout 10 --max-time 30 -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
+          HASH="$(awk '{sub(/\r$/, "")} NF {print $1; exit}' "${FILENAME}.sha256")"
           echo "${HASH}  ${FILENAME}" | sha256sum -c -
-          INSTALL_DIR="${HOME}/graalvm-community-jdk-${GRAAL_VERSION}"
+          INSTALL_DIR="${HOME}/graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}"
           mkdir -p "${INSTALL_DIR}"
           tar -xzf "${FILENAME}" -C "${INSTALL_DIR}" --strip-components=1
           echo "JAVA_HOME=${INSTALL_DIR}" >> "$GITHUB_ENV"
