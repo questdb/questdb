@@ -4414,10 +4414,18 @@ public class CairoEngine implements Closeable, WriterSource {
      * {@code _mv.s}.
      */
     public @NotNull MatViewDefinition syncMatViewDefinition(@NotNull TableToken viewToken, @NotNull MatViewState state) {
+        return syncMatViewDefinition(viewToken, state, matViewStateStore);
+    }
+
+    public @NotNull MatViewDefinition syncMatViewDefinition(
+            @NotNull TableToken viewToken,
+            @NotNull MatViewState state,
+            @NotNull MatViewStateStore targetStore
+    ) {
         final MatViewDefinition stateDef = state.getViewDefinition();
         final MatViewDefinition graphDef = dependentViewGraph.getViewDefinition(viewToken);
         if (graphDef != null && graphDef != stateDef) {
-            matViewStateStore.syncViewDefinition(viewToken, state, stateDef, graphDef);
+            targetStore.syncViewDefinition(viewToken, state, stateDef, graphDef);
             return state.getViewDefinition();
         }
         return stateDef;
@@ -5628,14 +5636,18 @@ public class CairoEngine implements Closeable, WriterSource {
     // - at boot, the newest SQL transaction or MAT_VIEW_DEFINITION event, as a pending REFRESH LIMIT, see
     //   MatViewState#isBackfillOpening(): every SQL transaction of a view's WAL is an ALTER, which may set a REFRESH
     //   LIMIT, and the event stands for the ALTERs below it, which the walk does not read. A promote claims none.
-    // - when wall-clock mode is off, a pending refresh WAL barrier, see MatViewState#getPendingRefreshWalSeqTxn():
-    //   an unapplied SQL transaction may add or change REFRESH LIMIT, so it sets the barrier to cover itself and any
-    //   user backfill or unreadable record above it. An unreadable record (WalTxnType.NONE) clears candidate seeding
-    //   and sets the barrier on promote (where concurrent WAL apply updates dependentViewGraph against a no-op store,
-    //   so reconcilePendingRefreshWal() must re-sync state.viewDefinition after install) and at boot whenever a
-    //   REFRESH LIMIT is active, a user backfill sits above it, or a second unreadable record appears. At boot on a
-    //   REFRESH LIMIT == 0 view, a single unreadable record with no SQL, user backfill, or second unreadable record
-    //   leaves the barrier unset so refreshes can still commit into a suspended WAL.
+    // - a pending refresh WAL barrier, see MatViewState#getPendingRefreshWalSeqTxn():
+    //   on promote, an unapplied MAT_VIEW_DEFINITION event sets the barrier so refreshes wait until it applies
+    //   (and reconcilePendingRefreshWal() syncs state.viewDefinition even if it applied in Window P2), even when
+    //   wall-clock mode is on. When wall-clock mode is off, an unapplied SQL transaction may add or change REFRESH
+    //   LIMIT, so it sets the barrier to cover itself and any user backfill or unreadable record above it, and an
+    //   unapplied MAT_VIEW_DEFINITION on promote covers any backfill or unreadable record above it as well. An
+    //   unreadable record (WalTxnType.NONE) clears candidate seeding and sets the barrier on promote (where
+    //   concurrent WAL apply updates dependentViewGraph against a no-op store, so reconcilePendingRefreshWal()
+    //   must re-sync state.viewDefinition after install) and at boot whenever a REFRESH LIMIT is active, a user
+    //   backfill sits above it, or a second unreadable record appears. At boot on a REFRESH LIMIT == 0 view, a
+    //   single unreadable record with no SQL, user backfill, or second unreadable record leaves the barrier unset
+    //   so refreshes can still commit into a suspended WAL.
     // It reads the sequencer's log, whose open drops a torn tail whose seqTxns later commits take, and opens the event
     // files of each segment once, for its newest transaction that the walk reads. A record whose log entry or event
     // cannot be read, or whose event is not its own, claims no pending definition: the consumers of the pending
@@ -5652,9 +5664,6 @@ public class CairoEngine implements Closeable, WriterSource {
             boolean isRecordingPendingDefinition
     ) {
         final boolean isWallClockEnabled = configuration.isMatViewRefreshLimitWallClockEnabled();
-        if (isWallClockEnabled && !isRecordingPendingDefinition) {
-            return;
-        }
         // built on the first backfill the walk seeds; null when the stored sampler params are unreadable
         TimestampSampler backfillSampler = null;
         // a cursor that missed its record, asserted past the catch below, which would swallow the assertion
@@ -5827,17 +5836,32 @@ public class CairoEngine implements Closeable, WriterSource {
                         }
                         continue;
                     }
-                    if (type == WalTxnType.MAT_VIEW_DEFINITION && isRecordingPendingDefinition && !hasPendingDefinition) {
-                        state.recordPendingDefinitionSeqTxn(seqTxn);
-                        hasPendingDefinition = true;
-                        LOG.info().$("materialized view definition waits in its WAL, refreshes and view ALTERs wait for it [view=")
-                                .$(viewToken)
-                                .$(", definitionSeqTxn=").$(seqTxn)
-                                .$(", appliedSeqTxn=").$(appliedSeqTxn)
-                                .I$();
-                        if (newestBackfillSeqTxn < 0 && unreadSeqTxn < 0) {
-                            // every refresh waits for this definition, and no backfill or unreadable record sits above it
-                            break;
+                    if (type == WalTxnType.MAT_VIEW_DEFINITION) {
+                        if (isRecordingPendingDefinition) {
+                            if (!hasPendingDefinition) {
+                                state.recordPendingDefinitionSeqTxn(seqTxn);
+                                hasPendingDefinition = true;
+                                LOG.info().$("materialized view definition waits in its WAL, refreshes and view ALTERs wait for it [view=")
+                                        .$(viewToken)
+                                        .$(", definitionSeqTxn=").$(seqTxn)
+                                        .$(", appliedSeqTxn=").$(appliedSeqTxn)
+                                        .I$();
+                                if (newestBackfillSeqTxn < 0 && unreadSeqTxn < 0) {
+                                    // every refresh waits for this definition, and no backfill or unreadable record sits above it
+                                    break;
+                                }
+                            }
+                        } else {
+                            // Promote records no pendingDefinitionSeqTxn (Window P2 apply would never clear it).
+                            // Record pendingRefreshWalSeqTxn instead so refreshes defer until the definition applies
+                            // and reconcilePendingRefreshWal() syncs state.viewDefinition even across Window P2.
+                            final long barrier = isWallClockEnabled
+                                    ? seqTxn
+                                    : Math.max(seqTxn, Math.max(newestBackfillSeqTxn, unreadSeqTxn));
+                            pendingRefreshWalSeqTxn = Math.max(pendingRefreshWalSeqTxn, barrier);
+                            if (isWallClockEnabled) {
+                                break;
+                            }
                         }
                     }
                 }

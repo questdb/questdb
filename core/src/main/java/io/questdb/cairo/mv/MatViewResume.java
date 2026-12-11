@@ -373,7 +373,7 @@ public final class MatViewResume {
         final Object priorMarker = viewState.getPendingInvalidationMarker();
         // The table under the base table's name and the transaction it has applied by now, which RESUME's compile sees
         // at least: a base table change of that table up to the transaction is one the compile saw.
-        final TableToken snapshotBaseTableToken = engine.getTableTokenIfExists(viewState.getViewDefinition().getBaseTableName());
+        final TableToken snapshotBaseTableToken = engine.getTableTokenIfExists(engine.syncMatViewDefinition(viewToken, viewState).getBaseTableName());
         final int snapshotBaseTableId = snapshotBaseTableToken != null ? snapshotBaseTableToken.getTableId() : MatViewState.BASE_TABLE_ID_UNKNOWN;
         final long snapshotBaseTableTxn = getAppliedTxn(engine, snapshotBaseTableToken);
         boolean isResumed = false;
@@ -405,7 +405,7 @@ public final class MatViewResume {
                 isWaitingAgain = true;
                 return false;
             }
-            final MatViewDefinition viewDefinition = viewState.getViewDefinition();
+            final MatViewDefinition viewDefinition = engine.syncMatViewDefinition(viewToken, viewState);
             // Two concurrent base changes of ALTER MATERIALIZED VIEW ... WITH BASE can leave the view on a dependency
             // loop, which no refresh can follow.
             if (engine.getDependentViewGraph().isOnDependencyLoop(viewDefinition)) {
@@ -520,7 +520,7 @@ public final class MatViewResume {
             releaseLatch(engine, stateStore, viewToken, viewState);
         }
 
-        if (viewState.getViewDefinition().getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+        if (engine.syncMatViewDefinition(viewToken, viewState).getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
             try {
                 stateStore.enqueueIncrementalRefresh(viewToken);
             } catch (Throwable th) {

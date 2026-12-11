@@ -1131,8 +1131,6 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return;
         }
 
-        // Read again under the latch, see below.
-        MatViewDefinition viewDefinition = viewState.getViewDefinition();
         // A view whose WAL is suspended with writes denied goes on to the latch too, where the view's WAL refuses the
         // writer, and the refusal loses the range, see loseRangeOfSuspendedView().
         runBeforeRefreshLockSeamForTesting();
@@ -1147,10 +1145,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             finalizeAndUnlock(viewToken, viewState, false);
             return;
         }
-        // The definition read before the latch can name the old base table of a view that ALTER ... WITH BASE moved and
-        // RESUME made valid on its new base meanwhile: the identity check would take the new base for a replaced one.
-        // Read under the latch, the definition names the base table the view follows now.
-        viewDefinition = viewState.getViewDefinition();
+        // Read under the latch so the definition names the base table the view follows now (even after ALTER ... WITH
+        // BASE and RESUME), and reconcile against dependentViewGraph in case a Window P2 apply bypassed the store.
+        final MatViewDefinition viewDefinition = syncViewDefinition(viewToken, viewState);
 
         // The view's validity cannot change while the task holds the latch.
         final boolean isBacklog = viewState.isInvalid();
@@ -1952,7 +1949,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                 rawBoundary,
                                 MatViewBackfillValidator.boundaryFromAnchor(driver, acceptedBackfillFrontier, refreshLimitHoursOrMonths)
                         );
-                        final int currentLimitHoursOrMonths = viewState.getViewDefinition().getRefreshLimitHoursOrMonths();
+                        final int currentLimitHoursOrMonths = syncViewDefinition(viewToken, viewState).getRefreshLimitHoursOrMonths();
                         if (currentLimitHoursOrMonths != 0 && currentLimitHoursOrMonths != refreshLimitHoursOrMonths) {
                             rawBoundary = Math.max(
                                     rawBoundary,
@@ -2097,7 +2094,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             );
             if (incrementalRefresh || rangeRefresh) {
                 runLowestBucketRunningRefreshFloorPublishedSeamForTesting();
-                final MatViewDefinition latestDefinition = viewState.getViewDefinition();
+                final MatViewDefinition latestDefinition = syncViewDefinition(viewToken, viewState);
                 if (!isRefreshWithoutLimit(latestDefinition)) {
                     viewState.setRunningRefreshFrozenBoundaryFloor(Numbers.LONG_NULL);
                     return findRefreshIntervals(baseTableReader, latestDefinition, viewState, walWriter, lastRefreshTxn, rangeFrom, rangeTo);
@@ -2209,7 +2206,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
         // Read again after each check below that waits for the view's WAL; the catch blocks and the kickstart of an
         // IMMEDIATE view use the definition read last.
-        MatViewDefinition viewDefinition = viewState.getViewDefinition();
+        MatViewDefinition viewDefinition = syncViewDefinition(viewToken, viewState);
         boolean isFullRefreshDeferred = false;
         // Set once the auth-refusal catch below defers this invocation's own refused owner, or once
         // the rename branch below re-enqueues this invocation's owner under the updated token; the
@@ -2238,7 +2235,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             // the view's WAL holds no base change that has not applied, and none comes while this FULL holds the
             // latch: the base table name read now is the one the rebuild reads, also after an apply that landed
             // between the read above and the check.
-            viewDefinition = viewState.getViewDefinition();
+            viewDefinition = syncViewDefinition(viewToken, viewState);
 
             final TableToken baseTableToken = verifyBaseTableToken(viewDefinition, viewState, walWriter);
             if (baseTableToken == null) {
@@ -2295,7 +2292,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     isParkedOnDefinition = true;
                     return false;
                 }
-                viewDefinition = readFullRefreshDefinition(viewState);
+                viewDefinition = readFullRefreshDefinition(viewToken, viewState);
                 // Operate SQL on a fixed reader that has known max transaction visible. The reader
                 // is used to initialize base table readers returned from the refreshExecutionContext.getReader()
                 // call, so that all of them are at the same txn.
@@ -4274,11 +4271,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     }
 
     private boolean reconcilePendingRefreshWal(TableToken viewToken, MatViewState viewState, long pendingSeqTxn) {
-        final MatViewDefinition stateDef = viewState.getViewDefinition();
-        final MatViewDefinition graphDef = engine.getDependentViewGraph().getViewDefinition(viewToken);
-        if (graphDef != null && graphDef != stateDef) {
-            stateStore.syncViewDefinition(viewToken, viewState, stateDef, graphDef);
-        }
+        syncViewDefinition(viewToken, viewState);
         final Path path = Path.PATH.get();
         path.of(configuration.getDbRoot()).concat(viewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME);
         if (configuration.getFilesFacade().exists(path.$())) {
@@ -4370,7 +4363,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
 
         // Read again once the base reader is open, see below.
-        MatViewDefinition viewDefinition = viewState.getViewDefinition();
+        MatViewDefinition viewDefinition = syncViewDefinition(viewToken, viewState);
         final TimestampDriver driver = viewDefinition.getBaseTableTimestampDriver();
 
         runBeforeRefreshLockSeamForTesting();
@@ -4399,7 +4392,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         // Under the latch, the base table of a valid view's definition stays put: a base change takes the latch and
         // makes the view invalid before its definition event applies, and RESUME waits for that event before it makes
         // the view valid again. The range is refreshed from the base table the view follows now.
-        viewDefinition = viewState.getViewDefinition();
+        viewDefinition = syncViewDefinition(viewToken, viewState);
 
         final long prevRefreshStartTimestamp = viewState.getLastRefreshStartTimestampUs();
         try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
@@ -4449,7 +4442,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     rangeRefreshFailState(viewState, prevRefreshStartTimestamp, PENDING_DEFINITION_RANGE_ERROR);
                     return false;
                 }
-                viewDefinition = viewState.getViewDefinition();
+                viewDefinition = syncViewDefinition(viewToken, viewState);
                 // Operate SQL on a fixed reader that has known max transaction visible. The reader
                 // is used to initialize base table readers returned from the refreshExecutionContext.getReader()
                 // call, so that all of them are at the same txn.
@@ -4545,14 +4538,14 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     // first, then reads the definition again, which decides its truncate: under a limit that appeared in between it
     // truncates nothing and runs through the frozen-zone protocol, so it clears the floor. Otherwise
     // findRefreshIntervals() replaces the floor with the one of its lowest bucket once the truncate is sequenced.
-    private MatViewDefinition readFullRefreshDefinition(MatViewState viewState) {
-        final MatViewDefinition viewDefinition = viewState.getViewDefinition();
+    private MatViewDefinition readFullRefreshDefinition(TableToken viewToken, MatViewState viewState) {
+        final MatViewDefinition viewDefinition = syncViewDefinition(viewToken, viewState);
         if (!isRefreshWithoutLimit(viewDefinition)) {
             return viewDefinition;
         }
         viewState.setRunningRefreshFrozenBoundaryFloor(MatViewState.RUNNING_REFRESH_FLOOR_ALL_ROWS);
         runAllRowsRunningRefreshFloorPublishedSeamForTesting();
-        final MatViewDefinition latestDefinition = viewState.getViewDefinition();
+        final MatViewDefinition latestDefinition = syncViewDefinition(viewToken, viewState);
         if (!isRefreshWithoutLimit(latestDefinition)) {
             viewState.setRunningRefreshFrozenBoundaryFloor(Numbers.LONG_NULL);
         }
@@ -4628,13 +4621,21 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     LOG.debug().$("skipping incremental refresh, materialized view is suspended [view=").$(viewToken).I$();
                     continue;
                 }
-                MatViewDefinition viewDefinition = viewState.getViewDefinition();
+                final boolean hasPendingWal = viewState.getPendingRefreshWalSeqTxn() >= 0;
+                MatViewDefinition viewDefinition = hasPendingWal
+                        ? viewState.getViewDefinition()
+                        : syncViewDefinition(viewToken, viewState);
                 if (viewDefinition.getRefreshType() != MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
-                    // The refresh is not immediate, i.e. it's either manual or timer.
-                    // Increment the sequence, so that mat view timer job knows it should enqueue a caching task
-                    // when the timer is triggered.
-                    viewState.incrementRefreshIntervalsSeq();
-                    continue;
+                    // When a WAL barrier is pending, a Window P2 MANUAL -> IMMEDIATE transition has not
+                    // synced yet: sync so the view enters deferOrReconcilePendingRefreshWal() and refreshes.
+                    if (!hasPendingWal
+                            || syncViewDefinition(viewToken, viewState).getRefreshType() != MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                        // The refresh is not immediate, i.e. it's either manual or timer.
+                        // Increment the sequence, so that mat view timer job knows it should enqueue a caching task
+                        // when the timer is triggered.
+                        viewState.incrementRefreshIntervalsSeq();
+                        continue;
+                    }
                 }
 
                 if (!viewState.isRefreshDue(microsecondClock.getTicks())) {
@@ -4654,7 +4655,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 if (deferOrReconcilePendingRefreshWal(viewToken, viewState, null, "immediate", true)) {
                     continue;
                 }
-                viewDefinition = viewState.getViewDefinition();
+                viewDefinition = syncViewDefinition(viewToken, viewState);
                 if (viewDefinition.getRefreshType() != MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
                     viewState.incrementRefreshIntervalsSeq();
                     continue;
@@ -4670,7 +4671,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // base table of a valid view's definition stays put: a base change takes the latch and makes the view
                 // invalid before its definition event applies, and RESUME waits for that event before it makes the view
                 // valid again.
-                viewDefinition = viewState.getViewDefinition();
+                viewDefinition = syncViewDefinition(viewToken, viewState);
                 final String lockedBaseTableName = viewDefinition.getBaseTableName();
                 if (!Chars.equalsIgnoreCase(lockedBaseTableName, baseTableToken.getTableName())) {
                     LOG.info().$("skipping incremental refresh, materialized view follows another base table now [view=").$(viewToken)
@@ -4739,7 +4740,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     releaseLockLoggingFailure(viewToken, viewState, true);
                 }
             } else if (viewState != null && !viewState.isInvalid() && !viewState.isDropped()
-                    && viewState.getViewDefinition().getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
+                    && syncViewDefinition(viewToken, viewState).getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
                 // An invalidation is pending, as read above: another read could miss it once settled, see
                 // requestRefreshAfterInvalidation(). Only an immediate view refreshes on a base commit, and the woken
                 // view-scoped refresh does what this one would have done.
@@ -4897,7 +4898,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return false;
         }
 
-        final MatViewDefinition viewDefinition = viewState.getViewDefinition();
+        final MatViewDefinition viewDefinition = syncViewDefinition(viewToken, viewState);
         try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
             final TableToken baseTableToken = verifyBaseTableToken(viewDefinition, viewState, walWriter);
             if (baseTableToken == null) {
@@ -5009,7 +5010,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 logDefinitionWait(viewToken, viewState, "incremental");
                 return toBaseTxn << 1;
             }
-            final MatViewDefinition viewDefinition = viewState.getViewDefinition();
+            final MatViewDefinition viewDefinition = syncViewDefinition(viewToken, viewState);
             if (fromBaseTxn > toBaseTxn) {
                 throw CairoException.nonCritical().put("unexpected txn numbers, base table may have been renamed [view=").put(viewToken.getTableName())
                         .put(", fromBaseTxn=").put(fromBaseTxn)
@@ -5341,6 +5342,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         );
     }
 
+    private @NotNull MatViewDefinition syncViewDefinition(TableToken viewToken, MatViewState viewState) {
+        return engine.syncMatViewDefinition(viewToken, viewState, stateStore);
+    }
+
     private void updateRefreshIntervals(@NotNull MatViewRefreshTask refreshTask) {
         assert refreshTask.matViewToken != null;
 
@@ -5371,7 +5376,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 return;
             }
 
-            final MatViewDefinition viewDefinition = viewState.getViewDefinition();
+            final MatViewDefinition viewDefinition = syncViewDefinition(viewToken, viewState);
             try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
                 runHoldingLockSeamForTesting();
 
@@ -5446,7 +5451,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return;
         }
 
-        final MatViewDefinition viewDefinition = viewState.getViewDefinition();
+        final MatViewDefinition viewDefinition = syncViewDefinition(viewToken, viewState);
         try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
             try {
                 runHoldingLockSeamForTesting();

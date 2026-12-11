@@ -131,6 +131,7 @@ public final class MatViewAlter {
             try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
                 seqTxn = MatViewCommitFence.appendMatViewDefinition(engine, walWriter, baseTableName, matViewSql, false, baseTableId, baseStructureVersion);
                 publishedSummary = publishAlterColumnMapping(
+                        engine,
                         viewState,
                         walWriter,
                         columnMappingSummary,
@@ -301,6 +302,7 @@ public final class MatViewAlter {
                 }
                 final long seqTxn = MatViewCommitFence.appendMatViewDefinition(engine, walWriter, baseTableName, matViewSql, true, baseTableId, baseStructureVersion);
                 final MatViewColumnMapping.Summary publishedSummary = publishAlterColumnMapping(
+                        engine,
                         viewState,
                         walWriter,
                         columnMappingSummary,
@@ -327,6 +329,7 @@ public final class MatViewAlter {
     // Publishes the column mapping of a sequenced ALTER ... AS in the view's state, reconciling concurrent view
     // ADD/DROP COLUMN changes against walWriter's post-sequence metadata and rejecting stale or skipped definitions.
     private static @Nullable MatViewColumnMapping.Summary publishAlterColumnMapping(
+            CairoEngine engine,
             MatViewState viewState,
             WalWriter walWriter,
             MatViewColumnMapping.Summary validatedSummary,
@@ -335,7 +338,7 @@ public final class MatViewAlter {
             String baseTableName,
             boolean isBaseTableChange
     ) {
-        if (!isBaseTableChange && !Chars.equalsIgnoreCase(baseTableName, viewState.getViewDefinition().getBaseTableName())) {
+        if (!isBaseTableChange && !Chars.equalsIgnoreCase(baseTableName, engine.syncMatViewDefinition(walWriter.getTableToken(), viewState).getBaseTableName())) {
             return null;
         }
         viewState.runAlterDefinitionSequencedSeamForTesting();
