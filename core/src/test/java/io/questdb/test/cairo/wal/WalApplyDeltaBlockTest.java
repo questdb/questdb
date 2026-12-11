@@ -437,6 +437,21 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSortedBlockOver65536RowsKeepsEachRowsTransaction() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createTable("over_64k");
+            // 140 overlapping transactions of 480 rows sort as one block of 67,200 rows: past 65,535 input rows, the
+            // sort's reverse index takes 4-byte entries.
+            for (int k = 0; k < 140; k++) {
+                insertRows("over_64k", k, 480);
+            }
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            assertPublication(publications.getQuick(0), applied + 1, applied + 140, 67_200, applied);
+        });
+    }
+
+    @Test
     public void testSortedBlockWritingNativeThenDeltaPartition() throws Exception {
         assertMemoryLeak(() -> {
             // Only 2020-01-05 is delta-active. Its slice of the sorted block starts after the rows of the native
@@ -485,6 +500,30 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
             drainWalQueue();
             assertEquals(1, publications.size());
             assertDedupPublication(publications.getQuick(0), applied + 1, applied + 5, 10, applied);
+        });
+    }
+
+    @Test
+    public void testDedupBlockOver65536RowsKeepsEachSurvivorsTransaction() throws Exception {
+        assertMemoryLeak(() -> {
+            final long applied = createDedupTable("dedup_over_64k", "DEDUP UPSERT KEYS(ts, k)");
+            // 140 transactions of 480 rows: 67,200 input rows give the sort's reverse index 4-byte entries, which dedup
+            // keeps. Rows at even seconds share key 'a' in every transaction, so the last transaction's win; rows at
+            // odd seconds have a key of their own transaction.
+            for (int k = 0; k < 140; k++) {
+                execute("INSERT INTO dedup_over_64k SELECT (" + k * 100 + " + x % 100)::INT, "
+                        + "(CASE WHEN x % 2 = 0 THEN 'a' ELSE 'u" + k + "' END)::SYMBOL, "
+                        + "(" + DAY_2020_01_01 + " + x * 1_000_000)::TIMESTAMP FROM long_sequence(480)");
+            }
+            drainWalQueue();
+            assertEquals(1, publications.size());
+            final Publication publication = publications.getQuick(0);
+            assertDedupPublication(publication, applied + 1, applied + 140, 240 + 140 * 240, applied);
+            for (int r = 0; r < publication.values.length; r++) {
+                if ((publication.timestamps[r] - DAY_2020_01_01) / 1_000_000 % 2 == 0) {
+                    assertRowSeqTxn(publication, r, applied + 140);
+                }
+            }
         });
     }
 
@@ -600,7 +639,7 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
         assertEquals(rows, publication.values.length);
         for (int r = 0; r < rows; r++) {
             final long rowSeqTxn = publication.seqTxns[r];
-            assertEquals("row " + r + " of " + publication, applied + 1 + publication.values[r] / 100, rowSeqTxn);
+            assertRowSeqTxn(publication, r, applied + 1 + publication.values[r] / 100);
             assertTrue(rowSeqTxn >= firstSeqTxn && rowSeqTxn <= seqTxn);
             if (r > 0) {
                 assertTrue("timestamp order at row " + r, publication.timestamps[r - 1] <= publication.timestamps[r]);
@@ -630,7 +669,7 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
         assertEquals(rows, publication.values.length);
         for (int r = 0; r < rows; r++) {
             final long rowSeqTxn = publication.seqTxns[r];
-            assertEquals("row " + r + " of " + publication, applied + 1 + publication.values[r] / 100, rowSeqTxn);
+            assertRowSeqTxn(publication, r, applied + 1 + publication.values[r] / 100);
             assertTrue(rowSeqTxn >= firstSeqTxn && rowSeqTxn <= seqTxn);
             if (r > 0) {
                 final long previousTimestamp = publication.timestamps[r - 1];
@@ -640,6 +679,13 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
                         previousTimestamp < publication.timestamps[r] || publication.seqTxns[r - 1] <= rowSeqTxn
                 );
             }
+        }
+    }
+
+    // The message prints the whole publication, so a large one builds it only when the row's transaction is wrong.
+    private static void assertRowSeqTxn(Publication publication, int r, long expected) {
+        if (publication.seqTxns[r] != expected) {
+            assertEquals("row " + r + " of " + publication, expected, publication.seqTxns[r]);
         }
     }
 
