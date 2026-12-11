@@ -546,8 +546,17 @@ public class CompiledFilterIRSerializer implements Mutable {
         return null;
     }
 
+    private static boolean isEmptyIntervalIn(FunctionExpression call) {
+        return call.getArgumentCount() == 2
+                && call.getOverload() != null
+                && call.getOverload().getFactory().isIntervalSearch()
+                && call.argumentAt(1) instanceof ConstantExpression interval
+                && IntervalSearch.isSingleIntervalText(2, interval.getDataType())
+                && interval.getIntervalSearch() == null;
+    }
+
     private static boolean isIntervalIn(FunctionExpression call) {
-        return intervalSearch(call) != null;
+        return intervalSearch(call) != null || isEmptyIntervalIn(call);
     }
 
     private static boolean isJitOperator(String name) {
@@ -856,7 +865,7 @@ public class CompiledFilterIRSerializer implements Mutable {
                 }
                 yield token.toImmutable();
             }
-            case ColumnType.CHAR -> longValue == 0 ? null : quoted(constant.getChars());
+            case ColumnType.CHAR -> quoted(constant.getChars());
             case ColumnType.STRING, ColumnType.VARCHAR -> {
                 final CharSequence text = constant.getText();
                 yield text == null ? "null" : quoted(text);
@@ -915,6 +924,13 @@ public class CompiledFilterIRSerializer implements Mutable {
             }
             final ConstantExpression interval = (ConstantExpression) call.argumentAt(1);
             constantTokens.put(interval, constantToken(interval));
+            if (isEmptyIntervalIn(call)) {
+                // An empty-interval IN emits a constant-false pairing and never reads the key,
+                // which column pruning may have dropped from the scan output.
+                return key instanceof ColumnExpression column
+                        ? column.isDirectReference()
+                        : ((BindVariableExpression) key).isDirectReference();
+            }
             return hasJitShape(key);
         }
         if (count >= 2 && !hasJitCompatibleTimestampConstants(call)) {
@@ -958,9 +974,15 @@ public class CompiledFilterIRSerializer implements Mutable {
                     || isWideLaneIntCmpFloatLeafPair(rhs(node), lhs(node))) {
                 return true;
             }
-            return isWideLaneFloatComparisonOperand(lhs(node))
+            if (isWideLaneFloatComparisonOperand(lhs(node))
                     && isWideLaneFloatComparisonOperand(rhs(node))
-                    && (containsFloatExpression(lhs(node)) || containsFloatExpression(rhs(node)));
+                    && (containsFloatExpression(lhs(node)) || containsFloatExpression(rhs(node)))) {
+                return true;
+            }
+            if (Chars.equals(operator(node), '=') || Chars.equals(operator(node), "!=")) {
+                return isWideLaneEligible(lhs(node)) && isWideLaneEligible(rhs(node));
+            }
+            return false;
         }
         return false;
     }
@@ -1220,6 +1242,12 @@ public class CompiledFilterIRSerializer implements Mutable {
                 return false;
             }
             return requiresWideLanePair(key, rhs(node));
+        }
+        if (kind(node) == OPERATION && paramCount(node) == 2
+                && (Chars.equals(operator(node), '=') || Chars.equals(operator(node), "!="))
+                && lhs(node).getDataType() == ColumnType.BOOLEAN
+                && rhs(node).getDataType() == ColumnType.BOOLEAN) {
+            return requiresWideLane(lhs(node)) || requiresWideLane(rhs(node));
         }
         return requiresWideLanePair(lhs(node), rhs(node))
                 || requiresWideLaneArithmetic(lhs(node))
@@ -5590,8 +5618,15 @@ public class CompiledFilterIRSerializer implements Mutable {
                 serializeIn();
                 return;
             }
+            final FunctionExpression call = (FunctionExpression) node;
+            if (isEmptyIntervalIn(call)) {
+                predicateContext.currentInSerialization = true;
+                predicateContext.localTypesObserver.observe(I8_TYPE);
+                predicateContext.globalTypesObserver.observe(I8_TYPE);
+                putNeverMatchingInPairing(I8_TYPE);
+                return;
+            }
             if (isInTimestampPredicate()) {
-                final FunctionExpression call = (FunctionExpression) node;
                 final IntervalSearch search = intervalSearch(call);
                 if (search != null) {
                     // The range checks grow with the interval count while the Java filter's binary search barely does,
@@ -5824,7 +5859,10 @@ public class CompiledFilterIRSerializer implements Mutable {
             sink.clear();
             Chars.unescape(token, 1, len - 1, '\'', sink);
             if (!negated) {
-                serializeSymbol(offset, position, token, sink);
+                // Single-char '\u0000' is a CHAR NULL literal; InSymbolFunctionFactory.valueText(),
+                // EqSymCharFunctionFactory (via Chars.equalsNc) and SymbolKeyExtractor all match it
+                // against SYMBOL NULL.
+                serializeSymbol(offset, position, token, sink.length() == 1 && sink.charAt(0) == 0 ? null : sink);
                 return;
             }
             final long value;
@@ -6369,7 +6407,7 @@ public class CompiledFilterIRSerializer implements Mutable {
 
         @Override
         public boolean descend(BoundExpression node) {
-            return true;
+            return !(node instanceof FunctionExpression call && isEmptyIntervalIn(call));
         }
 
         @Override
@@ -6798,6 +6836,10 @@ public class CompiledFilterIRSerializer implements Mutable {
 
         @Override
         public boolean descend(BoundExpression node) {
+            if (node instanceof FunctionExpression call && isEmptyIntervalIn(call)) {
+                detectorTypesObserver.observe(I8_TYPE);
+                return false;
+            }
             // serializeIn() folds such an IN without reading its key, so the key's width never
             // reaches the emitted stream
             return !isNeverMatchingIn(node);

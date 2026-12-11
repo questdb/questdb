@@ -66,7 +66,7 @@ public class DistinctTest extends AbstractCairoTest {
         // past the projection carrying the constant alias (ProjectionMerge.limitBelowProjection
         // owns that move now); ORDER BY e0 then resolved at the limited group-by and crashed
         // with AIOOBE.
-        assertQuery("SELECT DISTINCT -1 AS e0, t0.x AS e1, t0.x AS e4 FROM long_sequence(3) t0 ORDER BY e0 DESC LIMIT 2")
+        assertQuery("SELECT DISTINCT -1 AS e0, t0.x AS e1, t0.x AS e4 FROM long_sequence(3) t0 ORDER BY e0 DESC, e1 LIMIT 2")
                 .expectSize()
                 .returns("""
                         e0	e1	e4

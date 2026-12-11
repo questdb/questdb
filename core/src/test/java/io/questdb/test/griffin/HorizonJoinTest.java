@@ -10964,16 +10964,24 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                 SelectedRecord
                                     Splice Join
                                       condition: q.sym=w.sym
-                                        Limit value: 2 skip-rows-max: 0 take-rows-max: 2
-                                            Async Filter workers: 1
-                                              filter: rnd_double()<2
-                                                CoveringIndex on: sym with: ts, price
-                                                  filter: sym='A'
+                                        Async Filter workers: 1
+                                          limit: 2
+                                          filter: rnd_double()<2
+                                            CoveringIndex on: sym with: ts, price
+                                              filter: sym='A'
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: quotes
                                 """)
                         .returns(limitedRows);
+                // A negative LIMIT over a multi-key covering index stays outside Async Filter, since multi-key
+                // covering indexes serve no reverse page frames.
+                final String multiKeyNegLimited = "(SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym IN ('A', 'B') ORDER BY ts) WHERE rnd_double() < 2 LIMIT -2)";
+                assertQuery(splice.formatted(multiKeyNegLimited.formatted("ci")))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Limit value: -2", "Async Filter workers: 1", "CoveringIndex on: sym")
+                        .returns(queryResult(splice.formatted(multiKeyNegLimited.formatted("trades"))));
                 assertQuery(splice.formatted(excepted.formatted("ci")))
                         .noLeakCheck()
                         .noRandomAccess()

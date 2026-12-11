@@ -25,6 +25,7 @@
 package io.questdb.test.jit;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Function;
@@ -108,18 +109,18 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         TableModel model = new TableModel(configuration, "x", PartitionBy.NONE);
         model.col("aboolean", ColumnType.BOOLEAN)
                 .col("abyte", ColumnType.BYTE)
-                .col("ageobyte", ColumnType.GEOBYTE)
+                .col("ageobyte", ColumnType.getGeoHashTypeWithBits(5))
                 .col("ashort", ColumnType.SHORT)
-                .col("ageoshort", ColumnType.GEOSHORT)
+                .col("ageoshort", ColumnType.getGeoHashTypeWithBits(10))
                 .col("achar", ColumnType.CHAR)
                 .col("anint", ColumnType.INT)
                 .col("anipv4", ColumnType.IPv4)
-                .col("ageoint", ColumnType.GEOINT)
+                .col("ageoint", ColumnType.getGeoHashTypeWithBits(20))
                 .col("asymbol", ColumnType.SYMBOL)
                 .col("anothersymbol", ColumnType.SYMBOL)
                 .col("afloat", ColumnType.FLOAT)
                 .col("along", ColumnType.LONG)
-                .col("ageolong", ColumnType.GEOLONG)
+                .col("ageolong", ColumnType.getGeoHashTypeWithBits(60))
                 .col("adate", ColumnType.DATE)
                 .col("atimestamp", ColumnType.TIMESTAMP)
                 .col("atimestampns", ColumnType.TIMESTAMP_NANO)
@@ -189,7 +190,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                         "and abyte > 0 " + // priority 5: other comparison (non-eq/neq)
                         "and achar != 'x' " + // priority 6: other neq
                         "and anothersymbol != 'DEF' " + // priority 7: sym neq
-                        "and anipv4 != '0.0.0.1' " + // priority 8: i32 neq
+                        "and ageoint != #sp05 " + // priority 8: i32 neq
                         "and adate != '1980-01-01' " + // priority 9: i64 neq
                         "and auuid != '22222222-2222-2222-2222-222222222222'" // priority 10: i128 neq
         );
@@ -203,7 +204,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                         "(i8 0L)(i8 abyte)(>)(&&_sc)" + // priority 5: abyte >
                         "(i16 120L)(i16 achar)(<>)(&&_sc)" + // priority 6: achar != ('x' = 120)
                         "(i32 :1)(i32 anothersymbol)(<>)(&&_sc)" + // priority 7: anothersymbol !=
-                        "(i32 1L)(i32 anipv4)(<>)(&&_sc)" + // priority 8: anipv4 !=
+                        "(i32 807941L)(i32 ageoint)(<>)(&&_sc)" + // priority 8: ageoint !=
                         "(i64 315532800000L)(i64 adate)(<>)(&&_sc)" + // priority 9: adate !=
                         "(i128 2459565876494606882 2459565876494606882L)(i128 auuid)(<>)(ret)" // priority 10: auuid !=
         );
@@ -247,18 +248,18 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         bindVariableService.clear();
         bindVariableService.setBoolean("aboolean", false);
         bindVariableService.setByte("abyte", (byte) 1);
-        bindVariableService.setGeoHash("ageobyte", 0, ColumnType.getGeoHashTypeWithBits(4));
+        bindVariableService.setGeoHash("ageobyte", 0, ColumnType.getGeoHashTypeWithBits(5));
         bindVariableService.setShort("ashort", (short) 243);
-        bindVariableService.setGeoHash("ageoshort", 0b011011000010L, ColumnType.getGeoHashTypeWithBits(12));
+        bindVariableService.setGeoHash("ageoshort", 0b0110110000L, ColumnType.getGeoHashTypeWithBits(10));
         bindVariableService.setChar("achar", 'O');
         bindVariableService.setInt("anint", 2085282008);
-        bindVariableService.setGeoHash("ageoint", 0b0101011010111101L, ColumnType.getGeoHashTypeWithBits(16));
+        bindVariableService.setGeoHash("ageoint", 0b0101011010111101L, ColumnType.getGeoHashTypeWithBits(20));
         bindVariableService.setStr("asymbol", "HYRX");
         bindVariableService.setFloat("afloat", 0.48820507526397705f);
         bindVariableService.setLong("along", -4986232506486815364L);
         bindVariableService.setDouble("adouble", 0.42281342727402726);
         bindVariableService.setDate("adate", 1443479385706L);
-        bindVariableService.setGeoHash("ageolong", 0b11010000001110101000110100011010L, ColumnType.getGeoHashTypeWithBits(32));
+        bindVariableService.setGeoHash("ageolong", 0b11010000001110101000110100011010L, ColumnType.getGeoHashTypeWithBits(60));
         bindVariableService.setTimestamp("atimestamp", 400500000000L);
         bindVariableService.setTimestampNano("atimestampns", 400500000000000L);
         bindVariableService.setUuid("auuid", 2085282008, 2085282008);
@@ -273,10 +274,15 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                         " or adouble = :adouble" // f64
         );
         assertIR(
-                "(i8 :0)(i8 aboolean)(=)(||_sc)(i8 :1)(i8 abyte)(=)(||_sc)(i16 :2)(i16 ashort)(=)(||_sc)(i16 :3)(i16 achar)(=)(||_sc)(f32 :4)(f32 afloat)(=)(||_sc)(f64 :5)(f64 adouble)(=)(||_sc)(i32 :6)(i32 asymbol)(=)(||_sc)(i32 :7)(i32 anint)(=)(||_sc)(i64 :8)(i64 along)(=)(||_sc)(i64 :9)(i64 adate)(=)(||_sc)(i64 :10)(i64 atimestamp)(=)(||_sc)(i64 :11)(i64 atimestampns)(=)(||_sc)(i128 :12)(i128 auuid)(=)(ret)"
+                "(i8 :0)(i8 aboolean)(=)(||_sc)(i8 :1)(i8 abyte)(=)(||_sc)(i8 :2)(i8 ageobyte)(=)(||_sc)" +
+                        "(i16 :3)(i16 ashort)(=)(||_sc)(i16 :4)(i16 ageoshort)(=)(||_sc)(i16 :5)(i16 achar)(=)(||_sc)" +
+                        "(f32 :6)(f32 afloat)(=)(||_sc)(f64 :7)(f64 adouble)(=)(||_sc)(i32 :8)(i32 asymbol)(=)(||_sc)" +
+                        "(i32 :9)(i32 anint)(=)(||_sc)(i32 :10)(i32 ageoint)(=)(||_sc)(i64 :11)(i64 along)(=)(||_sc)" +
+                        "(i64 :12)(i64 adate)(=)(||_sc)(i64 :13)(i64 ageolong)(=)(||_sc)(i64 :14)(i64 atimestamp)(=)(||_sc)" +
+                        "(i64 :15)(i64 atimestampns)(=)(||_sc)(i128 :16)(i128 auuid)(=)(ret)"
         );
 
-        Assert.assertEquals(13, bindVarFunctions.size());
+        Assert.assertEquals(17, bindVarFunctions.size());
     }
 
     @Test
@@ -475,15 +481,25 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
             assertIR(pin[0], pin[1] + "(ret)");
         }
 
-        // A CHAR NULL literal (U+0000) has no JIT spelling, so the comparison stays with the Java filter.
-        for (String filter : new String[]{"achar < '\u0000'", "'\u0000' <= achar"}) {
-            try {
-                serialize(filter);
-                Assert.fail("expected JIT compilation to be declined for: " + filter);
-            } catch (SqlException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), "unsupported JIT filter expression");
-            }
-        }
+        // A NULL literal (U+0000) has no sign class the two-term form can express: an ordering
+        // against CHAR NULL is false for every row, and the general expansion says so through its
+        // not-null term, so the literal keeps that expansion.
+        serialize("achar < '\u0000'");
+        assertIRStackBalanced();
+        assertIR(
+                "(i16 0L)(i16 achar)(<>)(i16 0L)(i16 0L)(<>)(&&)" +
+                        "(i16 0L)(i16 achar)(>=)(i16 0L)(i16 0L)(<)(&&)" +
+                        "(i16 0L)(i16 achar)(<)(i16 0L)(i16 0L)(<)(=)" +
+                        "(i16 0L)(i16 achar)(<)(&&)(||)(&&)(ret)"
+        );
+        serialize("'\u0000' <= achar");
+        assertIRStackBalanced();
+        assertIR(
+                "(i16 0L)(i16 0L)(<>)(i16 0L)(i16 achar)(<>)(&&)" +
+                        "(i16 0L)(i16 0L)(>=)(i16 0L)(i16 achar)(<)(&&)" +
+                        "(i16 0L)(i16 0L)(<)(i16 0L)(i16 achar)(<)(=)" +
+                        "(i16 achar)(i16 0L)(<=)(&&)(||)(&&)(ret)"
+        );
 
         // Column against column has no compile-time sign on either side and keeps the general
         // expansion byte for byte; the bind variable pins above cover the other non-literal operand.
@@ -724,8 +740,10 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         assertIR("(i32 -2147483648L)(i32 0L)(=)(ret)");
         // Under a column predicate the collapsed IMM left the operand stack short and the IR
         // failed to compile at all ("invalid opcode"), silently dropping the filter to Java.
-        serialize("along > 0 and (2_097_152 * 2_097_152 * 2_097_152) = (65_536 * 32_768)");
-        assertIR("(i32 -2147483648L)(i32 0L)(=)(ret)");
+        // Wrap the AND in a boolean equality so BoundExpressionRewriter.falseConjunction() does not
+        // drop `along > 0` before the serializer sees the conjunction.
+        serialize("(along > 0 and (2_097_152 * 2_097_152 * 2_097_152) = (65_536 * 32_768)) = (anint > 0)");
+        assertIR("(i64 0L)(i32 anint)(>)(i32 -2147483648L)(i32 0L)(=)(i64 0L)(i64 along)(>)(&&)(=)(ret)");
         // Boolean equality of two comparisons is one predicate, so there the truthy IMM took the
         // place of a comparison the backend then read as a value.
         serialize("(anint > 0) = ((2_097_152 * 2_097_152 * 2_097_152) > (65_536 * 32_768))");
@@ -1823,8 +1841,8 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         serialize("0 in (null, anint)", false, false, false);
         assertIR("(i32 0L)(i32 1L)(=)(i32 anint)(i32 0L)(=)(||)(ret)");
 
-        // A GEOBYTE shares the I1 type code but HAS a NULL at every width, so it keeps the ordinary
-        // pairing and compares against its real sentinel. IPv4 and SYMBOL likewise.
+        // IPv4 has a real NULL sentinel (0), so it keeps the ordinary pairing and compares against
+        // its sentinel rather than folding away.
         serialize("anipv4 in (null)", false, false, false);
         assertIR("(i32 0L)(i32 anipv4)(=)(ret)");
 
@@ -2138,11 +2156,10 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
 
     @Test
     public void testInTimestampEmptyIntervalNeverMatches() throws Exception {
-        // 2020-01-04 is a Saturday, so the day filter leaves no interval. The binding folds the IN to false, as
-        // InTimestampTimestampFunctionFactory does, so an OR or an AND over its negation keeps the other operand
-        // alone, a negation alone leaves no filter, and the shapes below fold to the constant false, which leaves the
-        // JIT no predicate. The IN used to push no value, so the parent popped one that was never pushed: the JVM
-        // crashed, or the filter stored rows the Java filter does not match.
+        // 2020-01-04 is a Saturday, so the day filter leaves no interval. The binding folds the IN to
+        // false while keeping the IN call as its source, so standalone WHERE folds to EmptyTable in
+        // operator planning, OR / NOT IN simplify at bind time, and a nested comparison or direct
+        // serialization emits a constant-false I8 pairing rather than declining JIT.
         for (String c : new String[]{"adate", "atimestamp", "atimestampns"}) {
             serialize(c + " IN '2020-01-04#workday' OR along = 1");
             assertIR("(i64 1L)(i64 along)(=)(ret)");
@@ -2155,13 +2172,15 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                     c + " IN ('2020-01-04#workday')",
                     c + " IN '2020-01-04#workday' AND along = 1"
             }) {
-                try {
-                    serialize(folded);
-                    Assert.fail("the binding must fold " + folded);
-                } catch (SqlException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "constant outside of predicate");
-                }
+                int options = serialize(folded, false, false, true);
+                assertIR("(i64 0L)(i64 1L)(=)(ret)");
+                assertIRStackBalanced();
+                assertOptionsHint(folded, options, OptionsHint.SINGLE_SIZE);
             }
+            int options = serialize("(" + c + " IN '2020-01-04#workday') = (along = 1)", false, false, true);
+            assertIR("(i64 1L)(i64 along)(=)(i64 0L)(i64 1L)(=)(=)(ret)");
+            assertIRStackBalanced();
+            assertOptionsHint(c, options, OptionsHint.SINGLE_SIZE);
         }
 
         bindVariableService.clear();
@@ -3064,6 +3083,32 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         options = serialize("not (anint > 16777216.0 and adouble > 1.5) and along = 5", false, false, false);
         assertIR("(i64 5L)(i64 along)(=)(f64 1.5D)(f64 adouble)(!>)(f64 1.6777216E7D)(i32 anint)(sx_i64)(!>)(||)(&&)(ret)");
         assertOptionsHint("paired halves under NOT beside a sibling comparison", options, OptionsHint.WIDE_LANE);
+
+        // SqlUtil.optimiseBooleanNot() splits NOT over AND / OR via De Morgan before serialization,
+        // so boolean equality between two comparisons exercises the single-predicate multi-comparison
+        // gate through bound SQL: isTopLevelOperation keeps `=` as one predicate and isPureAndChain /
+        // isPureOrChain accept it as a chain leaf.
+        options = serialize("((anint > 1) = (adouble > 1.00000003)) and anint < 100", false, false, false);
+        assertIR("(f64 1.00000003D)(f64 adouble)(>)(i32 1L)(i32 anint)(>)(=)(&&_sc)(i32 100L)(i32 anint)(<)(ret)");
+        assertOptionsHint("cross-comparison halves under boolean equality, AND chain", options, OptionsHint.MIXED_SIZES);
+
+        options = serialize("((anint > 1) = (adouble > 1.00000003)) or anint < 100", false, false, false);
+        assertIR("(i32 100L)(i32 anint)(<)(||_sc)(f64 1.00000003D)(f64 adouble)(>)(i32 1L)(i32 anint)(>)(=)(ret)");
+        assertOptionsHint("cross-comparison halves under boolean equality, OR chain", options, OptionsHint.MIXED_SIZES);
+
+        options = serialize("((anint > 1) = (adouble > 1.00000003)) and along < 100", false, false, false);
+        assertIR("(f64 1.00000003D)(f64 adouble)(>)(i32 1L)(i32 anint)(>)(=)(&&_sc)(i64 100L)(i64 along)(<)(ret)");
+        assertOptionsHint("cross-comparison halves under boolean equality, long sibling", options, OptionsHint.MIXED_SIZES);
+
+        options = serialize("((anint > 1) = (adouble > 1.00000003)) and anint < 100", true, false, false);
+        assertIR("(f64 1.00000003D)(f64 adouble)(>)(i32 1L)(i32 anint)(>)(=)(&&_sc)(i32 100L)(i32 anint)(<)(ret)");
+        assertOptionsHint("cross-comparison halves under boolean equality, forced scalar", options, OptionsHint.SCALAR);
+
+        // Control: genuine narrow-int/widening-float pair beside a sibling comparison inside one
+        // boolean-equality predicate must stay WIDE_LANE and emit sx_i64 without short-circuiting.
+        options = serialize("((anint > 16777216.0) = (adouble > 1.5)) and along = 5", false, false, false);
+        assertIR("(i64 5L)(i64 along)(=)(f64 1.5D)(f64 adouble)(>)(f64 1.6777216E7D)(i32 anint)(sx_i64)(>)(=)(&&)(ret)");
+        assertOptionsHint("paired halves under boolean equality beside a sibling comparison", options, OptionsHint.WIDE_LANE);
     }
 
     @Test
@@ -3168,8 +3213,8 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
 
     @Test
     public void testNullConstantMultiplePredicates() throws Exception {
-        serialize("anint <> null and along <> null");
-        assertIR("(i32 -2147483648L)(i32 anint)(<>)(&&_sc)(i64 -9223372036854775808L)(i64 along)(<>)(ret)");
+        serialize("ageoint <> null and along <> null");
+        assertIR("(i32 -1L)(i32 ageoint)(<>)(&&_sc)(i64 -9223372036854775808L)(i64 along)(<>)(ret)");
     }
 
     @Test
@@ -3177,6 +3222,10 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         String[][] columns = new String[][]{
                 {"anint", "i32", Numbers.INT_NULL + "L"},
                 {"along", "i64", Numbers.LONG_NULL + "L"},
+                {"ageobyte", "i8", GeoHashes.BYTE_NULL + "L"},
+                {"ageoshort", "i16", GeoHashes.SHORT_NULL + "L"},
+                {"ageoint", "i32", GeoHashes.INT_NULL + "L"},
+                {"ageolong", "i64", GeoHashes.NULL + "L"},
                 {"afloat", "f32", "NaND"},
                 {"adouble", "f64", "NaND"},
         };
@@ -3308,21 +3357,21 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         // 1B
         filterToOptions.put("not aboolean", 1);
         filterToOptions.put("abyte = 0", 1);
-        filterToOptions.put("ageobyte = #s", 1);
+        filterToOptions.put("ageobyte <> null", 1);
         // 2B
         filterToOptions.put("ashort = 0", 2);
-        filterToOptions.put("ageoshort = #sp", 2);
+        filterToOptions.put("ageoshort <> null", 2);
         filterToOptions.put("achar = 'a'", 2);
         // 4B
         filterToOptions.put("anint = 0", 4);
-        filterToOptions.put("ageoint = #sp05", 4);
+        filterToOptions.put("ageoint <> null", 4);
         filterToOptions.put("afloat = 0", 4);
         filterToOptions.put("asymbol <> null", 4);
         filterToOptions.put("anint / anint = 0", 4);
         filterToOptions.put("afloat = 0 or anint = 0", 4);
         // 8B
         filterToOptions.put("along = 0", 8);
-        filterToOptions.put("ageolong = #sp052w92p1p8", 8);
+        filterToOptions.put("ageolong <> null", 8);
         filterToOptions.put("adate <> null", 8);
         filterToOptions.put("atimestamp <> null", 8);
         filterToOptions.put("atimestampns <> null", 8);
@@ -3392,7 +3441,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                         "or abyte > 0 " + // priority 5: other comparison (non-eq/neq)
                         "or achar != 'x' " + // priority 6: other neq
                         "or anothersymbol != 'DEF' " + // priority 7: sym neq
-                        "or anipv4 != '0.0.0.1' " + // priority 8: i32 neq
+                        "or ageoint != #sp05 " + // priority 8: i32 neq
                         "or adate != '1980-01-01' " + // priority 9: i64 neq
                         "or auuid != '22222222-2222-2222-2222-222222222222'" // priority 10: i128 neq
         );
@@ -3400,7 +3449,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         assertIR(
                 "(i128 2459565876494606882 2459565876494606882L)(i128 auuid)(<>)(||_sc)" + // priority 10: auuid !=
                         "(i64 315532800000L)(i64 adate)(<>)(||_sc)" + // priority 9: adate !=
-                        "(i32 1L)(i32 anipv4)(<>)(||_sc)" + // priority 8: anipv4 !=
+                        "(i32 807941L)(i32 ageoint)(<>)(||_sc)" + // priority 8: ageoint !=
                         "(i32 :0)(i32 anothersymbol)(<>)(||_sc)" + // priority 7: anothersymbol !=
                         "(i16 120L)(i16 achar)(<>)(||_sc)" + // priority 6: achar != ('x' = 120)
                         "(i8 0L)(i8 abyte)(>)(||_sc)" + // priority 5: abyte >
@@ -3924,6 +3973,28 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testUnsupportedTimestampExpressionIntervalIn() throws Exception {
+        // The Java filter types the key expression and runs an interval search over it; the
+        // serializer takes only a column or bind variable as an interval IN key.
+        for (String filter : new String[]{
+                "atimestamp + 1 IN ('2020-01-01')",
+                "atimestamp - 1 IN '2020-01-01'",
+                "(adate + 1)::DATE IN ('2020-01-01')",
+                "atimestampns + 1 NOT IN ('2020-01-01')"
+        }) {
+            try {
+                serialize(filter);
+                Assert.fail("JIT must decline: " + filter);
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "unsupported JIT filter expression");
+            }
+        }
+        // A list of points over a timestamp expression keeps its equality semantics.
+        serialize("atimestamp + 1 IN ('2020-01-01', '2020-01-02')");
+        assertIR("(i64 1577836800000000L)(i64 1L)(i64 atimestamp)(+)(=)(i64 1577923200000000L)(i64 1L)(i64 atimestamp)(+)(=)(||)(ret)");
+    }
+
+    @Test
     public void testUnsupportedSymbolIntComparison() throws Exception {
         assertSerializeDeclined("asymbol >= anint", 30, "unsupported JIT filter expression");
     }
@@ -4204,6 +4275,39 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                 options = serialize(ir, expr, false, false, true);
                 assertIR(ir, expr,
                         "(i64 8L)(i64 along)(=)(i32 7L)(i32 anint)(=)(&&)(i32 anint)(sx_i64)(i64 along)(>)(&&)(ret)");
+                assertOptionsHint(expr, options, OptionsHint.WIDE_LANE);
+
+                // Boolean equality between two comparisons is not split by De Morgan and stays ONE
+                // predicate sharing one localTypesObserver, so `(anint = 7) = (along = 8)` genuinely
+                // reaches the operator as `(i64 7L)(i32 anint)(=)` under WIDE_LANE through bound SQL.
+                expr = "along > anint and (anint = 7) = (along = 8)";
+                options = serialize(ir, expr, false, false, true);
+                assertIR(ir, expr,
+                        "(i64 8L)(i64 along)(=)(i64 7L)(i32 anint)(=)(=)(i32 anint)(sx_i64)(i64 along)(>)(&&)(ret)");
+                assertOptionsHint(expr, options, OptionsHint.WIDE_LANE);
+
+                expr = "(anint = 7) = (along = 8) and along > anint";
+                options = serialize(ir, expr, false, false, true);
+                assertIR(ir, expr,
+                        "(i32 anint)(sx_i64)(i64 along)(>)(i64 8L)(i64 along)(=)(i64 7L)(i32 anint)(=)(=)(&&)(ret)");
+                assertOptionsHint(expr, options, OptionsHint.WIDE_LANE);
+
+                expr = "along > anint and (anint > 7) = (along = 8)";
+                options = serialize(ir, expr, false, false, true);
+                assertIR(ir, expr,
+                        "(i64 8L)(i64 along)(=)(i64 7L)(i32 anint)(>)(=)(i32 anint)(sx_i64)(i64 along)(>)(&&)(ret)");
+                assertOptionsHint(expr, options, OptionsHint.WIDE_LANE);
+
+                expr = "along > anint and (anint + 1 = 7) = (along = 8)";
+                options = serialize(ir, expr, false, false, true);
+                assertIR(ir, expr,
+                        "(i64 8L)(i64 along)(=)(i64 7L)(i32 1L)(i32 anint)(+)(=)(=)(i32 anint)(sx_i64)(i64 along)(>)(&&)(ret)");
+                assertOptionsHint(expr, options, OptionsHint.WIDE_LANE);
+
+                expr = "along > anint and (anint = 5_000_000_000) = (along = 8)";
+                options = serialize(ir, expr, false, false, true);
+                assertIR(ir, expr,
+                        "(i64 8L)(i64 along)(=)(i64 5000000000L)(i32 anint)(sx_i64)(=)(=)(i32 anint)(sx_i64)(i64 along)(>)(&&)(ret)");
                 assertOptionsHint(expr, options, OptionsHint.WIDE_LANE);
             } finally {
                 serializer.clear();

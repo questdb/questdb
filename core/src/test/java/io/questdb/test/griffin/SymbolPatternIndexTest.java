@@ -24,7 +24,10 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.DefaultFactoryProvider;
+import io.questdb.FactoryProvider;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
@@ -48,6 +51,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.sql.StatefulAtom;
+import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlCompiler;
@@ -58,9 +62,12 @@ import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.regex.AbstractLikeSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider;
+import io.questdb.griffin.engine.functions.test.TestCloseCounterFunctionFactory;
+import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinAtom;
 import io.questdb.griffin.engine.table.AdaptiveSymbolPatternRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilterAtom;
+import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByAtom;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedAtom;
 import io.questdb.griffin.engine.table.AsyncStreamGroupByAtom;
@@ -79,6 +86,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.sql.async.SlotGatedWorkStealingStrategy;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -3971,27 +3979,85 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         });
     }
 
-    // Inject failure before the scan factory and prepared filter transfer ownership.
+    // Inject failure inside AsyncFilteredRecordCursorFactory construction after ScanFactoryGenerator
+    // built frames, indexDelegate, and scanDelegate so every delegate and filter closes exactly once.
     @Test
     public void testSelfFilteringConstructionReleasesDelegatesOnThrow() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (sym SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("INSERT INTO t SELECT rnd_symbol('aa','ab','ba'), x, timestamp_sequence(0, 60_000_000) FROM long_sequence(100)");
             engine.releaseAllWriters();
 
-            final SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 4) {
+            final String query = "SELECT v FROM t WHERE sym LIKE 'a%' " +
+                    "AND v > length(test_close_counter('a')) AND test_throwing_filter()";
+            final AtomicBoolean isThrowArmed = new AtomicBoolean();
+            final AtomicInteger hookCalls = new AtomicInteger();
+            final FactoryProvider previousFactoryProvider = factoryProvider;
+            factoryProvider = new DefaultFactoryProvider() {
                 @Override
-                public boolean isParallelFilterEnabled() {
-                    throw new RuntimeException("test self-filtering construction failure");
+                public @NotNull WorkStealingStrategy getWorkStealingStrategy(
+                        @NotNull CairoConfiguration configuration,
+                        int workerCount,
+                        @NotNull StatefulAtom atom
+                ) {
+                    if (isThrowArmed.get()) {
+                        hookCalls.incrementAndGet();
+                        Assert.assertTrue(atom instanceof AsyncFilterAtom);
+                        throw new RuntimeException("test self-filtering construction failure");
+                    }
+                    return super.getWorkStealingStrategy(configuration, workerCount, atom);
                 }
             };
-            ctx.with(engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext());
-            try (ctx) {
-                try (RecordCursorFactory ignored = engine.select("SELECT v FROM t WHERE sym LIKE 'a%' AND v > 0", ctx)) {
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 4)) {
+                ctx.with(engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext());
+
+                // Confirm the query compiles to self-filtering AdaptiveSymbolPattern (with Async Filter as
+                // its scan delegate) before arming the failure inside AsyncFilteredRecordCursorFactory.
+                TestThrowingFilterFunctionFactory.reset(-1);
+                TestCloseCounterFunctionFactory.reset();
+                try (RecordCursorFactory factory = engine.select(query, ctx)) {
+                    RecordCursorFactory cur = factory;
+                    while (cur != null && !(cur instanceof AdaptiveSymbolPatternRecordCursorFactory)) {
+                        Assert.assertFalse(
+                                "expected self-filtering AdaptiveSymbolPattern, not wrapped in AsyncFilter",
+                                cur instanceof AsyncFilteredRecordCursorFactory
+                        );
+                        cur = cur.getBaseFactory();
+                    }
+                    Assert.assertTrue("expected AdaptiveSymbolPatternRecordCursorFactory in factory chain",
+                            cur instanceof AdaptiveSymbolPatternRecordCursorFactory);
+                }
+                assertQuery(query)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .assertsPlanContaining("AdaptiveSymbolPattern", "Async Filter");
+                assertQuery(query)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("CoveringIndex");
+
+                TestThrowingFilterFunctionFactory.reset(-1);
+                TestCloseCounterFunctionFactory.reset();
+                hookCalls.set(0);
+                isThrowArmed.set(true);
+                try (RecordCursorFactory ignored = engine.select(query, ctx)) {
                     Assert.fail("expected isolated self-filtering construction failure");
                 } catch (RuntimeException e) {
                     TestUtils.assertContains(e.getMessage(), "test self-filtering construction failure");
                 }
+                Assert.assertEquals(1, hookCalls.get());
+                // 1 owner filter + 4 per-worker clones constructed and closed exactly once.
+                Assert.assertEquals(5, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
+                Assert.assertEquals(5, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                Assert.assertEquals(5, TestCloseCounterFunctionFactory.created());
+                Assert.assertEquals(5, TestCloseCounterFunctionFactory.closeCalls());
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+            } finally {
+                factoryProvider = previousFactoryProvider;
+                TestThrowingFilterFunctionFactory.reset(-1);
+                TestCloseCounterFunctionFactory.reset();
             }
         });
     }

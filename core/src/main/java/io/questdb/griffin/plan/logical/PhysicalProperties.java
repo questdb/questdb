@@ -1108,7 +1108,7 @@ public final class PhysicalProperties {
         if (scan != null) {
             return scan(scan);
         }
-        return filtered(filter.getAlgorithm(), derive(filter.getChild(), null), false);
+        return filtered(filter.getAlgorithm(), derive(filter.getChild(), null), filter.getLimitCount() != null);
     }
 
     /**

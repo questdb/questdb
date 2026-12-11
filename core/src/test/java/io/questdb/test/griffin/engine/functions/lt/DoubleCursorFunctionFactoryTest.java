@@ -689,6 +689,50 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
     }
 
     @Test
+    public void testMultiHorizonJoinPendingSlaveRollbackFreesBuiltSlaves() throws Exception {
+        // When a later slave in a valid multi-HORIZON JOIN fails during codegen,
+        // AggregateFactoryGenerator.generateHorizonJoin must free every already-built
+        // slave factory and pop/close every pending slave PreparedFilter in LIFO order
+        // while preserving the compile failure as primary.
+        runWithPool((compiler, ctx) -> {
+            createHorizonJoinTables(compiler, ctx);
+            TestCloseCounterFunctionFactory.reset();
+            TestFaultFunctionFactory.armCloseFailures(0);
+            // Slave 0 (prices) and slave 1 (asks) instantiate their stolen filters;
+            // slave 2 (p2) fails on the third test_fault() compilation.
+            TestFaultFunctionFactory.armToFailAfterCompiles(2);
+            try {
+                compiler.compile(
+                        "SELECT count() FROM trades t " +
+                                "HORIZON JOIN (SELECT * FROM prices WHERE test_fault() AND price > length(test_close_counter('p')) + alloc(32)) p ON (t.sym = p.sym) " +
+                                "HORIZON JOIN (SELECT * FROM asks WHERE test_fault() AND ask > length(test_close_counter('a')) + alloc(32)) a ON (t.sym = a.sym) " +
+                                "HORIZON JOIN (SELECT * FROM prices WHERE test_fault()) p2 ON (t.sym = p2.sym) " +
+                                "LIST (0) AS h",
+                        ctx
+                );
+                Assert.fail("slave filter compile failure expected");
+            } catch (Throwable failure) {
+                Assert.assertSame(TestFaultFunctionFactory.lastCompileFailure(), failure);
+                Assert.assertEquals(2, TestFaultFunctionFactory.created());
+                Assert.assertEquals(TestFaultFunctionFactory.created(), TestFaultFunctionFactory.closeCalls());
+                Assert.assertEquals(2, TestFaultFunctionFactory.closeFailureCount());
+                final Throwable[] suppressed = failure.getSuppressed();
+                Assert.assertEquals(2, suppressed.length);
+                // popHorizonFilters pops slave PreparedFilters innermost-first (slave 1 then slave 0).
+                Assert.assertSame(TestFaultFunctionFactory.closeFailure(1), suppressed[0]);
+                Assert.assertSame(TestFaultFunctionFactory.closeFailure(0), suppressed[1]);
+                Assert.assertEquals(2, TestCloseCounterFunctionFactory.created());
+                Assert.assertEquals(TestCloseCounterFunctionFactory.created(), TestCloseCounterFunctionFactory.closeCalls());
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+            } finally {
+                TestFaultFunctionFactory.disarm();
+                TestCloseCounterFunctionFactory.reset();
+            }
+        });
+    }
+
+    @Test
     public void testMultiHorizonJoinPendingRollbackPreservesValidationPrimary() throws Exception {
         runWithPool((compiler, ctx) -> {
             createHorizonJoinTables(compiler, ctx);
@@ -879,7 +923,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             final String query = "SELECT avg(p.price + alloc(32) + (case when test_fault() then 1.0 else 2.0 end)) a " +
                     "FROM trades t " +
                     "WINDOW JOIN prices p RANGE BETWEEN 1 seconds PRECEDING AND 1 seconds FOLLOWING EXCLUDE PREVAILING";
-            TestFaultFunctionFactory.armToFailAfterCompiles(3);
+            // owner assembly compiles test_fault() once, then each of the 4 worker clones
+            // compiles it once more; fail on the second clone
+            TestFaultFunctionFactory.armToFailAfterCompiles(2);
             try {
                 compiler.compile(query, ctx);
                 Assert.fail("compilation should have failed with the injected fault");
@@ -938,9 +984,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                     ctx
             );
             final String query = "SELECT avg(qty + alloc(32) + (case when test_fault() then 1.0 else 2.0 end)) a FROM t";
-            // test_fault() compiles twice before the worker clones, then each of the 4 worker clones
+            // owner assembly compiles test_fault() once, then each of the 4 worker clones
             // compiles it once more; fail on the second clone
-            TestFaultFunctionFactory.armToFailAfterCompiles(3);
+            TestFaultFunctionFactory.armToFailAfterCompiles(2);
             try {
                 compiler.compile(query, ctx);
                 Assert.fail("compilation should have failed with the injected fault");
@@ -965,9 +1011,9 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             final String query = "SELECT t.qty + alloc(32) + (case when test_fault() then 1.0 else 2.0 end) > (SELECT max(price) FROM prices) k, avg(p.price) a " +
                     "FROM trades t HORIZON JOIN prices p ON (t.sym = p.sym) LIST (0) AS h " +
                     "GROUP BY k ORDER BY k";
-            // test_fault() compiles twice before the worker clones, then each of the 4 worker clones
+            // owner assembly compiles test_fault() once, then each of the 4 worker clones
             // compiles it once more; fail on the second clone
-            TestFaultFunctionFactory.armToFailAfterCompiles(3);
+            TestFaultFunctionFactory.armToFailAfterCompiles(2);
             try {
                 compiler.compile(query, ctx);
                 Assert.fail("compilation should have failed with the injected fault");

@@ -1148,6 +1148,10 @@ public final class PlanVerifier {
                     fail(EXPRESSION_NULL);
                 }
                 predicate(filter.getChild().getOutput(), filter.getPredicate());
+                if (filter.getLimitCount() != null) {
+                    site = "filter LIMIT";
+                    noColumnReads(filter.getLimitCount());
+                }
             }
             case ProjectPlan project -> project(project);
             case GroupingPlan grouping -> grouping(grouping);

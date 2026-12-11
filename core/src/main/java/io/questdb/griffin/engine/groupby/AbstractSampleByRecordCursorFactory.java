@@ -141,7 +141,7 @@ public abstract class AbstractSampleByRecordCursorFactory extends AbstractRecord
             // init all record functions for this cursor, in case functions require metadata and/or symbol tables
             Function.init(recordFunctions, baseCursor, executionContext, null);
         } catch (Throwable th) {
-            Misc.free(baseCursor);
+            Misc.free(baseCursor, th);
             throw th;
         }
 
@@ -151,7 +151,7 @@ public abstract class AbstractSampleByRecordCursorFactory extends AbstractRecord
             cursor.of(baseCursor, executionContext);
             return cursor;
         } catch (Throwable th) {
-            Misc.free(cursor);
+            Misc.free(cursor != null ? cursor : baseCursor, th);
             throw th;
         }
     }

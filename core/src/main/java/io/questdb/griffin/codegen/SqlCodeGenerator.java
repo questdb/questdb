@@ -666,7 +666,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
                 }
                 return filterGenerator.generate(frame, residual, input.getOutput(), base, predicate, placementLo,
-                        executionContext, LogicalPlans.hasUpdateScan(filter.getChild()), filter.getAlgorithm());
+                        executionContext, LogicalPlans.hasUpdateScan(filter.getChild()), filter.getAlgorithm(),
+                        filter.getLimitCount(), false);
             }
             case ProjectPlan project -> {
                 return projectionGenerator.generateProjection(frame, project, base, executionContext);

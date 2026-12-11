@@ -24,19 +24,31 @@
 
 package io.questdb.test.cairo.covering;
 
+import io.questdb.DefaultFactoryProvider;
+import io.questdb.FactoryProvider;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.StatefulAtom;
+import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.test.TestCloseCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
+import io.questdb.griffin.engine.table.AdaptiveSymbolPatternRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncFilterAtom;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class CoveringIndexFilterCompilationLeakTest extends AbstractCairoTest {
 
@@ -162,20 +174,63 @@ public class CoveringIndexFilterCompilationLeakTest extends AbstractCairoTest {
                     """);
             engine.releaseAllWriters();
 
-            final SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 4) {
+            final String query = "SELECT price FROM tab WHERE sym LIKE 'A%' " +
+                    "AND price > length(test_close_counter('a')) AND test_throwing_filter()";
+            final AtomicBoolean isThrowArmed = new AtomicBoolean();
+            final AtomicInteger hookCalls = new AtomicInteger();
+            final FactoryProvider previousFactoryProvider = factoryProvider;
+            factoryProvider = new DefaultFactoryProvider() {
                 @Override
-                public boolean isParallelFilterEnabled() {
-                    throw new RuntimeException("test adaptive symbol pattern wrap failure");
+                public @NotNull WorkStealingStrategy getWorkStealingStrategy(
+                        @NotNull CairoConfiguration configuration,
+                        int workerCount,
+                        @NotNull StatefulAtom atom
+                ) {
+                    if (isThrowArmed.get()) {
+                        hookCalls.incrementAndGet();
+                        Assert.assertTrue(atom instanceof AsyncFilterAtom);
+                        throw new RuntimeException("test adaptive symbol pattern wrap failure");
+                    }
+                    return super.getWorkStealingStrategy(configuration, workerCount, atom);
                 }
             };
-            ctx.with(engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext());
-            try (ctx) {
-                try (RecordCursorFactory ignored = engine.select(
-                        "SELECT price FROM tab WHERE sym LIKE 'A%' AND price > 0", ctx)) {
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 4)) {
+                ctx.with(engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext());
+
+                // Confirm the query compiles to AsyncFilter wrapping AdaptiveSymbolPattern with CoveringIndex
+                // before arming the failure inside AsyncFilteredRecordCursorFactory construction.
+                TestThrowingFilterFunctionFactory.reset(-1);
+                TestCloseCounterFunctionFactory.reset();
+                try (RecordCursorFactory factory = engine.select(query, ctx)) {
+                    Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                    Assert.assertTrue(containsFactory(factory, AdaptiveSymbolPatternRecordCursorFactory.class));
+                }
+                assertQuery(query)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Async Filter", "AdaptiveSymbolPattern", "CoveringIndex");
+
+                TestThrowingFilterFunctionFactory.reset(-1);
+                TestCloseCounterFunctionFactory.reset();
+                hookCalls.set(0);
+                isThrowArmed.set(true);
+                try (RecordCursorFactory ignored = engine.select(query, ctx)) {
                     Assert.fail("expected isolated adaptive-wrap failure");
                 } catch (RuntimeException e) {
                     TestUtils.assertContains(e.getMessage(), "test adaptive symbol pattern wrap failure");
                 }
+                Assert.assertEquals(1, hookCalls.get());
+                // 1 owner filter + 4 per-worker clones constructed and closed exactly once.
+                Assert.assertEquals(5, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
+                Assert.assertEquals(5, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                Assert.assertEquals(5, TestCloseCounterFunctionFactory.created());
+                Assert.assertEquals(5, TestCloseCounterFunctionFactory.closeCalls());
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+            } finally {
+                factoryProvider = previousFactoryProvider;
+                TestThrowingFilterFunctionFactory.reset(-1);
+                TestCloseCounterFunctionFactory.reset();
             }
         });
     }

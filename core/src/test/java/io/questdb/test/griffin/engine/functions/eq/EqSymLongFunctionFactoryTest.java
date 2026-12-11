@@ -247,7 +247,6 @@ public class EqSymLongFunctionFactoryTest extends AbstractCairoTest {
             execute("create table x as (select rnd_symbol('1','3','5', null) a from long_sequence(30))");
             assertQuery("select a from x where a = null::long")
                     .noLeakCheck()
-                    .sizeMayVary()
                     .returns("""
                             a
                             

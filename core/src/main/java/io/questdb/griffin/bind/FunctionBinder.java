@@ -1198,15 +1198,36 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         temporalLiteralBinder.validateTimestampText(overload, name);
         int temporalFold = temporalLiteralBinder.canonicalizeTemporalComparison(overload, name, positions, frame.executionContext);
         IntervalSearch intervalSearch = null;
+        boolean isEmptyIntervalIn = false;
         if (temporalFold == TemporalLiteralBinder.FOLD_NONE && TemporalLiteralBinder.isIntervalSearch(overload, arguments)) {
             intervalSearch = temporalLiteralBinder.resolveIntervalSearch(positions, frame.executionContext);
             if (intervalSearch == null) {
                 temporalFold = TemporalLiteralBinder.FOLD_FALSE;
+                isEmptyIntervalIn = true;
             }
         }
         if (temporalFold != TemporalLiteralBinder.FOLD_NONE) {
             for (int i = 0, n = arguments.size(); i < n; i++) {
                 recordFoldedReferences(arguments.getQuick(i));
+            }
+            if (isEmptyIntervalIn) {
+                argumentPositions.clear();
+                if (positions != null) {
+                    argumentPositions.addAll(positions);
+                }
+                final ConstantExpression folded = ctx.planNodes.constants.next()
+                        .ofBoolean(false, position);
+                final FunctionExpression source = describeCall(
+                        overload,
+                        name,
+                        folded.getDataType(),
+                        folded.getFunctionFlags(),
+                        position
+                );
+                if (isSetOperation && SqlKeywords.isInKeyword(name)) {
+                    source.markSetOperation();
+                }
+                return markSource(folded, source);
             }
             return ctx.planNodes.constants.next()
                     .ofBoolean(temporalFold == TemporalLiteralBinder.FOLD_TRUE, position)

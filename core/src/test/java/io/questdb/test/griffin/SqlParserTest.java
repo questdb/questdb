@@ -15654,12 +15654,171 @@ public class SqlParserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testProjectionCanReferenceOwnFunctionsGroupByKey() throws Exception {
+        assertMemoryLeak(() -> {
+            // The binder rejects same-level computed alias self-references in GROUP BY.
+            assertQuery("select rnd_double_array(2, 0, 0, 2, 10) a, a[0][0] c, sum(x) from long_sequence(100);")
+                    .noLeakCheck()
+                    .fails(43, "Invalid column: a");
+            assertQuery("select x * 2 a, a + 1 c, sum(x) from long_sequence(4)")
+                    .noLeakCheck()
+                    .fails(16, "Invalid column: a");
+
+            // Implicit GROUP BY exposes plain column aliases to later key expressions.
+            execute("CREATE TABLE tab (k INT, v LONG)");
+            execute("INSERT INTO tab VALUES (1, 10), (1, 20), (2, 5)");
+            assertQuery("select k a, a + 1 c, sum(v) from tab order by a")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort light
+                              keys: [a]
+                                Async Group By workers: 1
+                                  keys: [a,c]
+                                  keyFunctions: [k+1]
+                                  values: [sum(v)]
+                                  filter: null
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: tab
+                            """)
+                    .returns("""
+                            a\tc\tsum
+                            1\t2\t30
+                            2\t3\t5
+                            """);
+
+            // Explicit GROUP BY can reference a computed projection alias.
+            assertQuery("select x % 2 a, sum(x) from long_sequence(4) group by a order by a")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort light
+                              keys: [a]
+                                GroupBy vectorized: false
+                                  keys: [a]
+                                  values: [sum(x)]
+                                    long_sequence count: 4
+                            """)
+                    .returns("""
+                            a\tsum
+                            0\t6
+                            1\t4
+                            """);
+        });
+    }
+
+    @Test
     @Ignore("referencing projection in group-by expressions is not yet fully supported in the generator")
     public void testProjectionCanReferenceOwnFunctionsGroupByValue() throws SqlException {
         assertQuery(
                 "select-group-by rnd_double_array(2,0,0,2,10) a, []([](a,0),0) c, sum(a) sum from (long_sequence(100))",
                 "select rnd_double_array(2, 0, 0, 2, 10) a, a[0][0] c, sum(a) from long_sequence(100);"
         );
+    }
+
+    @Test
+    public void testProjectionCanReferenceOwnFunctionsOrderBy() throws Exception {
+        assertMemoryLeak(() -> {
+            // Non-comparable DOUBLE[][] aliases cannot appear in ORDER BY.
+            assertQuery("select rnd_double_array(2, 0, 0, 2, 10) a, a + 3 c from long_sequence(100) order by c, a;")
+                    .noLeakCheck()
+                    .fails(84, "DOUBLE[][] is not a supported type in ORDER BY clause");
+            assertQuery("select rnd_double_array(2, 0, 0, 2, 10) a, a[1][1] c from long_sequence(100) order by c, a;")
+                    .noLeakCheck()
+                    .fails(89, "DOUBLE[][] is not a supported type in ORDER BY clause");
+
+            // Memoized array projection ordered by a comparable derived alias succeeds.
+            assertQuery("select rnd_double_array(2, 0, 0, 2, 10) a, a[1][1] c from long_sequence(100) order by c;")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort
+                              keys: [c]
+                                VirtualRecord
+                                  functions: [memoize(rnd_double_array(2,0,ignored,2,10)),a[1,1]]
+                                    long_sequence count: 100
+                            """);
+
+            // Scalar self-reference ordered by both derived and base aliases succeeds.
+            assertQuery("select x * 2 a, a + 3 c from long_sequence(3) order by c desc, a;")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort light
+                              keys: [c desc, a]
+                                VirtualRecord
+                                  functions: [x*2,a+3]
+                                    long_sequence count: 3
+                            """)
+                    .returns("""
+                            a\tc
+                            6\t9
+                            4\t7
+                            2\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testProjectionCanReferenceOwnFunctionsSampleBy() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (a DOUBLE[][], b DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO tab VALUES
+                        (ARRAY[[1.0, 2.0], [3.0, 4.0]], 10.0, '2024-01-01T00:10:00.000000Z'),
+                        (ARRAY[[1.0, 2.0], [3.0, 4.0]], 20.0, '2024-01-01T00:20:00.000000Z'),
+                        (ARRAY[[5.0, 6.0], [7.0, 8.0]], 30.0, '2024-01-01T01:10:00.000000Z')
+                    """);
+
+            // The binder rejects same-level computed alias self-references in SAMPLE BY.
+            assertQuery("select a[1][1] c, c + 1, sum(b) from tab sample by 1h")
+                    .noLeakCheck()
+                    .fails(18, "Invalid column: c");
+
+            // ORDER BY can reference a computed SAMPLE BY key alias.
+            assertQuery("select a[1][1] c, sum(b), ts from tab sample by 1h order by c desc")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [c desc]
+                                SelectedRecord
+                                    Async Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('1h',ts)
+                                      keys: [c,ts]
+                                      keyFunctions: [a[1,1],timestamp_floor_utc('1h',ts)]
+                                      values: [sum(b)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
+                            """)
+                    .returns("""
+                            c\tsum\tts
+                            5.0\t30.0\t2024-01-01T01:00:00.000000Z
+                            1.0\t30.0\t2024-01-01T00:00:00.000000Z
+                            """);
+
+            // Projecting the computed alias in a subquery lets SAMPLE BY reference it in sibling expressions.
+            assertQuery("select c, c + 1 d, sum(b) from (select a[1][1] c, b, ts from tab) sample by 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            Sample By
+                              keys: [c,d]
+                              values: [sum(b)]
+                                VirtualRecord
+                                  functions: [c,c+1,b,ts]
+                                    VirtualRecord
+                                      functions: [a[1,1],b,ts]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
+                            """)
+                    .returns("""
+                            c\td\tsum
+                            1.0\t2.0\t30.0
+                            5.0\t6.0\t30.0
+                            """);
+        });
     }
 
     @Test

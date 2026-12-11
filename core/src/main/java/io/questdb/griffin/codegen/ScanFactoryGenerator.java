@@ -25,8 +25,10 @@
 
 package io.questdb.griffin.codegen;
 
+import io.questdb.MessageBus;
 import io.questdb.ParanoiaState;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
 import io.questdb.cairo.GenericRecordMetadata;
@@ -909,7 +911,19 @@ final class ScanFactoryGenerator {
         RecordCursorFactory scanDelegate = null;
         AdaptiveSymbolPatternRecordCursorFactory adaptive = null;
         boolean isSelfFiltering = false;
+        final CairoEngine engine;
+        final MessageBus messageBus;
+        final int workerCount;
         try {
+            if (isParallel) {
+                engine = executionContext.getCairoEngine();
+                messageBus = executionContext.getMessageBus();
+                workerCount = executionContext.getSharedQueryWorkerCount();
+            } else {
+                engine = null;
+                messageBus = null;
+                workerCount = 0;
+            }
             FilterFactoryGenerator.collectColumnIndexes(predicate, input, filterColumnIndexes);
             final int keyColumnIndex = filter.getSymbolColumnIndex();
             final boolean isNegated = filter.isNegated();
@@ -931,9 +945,9 @@ final class ScanFactoryGenerator {
                 scanDelegate = null;
                 isSelfFiltering = true;
                 // AsyncFilteredRecordCursorFactory consumes baseScan, filter, workerFilters, and limit on entry.
-                scanDelegate = new AsyncFilteredRecordCursorFactory(executionContext.getCairoEngine(), configuration,
-                        executionContext.getMessageBus(), baseScan, filter, filterColumnIndexes, reduceTaskFactory, workerFilters,
-                        limit, limitPosition, executionContext.getSharedQueryWorkerCount(), isPreTouchEnabled);
+                scanDelegate = new AsyncFilteredRecordCursorFactory(engine, configuration,
+                        messageBus, baseScan, filter, filterColumnIndexes, reduceTaskFactory, workerFilters,
+                        limit, limitPosition, workerCount, isPreTouchEnabled);
             }
             final RecordCursorFactory ownedIndex = indexDelegate;
             final RecordCursorFactory ownedCovering = coveringDelegate;
@@ -970,9 +984,9 @@ final class ScanFactoryGenerator {
         if (!isParallel) {
             return new FilteredRecordCursorFactory(adaptive, filter);
         }
-        return new AsyncFilteredRecordCursorFactory(executionContext.getCairoEngine(), configuration, executionContext.getMessageBus(),
+        return new AsyncFilteredRecordCursorFactory(engine, configuration, messageBus,
                 adaptive, filter, filterColumnIndexes, reduceTaskFactory, workerFilters, limit, limitPosition,
-                executionContext.getSharedQueryWorkerCount(), isPreTouchEnabled);
+                workerCount, isPreTouchEnabled);
     }
 
     /**

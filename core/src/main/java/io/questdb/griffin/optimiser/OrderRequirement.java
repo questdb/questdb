@@ -317,7 +317,8 @@ final class OrderRequirement implements Mutable {
     void passTo(LogicalPlan plan) {
         isRandomAccessRequired &= plan instanceof ProjectPlan project && isInputRecordRead(project)
                 || plan instanceof FilterPlan || plan instanceof LimitPlan || plan instanceof SortPlan
-                || plan instanceof LatestByPlan || plan instanceof ScanPlan
+                || plan instanceof LatestByPlan latest && PlanToFactoryRules.latestByScan(latest) != null
+                || plan instanceof ScanPlan
                 || plan instanceof SetOperationPlan operation && !operation.getOperation().isUnion();
         if (!isRandomAccessRequired) {
             isRowIdSorted = false;

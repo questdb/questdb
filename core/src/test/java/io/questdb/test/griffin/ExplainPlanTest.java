@@ -5266,30 +5266,47 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         """);
     }
 
-    // Negative: when the LATEST ON model itself carries a JOIN, latest-by applies to the join output;
-    // the hoist must not fire (it would apply latest-by to the table before the join, changing results
-    // whenever the join multiplies rows per key).
+    // Negative: LATEST ON in a join block applies to the leading input before the join, so only
+    // the inner LatestBy runs under Hash Join Light; wrapping the join in a sub-query applies
+    // LATEST ON to the join output and must stay unhoisted above Hash Join Light.
     @Test
     public void testLatestOnSubqueryWithJoinStaysUnhoisted() throws Exception {
-        assertQuery("select * from (select * from a) join b on s2 = s latest on ts partition by s")
-                .ddl(
-                        "create table a ( i int, s symbol index, ts timestamp) timestamp(ts);",
-                        "create table b ( s2 symbol, v double );"
-                )
-                .assertsPlan("""
-                        SelectedRecord
-                            Hash Join Light
-                              condition: s2=s
-                              symbolKeyJoin: true
-                                LatestBy light order_by_timestamp: true
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: a
-                                Hash
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: b
-                        """);
+        assertMemoryLeak(() -> {
+            execute("create table a ( i int, s symbol index, ts timestamp) timestamp(ts);");
+            execute("create table b ( s2 symbol, v double );");
+            assertQuery("select * from (select * from a) join b on s2 = s latest on ts partition by s")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: s2=s
+                                  symbolKeyJoin: true
+                                    LatestBy light order_by_timestamp: true
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: b
+                            """);
+            assertQuery("select * from (select a.*, b.* from a join b on s2 = s) latest on ts partition by s")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            LatestBy
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: s2=s
+                                      symbolKeyJoin: true
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                            """);
+        });
     }
 
     // An alias-qualified column in the sub-query WHERE (x.i) must not trigger the direct-table rewrite:

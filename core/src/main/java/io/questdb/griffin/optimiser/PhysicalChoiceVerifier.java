@@ -298,9 +298,13 @@ final class PhysicalChoiceVerifier {
         return PhysicalProperties.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), isParallel, OrderProof.NONE);
     }
 
-    private static boolean isScanLimited(LogicalPlan plan, LimitPlan limit) {
-        final ScanPlan scan = (ScanPlan) LogicalPlans.skipProjects(plan).inputAt(0);
-        return scan.getLimitLo() == limit.getLo() && scan.getLimitHi() == limit.getHi();
+    private static boolean isInputLimited(LogicalPlan plan, LimitPlan limit) {
+        final FilterPlan filter = (FilterPlan) LogicalPlans.skipProjects(plan);
+        if (PlanToFactoryRules.isFusedFilter(filter)) {
+            final ScanPlan scan = (ScanPlan) filter.getChild();
+            return scan.getLimitLo() == limit.getLo() && scan.getLimitHi() == limit.getHi();
+        }
+        return limit.getHi() == null && filter.getLimitCount() == limit.getLo();
     }
 
     /**
@@ -717,7 +721,7 @@ final class PhysicalChoiceVerifier {
         final LogicalPlan limited = limit.getChild();
         final SortPlan sort = LogicalPlans.hasSortUnderStableProjects(limited) ? (SortPlan) LogicalPlans.skipProjects(limited) : null;
         final boolean isInput = OperatorPlanning.isInputLimit(sort != null ? sort.getChild() : limited);
-        if ((application == LimitPlan.Application.INPUT) != isInput || isInput && !isScanLimited(sort != null ? sort.getChild() : limited, limit)
+        if ((application == LimitPlan.Application.INPUT) != isInput || isInput && !isInputLimited(sort != null ? sort.getChild() : limited, limit)
                 || (application == LimitPlan.Application.MASTER_SUFFIX) != (PlanToFactoryRules.masterSuffixScan(limit) != null)
                 || application == LimitPlan.Application.MASTER_SUFFIX && isMasterSuffixOrderLost(PlanToFactoryRules.masterSuffixJoin(limit))) {
             return PlanVerifier.LIMIT_APPLICATION;

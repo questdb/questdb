@@ -850,6 +850,9 @@ public class CompiledFilterTest extends AbstractCairoTest {
             assertFilterWithAndWithoutJit("ts" + empty + " OR k = 2", keys(2), true);
             assertFilterWithAndWithoutJit("NOT ts" + empty + " OR k = 2", allDayKeysExcept(), false, QueryAssertion::expectSize);
 
+            assertQuery("SELECT k FROM x WHERE tm" + empty).noLeakCheck().assertsPlan("""
+                    Empty table
+                    """);
             assertQuery("SELECT k FROM x WHERE tm" + empty + " AND k = 6").noLeakCheck().assertsPlan("""
                     Empty table
                     """);
@@ -990,10 +993,10 @@ public class CompiledFilterTest extends AbstractCairoTest {
                 assertFilterWithAndWithoutJit("(" + a + " IN ('2024-01')) != (" + b + " IN ('2024-02'))", keys(1, 3), true);
                 assertFilterWithAndWithoutJit("(" + b + " IN '2024-02-02') = (" + b + " IN '2024-02-06')", keys(1, 4, 5), true);
                 assertFilterWithAndWithoutJit("(" + b + " IN ('2024-02-02')) != (" + b + " IN ('2024-02-06'))", keys(2, 3), true);
-                // 2024-01-06 is a Saturday, so the left IN holds no interval and matches no row. The binding folds it
-                // to false, and the JIT takes no boolean constant as an operand, so the comparison runs on the Java
-                // filter.
-                assertFilterWithAndWithoutJit("(" + a + " IN '2024-01-06#workday') = (" + b + " IN '2024-02')", keys(1, 4, 5), false);
+                // 2024-01-06 is a Saturday, so the left IN holds no interval and matches no row.
+                assertFilterWithAndWithoutJit("(" + a + " IN '2024-01-06#workday') = (" + b + " IN '2024-02')", keys(1, 4, 5), true);
+                assertFilterWithAndWithoutJit("(" + a + " IN ('2024-01-06#workday')) = (" + b + " IN ('2024-02'))", keys(1, 4, 5), true);
+                assertFilterWithAndWithoutJit("(" + a + " IN '2024-01-06#workday') = (k = 2)", keys(1, 3, 4, 5), true);
             }
         });
     }
@@ -2743,6 +2746,28 @@ public class CompiledFilterTest extends AbstractCairoTest {
             assertSymbolFilter("s = '''x'''", "v\n5\n");
             assertSymbolFilter("s != 'TRUE'", "v\n2\n3\n4\n5\n6\n");
             assertSymbolFilter("s IN ('TRUE', '''x''')", "v\n1\n5\n");
+        });
+    }
+
+    @Test
+    public void testSymbolInNullChar() throws Exception {
+        // InSymbolFunctionFactory.valueText(), EqSymCharFunctionFactory and SymbolKeyExtractor all
+        // match a CHAR '\u0000' literal against SYMBOL NULL. Verify JIT agrees with Java across
+        // IN, NOT IN, equality and inequality.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k INT, s SYMBOL)");
+            execute("""
+                    INSERT INTO x VALUES
+                    (1, null),
+                    (2, 'a'),
+                    (3, 'b')
+                    """);
+            assertFilterWithAndWithoutJit("s IN ('\u0000')", "k\n1\n", true);
+            assertFilterWithAndWithoutJit("s IN ('\u0000', 'a')", "k\n1\n2\n", true);
+            assertFilterWithAndWithoutJit("s NOT IN ('\u0000', 'a')", "k\n3\n", true);
+            assertFilterWithAndWithoutJit("s = '\u0000' OR k = 3", "k\n1\n3\n", true);
+            assertFilterWithAndWithoutJit("s != '\u0000' AND k > 0", "k\n2\n3\n", true);
+            assertFilterWithAndWithoutJit("(s = '\u0000') = (s IN ('\u0000', 'a'))", "k\n1\n3\n", true);
         });
     }
 

@@ -423,11 +423,12 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * True when the factory of the plan applies the LIMIT over it: the access path of the table scan the plan
-     * filters, under any projections, reads only the rows the LIMIT keeps.
+     * True when the factory of the plan applies the LIMIT over it: the filter under any projections, whether fused
+     * into a table scan or standalone in parallel over page frames, reads only the rows the LIMIT keeps.
      */
     static boolean isInputLimit(LogicalPlan plan) {
-        return PlanToFactoryRules.hasNativeFilterInput(plan) && PhysicalProperties.implementsLimit(plan) == PhysicalProperties.Capability.YES;
+        return LogicalPlans.skipProjects(plan) instanceof FilterPlan
+                && PhysicalProperties.implementsLimit(plan) == PhysicalProperties.Capability.YES;
     }
 
     /**
@@ -502,7 +503,8 @@ final class OperatorPlanning implements Mutable {
         if (!PlanToFactoryRules.isFusedFilter(filter)) {
             final FilterPlan.Algorithm algorithm = filter.getAlgorithm();
             isStolen = isPageFrameSource(filter.getChild())
-                    && (algorithm != null && algorithm.isParallel() || isGateStolen && algorithm == FilterPlan.Algorithm.GATE);
+                    && (algorithm != null && algorithm.isParallel() && filter.getLimitCount() == null
+                    || isGateStolen && algorithm == FilterPlan.Algorithm.GATE);
         } else {
             final ScanPlan scan = (ScanPlan) filter.getChild();
             final FilterPlan.Algorithm algorithm = scan.getResidualAlgorithm();

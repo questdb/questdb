@@ -25,15 +25,21 @@
 package io.questdb.test.griffin.engine;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.GenerationStepContext;
-
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
 
@@ -46,9 +52,118 @@ public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompilerReturnKeepsTheCompiledQueryReadable() throws Exception {
+        // Returning a compiler to the pool invokes delegate.clear(), which trims grown pools and
+        // resets the flyweight CompiledQuery so idle pooled compilers do not pin factories.
+        // Ownership of the extracted RecordCursorFactory has already transferred to the caller, so
+        // the factory must stay open and readable after the compiler returns to the pool.
+        assertMemoryLeak(() -> {
+            createPartitionedTable("x");
+            final CompiledQuery compiledQuery;
+            final RecordCursorFactory factory;
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiledQuery = compiler.compile("SELECT name FROM table_partitions('x')", sqlExecutionContext);
+                Assert.assertEquals(CompiledQuery.SELECT, compiledQuery.getType());
+                factory = compiledQuery.getRecordCursorFactory();
+                Assert.assertNotNull(factory);
+            }
+            try (RecordCursorFactory f = factory) {
+                Assert.assertEquals(CompiledQuery.NONE, compiledQuery.getType());
+                Assert.assertNull(compiledQuery.getRecordCursorFactory());
+                assertHasRows(f);
+            }
+        });
+    }
+
+    @Test
+    public void testDiscardedRetryAttemptReleasesItsFactory() throws Exception {
+        // Advance the row-expiry policy epoch while the first insert-select attempt is in flight.
+        // The compiler discards that attempt and re-parses through the shared reset, which closes
+        // the discarded attempt's factory. The statement still lands its rows.
+        assertMemoryLeak(() -> {
+            createPartitionedTable("x");
+            execute("CREATE TABLE dst (name VARCHAR)");
+            final AtomicInteger attempts = new AtomicInteger();
+            SqlCompilerImpl.setInsertSelectFactoryGenerationBarrier(() -> {
+                if (attempts.getAndIncrement() == 0) {
+                    engine.getMetadataCache().publishExpiryPolicyUpdate();
+                }
+            });
+            try {
+                execute("INSERT INTO dst SELECT name FROM table_partitions('x')");
+            } finally {
+                SqlCompilerImpl.setInsertSelectFactoryGenerationBarrier(null);
+            }
+            Assert.assertEquals("the first attempt must have been discarded", 2, attempts.get());
+            assertQuery("SELECT count() FROM dst").noRandomAccess().expectSize().returns("count\n1\n");
+        });
+    }
+
+    @Test
+    public void testGenerationFailureBelowALatestByHoistReleasesItsFactory() throws Exception {
+        // The latest-by hoist relocates the WHERE clause across query shapes; when generation fails
+        // mid-flight, compiler cleanup must still close the table function factory without leaking.
+        assertMemoryLeak(() -> {
+            createPartitionedTable("x");
+            execute("CREATE TABLE y (ts TIMESTAMP, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO y VALUES ('2024-01-01T00:00:00.000000Z', '2024-01-01')");
+            execute("CREATE TABLE dst (s SYMBOL)");
+            SqlCompilerImpl.setInsertSelectFactoryGenerationBarrier(() -> {
+                throw new RuntimeException("generation failed");
+            });
+            try {
+                execute("""
+                        INSERT INTO dst
+                        SELECT s FROM y
+                        WHERE s IN (SELECT name FROM table_partitions('x'))
+                        LATEST ON ts PARTITION BY s""");
+                Assert.fail("expected the forced generation failure");
+            } catch (RuntimeException e) {
+                TestUtils.assertContains(e.getMessage(), "generation failed");
+            } finally {
+                SqlCompilerImpl.setInsertSelectFactoryGenerationBarrier(null);
+            }
+        });
+    }
+
+    @Test
     public void testRegeneratedBranchFailureClosesAdoptedFunctionsOnce() throws Exception {
         assertEveryGenerationFailure("SELECT x::TIMESTAMP ts, x FROM long_sequence(200) WHERE x IN (101, 200) AND "
                 + TestFaultFunctionFactory.CALL + " LIMIT 1");
+    }
+
+    @Test
+    public void testShowFactorySurvivesCompilerReset() throws Exception {
+        // Code generation transfers ownership of the SHOW cursor factory to the caller, so
+        // resetting the compiler must leave the caller's factory open and readable.
+        assertMemoryLeak(() -> {
+            createPartitionedTable("x");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final RecordCursorFactory factory = compiler
+                        .compile("SHOW PARTITIONS FROM x", sqlExecutionContext)
+                        .getRecordCursorFactory();
+                try (RecordCursorFactory f = factory) {
+                    compiler.clear();
+                    assertHasRows(f);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testTableFunctionFactorySurvivesCompilerReset() throws Exception {
+        assertMemoryLeak(() -> {
+            createPartitionedTable("x");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final RecordCursorFactory factory = compiler
+                        .compile("SELECT name FROM table_partitions('x')", sqlExecutionContext)
+                        .getRecordCursorFactory();
+                try (RecordCursorFactory f = factory) {
+                    compiler.clear();
+                    assertHasRows(f);
+                }
+            }
+        });
     }
 
     @Test
@@ -56,6 +171,19 @@ public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
         assertEveryGenerationFailure("SELECT x::TIMESTAMP ts, max(x) x FROM long_sequence(200) WHERE x IN (1, 101) AND "
                 + TestFaultFunctionFactory.CALL + " GROUP BY ts "
                 + "UNION ALL SELECT x::TIMESTAMP ts, x FROM long_sequence(200) WHERE x = 200 AND " + TestFaultFunctionFactory.CALL);
+    }
+
+    private static void assertHasRows(RecordCursorFactory factory) throws Exception {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            Assert.assertTrue("the factory must still be usable", cursor.hasNext());
+        }
+    }
+
+    private static void createPartitionedTable(CharSequence tableName) throws Exception {
+        execute("CREATE TABLE " + tableName + " (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO " + tableName + " VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+        final TableToken tableToken = engine.verifyTableName(tableName);
+        Assert.assertNotNull(tableToken);
     }
 
     private static boolean isSuppressedBy(Throwable primary, Throwable failure) {

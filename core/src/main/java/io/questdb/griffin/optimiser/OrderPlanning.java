@@ -713,7 +713,12 @@ final class OrderPlanning implements OptimiserPass {
                 if (PlanToFactoryRules.isFusedFilter(filter) || filter.getPredicate() instanceof ConstantExpression) {
                     input.order(requirement);
                 }
-                inputLimit = filter.getChild() instanceof ScanPlan && limit != null && !isPastFilterCapacity(limit) ? limit : null;
+                if (filter.getChild() instanceof ScanPlan) {
+                    inputLimit = limit != null && !isPastFilterCapacity(limit) ? limit : null;
+                } else if (requirement.getOrder().isEmpty() && limit != null && limit.getHi() == null
+                        && !isPastFilterCapacity(limit) && !LogicalPlans.mayBeNegativeLimit(limit.getLo())) {
+                    filter.setLimitCount(limit.getLo());
+                }
             }
             case ProjectPlan project -> {
                 project.setRequestedOrderColumnId(orderColumnId);
@@ -730,6 +735,8 @@ final class OrderPlanning implements OptimiserPass {
                     inputLimit = !isOrdered || !input.getOrder().isEmpty() ? limit : null;
                 } else if (project.getChild() instanceof WindowPlan || PlanToFactoryRules.hasOrderedJoinMasterInput(project)) {
                     input.order(project, requirement);
+                } else if (!isOrdered && LogicalPlans.skipProjects(project.getChild()) instanceof FilterPlan) {
+                    inputLimit = limit;
                 }
                 if (!isOrdered && LogicalPlans.skipProjects(project.getChild()) instanceof JoinPlan) {
                     inputLimit = limit;

@@ -31,12 +31,14 @@ import java.util.Objects;
 public final class FilterPlan extends ForwardingPlan {
     public static final ObjectFactory<FilterPlan> FACTORY = FilterPlan::new;
     private Algorithm algorithm;
+    private BoundExpression limitCount;
     private BoundExpression predicate;
 
     @Override
     public void clear() {
         super.clear();
         algorithm = null;
+        limitCount = null;
         predicate = null;
     }
 
@@ -47,6 +49,13 @@ public final class FilterPlan extends ForwardingPlan {
     public Algorithm getAlgorithm() {
         checkPhysicalRead("FilterPlan.algorithm");
         return algorithm;
+    }
+
+    /**
+     * The non-negative LIMIT count an unfused parallel filter may stop after, or null.
+     */
+    public BoundExpression getLimitCount() {
+        return limitCount;
     }
 
     public BoundExpression getPredicate() {
@@ -64,6 +73,11 @@ public final class FilterPlan extends ForwardingPlan {
         this.algorithm = algorithm;
     }
 
+    public void setLimitCount(BoundExpression limitCount) {
+        checkRewritable("FilterPlan.setLimitCount");
+        this.limitCount = limitCount;
+    }
+
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
@@ -72,6 +86,7 @@ public final class FilterPlan extends ForwardingPlan {
 
     @Override
     public void visitReads(PlanExpressionVisitor visitor) {
+        limitCount = PlanReads.expression(limitCount, visitor);
         predicate = PlanReads.expression(predicate, visitor);
     }
 

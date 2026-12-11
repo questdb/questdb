@@ -4598,6 +4598,20 @@ public class StreamGroupByTest extends AbstractCairoTest {
                         + "2024-11-02T05:30:00.000000Z\t2\t3\n"
                         + "2024-11-03T05:30:00.000000Z\t5\t25\n", read(factory, context));
             }
+            // Local-wall-clock timestamp_floor repeats 01:00 and 01:30 across the 2024-11-03 America/New_York
+            // fall-back (05:00Z -> 01:00, 05:30Z -> 01:30, 06:00Z -> 01:00, 06:30Z -> 01:30), so hash group-by
+            // must merge the non-adjacent runs into two buckets rather than streaming them.
+            engine.execute("create table fallback as (select "
+                    + "timestamp_sequence('2024-11-03T05:00:00'::timestamp, 1_800_000_000L) ts, x v "
+                    + "from long_sequence(4)) timestamp(ts) partition by day", context);
+            try (RecordCursorFactory factory = compiler.compile(
+                    "select timestamp_floor('30m', ts, null, '00:00', 'America/New_York') bucket, count(*), sum(v) "
+                            + "from fallback order by bucket", context).getRecordCursorFactory()) {
+                assertStream(factory, false);
+                Assert.assertEquals("bucket\tcount\tsum\n"
+                        + "2024-11-03T01:00:00.000000Z\t2\t4\n"
+                        + "2024-11-03T01:30:00.000000Z\t2\t6\n", read(factory, context));
+            }
         });
     }
 

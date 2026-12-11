@@ -379,6 +379,7 @@ public class SampleByFillMemoryTrackerTest extends AbstractCairoTest {
                 Assert.assertEquals(sortedLines(expected), sortedLines(sink.toString()));
             }
         }
+        Assert.assertEquals("busy reader count", 0, engine.getBusyReaderCount());
     }
 
     private void assertHitsFastPath(RecordCursorFactory factory) {
