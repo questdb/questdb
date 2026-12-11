@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.functions.eq;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.sql.Function;
@@ -248,6 +249,44 @@ public class EqGeoHashGeoHashFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("geohash where geohash1 = geohash2")
                     .noLeakCheck()
                     .returns("geohash1\tgeohash2\n");
+        });
+    }
+
+    @Test
+    public void testTypedNullConstantAgainstColumnOfOtherWidth() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (g5 GEOHASH(5b), g10 GEOHASH(10b), g20 GEOHASH(20b), g40 GEOHASH(40b), v INT)");
+            execute("""
+                    INSERT INTO t VALUES
+                        (##10101, ##1010110101, #u33d, #u33dc0cp, 1),
+                        (NULL, NULL, NULL, NULL, 2)
+                    """);
+            final String[] columns = {"g5", "g10", "g20", "g40"};
+            final int[] nullBits = {5, 10, 20, 40};
+            final String expected = """
+                    v\teq\tqe\tne\tnq
+                    1\tfalse\tfalse\ttrue\ttrue
+                    2\ttrue\ttrue\tfalse\tfalse
+                    """;
+            for (String legacy : new String[]{"false", "true"}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacy);
+                for (String column : columns) {
+                    for (int bits : nullBits) {
+                        final String typedNull = "NULL::GEOHASH(" + bits + "b)";
+                        assertQuery("SELECT v, " + typedNull + " = " + column + " eq, (" + column + " = " + typedNull + ") qe, "
+                                + typedNull + " != " + column + " ne, (" + column + " <> " + typedNull + ") nq FROM t")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns(expected);
+                        assertQuery("SELECT v FROM t WHERE " + typedNull + " = " + column)
+                                .noLeakCheck()
+                                .returns("v\n2\n");
+                        assertQuery("SELECT v FROM t WHERE " + typedNull + " != " + column)
+                                .noLeakCheck()
+                                .returns("v\n1\n");
+                    }
+                }
+            }
         });
     }
 

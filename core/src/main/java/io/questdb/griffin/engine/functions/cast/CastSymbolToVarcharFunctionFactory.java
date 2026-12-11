@@ -49,6 +49,11 @@ public class CastSymbolToVarcharFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isSymbolText() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

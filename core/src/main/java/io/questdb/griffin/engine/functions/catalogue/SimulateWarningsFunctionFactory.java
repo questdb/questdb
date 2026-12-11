@@ -68,7 +68,7 @@ public class SimulateWarningsFunctionFactory implements FunctionFactory {
 
     @Override
     public String getSignature() {
-        return "simulate_warnings(SS)";
+        return "simulate_warnings(ss)";
     }
 
     @Override

@@ -219,9 +219,40 @@ public class InStrTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCastIndexedSymbolComparesKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s SYMBOL INDEX, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                        ('abc', 1, '2024-01-01T00:00:00.000000Z'),
+                        ('b', 2, '2024-01-01T01:00:00.000000Z'),
+                        (NULL, 3, '2024-01-02T00:00:00.000000Z'),
+                        ('b', 4, '2024-01-02T01:00:00.000000Z')
+                    """);
+            for (String text : new String[]{"STRING", "VARCHAR"}) {
+                assertQuery("SELECT v FROM x WHERE s::" + text + " IN ('b', 'zz')")
+                        .noLeakCheck()
+                        .withPlanContaining("Index forward scan on: s")
+                        .returns("v\n2\n4\n");
+                assertQuery("SELECT v FROM x WHERE s::" + text + " IN ('abc', NULL)")
+                        .noLeakCheck()
+                        .withPlanContaining("Index forward scan on: s")
+                        .returns("v\n1\n3\n");
+            }
+        });
+    }
+
+    @Test
     public void testCastNonStaticSymbolComparesText() throws Exception {
         // 'a' has two rnd_symbol keys.
         assertQuery("SELECT count() FROM long_sequence(100) WHERE rnd_symbol('a', 'a')::STRING IN ('a')")
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        count
+                        100
+                        """);
+        assertQuery("SELECT count() FROM long_sequence(100) WHERE rnd_symbol('a', 'a')::VARCHAR IN ('a')")
                 .noRandomAccess()
                 .expectSize()
                 .returns("""
@@ -240,36 +271,39 @@ public class InStrTest extends AbstractCairoTest {
     @Test
     public void testCastSymbol() throws Exception {
         assertMemoryLeak(() -> {
-            for (String cacheFlag : new String[]{"CACHE", "NOCACHE"}) {
-                execute("CREATE TABLE x (s SYMBOL " + cacheFlag + ", str STRING, v INT)");
-                execute("""
-                        INSERT INTO x VALUES
-                            ('abc', 'abc', 1),
-                            ('b', 'b', 2),
-                            (NULL, NULL, 3),
-                            ('', '', 4),
-                            ('é€😀', 'é€😀', 5),
-                            ('abc', 'abc', 6)
-                        """);
-                assertCastSymbolIn("s::STRING IN ('abc', 'zz')", "1\n6\n");
-                assertCastSymbolIn("s::STRING IN ('abc', NULL)", "1\n3\n6\n");
-                assertCastSymbolIn("s::STRING IN (NULL)", "3\n");
-                assertCastSymbolIn("s::STRING IN ('')", "4\n");
-                assertCastSymbolIn("s::STRING IN ('é€😀')", "5\n");
-                assertCastSymbolIn("s::STRING IN ('zz')", "");
-                assertCastSymbolIn("s::STRING IN ('b')", "2\n");
-                assertCastSymbolIn("s::STRING IN ('b'::VARCHAR, 'abc'::SYMBOL)", "1\n2\n6\n");
-                assertCastSymbolIn("CAST(s AS STRING) IN ('b')", "2\n");
-                assertCastSymbolIn("NOT s::STRING IN ('abc', NULL)", "2\n4\n5\n");
-                assertCastSymbolIn("str::SYMBOL::STRING IN ('abc', NULL)", "1\n3\n6\n");
-                assertQuery("SELECT v, s::STRING IN ('b') m FROM x WHERE v < 3")
-                        .noLeakCheck()
-                        .returns("""
-                                v\tm
-                                1\tfalse
-                                2\ttrue
-                                """);
-                execute("DROP TABLE x");
+            for (String text : new String[]{"STRING", "VARCHAR"}) {
+                for (String cacheFlag : new String[]{"CACHE", "NOCACHE"}) {
+                    execute("CREATE TABLE x (s SYMBOL " + cacheFlag + ", str STRING, v INT)");
+                    execute("""
+                            INSERT INTO x VALUES
+                                ('abc', 'abc', 1),
+                                ('b', 'b', 2),
+                                (NULL, NULL, 3),
+                                ('', '', 4),
+                                ('é€😀', 'é€😀', 5),
+                                ('abc', 'abc', 6)
+                            """);
+                    final String cast = "::" + text;
+                    assertCastSymbolIn("s" + cast + " IN ('abc', 'zz')", "1\n6\n");
+                    assertCastSymbolIn("s" + cast + " IN ('abc', NULL)", "1\n3\n6\n");
+                    assertCastSymbolIn("s" + cast + " IN (NULL)", "3\n");
+                    assertCastSymbolIn("s" + cast + " IN ('')", "4\n");
+                    assertCastSymbolIn("s" + cast + " IN ('é€😀')", "5\n");
+                    assertCastSymbolIn("s" + cast + " IN ('zz')", "");
+                    assertCastSymbolIn("s" + cast + " IN ('b')", "2\n");
+                    assertCastSymbolIn("s" + cast + " IN ('b'::VARCHAR, 'abc'::SYMBOL)", "1\n2\n6\n");
+                    assertCastSymbolIn("CAST(s AS " + text + ") IN ('b')", "2\n");
+                    assertCastSymbolIn("NOT s" + cast + " IN ('abc', NULL)", "2\n4\n5\n");
+                    assertCastSymbolIn("str::SYMBOL" + cast + " IN ('abc', NULL)", "1\n3\n6\n");
+                    assertQuery("SELECT v, s" + cast + " IN ('b') m FROM x WHERE v < 3")
+                            .noLeakCheck()
+                            .returns("""
+                                    v\tm
+                                    1\tfalse
+                                    2\ttrue
+                                    """);
+                    execute("DROP TABLE x");
+                }
             }
         });
     }
@@ -322,9 +356,12 @@ public class InStrTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (s SYMBOL, v INT)");
             execute("INSERT INTO x VALUES ('abc', 1), ('b', 2)");
-            assertQuery("SELECT v FROM x WHERE s::STRING IN ('b')")
-                    .noLeakCheck()
-                    .assertsPlanContaining("filter: s in [b]");
+            for (String text : new String[]{"STRING", "VARCHAR"}) {
+                assertQuery("SELECT v FROM x WHERE s::" + text + " IN ('b')")
+                        .noLeakCheck()
+                        .withPlanContaining("filter: s in [b]")
+                        .returns("v\n2\n");
+            }
         });
     }
 

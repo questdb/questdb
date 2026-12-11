@@ -395,6 +395,30 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonConstantCounterArgumentRejected() throws Exception {
+        for (String legacy : new String[]{"false", "true"}) {
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacy);
+            assertMemoryLeak(() -> {
+                createBaseTables();
+                assertExceptionNoLeakCheck(
+                        "SELECT test_rt_const_ts_counter(ts2) FROM t",
+                        32,
+                        "argument type mismatch for function `test_rt_const_ts_counter` at #1 expected: TIMESTAMP constant, actual: TIMESTAMP"
+                );
+                bindVariableService.clear();
+                bindVariableService.setTimestamp("lo", 0);
+                assertExceptionNoLeakCheck(
+                        "SELECT x FROM t WHERE ts2 BETWEEN test_rt_const_ts_counter(:lo) AND (SELECT hi FROM b)",
+                        59,
+                        "argument type mismatch for function `test_rt_const_ts_counter` at #1 expected: TIMESTAMP constant, actual: TIMESTAMP"
+                );
+                execute("DROP TABLE t");
+                execute("DROP TABLE b");
+            });
+        }
+    }
+
+    @Test
     public void testNonThreadSafeArgSharesState() throws Exception {
         // a non-thread-safe left operand (the ::varchar::timestamp round-trip) forces the async
         // filter to compile a per-worker clone of the between() predicate even at the default

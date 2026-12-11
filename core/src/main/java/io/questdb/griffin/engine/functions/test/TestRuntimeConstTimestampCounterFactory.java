@@ -41,7 +41,7 @@ import org.jetbrains.annotations.Nullable;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Dev-mode test function {@code test_rt_const_ts_counter(N)}: a runtime-constant, non-composite
+ * Dev-mode test function {@code test_rt_const_ts_counter(n)}: a runtime-constant, non-composite
  * TIMESTAMP leaf that freezes its constant argument's value at construction and counts every
  * {@link Function#getTimestamp(Record)} call. Because it is a leaf (implements no arg-marker
  * interface) the function parser neither folds it to a constant nor wraps it in a
@@ -77,7 +77,7 @@ public class TestRuntimeConstTimestampCounterFactory implements FunctionFactory 
 
     @Override
     public String getSignature() {
-        return NAME + "(N)";
+        return NAME + "(n)";
     }
 
     @Override

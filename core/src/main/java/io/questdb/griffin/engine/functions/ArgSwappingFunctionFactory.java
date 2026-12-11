@@ -40,11 +40,20 @@ import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.FunctionFactoryDescriptor.replaceSignatureNameAndSwapArgs;
 
+/**
+ * The delegate, a scalar function of two arguments, called with its arguments in the opposite order. It declares every
+ * trait of the delegate's call, an argument-indexed one for the other argument. It keeps the defaults of the traits that
+ * speak of the call's first argument alone, which is the delegate's second: how it reads a SYMBOL, whether it provides
+ * symbol keys, how it uses timestamp precision, and the match, membership or interval search of the first argument in
+ * the others. A swapped call has exactly two arguments, so the hooks of variadic arguments do not apply.
+ */
 public class ArgSwappingFunctionFactory implements FunctionFactory {
     private final FunctionFactory delegate;
     private final String signature;
 
     public ArgSwappingFunctionFactory(String name, FunctionFactory delegate) throws SqlException {
+        assert !delegate.isGroupBy() && !delegate.isWindow() && !delegate.isCursor()
+                : "only a scalar function of two arguments swaps them";
         this.signature = replaceSignatureNameAndSwapArgs(name, delegate.getSignature());
         this.delegate = delegate;
     }
@@ -68,6 +77,16 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
     @Override
     public Constness getConstness() {
         return delegate.getConstness();
+    }
+
+    @Override
+    public Constness getConstness(@Transient ObjList<BoundExpression> args) {
+        swapBoundArgs(args);
+        try {
+            return delegate.getConstness(args);
+        } finally {
+            swapBoundArgs(args);
+        }
     }
 
     @Override
@@ -119,14 +138,29 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         return delegate.getTemporalReading(1 - index);
     }
 
-    /**
-     * The call over swapped arguments is NULL wherever the delegate's call over them is.
-     */
+    @Override
+    public boolean isArgumentIgnoring() {
+        return delegate.isArgumentIgnoring();
+    }
+
+    @Override
+    public boolean isBoolean() {
+        return delegate.isBoolean();
+    }
+
+    @Override
+    public boolean isCursorArgumentExecutedPerWorker() {
+        return delegate.isCursorArgumentExecutedPerWorker();
+    }
+
     @Override
     public boolean isNonDeterministic() {
         return delegate.isNonDeterministic();
     }
 
+    /**
+     * The call over swapped arguments is NULL wherever the delegate's call over them is.
+     */
     @Override
     public boolean isNullPropagating() {
         return delegate.isNullPropagating();
@@ -190,10 +224,23 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         return delegate.supportsRandomAccess();
     }
 
-    private static void swapBoundArgs(ObjList<BoundExpression> args, IntList argPositions) {
+    /**
+     * Checks the sub-query the call takes as argument {@code argIndex} as the delegate checks the argument it takes
+     * there, the other one.
+     */
+    @Override
+    public void validateCursorColumn(int argIndex, int columnType, int position) throws SqlException {
+        delegate.validateCursorColumn(1 - argIndex, columnType, position);
+    }
+
+    private static void swapBoundArgs(ObjList<BoundExpression> args) {
         final BoundExpression tmpArg = args.getQuick(0);
         args.setQuick(0, args.getQuick(1));
         args.setQuick(1, tmpArg);
+    }
+
+    private static void swapBoundArgs(ObjList<BoundExpression> args, IntList argPositions) {
+        swapBoundArgs(args);
         final int tmpPosition = argPositions.getQuick(0);
         argPositions.setQuick(0, argPositions.getQuick(1));
         argPositions.setQuick(1, tmpPosition);

@@ -245,6 +245,18 @@ public class SleepFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSleepIsNonDeterministic() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            assertExceptionNoLeakCheck(
+                    "CREATE MATERIALIZED VIEW mv AS (SELECT t.ts, max(s.sleep) m FROM t CROSS JOIN sleep(0.0) s SAMPLE BY 1h)",
+                    78,
+                    "non-deterministic function cannot be used in materialized view: sleep"
+            );
+        });
+    }
+
+    @Test
     public void testSleepReturnsCurrentServerTime() throws Exception {
         assertMemoryLeak(() -> {
             long start = System.nanoTime();

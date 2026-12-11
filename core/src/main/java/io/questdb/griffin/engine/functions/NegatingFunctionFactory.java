@@ -32,6 +32,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TemporalReading;
+import io.questdb.griffin.TimestampPrecisionUse;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -43,15 +44,28 @@ import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.FunctionFactoryDescriptor.replaceSignatureName;
 
+/**
+ * The negation of the delegate, a scalar boolean function. It declares every trait of the delegate's call that negation
+ * keeps, and keeps the defaults of those that negation inverts: the match, membership or interval search the delegate
+ * tests and the symbol keys it provides. A boolean is never NULL, so it propagates no NULL. A comparison has exactly two
+ * arguments, so the hooks of variadic arguments do not apply.
+ */
 public class NegatingFunctionFactory implements FunctionFactory {
     private final FunctionFactory delegate;
     private final String signature;
 
     public NegatingFunctionFactory(String name, FunctionFactory delegate) throws SqlException {
+        assert delegate.isBoolean() && !delegate.isGroupBy() && !delegate.isWindow() && !delegate.isCursor()
+                : "only a scalar boolean function negates";
         this.signature = replaceSignatureName(name, delegate.getSignature());
         this.delegate = delegate;
     }
 
+    /**
+     * The negation of the delegate's simplification when the delegate folds the call to a boolean constant. A call the
+     * delegate replaces with any other expression stays a call: its function negates the delegate's function, see
+     * {@link #newInstance}, which evaluates the delegate's call over every argument {@link #bindCall} accepts.
+     */
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -64,12 +78,17 @@ public class NegatingFunctionFactory implements FunctionFactory {
         if (simplified instanceof ConstantExpression constant && constant.getDataType() == ColumnType.BOOLEAN) {
             return bindContext.nextConstant().ofBoolean(!constant.getBooleanValue(), position);
         }
-        return simplified;
+        return null;
     }
 
     @Override
     public Constness getConstness() {
         return delegate.getConstness();
+    }
+
+    @Override
+    public Constness getConstness(@Transient ObjList<BoundExpression> args) {
+        return delegate.getConstness(args);
     }
 
     @Override
@@ -110,12 +129,40 @@ public class NegatingFunctionFactory implements FunctionFactory {
     }
 
     /**
+     * The negation reads a SYMBOL as the delegate does: it is the delegate's function, negated.
+     */
+    @Override
+    public SymbolRead getSymbolReadBound(@Transient ObjList<BoundExpression> args) {
+        return delegate.getSymbolReadBound(args);
+    }
+
+    /**
      * The negation reads its arguments as the delegate does: {@code NOT (ts < x)} is {@code ts >= x}, and both read a
      * finer {@code x} rounded up.
      */
     @Override
     public TemporalReading getTemporalReading(int index) {
         return delegate.getTemporalReading(index);
+    }
+
+    @Override
+    public TimestampPrecisionUse getTimestampPrecisionUse(BoundExpression firstArgument) {
+        return delegate.getTimestampPrecisionUse(firstArgument);
+    }
+
+    @Override
+    public boolean isArgumentIgnoring() {
+        return delegate.isArgumentIgnoring();
+    }
+
+    @Override
+    public boolean isBoolean() {
+        return true;
+    }
+
+    @Override
+    public boolean isCursorArgumentExecutedPerWorker() {
+        return delegate.isCursorArgumentExecutedPerWorker();
     }
 
     @Override
@@ -182,5 +229,10 @@ public class NegatingFunctionFactory implements FunctionFactory {
     @Override
     public boolean supportsRandomAccess() {
         return delegate.supportsRandomAccess();
+    }
+
+    @Override
+    public void validateCursorColumn(int argIndex, int columnType, int position) throws SqlException {
+        delegate.validateCursorColumn(argIndex, columnType, position);
     }
 }

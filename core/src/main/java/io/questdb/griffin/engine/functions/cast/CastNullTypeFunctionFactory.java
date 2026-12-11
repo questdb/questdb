@@ -54,13 +54,7 @@ public class CastNullTypeFunctionFactory implements FunctionFactory {
         if (ColumnType.isArray(targetType)) {
             return null;
         }
-        if (targetType == ColumnType.REGCLASS
-                || targetType == ColumnType.REGPROCEDURE
-                || targetType == ColumnType.ARRAY_STRING
-                || targetType == ColumnType.UNDEFINED) {
-            return bindContext.nullConstant(ColumnType.NULL, position);
-        }
-        return bindContext.nullConstant(targetType, position);
+        return bindContext.nullConstant(resultType(targetType), position);
     }
 
     @Override
@@ -73,14 +67,7 @@ public class CastNullTypeFunctionFactory implements FunctionFactory {
         if (argTypes.size() != 2) {
             return ColumnType.UNDEFINED;
         }
-        final int targetType = argTypes.getQuick(1);
-        if (targetType == ColumnType.REGCLASS
-                || targetType == ColumnType.REGPROCEDURE
-                || targetType == ColumnType.ARRAY_STRING
-                || targetType == ColumnType.UNDEFINED) {
-            return ColumnType.NULL;
-        }
-        return targetType;
+        return resultType(argTypes.getQuick(1));
     }
 
     @Override
@@ -109,6 +96,17 @@ public class CastNullTypeFunctionFactory implements FunctionFactory {
         if (args == null || args.size() != 2) {
             throw SqlException.$(position, "cast accepts 2 arguments");
         }
-        return args.getQuick(1).getDataType();
+        return resultType(args.getQuick(1).getDataType());
+    }
+
+    /**
+     * The type of the NULL a cast to {@code targetType} gives: a type no column holds casts NULL to untyped NULL.
+     */
+    private static int resultType(int targetType) {
+        return switch (targetType) {
+            case ColumnType.REGCLASS, ColumnType.REGPROCEDURE, ColumnType.ARRAY_STRING, ColumnType.UNDEFINED ->
+                    ColumnType.NULL;
+            default -> targetType;
+        };
     }
 }

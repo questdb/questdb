@@ -151,9 +151,9 @@ public class EqGeoHashGeoHashFunctionFactory implements FunctionFactory {
             }
 
             if (hash1 == GeoHashes.NULL || type1p == type2p) {
-                // continue only if types match or we have constant NULL
+                // continue only if types match or we have constant NULL; the check reads geohash2 at its own width
                 Misc.free(args.getQuick(0));
-                return createConstCheckFunc(geohash2, hash1, type1p);
+                return createConstCheckFunc(geohash2, hash1, type2p);
             }
 
             Misc.freeObjList(args);
