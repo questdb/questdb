@@ -324,6 +324,9 @@ public final class PlanNodePools implements Mutable {
         if (expr.getPosition() != -1) {
             throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + typeName + ".position");
         }
+        if (expr.hasFoldedSubqueries()) {
+            throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + typeName + ".foldedSubqueries");
+        }
     }
 
     /**

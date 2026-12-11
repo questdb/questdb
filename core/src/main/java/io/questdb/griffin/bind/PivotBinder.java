@@ -329,13 +329,16 @@ final class PivotBinder implements Mutable {
             throws SqlException {
         final ExpressionNode previousActiveView = ctx.activeViewExpr;
         final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
+        final boolean wasPreservingViewSubqueries = ctx.expressionRewriter.isPreservingViewSubqueries();
         ctx.activeViewExpr = null;
         executionContext.setTableFunctionView(null);
+        ctx.expressionRewriter.setPreservingViewSubqueries(false);
         ctx.valueSubqueryDepth++;
         try {
             return subqueryCompiler.compileSubqueryFactory(subquery.queryModel, position, executionContext);
         } finally {
             ctx.valueSubqueryDepth--;
+            ctx.expressionRewriter.setPreservingViewSubqueries(wasPreservingViewSubqueries);
             ctx.activeViewExpr = previousActiveView;
             executionContext.setTableFunctionView(previousTableFunctionView);
         }

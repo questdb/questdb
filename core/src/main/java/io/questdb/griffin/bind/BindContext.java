@@ -62,7 +62,6 @@ import io.questdb.griffin.plan.logical.PlanReadIds;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.RequirementFact;
-import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.std.BoolList;
 import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
@@ -100,12 +99,6 @@ final class BindContext implements Mutable {
     // The views whose bodies the binder is binding, outermost first, see SqlBinder.bindQuery(): a model binding with
     // none is of the query's own text, see promoteNoArgFunctions().
     final ObjList<SqlExecutionContext.TableFunctionView> expandedViews = new ObjList<>();
-    /**
-     * Expression sub-queries dropped by bind-time constant folding or call simplification (such as
-     * {@code WHERE @m = 1 OR a < (SELECT ...)} when {@code @m} defaults to {@code 1}) during a view definition
-     * compile, outside value sub-queries. Readers overriding the variable run them, so the view lends their scans.
-     */
-    final ObjList<Subquery> foldedSubqueries = new ObjList<>();
     // Whether the statement binding is the SELECT of a view definition, whose dependencies the binder collects, see
     // SqlBinder.setViewDefinitionCompile(). clear() leaves it as it is: the caller that sets it resets it.
     boolean isViewDefinitionCompile;
@@ -195,7 +188,6 @@ final class BindContext implements Mutable {
     public void clear() {
         activeViewExpr = null;
         expandedViews.clear();
-        foldedSubqueries.clear();
         valueSubqueryDepth = 0;
         functionBinder.clear();
         namedObjects.clear();

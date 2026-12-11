@@ -558,7 +558,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         if (viewDefinitionDependencies != null) {
             viewDefinitionReads.authorizeAndCollect(executionContext, root, planTables, functionSources,
                     binder.getNamedObjects(), binder.getEveryColumnReadTables(), binder.getEveryColumnReadSubqueries(),
-                    binder.getFoldedSubqueries(), viewDefinitionDependencies);
+                    viewDefinitionDependencies);
         } else if (isDefinitionCompile(executionContext)) {
             viewDefinitionReads.authorize(executionContext, root, planTables);
         }
@@ -597,7 +597,9 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      * binder's flag with it, see {@link SqlBinder#setViewDefinitionCompile}.
      */
     void setViewDefinitionDependencies(@Nullable LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies) {
-        binder.setViewDefinitionCompile(dependencies != null);
+        final boolean isViewDefinition = dependencies != null;
+        binder.setViewDefinitionCompile(isViewDefinition);
+        expressionRewriter.setPreservingViewSubqueries(isViewDefinition);
         viewDefinitionDependencies = dependencies;
     }
 

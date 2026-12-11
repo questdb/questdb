@@ -219,7 +219,7 @@ public final class SqlBinder implements Mutable {
      */
     public void markWildcardReads(LogicalPlan root) {
         if (ctx.isViewDefinitionCompile) {
-            wildcardReads.mark(root, ctx.wildcardColumnIds, ctx.functionSources, ctx.foldedSubqueries);
+            wildcardReads.mark(root, ctx.wildcardColumnIds, ctx.functionSources);
         }
     }
 
@@ -237,13 +237,6 @@ public final class SqlBinder implements Mutable {
      */
     public ObjList<Subquery> getEveryColumnReadSubqueries() {
         return wildcardReads.getEveryColumnReadSubqueries();
-    }
-
-    /**
-     * Returns expression sub-queries dropped by bind-time folding during a view definition compile.
-     */
-    public ObjList<Subquery> getFoldedSubqueries() {
-        return ctx.foldedSubqueries;
     }
 
     /**
@@ -1754,7 +1747,7 @@ public final class SqlBinder implements Mutable {
             }
             predicate = bindPredicate(where, sourcePlan, source, executionContext);
             if (predicate instanceof ConstantExpression constant && constant.getLongValue() != 0
-                    && constant.getAdministrativeFact() == null) {
+                    && constant.getAdministrativeFact() == null && !constant.hasFoldedSubqueries()) {
                 predicate = null;
             }
         }

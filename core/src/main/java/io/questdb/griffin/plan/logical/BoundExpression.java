@@ -30,6 +30,8 @@ import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.Mutable;
+import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * A compilation-owned expression description. Populate before publication and do
@@ -106,6 +108,9 @@ public abstract sealed class BoundExpression implements Mutable
      */
     public static final int TIMESTAMP_ARGUMENT = 1024;
     private int dataType = ColumnType.UNDEFINED;
+    // Expression sub-queries dropped by folding into this expression during a view definition compile.
+    // Lazily created only on that path; clear() empties the list for pooled reuse.
+    private @Nullable ObjList<Subquery> foldedSubqueries;
     private int functionFlags;
     private int position = -1;
 
@@ -124,19 +129,48 @@ public abstract sealed class BoundExpression implements Mutable
                 | (function instanceof GroupByFunction aggregate ? aggregateFlags(aggregate) : 0);
     }
 
+    public void addFoldedSubquery(Subquery subquery) {
+        if (foldedSubqueries == null) {
+            foldedSubqueries = new ObjList<>(1);
+        }
+        if (foldedSubqueries.indexOf(subquery) < 0) {
+            foldedSubqueries.add(subquery);
+        }
+    }
+
     @Override
     public void clear() {
         dataType = ColumnType.UNDEFINED;
+        if (foldedSubqueries != null) {
+            foldedSubqueries.clear();
+        }
         functionFlags = 0;
         position = -1;
+    }
+
+    public void copyFoldedSubqueriesFrom(BoundExpression other) {
+        final ObjList<Subquery> source = other.foldedSubqueries;
+        if (source != null) {
+            for (int i = 0, n = source.size(); i < n; i++) {
+                addFoldedSubquery(source.getQuick(i));
+            }
+        }
     }
 
     public int getDataType() {
         return dataType;
     }
 
+    public @Nullable ObjList<Subquery> getFoldedSubqueries() {
+        return foldedSubqueries;
+    }
+
     public int getFunctionFlags() {
         return functionFlags;
+    }
+
+    public boolean hasFoldedSubqueries() {
+        return foldedSubqueries != null && foldedSubqueries.size() > 0;
     }
 
     public int getPosition() {

@@ -937,8 +937,156 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     SELECT k, @c AS v FROM x WHERE @m = 1 OR a < (SELECT max(u.b) FROM x u)
                     """;
             assertReads(false, viewSql, "{x=[a, b, k]}", "SELECT * FROM v", "DECLARE @m := 0 SELECT * FROM v", "DECLARE @c := b SELECT * FROM v");
+            // Normal queries over the view still fold the constant-true predicate and skip the Filter node.
+            execute("CREATE VIEW v AS (" + viewSql + ")");
+            drainWalAndViewQueues();
+            try {
+                assertQuery("SELECT * FROM v")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlan("""
+                                SelectedRecord
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
+                                """)
+                        .returns("""
+                                k\tv
+                                k1\t1
+                                k1\t3
+                                """);
+            } finally {
+                execute("DROP VIEW v");
+                drainWalAndViewQueues();
+            }
             // a column the view does not read is the reader's own
             assertOverrideDenied(viewSql, "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+
+            // Constant-false AND and constant-true CASE keep their surviving sub-queries in the view plan so an
+            // override that enables the branch reads through the view.
+            final String andViewSql = """
+                    DECLARE OVERRIDABLE @c := a, OVERRIDABLE @m := 0
+                    SELECT k, @c AS v FROM x WHERE @m = 1 AND a < (SELECT max(u.b) FROM x u)
+                    """;
+            assertReads(false, andViewSql, "{x=[a, b, k]}", "SELECT * FROM v", "DECLARE @m := 1 SELECT * FROM v", "DECLARE @c := b SELECT * FROM v");
+            assertOverrideDenied(andViewSql, "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+
+            // CASE simplifying to an identity ColumnExpression (same output name) keeps its folded sub-query
+            // across ProjectionMerge so the view still lends x.b.
+            final String caseViewSql = """
+                    DECLARE OVERRIDABLE @c := a, OVERRIDABLE @m := 1
+                    SELECT k, CASE WHEN @m = 1 THEN flag ELSE a < (SELECT max(u.b) FROM x u) END flag
+                    FROM (SELECT k, a, @c > 0 flag FROM x)
+                    """;
+            assertReads(false, caseViewSql, "{x=[a, b, k]}", "SELECT * FROM v", "DECLARE @m := 0 SELECT * FROM v", "DECLARE @c := b SELECT * FROM v");
+            assertOverrideDenied(caseViewSql, "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+
+            // Non-deterministic sub-query folded under CASE stays paranoia-clean during CREATE VIEW and lends its columns.
+            final String nonDetCaseViewSql = """
+                    DECLARE OVERRIDABLE @c := a, OVERRIDABLE @m := 1
+                    SELECT k, CASE WHEN @m = 1 THEN (@c > 0) ELSE a < (SELECT max(u.b) + rnd_int(0, 1, 0) FROM x u) END v FROM x
+                    """;
+            assertReads(false, nonDetCaseViewSql, "{x=[a, b, k]}", "SELECT * FROM v", "DECLARE @m := 0 SELECT * FROM v", "DECLARE @c := b SELECT * FROM v");
+            assertOverrideDenied(nonDetCaseViewSql, "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+
+            // Constant-true OR merged with another filter conjunct preserves folded sub-queries across FilterPushdown.
+            final String mergedFilterViewSql = """
+                    DECLARE OVERRIDABLE @c := a, OVERRIDABLE @m := 1
+                    SELECT k, @c AS v FROM (
+                        SELECT k, a, b, ts FROM x WHERE @m = 1 OR a < (SELECT max(u.b) FROM x u)
+                    ) WHERE k = 'k1'
+                    """;
+            assertReads(false, mergedFilterViewSql, "{x=[a, b, k]}", "SELECT * FROM v", "DECLARE @m := 0 SELECT * FROM v", "DECLARE @c := b SELECT * FROM v");
+            assertOverrideDenied(mergedFilterViewSql, "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+
+            // Outer constant-false WHERE merged with an inner sub-query filter keeps the inner sub-query dependency
+            // (exercises right-hand false conjunction folding in BoundExpressionRewriter).
+            final String outerFalseMergedViewSql = """
+                    DECLARE OVERRIDABLE @c := a, OVERRIDABLE @m := 0
+                    SELECT k, @c AS v FROM (
+                        SELECT k, a, b, ts FROM x WHERE a < (SELECT max(u.b) FROM x u)
+                    ) WHERE @m = 1
+                    """;
+            assertReads(false, outerFalseMergedViewSql, "{x=[a, b, k]}", "SELECT * FROM v", "DECLARE @m := 1 SELECT * FROM v", "DECLARE @c := b SELECT * FROM v");
+            assertOverrideDenied(outerFalseMergedViewSql, "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+
+            // COALESCE returning an existing argument directly preserves dropped sub-query arguments.
+            final String coalesceViewSql = """
+                    DECLARE OVERRIDABLE @c := a, OVERRIDABLE @m := true
+                    SELECT k, coalesce(@m, a < (SELECT max(u.b) FROM x u)) v, @c AS val FROM x
+                    """;
+            assertReads(false, coalesceViewSql, "{x=[a, b, k]}", "SELECT * FROM v", "DECLARE @m := null SELECT * FROM v", "DECLARE @c := b SELECT * FROM v");
+            assertOverrideDenied(coalesceViewSql, "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+
+            // JOIN constant filters (false and folded-true) preserve folded sub-queries across combineConstantFilter().
+            final String joinFalseFilterViewSql = """
+                    DECLARE OVERRIDABLE @c := x.a, OVERRIDABLE @m := 0
+                    SELECT x.k, @c AS v, y.c FROM x JOIN y ON (k) WHERE @m = 1 AND x.a < (SELECT max(u.b) FROM x u)
+                    """;
+            assertReads(false, joinFalseFilterViewSql, "{x=[a, b, k], y=[c, k]}", "SELECT * FROM v", "DECLARE @m := 1 SELECT * FROM v", "DECLARE @c := x.b SELECT * FROM v");
+            assertOverrideDenied(joinFalseFilterViewSql, "DECLARE @c := x.ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+
+            final String joinTrueFilterViewSql = """
+                    DECLARE OVERRIDABLE @c := x.a, OVERRIDABLE @m := 1
+                    SELECT x.k, @c AS v, y.c FROM x JOIN y ON (k) WHERE (@m = 1 OR x.a < (SELECT max(u.b) FROM x u)) AND x.k = 'k1'
+                    """;
+            assertReads(false, joinTrueFilterViewSql, "{x=[a, b, k], y=[c, k]}", "SELECT * FROM v", "DECLARE @m := 0 SELECT * FROM v", "DECLARE @c := x.b SELECT * FROM v");
+            assertOverrideDenied(joinTrueFilterViewSql, "DECLARE @c := x.ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+
+            // WINDOW JOIN master WHERE folded to false preserves its folded sub-query dependency in TemporalJoinBinder.
+            final String windowJoinFalseViewSql = """
+                    DECLARE OVERRIDABLE @c := x.a, OVERRIDABLE @m := 0, OVERRIDABLE @y := y.c
+                    SELECT x.k, @c AS v, sum(@y) s
+                    FROM x WINDOW JOIN y ON x.k = y.k RANGE BETWEEN 1 SECOND PRECEDING AND 1 SECOND FOLLOWING
+                    WHERE @m = 1 AND x.a < (SELECT max(u.b) FROM x u)
+                    """;
+            assertReads(false, windowJoinFalseViewSql, "{x=[a, b, k, ts], y=[c, k, ts]}", "SELECT * FROM v", "DECLARE @m := 1 SELECT * FROM v", "DECLARE @c := x.b SELECT * FROM v");
+            assertOverrideDenied(windowJoinFalseViewSql, "DECLARE @y := y.d SELECT * FROM v", "permission denied [table=y, columns=d]");
+        });
+    }
+
+    @Test
+    public void testPrunedFoldedSubQueryLendsNoColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // Short-circuited expression sub-queries inside unselected derived columns are pruned by optimisation
+            // and never execute on any read or override, so the view must not lend their columns.
+            final String[] viewSqls = {
+                    """
+                    DECLARE OVERRIDABLE @c := a
+                    SELECT k, v FROM (
+                        SELECT k, @c AS v, (true OR a < (SELECT max(u.b) FROM x u)) AS unused FROM x
+                    )
+                    """,
+                    """
+                    DECLARE OVERRIDABLE @c := a
+                    SELECT k, v FROM (
+                        SELECT k, @c AS v, (false AND a < (SELECT max(u.b) FROM x u)) AS unused FROM x
+                    )
+                    """,
+                    """
+                    DECLARE OVERRIDABLE @c := a
+                    SELECT k, v FROM (
+                        SELECT k, @c AS v, CASE WHEN true THEN (a > 0) ELSE a < (SELECT max(u.b) FROM x u) END AS unused FROM x
+                    )
+                    """,
+            };
+            for (String viewSql : viewSqls) {
+                assertReads(false, viewSql, "{x=[a, k]}", "SELECT * FROM v");
+                assertOverrideDenied(viewSql, "DECLARE @c := b SELECT * FROM v", "permission denied [table=x, columns=b]");
+            }
+
+            // A pruned folded sub-query referencing a wildcard view must not lend wildcard columns either.
+            execute("CREATE VIEW v_all AS (SELECT * FROM y)");
+            drainWalAndViewQueues();
+            final String wildcardPrunedSql = """
+                    DECLARE OVERRIDABLE @c := a
+                    SELECT k, v FROM (
+                        SELECT k, @c AS v, (true OR k IN (SELECT DISTINCT k FROM (SELECT * FROM v_all))) AS unused FROM x
+                    )
+                    """;
+            assertReads(false, wildcardPrunedSql, "{v_all=[], x=[a, k], y=[]}", "SELECT * FROM v");
+            assertOverrideDenied(wildcardPrunedSql, "DECLARE @c := b SELECT * FROM v", "permission denied [table=x, columns=b]");
         });
     }
 

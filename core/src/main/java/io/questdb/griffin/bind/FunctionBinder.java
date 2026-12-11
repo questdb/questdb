@@ -119,6 +119,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      */
     private final LongList foldedReferences;
     private final ExpressionVisitor foldedReferenceRecorder;
+    private final ExpressionVisitor foldedSubqueryCollector;
     // the frame of each root binding now, innermost last, and frames the binder reuses beyond them
     private final ObjList<ExpressionFrame> frames = new ObjList<>();
     private final RetainedCapacity framesRetainedCapacity = new RetainedCapacity(4);
@@ -128,6 +129,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private final SubqueryCompiler subqueryCompiler;
     private final TemporalLiteralBinder temporalLiteralBinder;
     private final PostOrderTreeTraversalAlgo traverseAlgo;
+    private BoundExpression foldedSubqueryTarget;
     // the frame of the root binding now, null between bindings
     private ExpressionFrame frame;
     private int frameCount;
@@ -157,9 +159,14 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             final int columnId = ReferencedColumns.referencedColumnId(expression);
             if (columnId > -1) {
                 foldedReferences.add(foldedReference(columnId, expression.getPosition()));
-            } else if (expression instanceof CursorExpression cursor && ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0) {
-                ctx.foldedSubqueries.add(cursor.getSubquery());
             }
+            return TreeWalk.CONTINUE;
+        };
+        this.foldedSubqueryCollector = expression -> {
+            if (expression instanceof CursorExpression cursor) {
+                foldedSubqueryTarget.addFoldedSubquery(cursor.getSubquery());
+            }
+            foldedSubqueryTarget.copyFoldedSubqueriesFrom(expression);
             return TreeWalk.CONTINUE;
         };
         this.positionStack = temporaries.newIntList();
@@ -1523,6 +1530,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             int position,
             BoundExpression simplified
     ) {
+        final boolean isTrackingViewSubqueries = ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0;
         if (arguments.indexOf(simplified) >= 0) {
             for (int i = 0, n = arguments.size(); i < n; i++) {
                 final BoundExpression arg = arguments.getQuick(i);
@@ -1530,6 +1538,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                     arg.walk(foldedReferenceRecorder);
                 }
             }
+            BoundExpression result = simplified;
             if (simplified instanceof ConstantExpression constant) {
                 RequirementFact fact = firstAdministrativeArgument();
                 final int requirements = overload.getFactory().getExecutionRequirements();
@@ -1538,20 +1547,41 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                     fact = RequirementFact.administrative(name, resolver.getRequirementPosition(position), false);
                 }
                 if (fact != null && constant.getAdministrativeFact() != fact) {
-                    return ctx.planNodes.constants.next()
+                    result = ctx.planNodes.constants.next()
                             .of(constant, constant.getSource())
                             .withAdministrativeFact(fact);
+                    result.copyFoldedSubqueriesFrom(constant);
                 }
             }
-            return simplified;
+            if (isTrackingViewSubqueries) {
+                recordDroppedSubqueries(result, simplified);
+            }
+            return result;
         }
         for (int i = 0, n = arguments.size(); i < n; i++) {
             arguments.getQuick(i).walk(foldedReferenceRecorder);
         }
-        if (simplified instanceof ConstantExpression constant) {
-            return markSource(constant, describeCall(overload, name, constant.getDataType(), constant.getFunctionFlags(), position));
+        final BoundExpression result = simplified instanceof ConstantExpression constant
+                ? markSource(constant, describeCall(overload, name, constant.getDataType(), constant.getFunctionFlags(), position))
+                : simplified;
+        if (isTrackingViewSubqueries) {
+            recordDroppedSubqueries(result, null);
         }
-        return simplified;
+        return result;
+    }
+
+    private void recordDroppedSubqueries(BoundExpression target, @Nullable BoundExpression keptArgument) {
+        foldedSubqueryTarget = target;
+        try {
+            for (int i = 0, n = arguments.size(); i < n; i++) {
+                final BoundExpression arg = arguments.getQuick(i);
+                if (arg != keptArgument) {
+                    arg.walk(foldedSubqueryCollector);
+                }
+            }
+        } finally {
+            foldedSubqueryTarget = null;
+        }
     }
 
     /**

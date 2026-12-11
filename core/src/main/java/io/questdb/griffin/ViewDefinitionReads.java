@@ -93,6 +93,15 @@ final class ViewDefinitionReads {
                 pendingSubqueries.add(subquery);
             }
         }
+        final ObjList<Subquery> folded = expression.getFoldedSubqueries();
+        if (folded != null) {
+            for (int i = 0, n = folded.size(); i < n; i++) {
+                final Subquery subquery = folded.getQuick(i);
+                if (reachedSubqueries.add(subquery)) {
+                    pendingSubqueries.add(subquery);
+                }
+            }
+        }
         return TreeWalk.CONTINUE;
     };
     // collects the scans of the query level the walk visits
@@ -254,8 +263,6 @@ final class ViewDefinitionReads {
      * @param everyColumnReadScans      the scans through which the SELECT reads every column of their tables, see
      *                                  {@link io.questdb.griffin.bind.SqlBinder#getEveryColumnReadTables()}
      * @param everyColumnReadSubqueries at the same index as {@code everyColumnReadScans}, the owning sub-query or null
-     * @param foldedSubqueries          expression sub-queries dropped by bind-time folding, which overridable variables
-     *                                  may cause a reader of the view to execute
      */
     void authorizeAndCollect(
             SqlExecutionContext executionContext,
@@ -265,7 +272,6 @@ final class ViewDefinitionReads {
             ObjList<String> namedObjects,
             ObjList<ScanPlan> everyColumnReadScans,
             ObjList<Subquery> everyColumnReadSubqueries,
-            ObjList<Subquery> foldedSubqueries,
             LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
     ) throws SqlException {
         this.functionSources = functionSources;
@@ -273,12 +279,6 @@ final class ViewDefinitionReads {
             walk(plan);
             final int rootScanCount = scans.size();
             authorizeScans(executionContext, planTables, rootScanCount);
-            for (int i = 0, n = foldedSubqueries.size(); i < n; i++) {
-                final Subquery subquery = foldedSubqueries.getQuick(i);
-                if (reachedSubqueries.add(subquery)) {
-                    pendingSubqueries.add(subquery);
-                }
-            }
             while (pendingSubqueries.size() > 0) {
                 pendingSubqueries.popLast().getRoot().walkTopDown(scanCollector);
             }

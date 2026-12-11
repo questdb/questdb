@@ -103,6 +103,15 @@ final class WildcardReads implements PlanVisitor {
                 pendingSubqueries.add(subquery);
             }
         }
+        final ObjList<Subquery> folded = expression.getFoldedSubqueries();
+        if (folded != null) {
+            for (int i = 0, n = folded.size(); i < n; i++) {
+                final Subquery subquery = folded.getQuick(i);
+                if (visitedSubqueries.add(subquery)) {
+                    pendingSubqueries.add(subquery);
+                }
+            }
+        }
         return TreeWalk.CONTINUE;
     };
     private final PlanExpressionVisitor subqueryCollector = new PlanExpressionVisitor() {
@@ -213,7 +222,7 @@ final class WildcardReads implements PlanVisitor {
         return everyColumnReadSubqueries;
     }
 
-    void mark(LogicalPlan root, IntHashSet wildcardColumnIds, TableFunctionSources functionSources, ObjList<Subquery> foldedSubqueries) {
+    void mark(LogicalPlan root, IntHashSet wildcardColumnIds, TableFunctionSources functionSources) {
         clear();
         final OutputSchema output = root.getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
@@ -224,12 +233,6 @@ final class WildcardReads implements PlanVisitor {
         try {
             currentSubquery = null;
             root.walkTopDown(this);
-            for (int i = 0, n = foldedSubqueries.size(); i < n; i++) {
-                final Subquery subquery = foldedSubqueries.getQuick(i);
-                if (visitedSubqueries.add(subquery)) {
-                    pendingSubqueries.add(subquery);
-                }
-            }
             while (pendingSubqueries.size() > 0) {
                 currentSubquery = pendingSubqueries.popLast();
                 currentSubquery.getRoot().walkTopDown(this);

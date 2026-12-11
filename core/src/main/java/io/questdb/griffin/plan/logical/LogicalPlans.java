@@ -559,7 +559,7 @@ public final class LogicalPlans {
      */
     public static boolean isColumnReferenceProjection(ProjectPlan project) {
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            if (!(project.getExpressions().getQuick(i) instanceof ColumnExpression)) {
+            if (!(project.getExpressions().getQuick(i) instanceof ColumnExpression column) || column.hasFoldedSubqueries()) {
                 return false;
             }
         }
