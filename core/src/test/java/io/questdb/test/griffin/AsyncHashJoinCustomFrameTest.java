@@ -366,7 +366,7 @@ public class AsyncHashJoinCustomFrameTest extends AbstractCairoTest {
 
         @Override
         public void prepareWindow(int windowIndex, DirectIntList projectionPairs, int primaryColumnCount,
-                                  long baseViewsAddress, int baseViewCount, long memoryTrackerAddress) {
+                                  long baseViewsAddress, int baseViewCount, long baseDedupSortVersion, long memoryTrackerAddress) {
             projection.clear();
             for (int i = 0; i < primaryColumnCount * 2; i++) {
                 projection.add(projectionPairs.get(i));

@@ -624,6 +624,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // already arrive in order but only the sort can give them random access.
     private IQueryModel rowIdOrderByModel;
     private int whereClauseParserDepth;
+    // Positive while compilePerWorkerInnerProjectionFunctions() or compileWorkerFiltersConditionally()
+    // compiles per-worker clones of thread-unsafe functions or filters. Each clone takes sub-query
+    // state from the owner via Function.offerStateTo(), so any vectorized GROUP BY inside it never
+    // runs and starts with ROSTI_MINIMIZED_SIZE slots instead of cairo.sql.groupby.map.capacity.
+    private int workerCopyDepth;
     @Nullable
     private UnionSymbolProjectionTestHook unionSymbolProjectionTestHook;
 
@@ -801,6 +806,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         rowIdOrderByModel = null;
         isRowIdOrderByFrameReaderAbove = false;
         whereClauseParserDepth = 0;
+        workerCopyDepth = 0;
         symbolEstimator.clear();
         intListPool.clear();
         // `prefixes` holds the within(...) filter extracted for one query, and the extraction runs only
@@ -2455,7 +2461,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (viewExpr == null) {
             return false;
         }
-        // SqlParser.compileViewQuery() stamps the name of every view it expands, and only it names a view of a model
+        // SqlParser.compileViewQuery() stamps the name of every view it expands, and only it creates the name of a view
+        // a model reads through, which SqlOptimiser.optimiseExpressionModels() hands to the sub-queries the view writes
         assert viewExpr.tableFunctionView != null;
         return viewExpr.tableFunctionView.isReadOverridden();
     }
@@ -3461,6 +3468,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // only when its flag occurs; with no shared workers both views stay empty.
         final ObjList<ObjList<GroupByFunction>> perWorkerGroupByFunctions = groupByFunctionCount > 0 ? new ObjList<>(workerCount) : null;
         final ObjList<ObjList<Function>> perWorkerKeyFunctions = keyFunctionCount > 0 ? new ObjList<>(workerCount) : null;
+        workerCopyDepth++;
         try {
             for (int i = 0; i < workerCount; i++) {
                 PerWorkerFunctionList<GroupByFunction> workerGroupByFunctions = null;
@@ -3518,6 +3526,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
             throw th;
+        } finally {
+            workerCopyDepth--;
         }
         return new WorkerFunctionLists(perWorkerGroupByFunctions, perWorkerKeyFunctions);
     }
@@ -3797,6 +3807,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (filter != null && !filter.isThreadSafe() && sharedQueryWorkerCount > 0) {
             assert filterExpr != null;
             ObjList<Function> workerFilters = new ObjList<>();
+            workerCopyDepth++;
             try {
                 for (int i = 0; i < sharedQueryWorkerCount; i++) {
                     restoreWhereClause(filterExpr); // restore original filters in node query models
@@ -3807,6 +3818,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             } catch (Throwable th) {
                 Misc.freeObjList(workerFilters);
                 throw th;
+            } finally {
+                workerCopyDepth--;
             }
             return workerFilters;
         }
@@ -9577,6 +9590,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    // Generates the sub-query of an IN list whose values a scan looks up in the index of its key column. The scan
+    // takes only the values of its first column, so the sub-query requires no timestamp of its source, whatever the
+    // query around the scan requires, as FunctionParser.createCursorFunction() generates the sub-query of an IN that
+    // a filter evaluates. A scan of the timestamp would read a column the sub-query does not name, which a view the
+    // sub-query reads through does not lend, see SqlUtil.collectTableColumnReads().
+    private RecordCursorFactory generateKeySubQuery(
+            IntrinsicModel intrinsicModel,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        executionContext.pushTimestampRequiredFlag(false);
+        try {
+            return generate(intrinsicModel.keySubQuery, executionContext);
+        } finally {
+            executionContext.popTimestampRequiredFlag();
+        }
+    }
+
     @NotNull
     private RecordCursorFactory generateLatestBy(RecordCursorFactory factory, IQueryModel model) throws SqlException {
         final ObjList<ExpressionNode> latestBy = model.getLatestBy();
@@ -9766,7 +9796,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     RecordCursorFactory rcf = null;
                     final Record.CharSequenceFunction func;
                     try {
-                        rcf = generate(intrinsicModel.keySubQuery, executionContext);
+                        rcf = generateKeySubQuery(intrinsicModel, executionContext);
                         func = validateSubQueryColumnAndGetGetter(intrinsicModel, rcf.getMetadata());
                     } catch (Throwable th) {
                         Misc.free(rcf);
@@ -13070,6 +13100,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     factory,
                                     meta,
                                     arrayColumnTypes,
+                                    // Per-worker copy sub-query plans never execute; see workerCopyDepth.
+                                    workerCopyDepth > 0 ? GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE : configuration.getGroupByMapCapacity(),
                                     executionContext.getSharedQueryWorkerCount(),
                                     tempVaf,
                                     tempKeyIndexesInBase.getQuick(0),
@@ -15433,7 +15465,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         final Record.CharSequenceFunction func;
                         Function filter;
                         try {
-                            rcf = generate(intrinsicModel.keySubQuery, executionContext);
+                            rcf = generateKeySubQuery(intrinsicModel, executionContext);
                             func = validateSubQueryColumnAndGetGetter(intrinsicModel, rcf.getMetadata());
                             filter = compileFilter(intrinsicModel, queryMeta, executionContext);
                         } catch (Throwable th) {

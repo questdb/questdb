@@ -24,11 +24,13 @@
 
 package io.questdb.test.std;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
+import io.questdb.test.tools.LimitedMemoryTracker;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -110,6 +112,50 @@ public class DirectIntListTest {
             Assert.assertEquals(0, list.size());
         }
         Assert.assertEquals(expected, Unsafe.getMemUsed());
+    }
+
+    @Test
+    public void testMemoryTracker() {
+        final long tagBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER);
+        try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(64L);
+             DirectIntList list = new DirectIntList(16, MemoryTag.NATIVE_INDEX_READER, true)) {
+            list.setMemoryTracker(tracker);
+            Assert.assertEquals(0, tracker.getUsed());
+
+            list.reopen();
+            Assert.assertEquals(64L, tracker.getUsed());
+            Assert.assertEquals(tagBaseline + 64L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+
+            for (int i = 0; i < 16; i++) {
+                list.add(i);
+            }
+            Assert.assertEquals(64L, tracker.getUsed());
+
+            // 17th element needs 128 bytes, which exceeds the 64-byte limit.
+            try {
+                list.add(16);
+                Assert.fail("expected OOM from memory tracker");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isOutOfMemory());
+            }
+            // Previous allocation stays intact and tracked until close.
+            Assert.assertEquals(16, list.size());
+            Assert.assertEquals(64L, tracker.getUsed());
+
+            // Lifting the limit allows growth.
+            tracker.setLimit(256L);
+            list.add(16);
+            Assert.assertEquals(17, list.size());
+            Assert.assertEquals(128L, tracker.getUsed());
+            for (int i = 0; i < 17; i++) {
+                Assert.assertEquals(i, list.get(i));
+            }
+
+            list.close();
+            list.setMemoryTracker(null);
+            Assert.assertEquals(0, tracker.getUsed());
+            Assert.assertEquals(tagBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+        }
     }
 
     @Test

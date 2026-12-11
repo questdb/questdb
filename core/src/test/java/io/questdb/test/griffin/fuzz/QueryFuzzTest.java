@@ -27,6 +27,7 @@ package io.questdb.test.griffin.fuzz;
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -45,6 +46,7 @@ import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -61,8 +63,10 @@ import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
+import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -435,6 +439,98 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFusedEmptyInnerBuildShortCircuitTolerated() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // l has more rows than r so the primary fused orientation builds r while the
+            // BuildChoice alternate orientation builds l when l's timestamp interval is empty.
+            execute("INSERT INTO l SELECT (x % 5)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20)");
+            execute("INSERT INTO r SELECT (x % 5)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(5)");
+
+            final String[] queries = {
+                    // Empty l via interval (BuildChoice picks alternate)
+                    """
+                    SELECT count(), count(r.k)
+                    FROM l JOIN r ON l.k = r.k
+                    WHERE abs(r.lk)::DECIMAL(2,2) <= 1 AND l.ts IN '2099-01-01'""",
+                    // Empty r via interval (BuildChoice picks primary)
+                    """
+                    SELECT count(), count(r.k)
+                    FROM l JOIN r ON l.k = r.k
+                    WHERE abs(l.lk)::DECIMAL(2,2) <= 1 AND r.ts IN '2099-01-01'""",
+                    // Empty r via build-side filter (no BuildChoice)
+                    """
+                    SELECT count(), count(r.k)
+                    FROM l JOIN r ON l.k = r.k
+                    WHERE r.k = -999 AND abs(l.lk)::DECIMAL(2,2) <= 1""",
+                    // Keyed INNER JOIN with empty build via interval
+                    """
+                    SELECT l.k, count(), count(r.k)
+                    FROM l JOIN r ON l.k = r.k
+                    WHERE abs(r.lk)::DECIMAL(2,2) <= 1 AND l.ts IN '2099-01-01'
+                    GROUP BY l.k"""
+            };
+
+            final QueryRunner runner = new QueryRunner(
+                    engine, sqlExecutionContext,
+                    true, false, true, false, false, null, true, new ObjList<>(), null
+            );
+            for (String sql : queries) {
+                // Confirm the ordinary plan actually throws ImplicitCastException on this query.
+                final boolean wasParallelHashJoinEnabled = sqlExecutionContext.isParallelHashJoinEnabled();
+                sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+                sqlExecutionContext.setParallelHashJoinEnabled(false);
+                try {
+                    try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // consume
+                        }
+                        Assert.fail("ordinary plan must throw ImplicitCastException for: " + sql);
+                    } catch (ImplicitCastException expected) {
+                        // expected
+                    }
+                } finally {
+                    sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);
+                    sqlExecutionContext.setParallelHashJoinEnabled(wasParallelHashJoinEnabled);
+                }
+
+                final QueryRunner.Result result = runner.run(
+                        new GeneratedQuery(sql, true).withShape(QueryShape.HASH_JOIN_GROUP_BY));
+                Assert.assertFalse(
+                        "empty INNER fused build short-circuit must be tolerated, not failed: "
+                                + (result.getFailure() != null ? result.getFailure().getMessage() : ""),
+                        result.isFailed());
+            }
+            Assert.assertEquals(queries.length, runner.getFusedAxisRuns());
+            Assert.assertEquals(queries.length, runner.getFusedAxisSelected());
+
+            // LEFT JOIN with an empty build (ON-clause filter empties r) must still probe, so both
+            // fused and ordinary throw ImplicitCastException on the probe-side filter.
+            final String leftJoinSql = """
+                    SELECT count(), count(r.k)
+                    FROM l LEFT JOIN r ON l.k = r.k AND r.ts IN '2099-01-01'
+                    WHERE abs(l.lk)::DECIMAL(2,2) <= 1""";
+            try (RecordCursorFactory factory = engine.select(leftJoinSql, sqlExecutionContext);
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                while (cursor.hasNext()) {
+                    // consume
+                }
+                Assert.fail("fused LEFT JOIN must probe even on an empty build");
+            } catch (ImplicitCastException expected) {
+                // expected
+            }
+            final QueryRunner.Result leftJoinResult = runner.run(
+                    new GeneratedQuery(leftJoinSql, true).withShape(QueryShape.HASH_JOIN_GROUP_BY));
+            Assert.assertFalse(
+                    "LEFT JOIN where both plans throw ImplicitCastException must not fail: "
+                            + (leftJoinResult.getFailure() != null ? leftJoinResult.getFailure().getMessage() : ""),
+                    leftJoinResult.isFailed());
+        });
+    }
+
+    @Test
     public void testFusedShareGuard() {
         // Exact rational arithmetic computed each expectation below, outside the code under test.
         // A working planner drew 2 fused of 26 completed comparisons on CI, which the old 15% floor
@@ -485,41 +581,204 @@ public class QueryFuzzTest extends AbstractCairoTest {
     public void testFpTolerantRowSetComparison() {
         final boolean[] fpMask = {false, true};
         // Last-digit drift in the FP column, rows in a different order.
-        Assert.assertTrue(QueryRunner.rowsetEqualsWithFpTolerance(
-                line("a", "1.0") + '\n' + line("b", "2.0") + '\n',
-                line("b", "2.0000000000000004") + '\n' + line("a", "1.0000000000000002") + '\n',
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1.0"), row("b", "2.0")),
+                rows(fpMask, row("b", "2.0000000000000004"), row("a", "1.0000000000000002")),
                 fpMask
         ));
         // An exact cell differs.
-        Assert.assertFalse(QueryRunner.rowsetEqualsWithFpTolerance(
-                line("a", "1.0") + '\n' + line("b", "2.0") + '\n',
-                line("a", "1.0") + '\n' + line("c", "2.0") + '\n',
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1.0"), row("b", "2.0")),
+                rows(fpMask, row("a", "1.0"), row("c", "2.0")),
                 fpMask
         ));
         // The FP cell differs by more than drift.
-        Assert.assertFalse(QueryRunner.rowsetEqualsWithFpTolerance(
-                line("a", "1.0") + '\n',
-                line("a", "1.5") + '\n',
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1.0")),
+                rows(fpMask, row("a", "1.5")),
                 fpMask
         ));
         // Different row counts.
-        Assert.assertFalse(QueryRunner.rowsetEqualsWithFpTolerance(
-                line("a", "1.0") + '\n',
-                line("a", "1.0") + '\n' + line("a", "1.0") + '\n',
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1.0")),
+                rows(fpMask, row("a", "1.0"), row("a", "1.0")),
                 fpMask
         ));
         // Rows that share their exact cells pair up by their FP cells, in any order...
-        Assert.assertTrue(QueryRunner.rowsetEqualsWithFpTolerance(
-                line("a", "1.0") + '\n' + line("a", "2.0") + '\n',
-                line("a", "2.0000000000000004") + '\n' + line("a", "1.0000000000000002") + '\n',
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1.0"), row("a", "2.0")),
+                rows(fpMask, row("a", "2.0000000000000004"), row("a", "1.0000000000000002")),
                 fpMask
         ));
         // ...and each row pairs once: two different rows cannot both take the same row.
-        Assert.assertFalse(QueryRunner.rowsetEqualsWithFpTolerance(
-                line("a", "1.0") + '\n' + line("a", "2.0") + '\n',
-                line("a", "1.0") + '\n' + line("a", "1.0") + '\n',
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1.0"), row("a", "2.0")),
+                rows(fpMask, row("a", "1.0"), row("a", "1.0")),
                 fpMask
         ));
+        // A FLOAT drift of 64 FLOAT epsilons passes, one twice that does not.
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1000.0")),
+                rows(fpMask, row("a", Double.toString(1000.0 * (1 + 64 * Math.ulp(1f))))),
+                fpMask
+        ));
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1000.0")),
+                rows(fpMask, row("a", Double.toString(1000.0 * (1 + 128 * Math.ulp(1f))))),
+                fpMask
+        ));
+        // The tolerance scales with the larger value: past 64 FLOAT epsilons of the smaller one.
+        final double epsilon = 64 * (double) Math.ulp(1f);
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1000.0")),
+                rows(fpMask, row("a", Double.toString(1000.0 * (1 + epsilon * (1 + epsilon / 2))))),
+                fpMask
+        ));
+        // Every FP cell of a row must be within the tolerance, not only the one telling rows apart.
+        final boolean[] twoFpMask = {true, true};
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(twoFpMask, row("1.0", "10.0"), row("1.0", "20.0"), row("2.0", "30.0")),
+                rows(twoFpMask, row("1.0", "10.000000000000002"), row("1.0", "20.000000000000004"), row("1.5", "30.000000000000004")),
+                twoFpMask
+        ));
+    }
+
+    @Test
+    public void testFpTolerantRowSetComparisonChecksRowsWithinReach() {
+        // The first column holds values apart by less than the tolerance, so rows are told apart by
+        // the second.
+        final int rowCount = 10_000;
+        final boolean[] fpMask = {true, true};
+        final RowSetDigest a = new RowSetDigest();
+        final RowSetDigest drifted = new RowSetDigest();
+        final RowSetDigest shifted = new RowSetDigest();
+        a.of(fpMask);
+        drifted.of(fpMask);
+        shifted.of(fpMask);
+        for (int i = 0; i < rowCount; i++) {
+            final int twin = rowCount - 1 - i;
+            addRow(a, Double.toString(1.5 + i * 1e-12), Double.toString(i + 0.25));
+            addRow(drifted, Double.toString(1.5 + twin * 1e-12), Double.toString((twin + 0.25) * (i % 2 == 0 ? 1 + 1e-9 : 1 - 1e-9)));
+            addRow(shifted, Double.toString(1.5 + i * 1e-12), Double.toString(i + 0.75));
+        }
+        // Every row drifts within the tolerance, in reverse order: each checks its twin alone.
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(a, drifted, fpMask));
+        Assert.assertEquals(rowCount, a.getToleranceCheckCount());
+        // Every row moves past the tolerance: none has a row within reach.
+        final StringSink diff = new StringSink();
+        RowSetDigest.appendDiff(diff, a, "A", shifted, "B", fpMask);
+        TestUtils.assertContains(diff, "  rows only in A (10000):\n    1.5\t0.25\t\n    1.500000000001\t1.25\t\n");
+        TestUtils.assertContains(diff, "  rows only in B (10000):\n    1.5\t0.75\t\n    1.500000000001\t1.75\t\n");
+        Assert.assertEquals(0, a.getToleranceCheckCount());
+    }
+
+    @Test
+    public void testFpTolerantRowSetComparisonMatchesNonFiniteCellsByText() {
+        final boolean[] fpMask = {false, true};
+        for (String nonFinite : new String[]{"NaN", "Infinity", "-Infinity"}) {
+            // printed as CursorPrinter prints it
+            Assert.assertEquals(nonFinite, "a\tnull\t\n", rows(fpMask, row("a", nonFinite)).toString());
+            Assert.assertTrue(nonFinite, RowSetDigest.rowsetEqualsWithFpTolerance(
+                    rows(fpMask, row("b", "1.0"), row("a", nonFinite)),
+                    rows(fpMask, row("a", "NaN"), row("b", "1.0000000000000002")),
+                    fpMask
+            ));
+            // Not a number on one side only.
+            for (String finite : new String[]{"1.0", "1.7976931348623157E308"}) {
+                Assert.assertFalse(nonFinite, RowSetDigest.rowsetEqualsWithFpTolerance(
+                        rows(fpMask, row("a", nonFinite)),
+                        rows(fpMask, row("a", finite)),
+                        fpMask
+                ));
+            }
+        }
+        // A NULL cell beside a cell that drifts.
+        final boolean[] twoFpMask = {false, true, true};
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(twoFpMask, row("k", "null", "1.0")),
+                rows(twoFpMask, row("k", "null", "1.0000000000000002")),
+                twoFpMask
+        ));
+    }
+
+    @Test
+    public void testFpTolerantRowSetComparisonOfColumnTypedApart() {
+        // On the bind axis one projection can type a column as DOUBLE and the other as an integer;
+        // QueryRunner then passes the intersection of their masks, and the column compares exactly.
+        final boolean[] fpMask = {false, true};
+        final boolean[] exactMask = {false, false};
+        Assert.assertTrue(RowSetDigest.rowsetEquals(
+                rows(fpMask, row("a", "1.0"), row("b", "2.0")),
+                rows(exactMask, row("b", "2.0"), row("a", "1.0"))
+        ));
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1.0"), row("b", "2.0")),
+                rows(exactMask, row("b", "2.0"), row("a", "1.0")),
+                exactMask
+        ));
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1.0")),
+                rows(exactMask, row("a", "1.0000000000000002")),
+                exactMask
+        ));
+        // A column the mask leaves out compares exactly, though both projections type it as DOUBLE.
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1.0")),
+                rows(fpMask, row("a", "1.0000000000000002")),
+                exactMask
+        ));
+        // A mask wider than either projection's still tolerates only their shared FP columns.
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1.0")),
+                rows(exactMask, row("a", "1.0")),
+                fpMask
+        ));
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("a", "1.0")),
+                rows(exactMask, row("a", "1.0000000000000002")),
+                fpMask
+        ));
+        // The column typed apart still compares by its text beside a column that drifts.
+        final boolean[] bothMask = {false, true, true};
+        final boolean[] secondMask = {false, false, true};
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(bothMask, row("a", "1.5", "1.0")),
+                rows(secondMask, row("a", "1.5", "1.0000000000000002")),
+                QueryRunner.intersectFpColumnMasks(bothMask, secondMask)
+        ));
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(bothMask, row("a", "1.5", "1.0")),
+                rows(secondMask, row("a", "1.5000000000000002", "1.0000000000000002")),
+                QueryRunner.intersectFpColumnMasks(bothMask, secondMask)
+        ));
+    }
+
+    @Test
+    public void testFpTolerantRowSetComparisonOfFloatColumn() {
+        final boolean[] fpMask = {false, true};
+        final RowSetDigest a = new RowSetDigest();
+        final RowSetDigest b = new RowSetDigest();
+        final RowSetDigest asDouble = new RowSetDigest();
+        a.of(fpMask);
+        b.of(fpMask);
+        asDouble.of(fpMask);
+        a.addCell("k");
+        a.addFloat(0.1f);
+        a.endRow();
+        b.addCell("k");
+        b.addFloat(Math.nextUp(0.1f));
+        b.endRow();
+        asDouble.addCell("k");
+        asDouble.addDouble(0.1);
+        asDouble.endRow();
+        // printed as a FLOAT, not as the DOUBLE it widens to
+        Assert.assertEquals("k\t0.1\t\n", a.toString());
+        Assert.assertEquals("k\t0.10000001\t\n", b.toString());
+        Assert.assertFalse(RowSetDigest.rowsetEquals(a, b));
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(a, b, fpMask));
+        // One side types the column FLOAT, the other DOUBLE.
+        Assert.assertTrue(RowSetDigest.rowsetEquals(a, asDouble));
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(b, asDouble, fpMask));
     }
 
     // Comparing every row with every other row took over a minute at 125k rows and stalled
@@ -527,17 +786,78 @@ public class QueryFuzzTest extends AbstractCairoTest {
     @Test(timeout = 120_000)
     public void testFpTolerantRowSetComparisonOfLargeResult() {
         final int rowCount = 300_000;
-        final StringSink forward = new StringSink();
-        final StringSink reversed = new StringSink();
+        final boolean[] fpMask = {false, true};
+        final RowSetDigest forward = new RowSetDigest();
+        final RowSetDigest reversed = new RowSetDigest();
+        forward.of(fpMask);
+        reversed.of(fpMask);
         for (int i = 0; i < rowCount; i++) {
-            forward.put(line("k" + i, "1.0")).put('\n');
-            reversed.put(line("k" + (rowCount - 1 - i), "1.0000000000000002")).put('\n');
+            addRow(forward, "k" + i, "1.0");
+            addRow(reversed, "k" + (rowCount - 1 - i), "1.0000000000000002");
         }
-        Assert.assertTrue(QueryRunner.rowsetEqualsWithFpTolerance(forward, reversed, new boolean[]{false, true}));
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(forward, reversed, fpMask));
         // One exact cell off in the last row.
-        reversed.put(line("k0", "1.0")).put('\n');
-        forward.put(line("k1", "1.0")).put('\n');
-        Assert.assertFalse(QueryRunner.rowsetEqualsWithFpTolerance(forward, reversed, new boolean[]{false, true}));
+        addRow(reversed, "k0", "1.0");
+        addRow(forward, "k1", "1.0");
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(forward, reversed, fpMask));
+    }
+
+    @Test
+    public void testFpTolerantRowSetComparisonPairsEachRowWhenOnlyOnePairingExists() {
+        // Of x and x + 0.5t, only x + 0.5t is within t of x + 1.2t, where t is the tolerance at
+        // 1000, so x has to take x + 0.4t, whichever row comes first.
+        final double t = 1000.0 * 64 * Math.ulp(1f);
+        final boolean[] fpMask = {false, true};
+        final RowSetDigest a = new RowSetDigest();
+        final RowSetDigest b = new RowSetDigest();
+        a.of(fpMask);
+        b.of(fpMask);
+        for (int i = 0; i < 20; i++) {
+            final String key = "k" + i;
+            addRow(a, key, Double.toString(1000.0 + 0.5 * t));
+            addRow(a, key, "1000.0");
+            addRow(b, key, Double.toString(1000.0 + 1.2 * t));
+            addRow(b, key, Double.toString(1000.0 + 0.4 * t));
+        }
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(a, b, fpMask));
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(b, a, fpMask));
+    }
+
+    @Test
+    public void testFpTolerantRowSetComparisonPairsEqualRowsFirst() {
+        // Past 2^17 the tolerance spans neighbouring integers, so a row could take its neighbour.
+        final boolean[] fpMask = {true};
+        final RowSetDigest ascending = new RowSetDigest();
+        final RowSetDigest descending = new RowSetDigest();
+        ascending.of(fpMask);
+        descending.of(fpMask);
+        for (int i = 0; i < 100; i++) {
+            addRow(ascending, (200_000 + i) + ".0");
+            addRow(descending, (200_099 - i) + ".0");
+        }
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(ascending, descending, fpMask));
+        // Each row moved to its neighbour: pairing the twins first leaves 200_000 and 200_002 apart.
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("200000.0"), row("200001.0")),
+                rows(fpMask, row("200002.0"), row("200001.0")),
+                fpMask
+        ));
+        addRow(descending, "0.0");
+        final StringSink diff = new StringSink();
+        RowSetDigest.appendDiff(diff, ascending, "A", descending, "B", fpMask);
+        Assert.assertEquals("""
+                  rows only in A (0):
+                  rows only in B (1):
+                    0.0\t
+                """, diff.toString());
+        // In two columns, the first row could take the twin of the second, which matches no other.
+        final double t = 1000.0 * 64 * Math.ulp(1f);
+        final boolean[] twoFpMask = {true, true};
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(twoFpMask, row(Double.toString(1000.0 - 0.5 * t), Double.toString(1000.0 + 0.6 * t)), row("1000.0", "1000.0")),
+                rows(twoFpMask, row("1000.0", "1000.0"), row(Double.toString(1000.0 + 0.3 * t), Double.toString(1000.0 + 1.2 * t))),
+                twoFpMask
+        ));
     }
 
     // A cursor that streams its result, such as the parallel GROUP BY over time buckets, runs its
@@ -660,23 +980,28 @@ public class QueryFuzzTest extends AbstractCairoTest {
     @Test
     public void testSeparatorCellsKeepFpToleranceAligned() {
         // Found by the fused on/off axis: in SELECT (l.lk)::CHAR e0, count(*), stddev_samp(...),
-        // count(), count(r.k) FROM l LEFT JOIN r ON l.vk = r.vk, one group's CHAR key was code 9. Printed raw, the tab split its row into one more cell, so
-        // the stddev_samp cell met the count column's exact rule, and its reduction-order drift
-        // failed the query. The materialized cells escape their separators, so the drift is tolerated.
+        // count(), count(r.k) FROM l LEFT JOIN r ON l.vk = r.vk, one group's CHAR key was code 9.
+        // When rows were compared as text, the tab split its row into one more cell, so the
+        // stddev_samp cell met the count column's exact rule. Cells now hash one by one.
         final boolean[] fpMask = {false, false, true, false, false};
         for (String key : new String[]{"\t", "\n", "\r", "\\", "\t\n", "a"}) {
-            Assert.assertTrue(key, QueryRunner.rowEqualsWithFpTolerance(
-                    line(key, "74", "35.52387071528208", "74", "71"),
-                    line(key, "74", "35.52387071528207", "74", "71"),
+            Assert.assertTrue(key, RowSetDigest.rowsetEqualsWithFpTolerance(
+                    rows(fpMask, row(key, "74", "35.52387071528208", "74", "71")),
+                    rows(fpMask, row(key, "74", "35.52387071528207", "74", "71")),
                     fpMask
             ));
             // The count cells still compare exactly.
-            Assert.assertFalse(key, QueryRunner.rowEqualsWithFpTolerance(
-                    line(key, "74", "35.52387071528208", "74", "71"),
-                    line(key, "74", "35.52387071528208", "74", "72"),
+            Assert.assertFalse(key, RowSetDigest.rowsetEqualsWithFpTolerance(
+                    rows(fpMask, row(key, "74", "35.52387071528208", "74", "71")),
+                    rows(fpMask, row(key, "74", "35.52387071528208", "74", "72")),
                     fpMask
             ));
         }
+        // Moving a separator between cells changes the row.
+        Assert.assertFalse(RowSetDigest.rowsetEquals(
+                rows(new boolean[]{false, false}, row("a\t", "b")),
+                rows(new boolean[]{false, false}, row("a", "\tb"))
+        ));
         // An escaped separator stays distinct from the text of its escape.
         Assert.assertNotEquals(line("\t"), line("\\t"));
         Assert.assertNotEquals(line("\\", "t"), line("\t"));
@@ -746,22 +1071,22 @@ public class QueryFuzzTest extends AbstractCairoTest {
             final boolean[] fpMask = {true};
             final boolean[] exactMask = {false};
             Assert.assertTrue("reported FLOAT-sum reduction-order drift must be tolerated",
-                    QueryRunner.rowEqualsWithFpTolerance("374.97897", "374.98038", fpMask));
+                    isRowWithinFpTolerance("374.97897", "374.98038", fpMask));
             // A real row-set divergence - e.g. one storage dropped a whole FLOAT term -
             // shifts the sum by thousands of FLOAT epsilons, far beyond reduction noise,
             // and must still be flagged.
             Assert.assertFalse("a real FLOAT-sum divergence must still be flagged",
-                    QueryRunner.rowEqualsWithFpTolerance("374.97897", "375.51", fpMask));
+                    isRowWithinFpTolerance("374.97897", "375.51", fpMask));
             // An integer COUNT/SUM column must compare exactly: a one-unit divergence
             // at scale (1000000 vs 1000001) is within the relative FLOAT tolerance
             // (floatEps ~ 7.6 at this magnitude) and would be masked if the tolerance
             // applied. Gating to FP columns flags it instead.
             Assert.assertFalse("an integer-column divergence at scale must be flagged",
-                    QueryRunner.rowEqualsWithFpTolerance("1000000", "1000001", exactMask));
+                    isRowWithinFpTolerance("1000000", "1000001", exactMask));
             // The same drift on an FP-typed column is still tolerated, confirming the
             // gate keys on column type rather than magnitude.
             Assert.assertTrue("FP-column reduction drift at scale stays tolerated",
-                    QueryRunner.rowEqualsWithFpTolerance("1000000", "1000001", fpMask));
+                    isRowWithinFpTolerance("1000000", "1000001", fpMask));
 
             // The envelope is relative to the MAGNITUDE of the result, so a term much smaller than
             // the sum fits inside it: for {1_000_000, 1_000_000, 1_000_000, 9} the tolerance at 3e6
@@ -772,7 +1097,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
             // Characterizing the envelope as it stands, not requiring it: if the tolerance is ever
             // tightened this assertion is the one to update.
             Assert.assertTrue("the FP envelope currently absorbs a term far below the sum's magnitude",
-                    QueryRunner.rowEqualsWithFpTolerance("3000009", "3000000", fpMask));
+                    isRowWithinFpTolerance("3000009", "3000000", fpMask));
             // Which is why JoinClauseSupport.appendRowSetGuard projects an exact count of the
             // matched slave rows next to every join aggregate: the count is an integer column,
             // compared exactly, so the dropped row that hid in the sum is flagged by its neighbour.
@@ -780,11 +1105,11 @@ public class QueryFuzzTest extends AbstractCairoTest {
             // needs an absolute oracle.
             final boolean[] sumAndCountMask = {true, false};
             Assert.assertFalse("the exact matched-row count must flag the dropped term",
-                    QueryRunner.rowEqualsWithFpTolerance("3000009\t4", "3000000\t3", sumAndCountMask));
+                    isRowWithinFpTolerance("3000009\t4", "3000000\t3", sumAndCountMask));
             // ... while a genuine reduction-order difference over the SAME rows stays accepted, so
             // the guard costs no tolerance.
             Assert.assertTrue("reduction-order drift over an identical row set stays tolerated",
-                    QueryRunner.rowEqualsWithFpTolerance("3000009\t4", "3000009.5\t4", sumAndCountMask));
+                    isRowWithinFpTolerance("3000009\t4", "3000009.5\t4", sumAndCountMask));
 
             // The mask a reconcile uses must be the AND of the two projections it compares,
             // not whichever side ran last. On the bind axis the two projections are not
@@ -799,9 +1124,9 @@ public class QueryFuzzTest extends AbstractCairoTest {
             Assert.assertFalse("a column either side types as an integer must compare exactly", reconcileMask[0]);
             Assert.assertTrue("a column both sides type as FP keeps the tolerance", reconcileMask[1]);
             Assert.assertFalse("an integer column must not inherit the other side's FP tolerance",
-                    QueryRunner.rowEqualsWithFpTolerance("1000000\t1.0", "1000001\t1.0", reconcileMask));
+                    isRowWithinFpTolerance("1000000\t1.0", "1000001\t1.0", reconcileMask));
             Assert.assertTrue("the same drift on the shared FP column stays tolerated",
-                    QueryRunner.rowEqualsWithFpTolerance("5\t1000000", "5\t1000001", reconcileMask));
+                    isRowWithinFpTolerance("5\t1000000", "5\t1000001", reconcileMask));
         });
     }
 
@@ -1603,6 +1928,13 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     );
                     runners.add(runner);
                     final FiberTask owner = new FiberTask() {
+                        // The runtime calls onDone() last on every exit, after onError(), so the
+                        // main thread cannot pass the latch before the error is recorded.
+                        @Override
+                        protected void onDone() {
+                            doneLatch.countDown();
+                        }
+
                         @Override
                         protected void onError(Throwable th) {
                             ownerError.compareAndSet(null, th);
@@ -1610,36 +1942,32 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
                         @Override
                         protected boolean runStep() {
-                            try {
-                                final boolean[] parallelFlags = parallelFlags(context);
-                                for (int i = ownerIndex, n = queries.size(); i < n; i += ownerCount) {
-                                    final GeneratedQuery query = queries.getQuick(i);
-                                    runningSql.set(ownerIndex, query.sql());
-                                    QueryRunner.Result result;
-                                    if (isSerial[i]) {
-                                        setParallelFlags(context, SERIAL_FLAGS);
-                                        try {
-                                            result = runner.run(query);
-                                        } finally {
-                                            setParallelFlags(context, parallelFlags);
-                                        }
-                                    } else {
+                            final boolean[] parallelFlags = parallelFlags(context);
+                            for (int i = ownerIndex, n = queries.size(); i < n; i += ownerCount) {
+                                final GeneratedQuery query = queries.getQuick(i);
+                                runningSql.set(ownerIndex, query.sql());
+                                QueryRunner.Result result;
+                                if (isSerial[i]) {
+                                    setParallelFlags(context, SERIAL_FLAGS);
+                                    try {
                                         result = runner.run(query);
-                                        if (!result.isFailed() && !result.isSkipped() && cancelAfterChecks[i] >= 0) {
-                                            result = runner.runConcurrentCancelFault(query, cancelAfterChecks[i]);
-                                        }
+                                    } finally {
+                                        setParallelFlags(context, parallelFlags);
                                     }
-                                    if (result.isFailed()) {
-                                        synchronized (failures) {
-                                            failures.add(result);
-                                        }
+                                } else {
+                                    result = runner.run(query);
+                                    if (!result.isFailed() && !result.isSkipped() && cancelAfterChecks[i] >= 0) {
+                                        result = runner.runConcurrentCancelFault(query, cancelAfterChecks[i]);
                                     }
-                                    completedCount.incrementAndGet();
                                 }
-                                runningSql.set(ownerIndex, null);
-                            } finally {
-                                doneLatch.countDown();
+                                if (result.isFailed()) {
+                                    synchronized (failures) {
+                                        failures.add(result);
+                                    }
+                                }
+                                completedCount.incrementAndGet();
                             }
+                            runningSql.set(ownerIndex, null);
                             return true;
                         }
                     };
@@ -1668,6 +1996,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 if (ownerError.get() != null) {
                     throw new AssertionError("query owner failed", ownerError.get());
                 }
+                Assert.assertEquals("queries completed", queries.size(), completedCount.get());
                 if (failures.size() > 0) {
                     throw QueryFuzzDriver.buildFailure(failures);
                 }
@@ -1760,6 +2089,338 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 haltQuietly(writerPool);
                 haltQuietly(queryPool);
             }
+        });
+    }
+
+    @Test
+    public void testRowSetComparisonKeepsColumnPositions() {
+        for (boolean[] fpMask : new boolean[][]{{false, false}, {true, true}, {false, true}, {true, false}}) {
+            final String mask = Arrays.toString(fpMask);
+            Assert.assertTrue(mask, RowSetDigest.rowsetEquals(rows(fpMask, row("1", "2")), rows(fpMask, row("1", "2"))));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEquals(rows(fpMask, row("1", "2")), rows(fpMask, row("2", "1"))));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEqualsWithFpTolerance(
+                    rows(fpMask, row("1", "2")),
+                    rows(fpMask, row("2", "1")),
+                    fpMask
+            ));
+        }
+    }
+
+    @Test
+    public void testRowSetComparisonOfDifferentRowCounts() {
+        for (boolean[] fpMask : new boolean[][]{{false}, {true}}) {
+            final String mask = Arrays.toString(fpMask);
+            final RowSetDigest once = rows(fpMask, row("1"));
+            final RowSetDigest twice = rows(fpMask, row("1"), row("1"));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEquals(once, twice));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEquals(twice, once));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEqualsWithFpTolerance(once, twice, fpMask));
+            Assert.assertFalse(mask, RowSetDigest.rowsetEqualsWithFpTolerance(twice, once, fpMask));
+        }
+    }
+
+    @Test
+    public void testRowSetComparisonPastKeptText() {
+        // Rows of 9 chars, so a budget of 36 keeps exactly the first four.
+        final int rowCount = 1_000;
+        final RowSetDigest forward = new RowSetDigest(36);
+        final RowSetDigest reversed = new RowSetDigest(36);
+        forward.of(new boolean[]{false, false});
+        reversed.of(new boolean[]{false, false});
+        for (int i = 0; i < rowCount; i++) {
+            addRow(forward, "k" + (1_000 + i), "v");
+            addRow(reversed, "k" + (1_000 + rowCount - 1 - i), "v");
+        }
+        Assert.assertEquals(rowCount, forward.getRowCount());
+        Assert.assertEquals(4, forward.getTextRowCount());
+        Assert.assertEquals("""
+                k1000\tv\t
+                k1001\tv\t
+                k1002\tv\t
+                k1003\tv\t
+                ... 996 more rows not kept, -Dquestdb.fuzz.rows.full=true keeps them
+                """, forward.toString());
+        Assert.assertTrue(RowSetDigest.rowsetEquals(forward, reversed));
+        // Rows past the kept text still decide the comparison.
+        final RowSetDigest changed = new RowSetDigest(36);
+        changed.of(new boolean[]{false, false});
+        for (int i = 0; i < rowCount; i++) {
+            addRow(changed, "k" + (1_000 + i), i == 900 ? "w" : "v");
+        }
+        Assert.assertFalse(RowSetDigest.rowsetEquals(forward, changed));
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(forward, changed, new boolean[]{false, false}));
+        final StringSink diff = new StringSink();
+        RowSetDigest.appendDiff(diff, forward, "forward", changed, "changed");
+        Assert.assertEquals("""
+                  rows only in forward (1):
+                    row 900, text not kept
+                  rows only in changed (1):
+                    row 900, text not kept
+                """, diff.toString());
+        // Every row kept, the rows that differ show their text, in row order.
+        final RowSetDigest a = new RowSetDigest();
+        final RowSetDigest b = new RowSetDigest();
+        a.of(new boolean[]{false});
+        b.of(new boolean[]{false});
+        for (String cell : new String[]{"x", "a\tb", "y", "c", "z"}) {
+            addRow(a, cell);
+        }
+        for (String cell : new String[]{"z", "d", "x", "y", "c", "e"}) {
+            addRow(b, cell);
+        }
+        diff.clear();
+        RowSetDigest.appendDiff(diff, a, "A", b, "B");
+        Assert.assertEquals("""
+                  rows only in A (1):
+                    a\\tb\t
+                  rows only in B (2):
+                    d\t
+                    e\t
+                """, diff.toString());
+    }
+
+    @Test
+    public void testRowSetComparisonSortsOnlyRowsOutOfOrder() {
+        final boolean[] fpMask = {false, true};
+        RowSetDigest a = rows(fpMask, row("a", "1.5"), row("b", "2.5"));
+        RowSetDigest b = rows(fpMask, row("a", "1.5"), row("b", "2.5"));
+        Assert.assertTrue(RowSetDigest.rowsetEquals(a, b));
+        Assert.assertFalse(a.isSorted() || b.isSorted());
+        b = rows(fpMask, row("b", "2.5"), row("a", "1.5"));
+        Assert.assertTrue(RowSetDigest.rowsetEquals(a, b));
+        Assert.assertTrue(a.isSorted() && b.isSorted());
+    }
+
+    @Test
+    public void testRowSetDiffCapsRenderedRows() {
+        final RowSetDigest a = new RowSetDigest();
+        a.of(new boolean[]{false});
+        final StringSink expected = new StringSink();
+        expected.put("  rows only in A (60):\n");
+        for (int i = 0; i < 60; i++) {
+            addRow(a, "r" + i);
+            if (i < 50) {
+                expected.put("    r").put(i).put("\t\n");
+            }
+        }
+        expected.put("    ... 10 more\n  rows only in B (0):\n");
+        final StringSink diff = new StringSink();
+        RowSetDigest.appendDiff(diff, a, "A", rows(new boolean[]{false}), "B");
+        TestUtils.assertEquals(expected, diff);
+    }
+
+    @Test
+    public void testRowSetDiffLeavesOutRowsWithinFpTolerance() {
+        final boolean[] fpMask = {false, true};
+        final RowSetDigest a = new RowSetDigest();
+        final RowSetDigest b = new RowSetDigest();
+        a.of(fpMask);
+        b.of(fpMask);
+        for (int i = 0; i < 10; i++) {
+            addRow(a, "k" + i, "1.0");
+            addRow(b, "k" + i, i == 5 ? "7.0" : "1.0000000000000002");
+        }
+        final StringSink diff = new StringSink();
+        RowSetDigest.appendDiff(diff, a, "A", b, "B", fpMask);
+        Assert.assertEquals("""
+                  rows only in A (1):
+                    k5\t1.0\t
+                  rows only in B (1):
+                    k5\t7.0\t
+                """, diff.toString());
+        // Compared exactly, every row differs.
+        diff.clear();
+        RowSetDigest.appendDiff(diff, a, "A", b, "B");
+        TestUtils.assertContains(diff, "rows only in A (10):");
+        TestUtils.assertContains(diff, "rows only in B (10):");
+        // A row more on one side.
+        addRow(b, "k10", "1.0");
+        diff.clear();
+        RowSetDigest.appendDiff(diff, a, "A", b, "B", fpMask);
+        Assert.assertEquals("""
+                  rows only in A (1):
+                    k5\t1.0\t
+                  rows only in B (2):
+                    k5\t7.0\t
+                    k10\t1.0\t
+                """, diff.toString());
+    }
+
+    @Test
+    public void testRowSetDigestDropsLargeResult() {
+        final RowSetDigest digest = new RowSetDigest();
+        digest.of(new boolean[]{false, true});
+        for (int i = 0; i <= RowSetDigest.MAX_RETAINED_ROWS; i++) {
+            addRow(digest, "k" + i, "1.5");
+        }
+        Assert.assertTrue(digest.getRowCapacity() > RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertTrue(digest.getFpCapacity() > RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertEquals(RowSetDigest.MAX_RETAINED_ROWS + 1, digest.getRowCount());
+        CharSequence text = digest.getText();
+        digest.clear();
+        Assert.assertEquals(0, digest.getRowCount());
+        Assert.assertTrue(digest.getRowCapacity() < RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertTrue(digest.getFpCapacity() < RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertNotSame(text, digest.getText());
+
+        // Rows of 3 chars: the text of every row fits the budget, and keeps its buffer.
+        digest.of(new boolean[]{false});
+        for (int i = 0; i <= RowSetDigest.MAX_RETAINED_ROWS; i++) {
+            addRow(digest, "a");
+        }
+        Assert.assertEquals(RowSetDigest.MAX_RETAINED_ROWS + 1, digest.getTextRowCount());
+        Assert.assertTrue(digest.getTextRowCapacity() > RowSetDigest.MAX_RETAINED_ROWS);
+        text = digest.getText();
+        digest.clear();
+        Assert.assertTrue(digest.getTextRowCapacity() < RowSetDigest.MAX_RETAINED_ROWS);
+        Assert.assertSame(text, digest.getText());
+        // A small result keeps its arrays for the next one.
+        digest.of(new boolean[]{false});
+        addRow(digest, "a");
+        digest.clear();
+        addRow(digest, "b");
+        Assert.assertEquals(1, digest.getRowCount());
+        Assert.assertEquals("b\t\n", digest.toString());
+    }
+
+    @Test
+    public void testRowSetDigestTrimsTextToDefaultBudget() {
+        Assume.assumeFalse(Boolean.getBoolean(RowSetDigest.FULL_TEXT_PROP));
+        final RowSetDigest digest = new RowSetDigest();
+        digest.of(new boolean[]{false});
+        int keptRows = 0;
+        int keptChars = 0;
+        for (int i = 0; i < 100_000; i++) {
+            final String cell = "row " + i;
+            addRow(digest, cell);
+            final int rowChars = cell.length() + 2;
+            if (keptRows == i && keptChars + rowChars <= RowSetDigest.DEFAULT_MAX_TEXT_CHARS) {
+                keptRows++;
+                keptChars += rowChars;
+            }
+        }
+        Assert.assertEquals(100_000, digest.getRowCount());
+        Assert.assertEquals(keptRows, digest.getTextRowCount());
+        Assert.assertEquals(keptChars, digest.getText().length());
+    }
+
+    @Test
+    public void testRunnerReleasesResultsOnEveryAxis() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ax_l AS (SELECT (x % 100)::INT k, x::DOUBLE v FROM long_sequence(1_000))");
+            execute("CREATE TABLE ax_r AS (SELECT x::INT k, (x % 10)::INT g, 'v' s FROM long_sequence(100))");
+            execute("CREATE TABLE ax_t AS (SELECT timestamp_sequence('2024-01-01', 360_000_000) ts, x::DOUBLE v, 'v' s FROM long_sequence(240)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE sh_l AS (SELECT * FROM ax_l)");
+            execute("CREATE TABLE sh_r AS (SELECT * FROM ax_r)");
+            execute("CREATE TABLE sh_t AS (SELECT * FROM ax_t) TIMESTAMP(ts) PARTITION BY DAY");
+            final ObjList<FuzzTable> tables = new ObjList<>();
+            for (String name : new String[]{"l", "r", "t"}) {
+                tables.add(new FuzzTable("ax_" + name, new ObjList<>(), null,
+                        FuzzTableFactory.ParquetMode.NONE, null, null,
+                        new FuzzTable("sh_" + name, new ObjList<>(), null)));
+            }
+            final ObjList<String> names = new ObjList<>();
+            names.add("b0");
+            final ObjList<String> values = new ObjList<>();
+            values.add("none");
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, true, true, false, true, staticOverrides, true, tables, null);
+
+            // 10 rows, compared on the JIT, shadow, fused, map page, reference and bind axes
+            final String joinSql = "SELECT r.g, sum(l.v) v FROM ax_l l JOIN ax_r r ON l.k = r.k ORDER BY r.g";
+            QueryRunner.Result result = runner.run(new GeneratedQuery(joinSql, true)
+                    .withShape(QueryShape.HASH_JOIN_GROUP_BY)
+                    .withReference(joinSql)
+                    .withBind("SELECT r.g, sum(l.v) v FROM ax_l l JOIN ax_r r ON l.k = r.k WHERE r.s != :b0 ORDER BY r.g", names, values, null));
+            assertRunOk(result);
+            Assert.assertEquals(1, runner.getFusedAxisSelected());
+            final LongList expected = new LongList();
+            expected.add(0);
+            // the JIT-on rows stay for the bind axis
+            expected.add(10);
+            expected.add(20);
+            // the fused-off rows stay for the map page axis
+            expected.add(20);
+            for (int i = 0; i < 2 * QueryRunner.MAP_PAGE_VARIANTS_HASH_JOIN; i++) {
+                expected.add(30);
+            }
+            // reference, bind with JIT off and on
+            expected.add(20);
+            expected.add(20);
+            expected.add(20);
+            Assert.assertEquals(expected.toString(), runner.getRetainedRowsAtRuns().toString());
+
+            // 24 rows, compared on the JIT, shadow, map page, stream, reference, spelling and bind axes
+            final String sampleSql = "SELECT ts, sum(v) v FROM ax_t SAMPLE BY 1h";
+            result = runner.run(new GeneratedQuery(sampleSql, true)
+                    .withReference(sampleSql)
+                    .withSpelling("select ts, sum(v) v from ax_t sample by 1h")
+                    .withBind("SELECT ts, sum(v) v FROM ax_t WHERE s != :b0 SAMPLE BY 1h", names, values, null));
+            assertRunOk(result);
+            Assert.assertEquals(1, runner.getStreamAxisRuns());
+            Assert.assertEquals("[0,24,48,48,48,48,48,48,48]", runner.getRetainedRowsAtRuns().toString());
+        });
+    }
+
+    @Test
+    public void testRunnerReleasesResultsOnceCompared() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE rel_primary AS (SELECT x, x::STRING s FROM long_sequence(1_000))");
+            execute("CREATE TABLE rel_shadow AS (SELECT x, x::STRING s FROM long_sequence(1_000))");
+            final ObjList<FuzzTable> tables = new ObjList<>();
+            tables.add(new FuzzTable("rel_primary", new ObjList<>(), null,
+                    FuzzTableFactory.ParquetMode.NONE, null, null,
+                    new FuzzTable("rel_shadow", new ObjList<>(), null)));
+            final String sql = "SELECT x, s FROM rel_primary WHERE x > 0";
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, true, false, false, false, null, true, tables, null);
+
+            // JIT and shadow: the shadow run starts with the JIT-off pivot alone.
+            QueryRunner.Result result = runner.run(new GeneratedQuery(sql, true));
+            assertRunOk(result);
+            Assert.assertEquals("[0,1000,1000]", runner.getRetainedRowsAtRuns().toString());
+
+            // JIT, shadow, spelling and bind: the JIT-on rows stay for the bind axis as well.
+            final ObjList<String> names = new ObjList<>();
+            names.add("b0");
+            final ObjList<String> values = new ObjList<>();
+            values.add("none");
+            result = runner.run(new GeneratedQuery(sql, true)
+                    .withSpelling(sql)
+                    .withBind("SELECT x, s FROM rel_primary WHERE x > 0 AND s != :b0", names, values, null));
+            assertRunOk(result);
+            Assert.assertEquals("[0,1000,2000,2000,2000,2000]", runner.getRetainedRowsAtRuns().toString());
+        });
+    }
+
+    @Test
+    public void testRunnerReportsRowsOnlyOneSideReturned() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE div_primary AS (SELECT x, x / 3.0 v, (x / 3.0)::FLOAT4 f FROM long_sequence(1_000))");
+            execute("""
+                    CREATE TABLE div_shadow AS (
+                        SELECT
+                            x,
+                            CASE WHEN x = 500 THEN -1.0 WHEN x = 700 THEN x / 3.0 ELSE x / 3.0 * (1 + 1e-13) END v,
+                            CASE WHEN x = 500 THEN (x / 3.0)::FLOAT4 WHEN x = 700 THEN (-1.0)::FLOAT4 ELSE (x / 3.0 * 1.000001)::FLOAT4 END f
+                        FROM long_sequence(1_000)
+                    )""");
+            final ObjList<FuzzTable> tables = new ObjList<>();
+            tables.add(new FuzzTable("div_primary", new ObjList<>(), null,
+                    FuzzTableFactory.ParquetMode.NONE, null, null,
+                    new FuzzTable("div_shadow", new ObjList<>(), null)));
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, true, false, false, false, null, true, tables, null);
+            final QueryRunner.Result result = runner.run(new GeneratedQuery("SELECT x, v, f FROM div_primary", true));
+            Assert.assertTrue(result.isFailed());
+            // every shadow row drifts within the tolerance but 500, in v, and 700, in f
+            TestUtils.assertContains(result.getFailure().getMessage(), """
+                    storage divergence:
+                      rows only in primary (2):
+                        500\t166.66666666666666\t166.66667\t
+                        700\t233.33333333333334\t233.33333\t
+                      rows only in shadow  (2):
+                        500\t-1.0\t166.66667\t
+                        700\t233.33333333333334\t-1.0\t
+                      primary: ok, 1000 rows:
+                    """);
         });
     }
 
@@ -1966,11 +2627,46 @@ public class QueryFuzzTest extends AbstractCairoTest {
         }
     }
 
-    // One materialized row, as QueryRunner.materialize() writes it, without its newline.
+    private static void addRow(RowSetDigest digest, String... cells) {
+        for (int i = 0; i < cells.length; i++) {
+            if (digest.isFpColumn(i)) {
+                digest.addDouble(fpValue(cells[i]));
+            } else {
+                digest.addCell(cells[i]);
+            }
+        }
+        digest.endRow();
+    }
+
+    private static void assertRunOk(QueryRunner.Result result) {
+        if (result.isFailed() || result.isSkipped()) {
+            throw new AssertionError("run failed or skipped: " + result.getSkipReason(), result.getFailure());
+        }
+    }
+
+    private static double fpValue(String cell) {
+        try {
+            return Double.parseDouble(cell);
+        } catch (NumberFormatException e) {
+            return Double.NaN;
+        }
+    }
+
+    // Whether two rows of tab-separated cells match with the floating-point tolerance, the columns
+    // of fpColumnMask typed FLOAT/DOUBLE on both sides.
+    private static boolean isRowWithinFpTolerance(String a, String b, boolean[] fpColumnMask) {
+        return RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpColumnMask, a.split("\t", -1)),
+                rows(fpColumnMask, b.split("\t", -1)),
+                fpColumnMask
+        );
+    }
+
+    // The text of one row, as RowSetDigest keeps it, without its newline.
     private static String line(String... cells) {
         final StringSink sink = new StringSink();
         for (String cell : cells) {
-            QueryRunner.appendCell(sink, cell);
+            RowSetDigest.appendCell(sink, cell);
             sink.put('\t');
         }
         return sink.toString();
@@ -2086,6 +2782,20 @@ public class QueryFuzzTest extends AbstractCairoTest {
     @FunctionalInterface
     private interface ThrowingRunnable {
         void run() throws Exception;
+    }
+
+    private static String[] row(String... cells) {
+        return cells;
+    }
+
+    // A result of these rows, each FLOAT/DOUBLE cell valued as its text parses.
+    private static RowSetDigest rows(boolean[] fpColumnMask, String[]... rows) {
+        final RowSetDigest digest = new RowSetDigest();
+        digest.of(fpColumnMask);
+        for (String[] row : rows) {
+            addRow(digest, row);
+        }
+        return digest;
     }
 
     private static void setParallelFlags(SqlExecutionContext context, boolean[] flags) {

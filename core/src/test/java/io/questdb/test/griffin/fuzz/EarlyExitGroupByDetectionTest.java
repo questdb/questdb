@@ -24,12 +24,21 @@
 
 package io.questdb.test.griffin.fuzz;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByNotKeyedRecordCursorFactory;
+import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Locks in the two factory-shape predicates the query fuzzer's swallow oracle
@@ -101,6 +110,193 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFusedEmptyInnerBuildDetection() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // l has more rows than r so BuildChoice's primary orientation builds r and alternate builds l.
+            execute("INSERT INTO l SELECT (x % 5)::INT, x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20)");
+            execute("INSERT INTO r SELECT (x % 5)::INT, x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(5)");
+
+            // Non-keyed INNER JOIN with empty build via BuildChoice (alternate orientation builds empty l).
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE l.ts IN '2099-01-01'",
+                    true, true, 1, BuildChoiceExpectation.ALTERNATE
+            );
+            // Non-keyed INNER JOIN with empty build via BuildChoice (primary orientation builds empty r).
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.ts IN '2099-01-01'",
+                    true, true, 1, BuildChoiceExpectation.PRIMARY
+            );
+            // Non-keyed INNER JOIN with empty build via build-side filter (no BuildChoice).
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.k = -999",
+                    true, true, 1, BuildChoiceExpectation.NONE
+            );
+            // Non-keyed INNER JOIN with non-empty build: the cursor runs the probe.
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k",
+                    true, false, 1, BuildChoiceExpectation.NONE
+            );
+            // Non-keyed INNER JOIN with LIMIT 0: the cursor never builds (frozen == null).
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.k = -999 LIMIT 0",
+                    true, false, 0, BuildChoiceExpectation.NONE
+            );
+            // Non-keyed LEFT JOIN with empty build via ON-clause filter: build produces 0 rows, yet outer join still probes, so isOuter == true -> false.
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(r.k) FROM l LEFT JOIN r ON l.k = r.k AND r.ts IN '2099-01-01'",
+                    true, false, 1, BuildChoiceExpectation.NONE
+            );
+            // Non-keyed RIGHT JOIN with empty build via ON-clause filter: r is the build side and produces 0 rows, yet outer join still probes.
+            assertFusedProbeSkipped(
+                    "SELECT count(), count(l.k) FROM r RIGHT JOIN l ON r.k = l.k AND r.ts IN '2099-01-01'",
+                    true, false, 1, BuildChoiceExpectation.NONE
+            );
+            // Keyed INNER JOIN with empty build via BuildChoice (alternate orientation builds empty l).
+            assertFusedProbeSkipped(
+                    "SELECT l.k, count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE l.ts IN '2099-01-01' GROUP BY l.k",
+                    true, true, 0, BuildChoiceExpectation.ALTERNATE
+            );
+            // Keyed INNER JOIN with empty build via BuildChoice (primary orientation builds empty r).
+            assertFusedProbeSkipped(
+                    "SELECT l.k, count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.ts IN '2099-01-01' GROUP BY l.k",
+                    true, true, 0, BuildChoiceExpectation.PRIMARY
+            );
+            // Keyed INNER JOIN with empty build via build-side filter (no BuildChoice).
+            assertFusedProbeSkipped(
+                    "SELECT l.k, count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.k = -999 GROUP BY l.k",
+                    true, true, 0, BuildChoiceExpectation.NONE
+            );
+            // Keyed INNER JOIN with non-empty build: the cursor runs the probe and returns 5 groups.
+            assertFusedProbeSkipped(
+                    "SELECT l.k, count(), count(r.k) FROM l JOIN r ON l.k = r.k GROUP BY l.k",
+                    true, false, 5, BuildChoiceExpectation.NONE
+            );
+            // Keyed INNER JOIN with LIMIT 0: the cursor never builds (frozen == null).
+            assertFusedProbeSkipped(
+                    "SELECT l.k, count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE r.k = -999 GROUP BY l.k LIMIT 0",
+                    true, false, 0, BuildChoiceExpectation.NONE
+            );
+            // Keyed LEFT JOIN with empty build via ON-clause filter: outer join still probes and returns 5 groups.
+            assertFusedProbeSkipped(
+                    "SELECT l.k, count(), count(r.k) FROM l LEFT JOIN r ON l.k = r.k AND r.ts IN '2099-01-01' GROUP BY l.k",
+                    true, false, 5, BuildChoiceExpectation.NONE
+            );
+            // Non-fused plan (plain scan).
+            assertFusedProbeSkipped(
+                    "SELECT count() FROM l",
+                    false, false, 1, BuildChoiceExpectation.NONE
+            );
+            // Non-fused join (fused flag disabled).
+            sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+            try {
+                assertFusedProbeSkipped(
+                        "SELECT count(), count(r.k) FROM l JOIN r ON l.k = r.k WHERE l.ts IN '2099-01-01'",
+                        false, false, 1, BuildChoiceExpectation.NONE
+                );
+            } finally {
+                sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);
+            }
+        });
+    }
+
+    @Test
+    public void testFusedEmptyInnerBuildReconcileGuards() {
+        final QueryRunner runner = new QueryRunner(
+                engine, sqlExecutionContext,
+                false, false, false, false, false, null, true, new ObjList<>(), null
+        );
+        final String sql = "SELECT count() FROM l JOIN r ON l.k = r.k";
+        final RowSetDigest rows = new RowSetDigest();
+        rows.of(new boolean[]{false});
+        rows.addCell("0");
+        rows.endRow();
+        final RowSetDigest empty = new RowSetDigest();
+
+        final QueryRunner.Outcome succeedingEmptyInner = QueryRunner.Outcome.ok(
+                1, false, false, true, true, false, new boolean[0]
+        );
+        final QueryRunner.Outcome succeedingKeyedEmptyInner = QueryRunner.Outcome.ok(
+                0, false, false, true, true, false, new boolean[0]
+        );
+        final QueryRunner.Outcome succeedingNormalFused = QueryRunner.Outcome.ok(
+                1, false, false, true, false, false, new boolean[0]
+        );
+        final ImplicitCastException castError = ImplicitCastException.inconvertibleValue(
+                "101", ColumnType.LONG, ColumnType.DECIMAL
+        );
+        final QueryRunner.Outcome nonFusedCastError = QueryRunner.Outcome.error(
+                castError, "inconvertible", false, false, false
+        );
+        final QueryRunner.Outcome fusedCastError = QueryRunner.Outcome.error(
+                castError, "inconvertible", false, true, false
+        );
+        final QueryRunner.Outcome nonFusedRuntimeError = QueryRunner.Outcome.error(
+                new RuntimeException("boom"), "boom", false, false, false
+        );
+
+        // Non-fused ImplicitCastException vs succeeding empty-INNER fused plan is skipped in either order.
+        QueryRunner.Result r1 = runner.reconcilePair(
+                sql, nonFusedCastError, succeedingEmptyInner, empty, rows, true, "fused diff", "ordinary", "fused"
+        );
+        assertFalse(r1.isFailed());
+        assertTrue(r1.isSkipped());
+        assertEquals("fused-empty-inner-build ImplicitCastException", r1.getSkipReason());
+
+        QueryRunner.Result r2 = runner.reconcilePair(
+                sql, succeedingEmptyInner, nonFusedCastError, rows, empty, true, "fused diff", "fused", "ordinary"
+        );
+        assertFalse(r2.isFailed());
+        assertTrue(r2.isSkipped());
+        assertEquals("fused-empty-inner-build ImplicitCastException", r2.getSkipReason());
+
+        // Keyed empty-INNER fused plan (rowsRead == 0) must still take the fused-empty-inner-build
+        // guard rather than falling through to unsatisfiable-shortcircuit.
+        final String keyedSql = "SELECT l.k, count() FROM l JOIN r ON l.k = r.k GROUP BY l.k";
+        QueryRunner.Result r1Keyed = runner.reconcilePair(
+                keyedSql, nonFusedCastError, succeedingKeyedEmptyInner, empty, empty, true, "fused diff", "ordinary", "fused"
+        );
+        assertFalse(r1Keyed.isFailed());
+        assertTrue(r1Keyed.isSkipped());
+        assertEquals("fused-empty-inner-build ImplicitCastException", r1Keyed.getSkipReason());
+
+        QueryRunner.Result r2Keyed = runner.reconcilePair(
+                keyedSql, succeedingKeyedEmptyInner, nonFusedCastError, empty, empty, true, "fused diff", "fused", "ordinary"
+        );
+        assertFalse(r2Keyed.isFailed());
+        assertTrue(r2Keyed.isSkipped());
+        assertEquals("fused-empty-inner-build ImplicitCastException", r2Keyed.getSkipReason());
+
+        // Two fused runs (erroring side also fused) must NOT be skipped.
+        QueryRunner.Result r3 = runner.reconcilePair(
+                sql, fusedCastError, succeedingEmptyInner, empty, rows, true, "JIT diff", "jit-off", "jit-on"
+        );
+        assertTrue(r3.isFailed());
+        assertFalse(r3.isSkipped());
+
+        QueryRunner.Result r4 = runner.reconcilePair(
+                sql, succeedingEmptyInner, fusedCastError, rows, empty, true, "JIT diff", "jit-on", "jit-off"
+        );
+        assertTrue(r4.isFailed());
+        assertFalse(r4.isSkipped());
+
+        // Non-ImplicitCastException error must NOT be skipped.
+        QueryRunner.Result r5 = runner.reconcilePair(
+                sql, nonFusedRuntimeError, succeedingEmptyInner, empty, rows, true, "fused diff", "ordinary", "fused"
+        );
+        assertTrue(r5.isFailed());
+        assertFalse(r5.isSkipped());
+
+        // Succeeding fused plan that did not skip probing must NOT be skipped.
+        QueryRunner.Result r6 = runner.reconcilePair(
+                sql, nonFusedCastError, succeedingNormalFused, empty, rows, true, "fused diff", "ordinary", "fused"
+        );
+        assertTrue(r6.isFailed());
+        assertFalse(r6.isSkipped());
+    }
+
+    @Test
     public void testLimitOverStreamGroupByDetection() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -148,10 +344,62 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
         }
     }
 
+    private static HashJoinGroupByBuildChoiceRecordCursorFactory findBuildChoice(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof HashJoinGroupByBuildChoiceRecordCursorFactory choice) {
+                return choice;
+            }
+        }
+        return null;
+    }
+
+    private void assertFusedProbeSkipped(
+            String sql,
+            boolean expectedFused,
+            boolean expectedProbeSkipped,
+            int expectedRows,
+            BuildChoiceExpectation expectedBuildChoice
+    ) throws Exception {
+        try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
+            assertEquals("fused detection for: " + sql, expectedFused, QueryRunner.factoryHasFusedHashJoin(factory));
+            final HashJoinGroupByBuildChoiceRecordCursorFactory buildChoice = findBuildChoice(factory);
+            if (expectedBuildChoice == BuildChoiceExpectation.NONE) {
+                assertNull("unexpected BuildChoice for: " + sql, buildChoice);
+            } else {
+                assertNotNull("expected BuildChoice for: " + sql, buildChoice);
+            }
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                if (buildChoice != null) {
+                    assertEquals(
+                            "BuildChoice alternate selection for: " + sql,
+                            expectedBuildChoice == BuildChoiceExpectation.ALTERNATE,
+                            buildChoice.isAlternateChosen()
+                    );
+                }
+                // Before the first row is pulled, buildResult() has not run (frozen == null).
+                assertEquals("pre-build probe-skipped for: " + sql, false, QueryRunner.factorySkippedFusedProbe(factory));
+                int rowCount = 0;
+                while (cursor.hasNext()) {
+                    rowCount++;
+                }
+                assertEquals("row count for: " + sql, expectedRows, rowCount);
+                assertEquals("probe-skipped detection for: " + sql, expectedProbeSkipped, QueryRunner.factorySkippedFusedProbe(factory));
+            }
+            // After cursor.close(), atom.clear() clears frozen so isProbeSkipped() is false again.
+            assertEquals("post-close probe-skipped for: " + sql, false, QueryRunner.factorySkippedFusedProbe(factory));
+        }
+    }
+
     private void assertLimitOverStream(String sql, boolean expected) throws Exception {
         assertQuery(sql).noLeakCheck().assertsPlanContaining("Stream Group By");
         try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
             assertEquals("limit-over-stream detection for: " + sql, expected, QueryRunner.factoryHasLimitOverStream(factory));
         }
+    }
+
+    private enum BuildChoiceExpectation {
+        NONE,
+        PRIMARY,
+        ALTERNATE
     }
 }
