@@ -1082,6 +1082,13 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             // even texts up to k20000, at least one per 16, which fill it from 2,500 rows, through a
             // bitmap of dk's keys, 12,504 bytes, after the map's first 256. Each execution fails with
             // nothing left behind, and the factory runs on under no limit.
+            // The filtered build grows its heap by doubling on the owner, and each doubling holds the old
+            // block and the new one at once: under the second filter, more than the widening needs on top
+            // of what the execution holds once built. The payload copy, which the builds of 1,000 and
+            // 10,000 rows take only for a probe of at least 400 and 4,000 rows, more than the 249 and
+            // 2,499 that the client reads first, follows the build and holds its bytes through the
+            // widening. A probe ratio of 0 takes the copy, which lifts the limit above the build's peak.
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MIN_PROBE_RATIO, "0");
             final String join = "SELECT f.ts, f.sym, d.v FROM f LEFT JOIN (SELECT * FROM dk WHERE v % 2 = 0 AND v <= ";
             final String[] queries = {join + "2_000) d ON f.sym = d.sym", join + "20_000) d ON f.sym = d.sym"};
             final long[] firstReadRows = {249, 2_499};
@@ -1097,6 +1104,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                     try (RecordCursor cursor = openCursor(factory, firstReadRows[q], sqlExecutionContext)) {
                         Assert.assertEquals(firstReadRows[q], printRows(cursor, factory, firstReadRows[q], new StringSink()));
                         assertSlotCached(join1);
+                        Assert.assertTrue(sql, join1.getAtom().getStage(0).isPayloadCopied());
                         used = sqlExecutionContext.getMemoryTracker().getUsed();
                     }
                     final MemoryTracker tracker;
