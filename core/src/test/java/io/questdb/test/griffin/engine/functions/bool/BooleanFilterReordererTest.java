@@ -642,37 +642,41 @@ public class BooleanFilterReordererTest extends AbstractCairoTest {
     @Test
     public void testAllStringAndLikeComplexityOverrides() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (id INT, s STRING, v1 VARCHAR, v2 VARCHAR)");
+            execute("CREATE TABLE t (id INT, n INT, s STRING, v1 VARCHAR, v2 VARCHAR)");
             execute(
                     """
                             INSERT INTO t VALUES
-                                (1, 'prefix_middle_suffix', 'abcdefghij_prefix_middle_suffix', 'abcdefghij_prefix_middle_suffix'),
-                                (2, 'other', 'foo', 'bar')
+                                (1, 1, 'prefix_middle_suffix', 'abcdefghij_prefix_middle_suffix', 'abcdefghij_prefix_middle_suffix'),
+                                (2, 2, 'other', 'foo', 'bar')
                             """
             );
 
             bindVariableService.setVarchar(0, new io.questdb.std.str.Utf8String("abcdefghij_prefix_middle_suffix"));
             bindVariableService.setStr(1, "%middle%");
 
-            // Every string/LIKE/ILIKE/starts_with function must report higher complexity than `id > 0` and sort after it.
+            // Every string/LIKE/ILIKE/starts_with function must cost more than `id = n` and sort after it.
+            // `id = n` compares two columns and costs 2, what a function of two columns or bind variables
+            // costs without a getComplexity() override of its own: a two-argument function that lost its
+            // override ties with it and keeps its written place ahead of it, and so does a one-argument
+            // one, which costs 1.
             final String[][] cases = {
-                    {"v1 = v2", "filter: (0<id and v1=v2)"},
-                    {"v1 = $1", "filter: (0<id and v1=$0::varchar)"},
-                    {"s LIKE $2", "filter: (0<id and s ~ $1::string [case-sensitive])"},
-                    {"s LIKE '%suffix'", "filter: (0<id and s like %suffix)"},
-                    {"s ILIKE '%MIDDLE%'", "filter: (0<id and s ilike %middle%)"},
-                    {"s ILIKE '%SUFFIX'", "filter: (0<id and s ilike %suffix)"},
-                    {"s ILIKE 'PREFIX%'", "filter: (0<id and s ilike prefix%)"},
-                    {"v1 LIKE '%a%'", "filter: (0<id and v1 like %a%)"},
-                    {"v1 LIKE '%abcdefghij%'", "filter: (0<id and v1 like %abcdefghij%)"},
-                    {"v1 ILIKE '%MIDDLE%'", "filter: (0<id and v1 ilike %middle%)"},
-                    {"v1 ILIKE '%SUFFIX'", "filter: (0<id and v1 ilike %suffix)"},
-                    {"v1 ILIKE 'ABCDEFGHIJ%'", "filter: (0<id and v1 ilike abcdefghij%)"},
-                    {"starts_with(v1, v2)", "filter: (0<id and starts_with(v1, v2))"}
+                    {"v1 = v2", "filter: (id=n and v1=v2)"},
+                    {"v1 = $1", "filter: (id=n and v1=$0::varchar)"},
+                    {"s LIKE $2", "filter: (id=n and s ~ $1::string [case-sensitive])"},
+                    {"s LIKE '%suffix'", "filter: (id=n and s like %suffix)"},
+                    {"s ILIKE '%MIDDLE%'", "filter: (id=n and s ilike %middle%)"},
+                    {"s ILIKE '%SUFFIX'", "filter: (id=n and s ilike %suffix)"},
+                    {"s ILIKE 'PREFIX%'", "filter: (id=n and s ilike prefix%)"},
+                    {"v1 LIKE '%a%'", "filter: (id=n and v1 like %a%)"},
+                    {"v1 LIKE '%abcdefghij%'", "filter: (id=n and v1 like %abcdefghij%)"},
+                    {"v1 ILIKE '%MIDDLE%'", "filter: (id=n and v1 ilike %middle%)"},
+                    {"v1 ILIKE '%SUFFIX'", "filter: (id=n and v1 ilike %suffix)"},
+                    {"v1 ILIKE 'ABCDEFGHIJ%'", "filter: (id=n and v1 ilike abcdefghij%)"},
+                    {"starts_with(v1, v2)", "filter: (id=n and starts_with(v1, v2))"}
             };
 
             for (String[] testCase : cases) {
-                assertQuery("SELECT id FROM t WHERE " + testCase[0] + " AND id > 0")
+                assertQuery("SELECT id FROM t WHERE " + testCase[0] + " AND id = n")
                         .noLeakCheck()
                         .withPlanContaining(testCase[1])
                         .returns("""
@@ -682,16 +686,16 @@ public class BooleanFilterReordererTest extends AbstractCairoTest {
             }
 
             // EqVarcharStrFunctionFactory.Func and EmptyCheckFunc report COMPLEXITY_STRING_EQ:
-            // they sort after `id > 0` and before `LIKE '%...%'`.
-            assertQuery("SELECT id FROM t WHERE v1 = s AND id > 0")
+            // they sort after `id = n` and before `LIKE '%...%'`.
+            assertQuery("SELECT id FROM t WHERE v1 LIKE '%a%' AND v1 = s AND id = n")
                     .noLeakCheck()
-                    .withPlanContaining("filter: (0<id and s=v1)")
+                    .withPlanContaining("filter: (id=n and s=v1 and v1 like %a%)")
                     .returns("""
                             id
                             """);
-            assertQuery("SELECT id FROM t WHERE v1 LIKE '%a%' AND v1 <> '' AND id > 0")
+            assertQuery("SELECT id FROM t WHERE v1 LIKE '%a%' AND v1 <> '' AND id = n")
                     .noLeakCheck()
-                    .withPlanContaining("filter: (0<id and v1!='' and v1 like %a%)")
+                    .withPlanContaining("filter: (id=n and v1!='' and v1 like %a%)")
                     .returns("""
                             id
                             1
