@@ -122,7 +122,9 @@ public class LineWalAppender implements QuietCloseable {
         TableRecordMetadata metadata = writer.getMetadata();
 
         long timestamp = parser.getTimestamp();
-        if (timestamp != LineTcpParser.NULL_TIMESTAMP) {
+        // a line without a timestamp takes the server's time, unless a field names the designated timestamp column
+        boolean isServerTimestamp = timestamp == LineTcpParser.NULL_TIMESTAMP;
+        if (!isServerTimestamp) {
             timestamp = fromDesignatedTimestamp(
                     tud.getTimestampDriver(),
                     timestamp,
@@ -150,6 +152,7 @@ public class LineWalAppender implements QuietCloseable {
                                     ent.getUnit(),
                                     tud.getTableNameUtf16()
                             );
+                            isServerTimestamp = false;
                             ld.addColumnType(DUPLICATED_COLUMN, ColumnType.UNDEFINED);
                         } else {
                             ld.addColumnType(columnWriterIndex, metadata.getColumnType(columnWriterIndex));
@@ -165,6 +168,12 @@ public class LineWalAppender implements QuietCloseable {
                     if (autoCreateNewColumns && TableUtils.isValidColumnName(columnNameUtf16, maxFileNameLength)) {
                         columnWriterIndex = metadata.getColumnIndexQuiet(columnNameUtf16);
                         if (columnWriterIndex < 0) {
+                            if (writer.getTableToken().isMatView()) {
+                                // A backfill into a materialized view writes the view's columns. The view's columns
+                                // change only through ALTER MATERIALIZED VIEW, which checks the change against the
+                                // view's SQL.
+                                throw matViewColumnNotFound(columnNameUtf16, tud.getTableNameUtf16());
+                            }
                             securityContext.authorizeAlterTableAddColumn(writer.getTableToken());
                             try {
                                 int newColumnType = ld.getColumnType(ld.getColNameUtf8(), ent);
@@ -207,6 +216,13 @@ public class LineWalAppender implements QuietCloseable {
             }
         }
 
+        if (isServerTimestamp && writer.getTableToken().isMatView()) {
+            // The server's time lies past every floor of the view's frozen zone by at least the REFRESH LIMIT, at every
+            // retry, so the view's commit would refuse the row whatever the boundary is. The line is refused here, as
+            // a client error, after what that commit runs first, the insert authorization.
+            tud.authorizeCommit();
+            throw matViewRowWithoutTimestamp(tud.getTableNameUtf16());
+        }
         TableWriter.Row r = writer.newRow(timestamp);
         try {
             for (int i = 0; i < entCount; i++) {

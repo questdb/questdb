@@ -44,10 +44,22 @@ public class MatViewColumnTypeChangeTest extends AbstractCairoTest {
             execute("CREATE MATERIALIZED VIEW mv AS SELECT ts, max(x) m FROM base SAMPLE BY 1h");
             drainWalAndMatViewQueues();
 
+            // the view stays valid through the base column's type change, and refresh copies the LONG results
+            // into its INT column
             execute("ALTER TABLE base ALTER COLUMN x TYPE LONG");
             execute("INSERT INTO base VALUES ('2024-01-01T02:00:00.000000Z', 9)");
             drainWalAndMatViewQueues();
-            assertViewStatus("invalid\tchange column type operation\n");
+            assertViewStatus("valid\t\n");
+            assertQuery("SELECT ts, m, typeOf(m) FROM mv")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tm\ttypeOf
+                            2024-01-01T00:00:00.000000Z\t5\tINT
+                            2024-01-01T01:00:00.000000Z\t7\tINT
+                            2024-01-01T02:00:00.000000Z\t9\tINT
+                            """);
 
             execute("REFRESH MATERIALIZED VIEW mv FULL");
             drainWalAndMatViewQueues();
@@ -77,7 +89,7 @@ public class MatViewColumnTypeChangeTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             execute("REFRESH MATERIALIZED VIEW mv FULL");
             drainWalAndMatViewQueues();
-            assertViewStatus("invalid\t[-1]: view column type does not match its query, recreate the view [column=f, view=LONG, query=SYMBOL]\n");
+            assertViewStatus("invalid\t[-1]: inconvertible types: SYMBOL -> LONG [from=f, to=f]\n");
 
             execute("DROP MATERIALIZED VIEW mv");
             execute("CREATE MATERIALIZED VIEW mv AS SELECT ts, first(x) f FROM base SAMPLE BY 1h");
@@ -119,7 +131,7 @@ public class MatViewColumnTypeChangeTest extends AbstractCairoTest {
                     .returns("""
                             view_name\tview_status\tinvalidation_reason
                             mv_count\tvalid\t
-                            mv_first\tinvalid\t[-1]: view column type does not match its query, recreate the view [column=f, view=LONG, query=LONG256]
+                            mv_first\tinvalid\t[-1]: inconvertible types: LONG256 -> LONG [from=f, to=f]
                             """);
             assertQuery("SELECT * FROM mv_first")
                     .noLeakCheck()

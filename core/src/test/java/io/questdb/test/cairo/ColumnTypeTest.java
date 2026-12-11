@@ -254,6 +254,17 @@ public class ColumnTypeTest {
         Assert.assertFalse(ColumnType.isDecimal(ColumnType.GEOHASH));
     }
 
+    @Test
+    public void testIsGeoHashOfArrayOfEveryDimensionality() {
+        // an array type keeps its dimensionality in the bits that hold the geohash flag of a geohash type
+        for (int nDims = 1; nDims <= ColumnType.ARRAY_NDIMS_LIMIT; nDims++) {
+            Assert.assertFalse(String.valueOf(nDims), ColumnType.isGeoHash(ColumnType.encodeArrayType(ColumnType.DOUBLE, nDims)));
+        }
+        for (int bits = 1; bits <= ColumnType.GEOLONG_MAX_BITS; bits++) {
+            Assert.assertTrue(String.valueOf(bits), ColumnType.isGeoHash(ColumnType.getGeoHashTypeWithBits(bits)));
+        }
+    }
+
     private void callGetterForType(Function func, short type) {
         switch (type) {
             case ColumnType.BOOLEAN -> func.getBool(null);

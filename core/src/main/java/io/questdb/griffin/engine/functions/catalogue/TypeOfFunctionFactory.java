@@ -69,7 +69,7 @@ public class TypeOfFunctionFactory implements FunctionFactory {
         if (argType == VARCHAR) {
             return bindContext.nextConstant().ofVarchar(UTF8_VARCHAR, position);
         }
-        if (isDecimal(argType)) {
+        if (isDecimal(argType) || isArray(argType)) {
             return bindContext.nextConstant().ofString(nameOf(argType), position);
         }
         final Function result = TYPE_NAMES.get(argType);
@@ -111,8 +111,9 @@ public class TypeOfFunctionFactory implements FunctionFactory {
             final Function result;
             if (isNull(argType)) {
                 result = NULL;
-            } else if (isDecimal(argType)) {
-                // there are thousands of DECIMAL(p,s) types, resolve the name on demand
+            } else if (isDecimal(argType) || isArray(argType)) {
+                // there are thousands of DECIMAL(p,s) types and an array type for each dimensionality, resolve the
+                // name on demand
                 result = new StrConstant(nameOf(argType));
             } else {
                 result = TYPE_NAMES.get(argType);

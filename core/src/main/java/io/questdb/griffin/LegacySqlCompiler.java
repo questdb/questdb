@@ -25,7 +25,10 @@
 
 package io.questdb.griffin;
 
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -35,6 +38,18 @@ import org.jetbrains.annotations.Nullable;
  * query stays valid while the lease lasts.
  */
 public interface LegacySqlCompiler extends QuietCloseable {
+
+    /**
+     * Returns the SQL of a materialized view with explicit column names, as {@link SqlCompiler#addExplicitColumnNames}
+     * does, compiling it as the legacy planner refreshes the view.
+     */
+    @Nullable
+    String addExplicitColumnNames(
+            MatViewDefinition viewDefinition,
+            ObjList<CharSequence> viewColumnNames,
+            SqlExecutionContext executionContext,
+            GenericRecordMetadata sqlColumns
+    );
 
     @NotNull
     CompiledQuery compile(@NotNull CharSequence sqlText, @NotNull SqlExecutionContext executionContext) throws SqlException;

@@ -480,12 +480,14 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
                     .fails(0, "cannot create RECORD-type column [column=r]");
             Assert.assertNull(engine.getTableTokenIfExists("bad_v_rec"));
 
-            assertQuery("CREATE MATERIALIZED VIEW bad_mv AS (SELECT ts, count(), tables() FROM base_mv SAMPLE BY 1h) PARTITION BY DAY")
+            // a materialized view requires an alias of every computed column first
+            final String badMv = "CREATE MATERIALIZED VIEW bad_mv AS (SELECT ts, count() c, tables() t FROM base_mv SAMPLE BY 1h) PARTITION BY DAY";
+            assertQuery(badMv)
                     .noLeakCheck()
-                    .fails(56, "cursor function cannot be used as a column [column=tables]");
+                    .fails(badMv.indexOf("tables()"), "cursor function cannot be used as a column [column=t]");
             Assert.assertNull(engine.getTableTokenIfExists("bad_mv"));
 
-            assertQuery("CREATE MATERIALIZED VIEW bad_mv_iv AS (SELECT ts, count(), interval('2024-01-01', '2024-01-02') iv FROM base_mv SAMPLE BY 1h) PARTITION BY DAY")
+            assertQuery("CREATE MATERIALIZED VIEW bad_mv_iv AS (SELECT ts, count() c, interval('2024-01-01', '2024-01-02') iv FROM base_mv SAMPLE BY 1h) PARTITION BY DAY")
                     .noLeakCheck()
                     .fails(0, "cannot create INTERVAL-type column [column=iv]");
             Assert.assertNull(engine.getTableTokenIfExists("bad_mv_iv"));

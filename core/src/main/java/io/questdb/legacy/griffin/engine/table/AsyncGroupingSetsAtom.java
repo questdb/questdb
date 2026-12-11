@@ -239,8 +239,15 @@ public class AsyncGroupingSetsAtom implements StatefulAtom, Reopenable, Closeabl
         for (int i = 0, n = allocators.size(); i < n; i++) {
             Misc.clear(allocators.getQuick(i));
         }
-        filterContext.clear();
+        // The page frame sequence clears the atom only once no task runs, so no worker still reads
+        // these functions here.
+        Throwable failure = Function.cursorClosedBestEffort(null, ownerKeyFunctions);
+        failure = Function.cursorClosedBestEffort(failure, ownerGroupByFunctions);
+        failure = PerWorkerFunctionList.cursorClosedEachBestEffort(failure, perWorkerKeyFunctions);
+        failure = PerWorkerFunctionList.cursorClosedEachBestEffort(failure, perWorkerGroupByFunctions);
+        failure = Misc.clearBestEffort(failure, filterContext);
         memoryTracker = null;
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public AsyncFilterContext getFilterContext() {

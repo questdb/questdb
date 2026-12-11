@@ -198,7 +198,8 @@ public final class AsOfJoinIndexedRecordCursorFactory extends AbstractJoinRecord
                         symbolKey,
                         null,
                         slaveTimeFrame.getTimestampLo(),
-                        Math.min(slaveTimeFrame.getTimestampHi() - 1, slaveTimestampHi)
+                        Math.min(slaveTimeFrame.getTimestampHi() - 1, slaveTimestampHi),
+                        circuitBreaker
                 );
                 if (sourceCursor != null) {
                     try (sourceCursor) {
@@ -246,11 +247,10 @@ public final class AsOfJoinIndexedRecordCursorFactory extends AbstractJoinRecord
                 }
 
                 // no match in this frame, try the previous frame
-                if (!slaveTimeFrameCursor.prev()) {
+                if (!slaveTimeFrameCursor.openPrev()) {
                     record.hasSlave(false);
                     return;
                 }
-                slaveTimeFrameCursor.open();
                 frameIndex = slaveTimeFrame.getFrameIndex();
                 rowMax = slaveTimeFrame.getRowHi() - 1;
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();

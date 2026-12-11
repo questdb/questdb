@@ -25,7 +25,9 @@
 package io.questdb.legacy.cairo.pool;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.pool.AbstractMultiTenantPool;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.pool.PoolTenant;
@@ -40,6 +42,8 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.legacy.griffin.ExpressionParserListener;
+import io.questdb.legacy.griffin.MatViewQueryValidator;
+import io.questdb.legacy.griffin.MatViewSqlValidator;
 import io.questdb.legacy.griffin.QueryBuilder;
 import io.questdb.legacy.griffin.SqlCompiler;
 import io.questdb.legacy.griffin.SqlCompilerFactory;
@@ -51,6 +55,7 @@ import io.questdb.legacy.griffin.model.InsertModel;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
@@ -136,8 +141,27 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         }
 
         @Override
+        public @Nullable String addExplicitColumnNames(
+                MatViewDefinition viewDefinition,
+                ObjList<CharSequence> viewColumnNames,
+                SqlExecutionContext executionContext,
+                GenericRecordMetadata sqlColumns
+        ) {
+            return delegate.addExplicitColumnNames(viewDefinition, viewColumnNames, executionContext, sqlColumns);
+        }
+
+        @Override
         public void clear() {
             delegate.clear();
+        }
+
+        @Override
+        public void collectMatViewBareSelectNames(
+                MatViewDefinition viewDefinition,
+                SqlExecutionContext executionContext,
+                LowerCaseCharSequenceHashSet sink
+        ) throws SqlException {
+            delegate.collectMatViewBareSelectNames(viewDefinition, executionContext, sink);
         }
 
         @Override
@@ -334,6 +358,28 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         @Override
         public void updateTableToken(TableToken tableToken) {
             this.tableToken = tableToken;
+        }
+
+        @Override
+        public void compileMatViewSql(
+                SqlExecutionContext executionContext,
+                CharSequence matViewName,
+                String sql,
+                int sqlPosition,
+                MatViewQueryValidator validator
+        ) throws SqlException {
+            delegate.compileMatViewSql(executionContext, matViewName, sql, sqlPosition, validator);
+        }
+
+        @Override
+        public void validateMatViewSql(
+                MatViewDefinition viewDefinition,
+                boolean isCompiling,
+                boolean isReadingBareNamesAsColumns,
+                SqlExecutionContext executionContext,
+                MatViewSqlValidator validator
+        ) throws SqlException {
+            delegate.validateMatViewSql(viewDefinition, isCompiling, isReadingBareNamesAsColumns, executionContext, validator);
         }
     }
 }

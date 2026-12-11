@@ -4030,6 +4030,19 @@ public class ArrayTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullArrayCastOfEveryDimensionality() throws Exception {
+        // an array type keeps its dimensionality in the bits that hold the geohash flag of a geohash type, so a type
+        // of 5 to 8, 13 to 16, 21 to 24 or 29 to 32 dimensions must not read as a geohash
+        for (int nDims = 1; nDims <= ColumnType.ARRAY_NDIMS_LIMIT; nDims++) {
+            final String type = "DOUBLE" + "[]".repeat(nDims);
+            assertQuery("SELECT CAST(NULL AS " + type + ") a, NULL::" + type + " b, typeOf(CAST(NULL AS " + type + ")) t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("a\tb\tt\nnull\tnull\t" + type + "\n");
+        }
+    }
+
+    @Test
     public void testNullArrayComparisons() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("SELECT (null::double[] = null::double[]) eq FROM long_sequence(1)")

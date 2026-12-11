@@ -235,8 +235,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
         int baseOrder = base.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
         final int order;
         if (limitLoFunction != null) {
-            limitLoFunction.init(frameSequence.getSymbolTableSource(), executionContext);
-            rowsRemaining = limitLoFunction.getLong(null);
+            rowsRemaining = readLimitLo(executionContext);
             // A NULL limit means "no limit", matching the unfiltered path (an unset LIMIT :lim
             // bind variable reaches here as NULL). Numbers.LONG_NULL is Long.MIN_VALUE, so it has
             // to be recognised before the sign flip below: negating it overflows back to a
@@ -362,8 +361,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
         int order;
         if (limitLoFunction != null) {
             try {
-                limitLoFunction.init(frameSequence.getSymbolTableSource(), sink.getExecutionContext());
-                rowsRemaining = limitLoFunction.getLong(null);
+                rowsRemaining = readLimitLo(sink.getExecutionContext());
             } catch (Exception e) {
                 rowsRemaining = Long.MAX_VALUE;
             }
@@ -402,7 +400,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         final PageFrameSequence<AsyncJitFilterAtom> frameSequence = task.getFrameSequence(AsyncJitFilterAtom.class);
         final AsyncJitFilterAtom atom = frameSequence.getAtom();
         final DirectLongList rows = task.getFilteredRows();
@@ -417,8 +415,12 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
                 frameMemory = task.populateFrameMemory(atom.getFilterUsedColumnIndexes());
+                // A frame whose row count is inexact reports its decoded count once populated.
+                frameRowCount = task.getFrameRowCount();
             } else {
                 frameMemory = task.populateFrameMemory();
+                // A frame whose row count is inexact reports its decoded count once populated.
+                frameRowCount = task.getFrameRowCount();
             }
             record.init(frameMemory);
 
@@ -541,6 +543,17 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
         failure = Misc.freeObjListBestEffort(failure, bindVarFunctions);
         failure = Misc.freeBestEffort(failure, limitLoFunction);
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    // Each call reads the limit once, so it releases the function's cursor state as soon as it has
+    // the value.
+    private long readLimitLo(SqlExecutionContext executionContext) throws SqlException {
+        try {
+            limitLoFunction.init(frameSequence.getSymbolTableSource(), executionContext);
+            return limitLoFunction.getLong(null);
+        } finally {
+            limitLoFunction.cursorClosed();
+        }
     }
 
     private static Throwable freeRecordsBestEffort(

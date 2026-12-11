@@ -333,7 +333,19 @@ public final class ExpiryPolicyBinder implements Mutable {
         }
     }
 
-    private static void checkTextConvertsToColumnType(CharSequence value, int columnType) {
+    private static void checkTextConvertsToColumnType(CharSequence value, int constantType, int columnType) {
+        if (constantType == ColumnType.CHAR && value.length() == 1) {
+            switch (ColumnType.tagOf(columnType)) {
+                // a CHAR converts to a number as a digit, see SqlUtil.implicitCastCharAsType()
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT,
+                     ColumnType.DOUBLE -> {
+                    SqlUtil.implicitCastCharAsType(value.charAt(0), columnType);
+                    return;
+                }
+                default -> {
+                }
+            }
+        }
         switch (ColumnType.tagOf(columnType)) {
             case ColumnType.BYTE -> SqlUtil.implicitCastStrAsByte(value);
             case ColumnType.SHORT -> SqlUtil.implicitCastStrAsShort(value);
@@ -699,7 +711,7 @@ public final class ExpiryPolicyBinder implements Mutable {
                                     .put(']');
                         }
                     } else if (isTextConstant) {
-                        checkTextConvertsToColumnType(GenericLexer.unquote(constant.token), columnType);
+                        checkTextConvertsToColumnType(GenericLexer.unquote(constant.token), constantType, columnType);
                     }
                 }
             }

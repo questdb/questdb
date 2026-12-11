@@ -103,6 +103,9 @@ final class BindContext implements Mutable {
     // The views whose bodies the binder is binding, outermost first, see SqlBinder.bindQuery(): a model binding with
     // none is of the query's own text, see promoteNoArgFunctions().
     final ObjList<SqlExecutionContext.TableFunctionView> expandedViews = new ObjList<>();
+    // Whether promoteNoArgFunctions() rejects a bare name of the query's own text that names a zero-argument function,
+    // see SqlBinder.setRejectingBareNoArgCalls(). clear() leaves it as it is: the caller that sets it resets it.
+    boolean isRejectingBareNoArgCalls;
     // Whether the statement binding is the SELECT of a view definition, whose dependencies the binder collects, see
     // SqlBinder.setViewDefinitionCompile(). clear() leaves it as it is: the caller that sets it resets it.
     boolean isViewDefinitionCompile;
@@ -692,11 +695,19 @@ final class BindContext implements Mutable {
      * A bare name of a select list that no column matches reads as a call to the zero-argument function of that name
      * in the SQL of a regular view inlined into the query, so that the view means the same wherever it is read. In the
      * query's own text it does only while the context allows it, and stays a column reference otherwise, which fails to
-     * resolve. The sink records each bare name of the query's own text that reads as a call.
+     * resolve. While {@link #isRejectingBareNoArgCalls} is set, such a name of the query's own text fails at once, with
+     * the parentheses the call needs in the error. The sink records each bare name of the query's own text that reads
+     * as a call.
      */
-    void promoteNoArgFunctions(QueryModel model, OutputSchema scope, CharSequence alias, SqlExecutionContext executionContext) {
+    void promoteNoArgFunctions(
+            QueryModel model,
+            OutputSchema scope,
+            CharSequence alias,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final boolean isOwnText = expandedViews.size() == 0;
-        if (isOwnText && !executionContext.allowBareNoArgFunctionCalls()) {
+        final boolean isRejecting = isOwnText && isRejectingBareNoArgCalls;
+        if (isOwnText && !isRejecting && !executionContext.allowBareNoArgFunctionCalls()) {
             return;
         }
         SelectOverrides overrides = null;
@@ -705,6 +716,10 @@ final class BindContext implements Mutable {
             if (expression.type == ExpressionNode.LITERAL && !expression.isWildcard()
                     && FunctionBinder.findColumn(expression, scope, alias) == -1
                     && functionBinder.isNoArgCall(expression)) {
+                if (isRejecting) {
+                    throw SqlException.$(expression.position, expression.token).put(" is not a column; write ")
+                            .put(expression.token).put("() to call the function");
+                }
                 if (overrides == null) {
                     overrides = selectOverrides(model);
                     overrides.ensureAsts(model);

@@ -581,6 +581,15 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         binder.setBareNoArgCallSink(isRecording ? bareNoArgCallNames : null, isRecording ? bareNoArgCallPositions : null);
     }
 
+    /**
+     * Makes binding reject a bare name of the statement's own select list that names no column but a zero-argument
+     * function, with the parentheses the call needs in the error, until the caller resets it, see
+     * {@link SqlBinder#setRejectingBareNoArgCalls}.
+     */
+    void setRejectingBareNoArgCalls(boolean isRejectingBareNoArgCalls) {
+        binder.setRejectingBareNoArgCalls(isRejectingBareNoArgCalls);
+    }
+
     void setCreateTableSelectCompile(boolean isCreateTableSelectCompile) {
         this.isCreateTableSelectCompile = isCreateTableSelectCompile;
     }

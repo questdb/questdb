@@ -355,11 +355,15 @@ public class LineTcpMeasurementScheduler implements Closeable {
                     // continue to next line
                     return false;
                 }
+                if (TableUpdateDetails.isCleanRowRefusal(ex.getReason())) {
+                    // The table refused the sender's rows at the max-uncommitted-rows commit and rolled them back: bad
+                    // data, not a writer fault, so the line that met the commit is refused like any other bad line.
+                    tud.setWriterInError();
+                    throw refusedLine(measurementName, ((CairoException) ex.getReason()).getFlyweightMessage());
+                }
                 handleWriterException(measurementName, tud, ex);
             } catch (LineProtocolException ex) {
-                throw CairoException.nonCritical().put("could not write ILP message [tableName=").put(measurementName)
-                        .put(", error=").put(ex.getFlyweightMessage())
-                        .put(']');
+                throw refusedLine(measurementName, ex.getFlyweightMessage());
             } catch (Throwable ex) {
                 handleWriterException(measurementName, tud, ex);
             }
@@ -401,6 +405,13 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 .I$();
         throw CairoException.critical(0).put("could not write ILP message to WAL [tableName=").put(measurementName)
                 .put(", error=").put(Misc.getMessageOrClassName(ex))
+                .put(']');
+    }
+
+    // A non-critical error, so that the connection logs the refused line as an error, not as a server fault.
+    private static CairoException refusedLine(DirectUtf8Sequence measurementName, CharSequence error) {
+        return CairoException.nonCritical().put("could not write ILP message [tableName=").put(measurementName)
+                .put(", error=").put(error)
                 .put(']');
     }
 
@@ -579,7 +590,9 @@ public class LineTcpMeasurementScheduler implements Closeable {
                             }
                             continue; // go for another spin
                         }
-                        if (tableToken.getType() != TableToken.Type.TABLE) {
+                        // A mat view with a REFRESH LIMIT accepts direct backfill into its frozen
+                        // zone, so it is the one non-TABLE kind this gate lets through.
+                        if (tableToken.getType() != TableToken.Type.TABLE && !engine.isBackfillableMatView(tableToken)) {
                             throw CairoException.nonCritical()
                                     .put("cannot modify ").put(tableToken.getType().keyword()).put(" [view=")
                                     .put(tableToken.getTableName())

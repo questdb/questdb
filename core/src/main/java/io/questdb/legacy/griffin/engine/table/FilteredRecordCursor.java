@@ -24,6 +24,7 @@
 
 package io.questdb.legacy.griffin.engine.table;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
@@ -45,7 +46,9 @@ class FilteredRecordCursor implements RecordCursor {
 
     @Override
     public void close() {
-        Misc.free(base);
+        Throwable cleanupFailure = Misc.freeBestEffort(null, base);
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, filter);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     @Override

@@ -182,7 +182,6 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
     private boolean isCountedByMatch;
     // True when the open cursor's build counted its key rows on the workers, in a round of tasks.
     private boolean isCountedInRounds;
-    private boolean isFiltersInitialized;
     private boolean isFunctionsInitialized;
     private boolean isPayloadCopied;
     // The rows of the open cursor's build that come from Parquet frames, among the rows the build
@@ -339,27 +338,9 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                 failure = th;
             }
         }
-        if (isFiltersInitialized) {
-            isFiltersInitialized = false;
-            Function ownerFilter = filterContext.getFilter(-1);
-            failure = cursorClosed(failure, ownerFilter);
-            for (int i = 0; i < slots.size() - 1; i++) {
-                Function workerFilter = filterContext.getFilter(i);
-                if (workerFilter != ownerFilter) {
-                    failure = cursorClosed(failure, workerFilter);
-                }
-            }
-        }
+        // filterContext.clear() and buildFilterContext.clear() below release their own filters
         if (isBuildFiltersInitialized) {
             isBuildFiltersInitialized = false;
-            Function ownerBuildFilter = buildFilterContext.getFilter(-1);
-            failure = cursorClosed(failure, ownerBuildFilter);
-            for (int i = 0, n = buildFilterContext.getPerWorkerMemoryPools().size(); i < n; i++) {
-                Function workerBuildFilter = buildFilterContext.getFilter(i);
-                if (workerBuildFilter != ownerBuildFilter) {
-                    failure = cursorClosed(failure, workerBuildFilter);
-                }
-            }
             failure = cursorClosed(failure, buildOnFilter);
             if (workerBuildOnFilters != null) {
                 for (int i = 0, n = workerBuildOnFilters.size(); i < n; i++) {
@@ -547,6 +528,16 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
     }
 
     /**
+     * True when this execution built an empty INNER hash table and therefore skipped probing; see
+     * {@link #isProbeNeeded()}. False until the cursor builds, for outer joins, and for non-empty
+     * builds.
+     */
+    @TestOnly
+    public boolean isProbeSkipped() {
+        return !isOuter && frozen != null && frozen.getRowCount() == 0;
+    }
+
+    /**
      * True when the open cursor's translation cache of the key-th SYMBOL key pair was filled from
      * the build dictionary rather than opened unresolved; see {@link SymbolKeyTranslator}. False
      * until the cursor builds, and for a factory without that many SYMBOL key pairs.
@@ -606,7 +597,6 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                 }
                 slot.bindSymbols(symbolTableSource, buildSymbols);
             }
-            isFiltersInitialized = true;
             filterContext.initFilters(symbolTableSource, executionContext);
             isFunctionsInitialized = true;
             // A slot resolves a function's symbol tables through the two open scans, so the
@@ -768,7 +758,8 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                 final Slot slot = atom.getSlot(slotId);
                 final PageFrameMemoryRecord record = slot.buildRecord;
                 record.init(frameMemory);
-                final long rowCount = atom.buildFrames.getFrameRowCount(frameIndex);
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                final long rowCount = frameMemory.getRowCount();
                 if (atom.isBuildFiltered) {
                     final DirectLongList rows = atom.buildFilterContext.getFilteredRows(slotId);
                     atom.filterBuildFrame(slotId, frameMemory, record, rowCount, rows);
@@ -841,16 +832,18 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
             roundTaskRowCounts.add(buildFrames.getFrameRowCount(frameIndex));
         }
         // Frames that keep every row may go straight to the heap, which takes their rows up front.
+        // A frame whose row count is inexact cannot: its region would be sized by its declared span.
+        final boolean isChunked = isFiltered || buildFrames.getAddressCache().hasInexactFrames();
         if (isKeyStaged) {
             mapBuild.open(memoryTracker, circuitBreaker);
-            if (isFiltered) {
+            if (isChunked) {
                 mapBuild.beginPartitioning(frameCount, buildFrames.getRowCount(), rowsPerPartition);
             } else {
                 mapBuild.beginUnfilteredPartitioning(roundTaskRowCounts, rowsPerPartition);
             }
         } else {
             intBuild.open(memoryTracker, circuitBreaker);
-            if (isFiltered) {
+            if (isChunked) {
                 intBuild.beginPartitioning(frameCount, buildFrames.getRowCount(), rowsPerPartition);
             } else {
                 intBuild.beginUnfilteredPartitioning(roundTaskRowCounts, rowsPerPartition);
@@ -913,7 +906,8 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             final PageFrameMemory frameMemory = pool.navigateTo(frameIndex);
             buildRecord.init(frameMemory);
-            final long rowCount = buildFrames.getFrameRowCount(frameIndex);
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            final long rowCount = frameMemory.getRowCount();
             try {
                 if (isFiltered) {
                     filterBuildFrame(-1, frameMemory, buildRecord, rowCount, rows);

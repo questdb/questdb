@@ -120,8 +120,23 @@ class ExtraNullColumnRecordCursor implements RecordCursor {
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return baseCursor.sizeEstimate();
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return baseCursor.sizeUpperBound();
     }
 
     @Override

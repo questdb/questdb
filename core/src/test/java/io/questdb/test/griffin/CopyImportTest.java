@@ -30,6 +30,7 @@ import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.text.Atomicity;
+import io.questdb.cutlass.text.CopyImportContext;
 import io.questdb.cutlass.text.CopyImportRequestJob;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -72,6 +73,152 @@ public class CopyImportTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCopySerialAfterDropColumnErrors() throws Exception {
+        final String oldInputRoot = inputRoot;
+        try {
+            final File dir = temp.newFolder();
+            TestUtils.writeStringToFile(new File(dir, "missing_ts.csv"), "cnt\n42\n");
+            TestUtils.writeStringToFile(new File(dir, "dup_col.csv"), "bogus,ts\n2024-01-01T00:00:00.000000Z,2024-01-01T00:00:01.000000Z\n");
+            inputRoot = dir.getAbsolutePath();
+
+            testCopy(
+                    () -> {
+                        execute("CREATE TABLE t_err1 (a INT, ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY NONE");
+                        execute("ALTER TABLE t_err1 DROP COLUMN a");
+                        runAndFetchCopyID("COPY t_err1 FROM 'missing_ts.csv' WITH HEADER true", sqlExecutionContext);
+                    },
+                    () -> {
+                        assertQuery("SELECT status, message FROM " + configuration.getSystemTableNamePrefix() + "text_import_log LIMIT -1")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("status\tmessage\nfailed\tinvalid timestamp column 'ts'\n");
+                        execute("INSERT INTO t_err1 VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+                        assertQuery("SELECT ts, cnt FROM t_err1")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .expectSize()
+                                .returns("ts\tcnt\n2024-01-01T00:00:00.000000Z\t1\n");
+                    }
+            );
+
+            testCopy(
+                    () -> {
+                        execute("CREATE TABLE t_err2 (a INT, ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY NONE");
+                        execute("ALTER TABLE t_err2 DROP COLUMN a");
+                        runAndFetchCopyID("COPY t_err2 FROM 'dup_col.csv' WITH HEADER true", sqlExecutionContext);
+                    },
+                    () -> {
+                        assertQuery("SELECT status, message FROM " + configuration.getSystemTableNamePrefix() + "text_import_log LIMIT -1")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("status\tmessage\nfailed\t[-1] duplicate column mapping [column=ts, table=t_err2]\n");
+                        execute("INSERT INTO t_err2 VALUES ('2024-01-01T00:00:00.000000Z', 2)");
+                        assertQuery("SELECT ts, cnt FROM t_err2")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .expectSize()
+                                .returns("ts\tcnt\n2024-01-01T00:00:00.000000Z\t2\n");
+                    }
+            );
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    @Test
+    public void testCopySerialAfterDropColumnHeaderlessAndCaseMismatched() throws Exception {
+        final String oldInputRoot = inputRoot;
+        try {
+            final File dir = temp.newFolder();
+            TestUtils.writeStringToFile(new File(dir, "headerless.csv"), "01/02/2024 03:04:05,10\n02/02/2024 03:04:05,20\n");
+            TestUtils.writeStringToFile(new File(dir, "upper_header.csv"), "TS,cnt\n03/02/2024 03:04:05,30\n");
+            inputRoot = dir.getAbsolutePath();
+
+            testCopy(
+                    () -> {
+                        execute("CREATE TABLE t_ser (a INT, ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY NONE");
+                        execute("ALTER TABLE t_ser DROP COLUMN a");
+                        runAndFetchCopyID("COPY t_ser FROM 'headerless.csv' WITH HEADER false FORMAT 'dd/MM/yyyy HH:mm:ss'", sqlExecutionContext);
+                    },
+                    () -> {
+                        assertQuery("SELECT status, rows_imported, errors FROM " + configuration.getSystemTableNamePrefix() + "text_import_log LIMIT -1")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("status\trows_imported\terrors\nfinished\t2\t0\n");
+                        assertQuery("SELECT ts, cnt FROM t_ser")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .expectSize()
+                                .returns("""
+                                        ts\tcnt
+                                        2024-02-01T03:04:05.000000Z\t10
+                                        2024-02-02T03:04:05.000000Z\t20
+                                        """);
+                    }
+            );
+
+            testCopy(
+                    () -> {
+                        execute("CREATE TABLE t_ser2 (a INT, ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY NONE");
+                        execute("ALTER TABLE t_ser2 DROP COLUMN a");
+                        runAndFetchCopyID("COPY t_ser2 FROM 'upper_header.csv' WITH HEADER true FORMAT 'dd/MM/yyyy HH:mm:ss'", sqlExecutionContext);
+                    },
+                    () -> {
+                        assertQuery("SELECT status, rows_imported, errors FROM " + configuration.getSystemTableNamePrefix() + "text_import_log LIMIT -1")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("status\trows_imported\terrors\nfinished\t1\t0\n");
+                        assertQuery("SELECT ts, cnt FROM t_ser2")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .expectSize()
+                                .returns("""
+                                        ts\tcnt
+                                        2024-02-03T03:04:05.000000Z\t30
+                                        """);
+                    }
+            );
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    @Test
+    public void testCopySerialAfterDropColumnTimestampNsFormat() throws Exception {
+        final String oldInputRoot = inputRoot;
+        try {
+            final File dir = temp.newFolder();
+            TestUtils.writeStringToFile(new File(dir, "ns_micros_fmt.csv"), "2024-01-01 01:02:03,10\n2024-01-02 01:02:03,20\n");
+            inputRoot = dir.getAbsolutePath();
+
+            testCopy(
+                    () -> {
+                        execute("CREATE TABLE t_ser_ns (a INT, ts TIMESTAMP_NS, cnt LONG) TIMESTAMP(ts) PARTITION BY NONE");
+                        execute("ALTER TABLE t_ser_ns DROP COLUMN a");
+                        runAndFetchCopyID("COPY t_ser_ns FROM 'ns_micros_fmt.csv' WITH HEADER false FORMAT 'yyyy-MM-dd HH:mm:ss'", sqlExecutionContext);
+                    },
+                    () -> {
+                        assertQuery("SELECT status, rows_imported, errors FROM " + configuration.getSystemTableNamePrefix() + "text_import_log LIMIT -1")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("status\trows_imported\terrors\nfinished\t2\t0\n");
+                        assertQuery("SELECT ts, cnt FROM t_ser_ns")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .expectSize()
+                                .returns("""
+                                        ts\tcnt
+                                        2024-01-01T01:02:03.000000000Z\t10
+                                        2024-01-02T01:02:03.000000000Z\t20
+                                        """);
+                    }
+            );
+        } finally {
+            inputRoot = oldInputRoot;
+        }
+    }
+
+    @Test
     public void testCopyCancelExtras() throws Exception {
         assertQuery("copy 'foobar' cancel aw beans;")
                 .fails(21, "unexpected token [aw]");
@@ -105,6 +252,33 @@ public class CopyImportTest extends AbstractCairoTest {
     public void testCopyFullHack2() throws Exception {
         assertQuery("copy x from '\\..\\..\\'")
                 .fails(13, "'.' is not allowed");
+    }
+
+    @Test
+    public void testCopyIntoTableReplacedByMatViewRejected() throws Exception {
+        // REFRESH LIMIT 1 HOUR lets INSERT backfill the view's frozen zone, but the import is refused all the same.
+        // Wall clock 12:30, base max 12:00: the boundary is 11:00, so the view's first build holds the 12:00 bucket
+        // only, and a row at 08:00 sits in the frozen zone.
+        assertCopyIntoTableReplacedByMatViewRejected(
+                true,
+                """
+                        sym\tprice\tts
+                        a\t9.0\t2024-09-10T12:00:00.000000Z
+                        """
+        );
+    }
+
+    @Test
+    public void testCopyIntoTableReplacedByMatViewWithoutRefreshLimitRejected() throws Exception {
+        // without REFRESH LIMIT, the view's first build holds every bucket of the base
+        assertCopyIntoTableReplacedByMatViewRejected(
+                false,
+                """
+                        sym\tprice\tts
+                        a\t8.0\t2024-09-10T10:00:00.000000Z
+                        a\t9.0\t2024-09-10T12:00:00.000000Z
+                        """
+        );
     }
 
     @Test
@@ -1530,6 +1704,102 @@ public class CopyImportTest extends AbstractCairoTest {
         });
     }
 
+    // A COPY compiled while its target is a table, such as one pg-wire keeps prepared, publishes its import task each
+    // time it executes, and a materialized view may have replaced the table since. The job sends a view, which is
+    // always partitioned, to the parallel importer, which refuses it before it takes the view's TableWriter: the
+    // import fails in its first phase, nothing reaches the view or its WAL, and the view still refreshes.
+    private void assertCopyIntoTableReplacedByMatViewRejected(boolean hasRefreshLimit, String viewRowsAfterFirstBuild) throws Exception {
+        final String csvRoot = inputRoot;
+        try {
+            final File dir = temp.newFolder("copy-replaced-by-view" + System.nanoTime());
+            TestUtils.writeStringToFile(
+                    new File(dir, "price.csv"),
+                    """
+                            sym,price,ts
+                            a,55.0,2024-09-10T08:00:00.000000Z
+                            a,77.0,2024-09-10T12:00:00.000000Z
+                            """
+            );
+            inputRoot = dir.getAbsolutePath();
+            // the ALTER that sets REFRESH LIMIT is the view's only WAL txn
+            final String viewWalTxns = hasRefreshLimit ? "writerTxn\tsequencerTxn\n1\t1\n" : "writerTxn\tsequencerTxn\n0\t0\n";
+            final String[] importId = new String[1];
+
+            CopyRunnable stmt = () -> {
+                currentMicros = parseFloorPartialTimestamp("2024-09-10T12:30:00.000000Z");
+                execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO base_price VALUES ('a', 8.0, '2024-09-10T10:10'), ('a', 9.0, '2024-09-10T12:00')");
+                execute("CREATE TABLE price_1h (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                drainWalQueue();
+                try (RecordCursorFactory copy = select("COPY price_1h FROM 'price.csv' WITH HEADER true TIMESTAMP 'ts' FORMAT 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ'")) {
+                    execute("DROP TABLE price_1h");
+                    execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL DEFERRED AS (SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1h) PARTITION BY DAY");
+                    if (hasRefreshLimit) {
+                        execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 HOUR");
+                    }
+                    drainWalAndMatViewQueues();
+                    assertViewWalTxns(viewWalTxns);
+                    try (RecordCursor cursor = copy.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        importId[0] = cursor.getRecord().getStrA(0).toString();
+                    }
+                }
+            };
+
+            CopyRunnable test = () -> {
+                assertQuery("SELECT phase, status, rows_handled, rows_imported, errors, message FROM " + configuration.getSystemTableNamePrefix() + "text_import_log")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                phase\tstatus\trows_handled\trows_imported\terrors\tmessage
+                                \tstarted\tnull\tnull\t0\t
+                                analyze_file_structure\tstarted\tnull\tnull\t0\t
+                                \tfailed\t0\t0\t0\tcannot modify materialized view [view=price_1h]
+                                """);
+                Assert.assertEquals(CopyImportContext.INACTIVE_COPY_ID, engine.getCopyImportContext().getActiveImportID());
+                // copy ... cancel returns a cursor that does not implement the full
+                // Record API (getStrLen), so it cannot go through the query builder.
+                assertQuery("COPY '" + importId[0] + "' CANCEL")
+                        .noLeakCheck()
+                        .returnsOnce("id\tstatus\n" + importId[0] + "\tfailed\n");
+
+                drainWalAndMatViewQueues();
+                assertQuery("SELECT count() FROM price_1h")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n0\n");
+                assertViewWalTxns(viewWalTxns);
+
+                execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+                drainWalAndMatViewQueues();
+                assertQuery("price_1h")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns(viewRowsAfterFirstBuild);
+                if (hasRefreshLimit) {
+                    // the view still takes INSERT backfill into its frozen zone
+                    execute("INSERT INTO price_1h VALUES ('a', 55.0, '2024-09-10T08:00')");
+                    drainWalAndMatViewQueues();
+                    assertQuery("price_1h")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    sym\tprice\tts
+                                    a\t55.0\t2024-09-10T08:00:00.000000Z
+                                    a\t9.0\t2024-09-10T12:00:00.000000Z
+                                    """);
+                }
+            };
+
+            testCopy(stmt, test);
+        } finally {
+            inputRoot = csvRoot;
+        }
+    }
+
     private void assertQuotesTableContent() throws Exception {
         assertQuotesTableContent0(false);
     }
@@ -1570,6 +1840,13 @@ public class CopyImportTest extends AbstractCairoTest {
 
     private void assertQuotesTableContentExisting() throws Exception {
         assertQuotesTableContent0(true);
+    }
+
+    private void assertViewWalTxns(String expected) throws Exception {
+        assertQuery("SELECT writerTxn, sequencerTxn FROM wal_tables() WHERE name = 'price_1h'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns(expected);
     }
 
     private void testCopyWithAtomicity(boolean parallel, String atomicity, int expectedCount) throws Exception {

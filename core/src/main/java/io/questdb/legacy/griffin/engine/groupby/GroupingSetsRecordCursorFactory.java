@@ -422,6 +422,18 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
         }
 
         @Override
+        public long sizeEstimate() {
+            if (!isDataMapBuilt) {
+                return -1;
+            }
+            long total = 0;
+            for (int i = 0; i < setCount; i++) {
+                total += dataMaps.getQuick(i).size();
+            }
+            return total;
+        }
+
+        @Override
         public void toTop() {
             currentSetIndex = 0;
             of(dataMaps.getQuick(0).getCursor());

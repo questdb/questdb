@@ -555,6 +555,13 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
                 isOpen = false;
                 failure = Misc.freeBestEffort(failure, keysMap);
             }
+            // of() initializes the functions and initialize() reads FROM and TO again, so close()
+            // releases what their init() built
+            failure = Function.cursorClosedBestEffort(failure, constantFills);
+            failure = Function.cursorClosedBestEffort(failure, fromFunc);
+            failure = Function.cursorClosedBestEffort(failure, toFunc);
+            failure = Function.cursorClosedBestEffort(failure, offsetFunc);
+            failure = Function.cursorClosedBestEffort(failure, tzFunc);
             CairoException.rethrowCleanupFailure(failure);
         }
 

@@ -1787,14 +1787,14 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     "AS (SELECT * FROM base), INDEX (k)",
                     "AS (SELECT k, v, ts FROM base) PARTITION BY DAY",
                     "AS (SELECT ts, k, sum(v) s FROM base SAMPLE BY 1h)",
-                    "AS (SELECT ts, k, count, pi FROM base SAMPLE BY 1h)",
+                    "AS (SELECT ts, k, count() AS count, pi() AS pi FROM base SAMPLE BY 1h)",
             };
             for (int i = 0; i < definitions.length; i++) {
                 final int onePassBorrows = createMatView("CREATE MATERIALIZED VIEW once" + i + " " + definitions[i], false);
                 final int retriedBorrows = createMatView("CREATE MATERIALIZED VIEW retried" + i + " " + definitions[i], true);
                 assertTrue(definitions[i] + ": the CREATE must run a second pass", retriedBorrows > onePassBorrows);
                 drainWalAndMatViewQueues();
-                assertEquals(definitions[i], describeMatView("once" + i), describeMatView("retried" + i));
+                assertSameMatView(definitions[i], "once" + i, "retried" + i);
             }
         });
     }
@@ -2453,7 +2453,8 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
 
     @Test
     public void testCreateValidatesPolicyOverViewTimestamp() throws Exception {
-        // The TIMESTAMP clause of a view can designate a column its SELECT does not. CREATE validates and classifies
+        // The TIMESTAMP clause of a view can designate a column its SELECT does not, here a copy of the SAMPLE BY bucket,
+        // as the view's timestamp has to bucket the base table's designated timestamp. CREATE validates and classifies
         // the policy over the metadata the view is created with, as the cleanup job and materialized_views() do, so
         // a threshold on the view's designated timestamp counts as one at CREATE too: no advisory says the policy
         // keeps its rows on disk while materialized_views() reports that cleanup reclaims them, and a NULL threshold
@@ -2461,7 +2462,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("create table base (v double, ts2 timestamp, ts timestamp) timestamp(ts) partition by day wal");
             assertExceptionNoLeakCheck(
-                    "create materialized view mv as (select ts, max(ts2) mx, sum(v) s from base sample by 1h) timestamp(mx) "
+                    "create materialized view mv as (select ts, ts mx, sum(v) s from base sample by 1h) timestamp(mx) "
                             + "expire rows when mx < cast(null as timestamp)",
                     25,
                     "invalid EXPIRE ROWS predicate: the threshold is NULL, so no row can ever expire"
@@ -2470,7 +2471,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             final LogCapture capture = new LogCapture();
             capture.start();
             try {
-                execute("create materialized view mv as (select ts, max(ts2) mx, sum(v) s from base sample by 1h) timestamp(mx) "
+                execute("create materialized view mv as (select ts, ts mx, sum(v) s from base sample by 1h) timestamp(mx) "
                         + "expire rows when mx < dateadd('d', -1, now())");
                 capture.drain();
                 capture.assertLogged("EXPIRE ROWS on an aggregating (non-passthrough) materialized view");
@@ -4839,10 +4840,6 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         drainWalAndMatViewQueues();
     }
 
-    // Everything a CREATE pass decides about a view, with the view's own name masked so two views compare
-    // equal: the DDL, every column's type and index (type, capacity, INCLUDE list), partitioning, the stored
-    // SQL and the rows.
-
     /**
      * The filter line of a plan.
      */
@@ -4870,20 +4867,29 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         }
     }
 
-    private static String describeMatView(String viewName) throws Exception {
-        final StringBuilder description = new StringBuilder();
-        for (String sql : new String[]{
-                "SHOW CREATE MATERIALIZED VIEW " + viewName,
-                "SELECT * FROM table_columns('" + viewName + "')",
-                "SELECT partitionBy, designatedTimestamp FROM tables() WHERE table_name = '" + viewName + "'",
-                "SELECT view_sql FROM materialized_views() WHERE view_name = '" + viewName + "'",
-                "SELECT * FROM " + viewName,
-        }) {
-            sink.clear();
-            printSql(sql);
-            description.append(sink.toString().replace(viewName, "<view>"));
+    // Asserts that a view is everything a CREATE pass decides about the expected view, but for the view's own name:
+    // the DDL, every column's type and index (type, capacity, INCLUDE list), partitioning, the stored SQL and the
+    // rows. The expected view's output, with its name changed, is the oracle.
+    private void assertSameMatView(String definition, String expectedViewName, String viewName) throws Exception {
+        final String[] catalogueQueries = {
+                "SHOW CREATE MATERIALIZED VIEW %s",
+                "SELECT * FROM table_columns('%s')",
+                "SELECT partitionBy, designatedTimestamp FROM tables() WHERE table_name = '%s'",
+                "SELECT view_sql FROM materialized_views() WHERE view_name = '%s'",
+        };
+        try {
+            for (String query : catalogueQueries) {
+                printSql(query.formatted(expectedViewName));
+                assertQuery(query.formatted(viewName))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(sink.toString().replace(expectedViewName, viewName));
+            }
+            printSql("SELECT * FROM " + expectedViewName);
+            assertQuery("SELECT * FROM " + viewName).noLeakCheck().timestamp("ts").expectSize().returns(sink.toString());
+        } catch (AssertionError e) {
+            throw new AssertionError(definition, e);
         }
-        return description.toString();
     }
 
     private void assertTtlKept(String viewName, int expectedDays) {

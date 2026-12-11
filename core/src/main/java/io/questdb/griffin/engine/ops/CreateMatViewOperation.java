@@ -38,7 +38,6 @@ import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.Transient;
 import io.questdb.std.datetime.DateLocaleFactory;
-import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.millitime.Dates;
 import org.jetbrains.annotations.Nullable;
@@ -46,13 +45,14 @@ import org.jetbrains.annotations.Nullable;
 public interface CreateMatViewOperation extends TableStructure, Operation {
 
     /**
-     * The start of the timer of a PERIOD (LENGTH) refresh, see {@link #periodTimerStartUs}: validates the length
+     * The start of the timer of a PERIOD (LENGTH) refresh at {@code nowMicros}, see {@link #periodTimerStartUs}:
+     * validates the length
      * {@code length} {@code lengthUnit}, failing at {@code lengthPos}, the time zone {@code timeZone}, null for none,
      * which the period starts in, failing at {@code timeZonePos}, and the delay {@code delay} {@code delayUnit}, a
      * zero unit for none, failing at {@code delayPos}.
      */
     static long lengthPeriodTimerStartUs(
-            MicrosecondClock clock,
+            long nowMicros,
             int length,
             char lengthUnit,
             int lengthPos,
@@ -67,7 +67,36 @@ public interface CreateMatViewOperation extends TableStructure, Operation {
         if (delayUnit != 0) {
             validateMatViewPeriodDelay(length, lengthUnit, delay, delayUnit, delayPos);
         }
-        return periodTimerStartUs(clock, length, lengthUnit, rules, lengthPos);
+        return periodTimerStartUs(nowMicros, length, lengthUnit, rules, lengthPos);
+    }
+
+    /**
+     * The seconds in the PERIOD delay {@code delay} {@code delayUnit}; an unsupported unit fails at {@code pos}.
+     */
+    static long matViewPeriodDelaySeconds(int delay, char delayUnit, int pos) throws SqlException {
+        return periodSeconds(delay, delayUnit, "delay", pos);
+    }
+
+    /**
+     * The seconds in the PERIOD length {@code length} {@code lengthUnit}; an unsupported unit fails at {@code pos}.
+     */
+    static long matViewPeriodLengthSeconds(int length, char lengthUnit, int pos) throws SqlException {
+        return periodSeconds(length, lengthUnit, "length", pos);
+    }
+
+    /**
+     * The rules of the PERIOD time zone {@code timeZone}, in microseconds, null for none; an unknown time zone fails at
+     * {@code pos}.
+     */
+    static @Nullable TimeZoneRules periodTimeZoneRules(@Nullable CharSequence timeZone, int pos) throws SqlException {
+        if (timeZone == null) {
+            return null;
+        }
+        try {
+            return MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, timeZone);
+        } catch (CairoException e) {
+            throw SqlException.position(pos).put(e.getFlyweightMessage());
+        }
     }
 
     /**
@@ -79,12 +108,13 @@ public interface CreateMatViewOperation extends TableStructure, Operation {
     }
 
     /**
-     * The start of the timer of a PERIOD (SAMPLE BY INTERVAL) refresh, see {@link #periodTimerStartUs}: validates the
+     * The start of the timer of a PERIOD (SAMPLE BY INTERVAL) refresh at {@code nowMicros}, see
+     * {@link #periodTimerStartUs}: validates the
      * {@link #samplePeriodLength length} {@code length} {@code lengthUnit}, the SAMPLE BY time zone {@code timeZone},
      * which the period starts in, and the SAMPLE BY offset {@code timeZoneOffset}, failing at {@code pos}.
      */
     static long samplePeriodTimerStartUs(
-            MicrosecondClock clock,
+            long nowMicros,
             int length,
             char lengthUnit,
             @Nullable CharSequence timeZone,
@@ -94,10 +124,18 @@ public interface CreateMatViewOperation extends TableStructure, Operation {
         validateMatViewPeriodLength(length, lengthUnit, pos);
         final TimeZoneRules rules = periodTimeZoneRules(timeZone, pos);
         validatePeriodSampleByOffset(timeZoneOffset, pos);
-        return periodTimerStartUs(clock, length, lengthUnit, rules, pos);
+        return periodTimerStartUs(nowMicros, length, lengthUnit, rules, pos);
     }
 
     CharSequence getBaseTableName();
+
+    /**
+     * Returns the columns the statement lists for the view, in the list's order, with the view's designated
+     * timestamp once {@link #validateAndUpdateMetadataFromSelect} has resolved it, or null when the statement has no
+     * column list and the view takes the query's columns.
+     */
+    @Nullable
+    RecordMetadata getColumnListMetadata();
 
     CreateTableOperation getCreateTableOperation();
 
@@ -127,14 +165,6 @@ public interface CreateMatViewOperation extends TableStructure, Operation {
     default void resetDerivedMetadata() {
     }
 
-    /**
-     * Replaces the SQL text the view definition stores with {@code matViewSql}. CREATE calls it on every
-     * compile pass with the query it rewrites: a passthrough view's top-level wildcard expanded into the
-     * columns the view has, and bare zero-argument function names written as calls. Null stores the text
-     * the user wrote.
-     */
-    void setMatViewSql(@Nullable String matViewSql);
-
     void updateOperationFutureTableToken(TableToken tableToken);
 
     /**
@@ -163,26 +193,11 @@ public interface CreateMatViewOperation extends TableStructure, Operation {
     }
 
     /**
-     * The rules of the PERIOD time zone {@code timeZone}, null for none; an unknown time zone fails at {@code pos}.
-     */
-    private static TimeZoneRules periodTimeZoneRules(@Nullable CharSequence timeZone, int pos) throws SqlException {
-        if (timeZone == null) {
-            return null;
-        }
-        try {
-            return MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, timeZone);
-        } catch (CairoException e) {
-            throw SqlException.position(pos).put(e.getFlyweightMessage());
-        }
-    }
-
-    /**
      * The start of a PERIOD refresh timer: the start of the current period of {@code length} {@code lengthUnit}, which
      * {@link #validateMatViewPeriodLength} validated, in the time zone {@code rules}, or in UTC for null, in
      * microseconds.
      */
-    private static long periodTimerStartUs(MicrosecondClock clock, int length, char lengthUnit, @Nullable TimeZoneRules rules, int pos) throws SqlException {
-        final long nowMicros = clock.getTicks();
+    private static long periodTimerStartUs(long nowMicros, int length, char lengthUnit, @Nullable TimeZoneRules rules, int pos) throws SqlException {
         return TimestampSamplerFactory.getInstance(MicrosTimestampDriver.INSTANCE, length, lengthUnit, pos)
                 .round(rules != null ? nowMicros + rules.getOffset(nowMicros) : nowMicros);
     }
@@ -191,14 +206,14 @@ public interface CreateMatViewOperation extends TableStructure, Operation {
         if (delay < 0) {
             throw SqlException.position(pos).put("delay cannot be negative");
         }
-        final long lengthSeconds = periodSeconds(length, lengthUnit, "length", pos);
-        if (periodSeconds(delay, delayUnit, "delay", pos) >= lengthSeconds) {
+        final long lengthSeconds = matViewPeriodLengthSeconds(length, lengthUnit, pos);
+        if (matViewPeriodDelaySeconds(delay, delayUnit, pos) >= lengthSeconds) {
             throw SqlException.position(pos).put("delay cannot be equal to or greater than length");
         }
     }
 
     private static void validateMatViewPeriodLength(int length, char lengthUnit, int pos) throws SqlException {
-        if (periodSeconds(length, lengthUnit, "length", pos) > 24 * 60 * 60) {
+        if (matViewPeriodLengthSeconds(length, lengthUnit, pos) > 24 * 60 * 60) {
             throw SqlException.position(pos).put("maximum supported length interval is 24 hours: ").put(length).put(lengthUnit);
         }
     }

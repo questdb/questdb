@@ -120,6 +120,14 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
             addEvaluateDynamicIntervals(outIntervals, sqlExecutionContext);
         } finally {
             sqlExecutionContext.setIntervalFunctionType(oldIntervalType);
+            // outIntervals keeps the values that the dynamic functions produced, so calculateIntervals()
+            // releases their cursor state right after it evaluates them
+            for (int i = 0, n = dynamicRangeList.size(); i < n; i++) {
+                final Function function = dynamicRangeList.getQuick(i);
+                if (function != null) {
+                    function.cursorClosed();
+                }
+            }
         }
 
         if (currentIntervalPlanGeneration < 0) {

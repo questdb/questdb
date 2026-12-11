@@ -25,12 +25,14 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.pool.PoolListener;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -39,6 +41,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.StrBindVariable;
 import io.questdb.griffin.engine.functions.columns.SymbolColumn;
 import io.questdb.griffin.engine.functions.constants.CharConstant;
@@ -402,6 +405,71 @@ public class PlanTablesTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInterruptedReaderOpenFailsGenerationAsInterruption() throws Exception {
+        // A reader open that fails because the statement was cancelled or timed out fails the generation with that
+        // interruption, so that a caller which falls back on a SQL error, such as SHOW CREATE MATERIALIZED VIEW, stops
+        // instead. Any other failure to open the reader is a SQL error at the table.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL INDEX, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('a', 1, '2024-01-01T00:00:00.000000Z')");
+            final String sql = "SELECT v FROM t WHERE s = 'a'";
+            // 0 opens the reader, 1 fails as cancelled, 2 as timed out, 3 with an error of the table
+            final AtomicInteger failure = new AtomicInteger();
+            try (
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public TableReader getReader(TableToken tableToken, long version) {
+                            failOpen(failure.get());
+                            return super.getReader(tableToken, version);
+                        }
+
+                        @Override
+                        public TableReader getReader(TableToken tableToken) {
+                            failOpen(failure.get());
+                            return super.getReader(tableToken);
+                        }
+                    }.with(AllowAllSecurityContext.INSTANCE);
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                final String[] interruptions = {"cancelled by user", "timeout, query aborted"};
+                for (int i = 0; i < interruptions.length; i++) {
+                    final ExecutionModel model = compiler.generateExecutionModel(sql, context);
+                    failure.set(i + 1);
+                    try {
+                        Misc.free(compiler.generateSelectWithRetries(model.getQueryModel(), context, false));
+                        Assert.fail("generation must fail with the interruption");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isInterruption());
+                        TestUtils.assertEquals(interruptions[i], e.getFlyweightMessage());
+                    } finally {
+                        failure.set(0);
+                    }
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                }
+                final ExecutionModel model = compiler.generateExecutionModel(sql, context);
+                failure.set(3);
+                try {
+                    Misc.free(compiler.generateSelectWithRetries(model.getQueryModel(), context, false));
+                    Assert.fail("generation must fail with the error of the table");
+                } catch (SqlException e) {
+                    Assert.assertEquals(sql.indexOf("t WHERE"), e.getPosition());
+                    TestUtils.assertEquals("[-1]: could not open the table", e.getFlyweightMessage());
+                } finally {
+                    failure.set(0);
+                }
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+                assertQuery(sql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .returns("""
+                                v
+                                1
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testLatestByJitFilterHoldsOneReaderAtATime() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (s SYMBOL, k SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -703,12 +771,12 @@ public class PlanTablesTest extends AbstractCairoTest {
             String sql = "CREATE VIEW vw AS (SELECT nope FROM t)";
             assertExceptionNoLeakCheck(sql, sql.indexOf("nope"), "Invalid column: nope", sqlExecutionContext);
             Assert.assertEquals(0, engine.getBusyReaderCount());
-            sql = "CREATE MATERIALIZED VIEW mv AS (SELECT ts, max(nope) FROM t SAMPLE BY 1h) PARTITION BY DAY";
+            sql = "CREATE MATERIALIZED VIEW mv AS (SELECT ts, max(nope) AS m FROM t SAMPLE BY 1h) PARTITION BY DAY";
             assertExceptionNoLeakCheck(sql, sql.indexOf("nope"), "Invalid column: nope", sqlExecutionContext);
             Assert.assertEquals(0, engine.getBusyReaderCount());
             execute("CREATE VIEW vw AS (SELECT v FROM t WHERE s = 'a')");
             Assert.assertEquals(0, engine.getBusyReaderCount());
-            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, max(v) FROM t SAMPLE BY 1h) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, max(v) AS m FROM t SAMPLE BY 1h) PARTITION BY DAY");
             Assert.assertEquals(0, engine.getBusyReaderCount());
         });
     }
@@ -746,6 +814,16 @@ public class PlanTablesTest extends AbstractCairoTest {
                                 """);
             }
         });
+    }
+
+    private static void failOpen(int failure) {
+        switch (failure) {
+            case 1 -> throw CairoException.queryCancelled();
+            case 2 -> throw CairoException.queryTimedOut();
+            case 3 -> throw CairoException.nonCritical().put("could not open the table");
+            default -> {
+            }
+        }
     }
 
     private static void assertAgreement(FunctionFactory factory, boolean isStatic, BoundExpression boundPattern, Function pattern) throws Exception {

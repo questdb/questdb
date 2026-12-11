@@ -181,7 +181,9 @@ public final class PlanTables implements Mutable {
         } catch (EntryLockedException e) {
             throw SqlException.position(position).put("table is locked: ").put(token.getTableName()).setTableLocked(true);
         } catch (CairoException e) {
-            if (e.isOutOfMemory() || e.isTableDoesNotExist()) {
+            // a cancelled or timed-out statement has to stay one, so that its caller stops rather than reading the
+            // failure as a fault of the SQL
+            if (e.isOutOfMemory() || e.isTableDoesNotExist() || e.isInterruption() || e.isCancellation()) {
                 throw e;
             }
             throw SqlException.position(position).put(e).setTableBusy(e instanceof EntryUnavailableException);

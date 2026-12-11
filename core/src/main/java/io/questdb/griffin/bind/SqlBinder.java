@@ -172,6 +172,11 @@ public final class SqlBinder implements Mutable {
         this.updateBinder = new UpdateBinder(ctx, this, windowBinder, orderBinder, updateTarget);
     }
 
+    /**
+     * The position, in the query text, of the expression that spells output column {@code index} of the plan. A column
+     * that no select list spells, such as a column of a SHOW statement, takes the position of its plan node, or the
+     * query's start when the node has none.
+     */
     public static int getOutputColumnPosition(LogicalPlan output, int index) {
         while (output instanceof LimitPlan || output instanceof SortPlan || output instanceof SetOperationPlan || output instanceof DistinctPlan) {
             output = output.inputAt(0);
@@ -179,7 +184,7 @@ public final class SqlBinder implements Mutable {
         return switch (output) {
             case AggregatePlan aggregate -> aggregate.getAggregates().getQuick(index).getPosition();
             case ProjectPlan project -> projectedColumnPosition(project, index);
-            default -> throw new IllegalStateException("output column is neither aggregated nor projected");
+            default -> Math.max(output.getPosition(), 0);
         };
     }
 
@@ -267,6 +272,15 @@ public final class SqlBinder implements Mutable {
     public void setBareNoArgCallSink(@Nullable ObjList<String> names, @Nullable IntList positions) {
         ctx.bareNoArgCallNames = names;
         ctx.bareNoArgCallPositions = positions;
+    }
+
+    /**
+     * Makes the statements the binder binds, until the caller resets it, reject a bare name of their own select list
+     * that names no column but a zero-argument function, as the SQL of a materialized view must call such a function
+     * with parentheses, see {@link BindContext#promoteNoArgFunctions}. {@link #clear()} leaves it as it is.
+     */
+    public void setRejectingBareNoArgCalls(boolean isRejectingBareNoArgCalls) {
+        ctx.isRejectingBareNoArgCalls = isRejectingBareNoArgCalls;
     }
 
     @Override

@@ -1531,7 +1531,8 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
     @Test
     public void testPredicateTextConvertsToColumnType() throws Exception {
         // Text compared with a numeric, CHAR or UUID column has to be a value of the column: a read and a sweep
-        // convert it for each row, so text that does not convert fails them all. Text that converts is a value.
+        // convert it for each row, so text that does not convert fails them all. Text that converts is a value. The
+        // error names the type of the text as the read does: a CHAR for a one-character text.
         assertMemoryLeak(() -> {
             execute("""
                     CREATE TABLE base (i INT, l LONG, v DOUBLE, f FLOAT, c CHAR, by1 BYTE, sh SHORT, u UUID, ts TIMESTAMP)
@@ -1549,7 +1550,15 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
                     {"c = 'abc'", "`abc` [STRING -> CHAR]"},
                     {"by1 = '300'", "`300` [STRING -> BYTE]"},
                     {"sh = '70000'", "`70000` [STRING -> SHORT]"},
-                    {"u = 'abc'", "`abc` [STRING -> UUID]"}
+                    {"u = 'abc'", "`abc` [STRING -> UUID]"},
+                    // a one-character text is a CHAR, which converts to a number only as a digit
+                    {"i = 'x'", "x [CHAR -> INT]"},
+                    {"'x' = i", "x [CHAR -> INT]"},
+                    {"l = 'x'", "x [CHAR -> LONG]"},
+                    {"v = 'x'", "x [CHAR -> DOUBLE]"},
+                    {"f = 'x'", "x [CHAR -> FLOAT]"},
+                    {"by1 = 'x'", "x [CHAR -> BYTE]"},
+                    {"sh = '-'", "- [CHAR -> SHORT]"}
             };
             for (String[] c : rejected) {
                 assertExceptionNoLeakCheck(
@@ -1774,6 +1783,7 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
                     state.returnRecordFactory(
                             convergedFactory,
                             state.getRecordToRowCopier(),
+                            state.getRecordRowCopierMetadataVersion(),
                             state.getRecordFactoryExpiryPolicyVersion()
                     );
                 } finally {
@@ -1792,6 +1802,7 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
                     state.returnRecordFactory(
                             reusedFactory,
                             state.getRecordToRowCopier(),
+                            state.getRecordRowCopierMetadataVersion(),
                             state.getRecordFactoryExpiryPolicyVersion()
                     );
                 } finally {
@@ -3360,6 +3371,9 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
                     ('NEW', 4.0, '2024-01-20T00:00:00.000000Z')""");
             execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN v < 2");
             drainWalAndMatViewQueues();
+            // the backfill below lands in the frozen zone: base max 2024-01-20 less 1 day
+            execute("ALTER MATERIALIZED VIEW mv SET REFRESH LIMIT 1 DAY");
+            drainWalAndMatViewQueues();
 
             final TableToken token = engine.verifyTableName("mv");
             final String predicate = expiryPredicate("mv");
@@ -3489,6 +3503,9 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
                     ('NEW', 3.0, '2024-01-20T00:00:00.000000Z')""");
             drainWalAndMatViewQueues();
             execute("create materialized view mv as (select * from base) expire rows when v < 2");
+            drainWalAndMatViewQueues();
+            // the competing backfill below lands in the frozen zone: base max 2024-01-20 less 1 day
+            execute("alter materialized view mv set refresh limit 1 day");
             drainWalAndMatViewQueues();
 
             final TableToken token = engine.verifyTableName("mv");

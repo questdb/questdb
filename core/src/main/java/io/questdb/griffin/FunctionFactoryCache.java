@@ -208,6 +208,26 @@ public class FunctionFactoryCache {
         return name != null && tableNameFunctionNames.contains(name);
     }
 
+    /**
+     * Returns true when a function of the given name, compared case-insensitively, takes no arguments, so that a
+     * bare select-list name that matches no column reads as a call to it.
+     */
+    public boolean isValidNoArgFunction(CharSequence name) {
+        final ObjList<FunctionFactoryDescriptor> overload = getOverloadList(name);
+        if (overload == null) {
+            return false;
+        }
+
+        for (int i = 0, n = overload.size(); i < n; i++) {
+            FunctionFactoryDescriptor ffd = overload.getQuick(i);
+            if (ffd.getSigArgCount() == 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public boolean isWindow(CharSequence name) {
         return name != null && windowFunctionNames.contains(name);
     }

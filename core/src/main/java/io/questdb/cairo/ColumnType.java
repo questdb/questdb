@@ -620,7 +620,8 @@ public final class ColumnType {
     }
 
     public static boolean isGeoHash(int columnType) {
-        return (columnType & TYPE_FLAG_GEO_HASH) != 0;
+        // An array type keeps its dimensionality in the bit of TYPE_FLAG_GEO_HASH, see encodeArrayType().
+        return (columnType & TYPE_FLAG_GEO_HASH) != 0 && tagOf(columnType) != ARRAY;
     }
 
     public static boolean isGeoType(int colType) {

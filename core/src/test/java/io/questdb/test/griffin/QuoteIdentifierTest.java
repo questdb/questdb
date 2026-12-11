@@ -197,7 +197,7 @@ public class QuoteIdentifierTest extends AbstractCairoTest {
     @Test
     public void testQuotedDottedColumnNameIsNoStoredColumnName() throws Exception {
         // the whole name a quoted dotted column keeps is no name a table or a view can store, and an alias renames it;
-        // a materialized view rejects the alias of its source first
+        // a materialized view requires the alias first, and names the column in full
         assertMemoryLeak(() -> {
             createDottedSourceTable();
             final String select = "SELECT \"t.s\", v FROM " + DOTTED_SOURCE;
@@ -207,7 +207,7 @@ public class QuoteIdentifierTest extends AbstractCairoTest {
             final String createView = "CREATE VIEW v2 AS (" + select + ")";
             assertExceptionNoLeakCheck(createView, createView.indexOf("\"t.s\""), message);
             final String createMatView = "CREATE MATERIALIZED VIEW mv AS (SELECT \"t.s\", sum(v) s FROM " + DOTTED_SOURCE + " SAMPLE BY 1d)";
-            assertExceptionNoLeakCheck(createMatView, createMatView.indexOf("AS \"t.s\"") + 3, "column alias '\"t.s\"' contains unsupported characters");
+            assertExceptionNoLeakCheck(createMatView, createMatView.indexOf("\"t.s\""), "column 't.s' requires an explicit alias. Use: \"t.s\" AS your_column_name");
             execute("CREATE TABLE t2 AS (SELECT \"t.s\" ts2, v FROM " + DOTTED_SOURCE + ")");
             assertQuery("t2")
                     .noLeakCheck()
