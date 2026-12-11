@@ -2431,6 +2431,7 @@ public class StreamGroupByTest extends AbstractCairoTest {
             final String minutes = "SELECT ts, sym, sum(v) s, max(ts) m FROM trades SAMPLE BY 1m";
             for (String sql : new String[]{
                     minutes + " ORDER BY s DESC LIMIT 5",
+                    minutes + " ORDER BY s DESC LIMIT 1, 3",
                     minutes + " ORDER BY s LIMIT 1",
                     minutes + " ORDER BY m DESC LIMIT 3",
                     "SELECT * FROM (" + minutes + ") ORDER BY s DESC LIMIT 5",
@@ -2559,7 +2560,10 @@ public class StreamGroupByTest extends AbstractCairoTest {
                     "SELECT ts, sum(v) s FROM trades SAMPLE BY 1m ORDER BY ts DESC LIMIT 3",
                     minutes + " ORDER BY m DESC",
                     minutes + " ORDER BY s DESC LIMIT $1",
-                    minutes + " ORDER BY s DESC LIMIT 1, 3",
+                    minutes + " ORDER BY s DESC LIMIT 1, $1",
+                    minutes + " ORDER BY s DESC LIMIT 1, 65537",
+                    minutes + " ORDER BY s DESC LIMIT 3, 1",
+                    minutes + " ORDER BY s DESC LIMIT -3, -1",
                     minutes + " ORDER BY s DESC LIMIT -3",
                     minutes + " ORDER BY s DESC LIMIT 0",
                     minutes + " ORDER BY m DESC LIMIT 3_000_000_000",

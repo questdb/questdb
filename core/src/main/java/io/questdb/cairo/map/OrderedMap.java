@@ -419,7 +419,12 @@ public class OrderedMap implements Map, Reopenable {
         if (srcMap.size() == 0) {
             return;
         }
-        mergeRef.merge((OrderedMap) srcMap, mergeFunc);
+        final OrderedMap src = (OrderedMap) srcMap;
+        if (size == 0 && free == (int) (keyCapacity * loadFactor)) {
+            mergeIntoEmpty(src);
+            return;
+        }
+        mergeRef.merge(src, mergeFunc);
     }
 
     @Override
@@ -614,26 +619,30 @@ public class OrderedMap implements Map, Reopenable {
         return CompressedOffsets.uncompressBiased8(rawOffset);
     }
 
-    private static boolean isEmptySlot(int rawOffset) {
-        return CompressedOffsets.isEmptyBiased8(rawOffset);
+    private static boolean fixedKeyEq(long a, long b, long keySize) {
+        if (keySize == Integer.BYTES) {
+            return Unsafe.getInt(a) == Unsafe.getInt(b);
+        }
+        if (keySize == Long.BYTES) {
+            return Unsafe.getLong(a) == Unsafe.getLong(b);
+        }
+        if (keySize == 12) {
+            return Unsafe.getLong(a) == Unsafe.getLong(b)
+                    && Unsafe.getInt(a + 8) == Unsafe.getInt(b + 8);
+        }
+        if (keySize == 16) {
+            return Unsafe.getLong(a) == Unsafe.getLong(b)
+                    && Unsafe.getLong(a + 8) == Unsafe.getLong(b + 8);
+        }
+        if (keySize == 6) {
+            return Unsafe.getInt(a) == Unsafe.getInt(b)
+                    && Unsafe.getShort(a + 4) == Unsafe.getShort(b + 4);
+        }
+        return Vect.memeq(a, b, keySize);
     }
 
-    /**
-     * Resolves one source slot for both merge loops: returns the heap address of the entry it holds,
-     * or 0 when the slot is empty. A live entry can never sit at address 0, so the caller can test
-     * the return value instead of repeating the emptiness predicate.
-     * <p>
-     * Both {@link #mergeFixedSizeKey} and {@link #mergeVarSizeKey} route their source scan through
-     * here on purpose. The predicate has to be the exact empty sentinel - a signed offset test reads
-     * every entry from 16GB up as an empty slot and silently drops it - and only the fixed-size loop
-     * can be driven with a planted top-bit offset, because the var-size loop reads the key length off
-     * the source address before it can reach any observable step. Sharing the one line means
-     * {@code OrderedMapTest.testMergeTopBitOffsetSourceSlotIsNotSkipped} covers the code the
-     * var-size loop actually executes rather than a copy of it.
-     */
-    private static long srcEntryAddr(OrderedMap srcMap, long srcSlot) {
-        final int srcRawOffset = Numbers.decodeLowInt(srcSlot);
-        return isEmptySlot(srcRawOffset) ? 0 : srcMap.heapAddr + decompressOffset(srcRawOffset);
+    private static boolean isEmptySlot(int rawOffset) {
+        return CompressedOffsets.isEmptyBiased8(rawOffset);
     }
 
     /**
@@ -684,126 +693,161 @@ public class OrderedMap implements Map, Reopenable {
     private void mergeFixedSizeKey(OrderedMap srcMap, MapValueMergeFunction mergeFunc) {
         assert keySize >= 0;
 
-        long entrySize = keySize + valueSize;
-        long alignedEntrySize = Bytes.align8b(entrySize);
+        final long entrySize = keySize + valueSize;
+        final long alignedEntrySize = Bytes.align8b(entrySize);
+        long srcStartAddr = srcMap.heapAddr;
+        OUTER:
+        for (int i = 0, n = srcMap.size; i < n; i++, srcStartAddr += alignedEntrySize) {
+            final int hashCodeLo = (int) Hash.hashMem64(srcStartAddr, keySize);
+            int index = hashCodeLo & mask;
 
-        final long blockSlots = Map.mergeBlockSlots(srcMap.keyCapacity, srcMap.size, keyCapacity, loadFactor);
-        final long blockCount = srcMap.keyCapacity / blockSlots;
-        for (long block = 0; block < blockCount; block++) {
-            final long blockStart = Map.mergeBlock(block, blockCount) * blockSlots;
-            OUTER:
-            for (long i = blockStart, blockLimit = blockStart + blockSlots; i < blockLimit; i++) {
-                // Read the slot as a single 64-bit value, as probe0 does.
-                long srcSlot = Unsafe.getLong(srcMap.offsetsAddr + (i << 3));
-                long srcStartAddr = srcEntryAddr(srcMap, srcSlot);
-                if (srcStartAddr == 0) {
-                    continue;
-                }
-
-                int hashCodeLo = Numbers.decodeHighInt(srcSlot);
-                int index = hashCodeLo & mask;
-
-                long destSlot;
-                int destRawOffset;
-                long destP = offsetsAddr + ((long) index << 3);
-                while (!isEmptySlot(destRawOffset = Numbers.decodeLowInt(destSlot = Unsafe.getLong(destP)))) {
-                    // Only the hash-match branch consumes the offset, so decompress it there rather
-                    // than on every probe step.
-                    if (hashCodeLo == Numbers.decodeHighInt(destSlot)) {
-                        long destOffset = decompressOffset(destRawOffset);
-                        if (Vect.memeq(heapAddr + destOffset, srcStartAddr, keySize)) {
-                            // Match found, merge values.
-                            mergeFunc.merge(
-                                    valueAt(heapAddr + destOffset),
-                                    srcMap.valueAt(srcStartAddr)
-                            );
-                            continue OUTER;
-                        }
+            long destSlot;
+            int destRawOffset;
+            long destP = offsetsAddr + ((long) index << 3);
+            while (!isEmptySlot(destRawOffset = Numbers.decodeLowInt(destSlot = Unsafe.getLong(destP)))) {
+                // Only the hash-match branch consumes the offset, so decompress it there rather
+                // than on every probe step.
+                if (hashCodeLo == Numbers.decodeHighInt(destSlot)) {
+                    final long destOffset = decompressOffset(destRawOffset);
+                    if (fixedKeyEq(heapAddr + destOffset, srcStartAddr, keySize)) {
+                        // Match found, merge values.
+                        mergeFunc.merge(
+                                valueAt(heapAddr + destOffset),
+                                srcMap.valueAt(srcStartAddr)
+                        );
+                        continue OUTER;
                     }
-                    index = (index + 1) & mask;
-                    destP = offsetsAddr + ((long) index << 3);
                 }
+                index = (index + 1) & mask;
+                destP = offsetsAddr + ((long) index << 3);
+            }
 
-                if (kPos + entrySize > heapLimit) {
-                    resize(entrySize, kPos);
-                }
-                Unsafe.copyMemory(srcStartAddr, kPos, entrySize);
-                Unsafe.putLong(destP, Numbers.encodeLowHighInts(compressOffset(kPos - heapAddr), hashCodeLo));
-                kPos += alignedEntrySize;
-                size++;
-                if (--free == 0) {
-                    try {
-                        rehash();
-                    } catch (CairoException e) {
-                        free = 1;
-                        throw e;
-                    }
+            if (kPos + entrySize > heapLimit) {
+                resize(entrySize, kPos);
+            }
+            Unsafe.copyMemory(srcStartAddr, kPos, entrySize);
+            Unsafe.putLong(destP, Numbers.encodeLowHighInts(compressOffset(kPos - heapAddr), hashCodeLo));
+            kPos += alignedEntrySize;
+            size++;
+            if (--free == 0) {
+                try {
+                    rehash();
+                } catch (CairoException e) {
+                    free = 1;
+                    throw e;
                 }
             }
         }
     }
 
+    private void mergeIntoEmpty(OrderedMap srcMap) {
+        final long srcHeapUsed = srcMap.kPos - srcMap.heapAddr;
+        final int srcSize = srcMap.size;
+
+        // Reserve both offsets capacity and heap space before mutating map state so any
+        // capacity/memory limit exception leaves this map validly empty.
+        if (free <= srcSize) {
+            long requiredCapacity = (long) (srcSize / loadFactor) + 1;
+            long newCap = Math.max((long) keyCapacity << 1, Numbers.ceilPow2(requiredCapacity));
+            while (newCap <= MAX_SAFE_INT_POW_2 && free + (long) ((newCap - keyCapacity) * loadFactor) <= srcSize) {
+                newCap <<= 1;
+            }
+            rehash(newCap);
+        }
+        if (heapAddr + srcHeapUsed > heapLimit) {
+            resize(srcHeapUsed, heapAddr);
+        }
+
+        Unsafe.copyMemory(srcMap.heapAddr, heapAddr, srcHeapUsed);
+        if (keyCapacity == srcMap.keyCapacity) {
+            Unsafe.copyMemory(srcMap.offsetsAddr, offsetsAddr, (long) keyCapacity << 3);
+        } else if (keySize >= 0) {
+            final long alignedEntrySize = Bytes.align8b(keySize + valueSize);
+            long offset = 0;
+            for (int i = 0; i < srcSize; i++, offset += alignedEntrySize) {
+                final int hashCodeLo = (int) Hash.hashMem64(heapAddr + offset, keySize);
+                int index = hashCodeLo & mask;
+                long destP = offsetsAddr + ((long) index << 3);
+                while (!isEmptySlot(Unsafe.getInt(destP))) {
+                    index = (index + 1) & mask;
+                    destP = offsetsAddr + ((long) index << 3);
+                }
+                Unsafe.putLong(destP, Numbers.encodeLowHighInts(compressOffset(offset), hashCodeLo));
+            }
+        } else {
+            long offset = 0;
+            for (int i = 0; i < srcSize; i++) {
+                final int srcKeySize = Unsafe.getInt(heapAddr + offset);
+                final int hashCodeLo = (int) Hash.hashMem64(heapAddr + offset + keyOffset, srcKeySize);
+                int index = hashCodeLo & mask;
+                long destP = offsetsAddr + ((long) index << 3);
+                while (!isEmptySlot(Unsafe.getInt(destP))) {
+                    index = (index + 1) & mask;
+                    destP = offsetsAddr + ((long) index << 3);
+                }
+                Unsafe.putLong(destP, Numbers.encodeLowHighInts(compressOffset(offset), hashCodeLo));
+                offset = Bytes.align8b(offset + keyOffset + srcKeySize + valueSize);
+            }
+        }
+        kPos = heapAddr + srcHeapUsed;
+        size = srcSize;
+        free -= srcSize;
+        assert free > 0;
+    }
+
     private void mergeVarSizeKey(OrderedMap srcMap, MapValueMergeFunction mergeFunc) {
         assert keySize == -1;
 
-        final long blockSlots = Map.mergeBlockSlots(srcMap.keyCapacity, srcMap.size, keyCapacity, loadFactor);
-        final long blockCount = srcMap.keyCapacity / blockSlots;
-        for (long block = 0; block < blockCount; block++) {
-            final long blockStart = Map.mergeBlock(block, blockCount) * blockSlots;
-            OUTER:
-            for (long i = blockStart, blockLimit = blockStart + blockSlots; i < blockLimit; i++) {
-                // Read the slot as a single 64-bit value, as probe0 does.
-                long srcSlot = Unsafe.getLong(srcMap.offsetsAddr + (i << 3));
-                long srcStartAddr = srcEntryAddr(srcMap, srcSlot);
-                if (srcStartAddr == 0) {
-                    continue;
-                }
+        long srcStartAddr = srcMap.heapAddr;
+        OUTER:
+        for (int i = 0, n = srcMap.size; i < n; i++) {
+            final int srcKeySize = Unsafe.getInt(srcStartAddr);
+            final long entrySize = keyOffset + srcKeySize + valueSize;
+            final long nextSrcAddr = Bytes.align8b(srcStartAddr + entrySize);
+            final int hashCodeLo = (int) Hash.hashMem64(srcStartAddr + keyOffset, srcKeySize);
+            int index = hashCodeLo & mask;
 
-                int srcKeySize = Unsafe.getInt(srcStartAddr);
-                int hashCodeLo = Numbers.decodeHighInt(srcSlot);
-                int index = hashCodeLo & mask;
-
-                long destSlot;
-                int destRawOffset;
-                long destOffsetAddr = offsetsAddr + ((long) index << 3);
-                while (!isEmptySlot(destRawOffset = Numbers.decodeLowInt(destSlot = Unsafe.getLong(destOffsetAddr)))) {
-                    // Only the hash-match branch consumes the offset, so decompress it there rather
-                    // than on every probe step.
-                    if (hashCodeLo == Numbers.decodeHighInt(destSlot)) {
-                        long destOffset = decompressOffset(destRawOffset);
-                        if (
-                                Unsafe.getInt(heapAddr + destOffset) == srcKeySize
-                                        && Vect.memeq(heapAddr + destOffset + keyOffset, srcStartAddr + keyOffset, srcKeySize)
-                        ) {
-                            // Match found, merge values.
-                            mergeFunc.merge(
-                                    valueAt(heapAddr + destOffset),
-                                    srcMap.valueAt(srcStartAddr)
-                            );
-                            continue OUTER;
-                        }
+            long destSlot;
+            int destRawOffset;
+            long destOffsetAddr = offsetsAddr + ((long) index << 3);
+            while (!isEmptySlot(destRawOffset = Numbers.decodeLowInt(destSlot = Unsafe.getLong(destOffsetAddr)))) {
+                // Only the hash-match branch consumes the offset, so decompress it there rather
+                // than on every probe step.
+                if (hashCodeLo == Numbers.decodeHighInt(destSlot)) {
+                    final long destOffset = decompressOffset(destRawOffset);
+                    if (
+                            Unsafe.getInt(heapAddr + destOffset) == srcKeySize
+                                    && Vect.memeq(heapAddr + destOffset + keyOffset, srcStartAddr + keyOffset, srcKeySize)
+                    ) {
+                        // Match found, merge values.
+                        mergeFunc.merge(
+                                valueAt(heapAddr + destOffset),
+                                srcMap.valueAt(srcStartAddr)
+                        );
+                        srcStartAddr = nextSrcAddr;
+                        continue OUTER;
                     }
-                    index = (index + 1) & mask;
-                    destOffsetAddr = offsetsAddr + ((long) index << 3);
                 }
+                index = (index + 1) & mask;
+                destOffsetAddr = offsetsAddr + ((long) index << 3);
+            }
 
-                long entrySize = keyOffset + srcKeySize + valueSize;
-                if (kPos + entrySize > heapLimit) {
-                    resize(entrySize, kPos);
-                }
-                Unsafe.copyMemory(srcStartAddr, kPos, entrySize);
-                Unsafe.putLong(destOffsetAddr, Numbers.encodeLowHighInts(compressOffset(kPos - heapAddr), hashCodeLo));
-                kPos = Bytes.align8b(kPos + entrySize);
-                size++;
-                if (--free == 0) {
-                    try {
-                        rehash();
-                    } catch (CairoException e) {
-                        free = 1;
-                        throw e;
-                    }
+            if (kPos + entrySize > heapLimit) {
+                resize(entrySize, kPos);
+            }
+            Unsafe.copyMemory(srcStartAddr, kPos, entrySize);
+            Unsafe.putLong(destOffsetAddr, Numbers.encodeLowHighInts(compressOffset(kPos - heapAddr), hashCodeLo));
+            kPos = Bytes.align8b(kPos + entrySize);
+            size++;
+            if (--free == 0) {
+                try {
+                    rehash();
+                } catch (CairoException e) {
+                    free = 1;
+                    throw e;
                 }
             }
+            srcStartAddr = nextSrcAddr;
         }
     }
 
@@ -1534,14 +1578,7 @@ public class OrderedMap implements Map, Reopenable {
                 }
                 return Vect.memeq(a + keyOffset, stagingAddr + keyOffset, stagedKeySize);
             }
-            // Fast paths for common small key sizes to avoid Vect.memeq overhead.
-            if (keySize == Integer.BYTES) {
-                return Unsafe.getInt(a) == Unsafe.getInt(stagingAddr);
-            }
-            if (keySize == Long.BYTES) {
-                return Unsafe.getLong(a) == Unsafe.getLong(stagingAddr);
-            }
-            return Vect.memeq(a, stagingAddr, keySize);
+            return fixedKeyEq(a, stagingAddr, keySize);
         }
 
         // The lookup of findValue(), over the lookup state of the bound map or of another map of its layout.
@@ -1786,14 +1823,7 @@ public class OrderedMap implements Map, Reopenable {
 
         @Override
         protected boolean eq(long offset) {
-            // Fast paths for common small key sizes to avoid Vect.memeq overhead.
-            if (keySize == Integer.BYTES) {
-                return Unsafe.getInt(heapAddr + offset) == Unsafe.getInt(startAddr);
-            }
-            if (keySize == Long.BYTES) {
-                return Unsafe.getLong(heapAddr + offset) == Unsafe.getLong(startAddr);
-            }
-            return Vect.memeq(heapAddr + offset, startAddr, keySize);
+            return fixedKeyEq(heapAddr + offset, startAddr, keySize);
         }
     }
 

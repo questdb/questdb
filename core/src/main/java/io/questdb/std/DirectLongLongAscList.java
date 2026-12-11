@@ -49,8 +49,9 @@ public class DirectLongLongAscList implements DirectLongLongSortedList {
         if (p == capacity) {
             return;
         }
-        if (p < capacity - 1) {
-            Vect.memmove(ptr + 16L * (p + 1), ptr + 16L * p, 16L * (capacity - p - 1));
+        final int moveCount = Math.min(size, capacity - 1) - p;
+        if (moveCount > 0) {
+            Vect.memmove(ptr + 16L * (p + 1), ptr + 16L * p, 16L * moveCount);
         }
         Unsafe.putLong(ptr + 16L * p, value);
         Unsafe.putLong(ptr + 16L * p + 8, index);
@@ -155,6 +156,12 @@ public class DirectLongLongAscList implements DirectLongLongSortedList {
         @Override
         public void toTop() {
             pos = -1;
+        }
+
+        @Override
+        public void toTop(int skip) {
+            assert skip >= 0;
+            pos = skip - 1;
         }
 
         @Override

@@ -149,6 +149,11 @@ public class MinDateGroupByFunction extends DateFunction implements GroupByFunct
     }
 
     @Override
+    public boolean isReadThreadSafe() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return UnaryFunction.super.isThreadSafe();
     }

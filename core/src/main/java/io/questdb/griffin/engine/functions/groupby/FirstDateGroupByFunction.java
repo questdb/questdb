@@ -156,6 +156,11 @@ public class FirstDateGroupByFunction extends DateFunction implements GroupByFun
     }
 
     @Override
+    public boolean isReadThreadSafe() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return UnaryFunction.super.isThreadSafe();
     }

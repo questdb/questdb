@@ -410,6 +410,21 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     }
 
     /**
+     * Returns true if this function's getters can be called concurrently from multiple
+     * threads on the same instance after initialization/aggregation.
+     * <p>
+     * For non-aggregate functions, this matches {@link #isThreadSafe()}.
+     * For {@link io.questdb.griffin.engine.functions.GroupByFunction}s, {@link #isThreadSafe()}
+     * reports aggregation (write) thread-safety, whereas {@code isReadThreadSafe()} reports
+     * whether post-aggregation getters are safe for concurrent reads.
+     *
+     * @return true if getters are safe for concurrent reads on a single instance
+     */
+    default boolean isReadThreadSafe() {
+        return isThreadSafe();
+    }
+
+    /**
      * Declares that the function will maintain its value for all the rows during
      * {@link RecordCursor} traversal. However, between cursor traversals the function
      * value is liable to change.

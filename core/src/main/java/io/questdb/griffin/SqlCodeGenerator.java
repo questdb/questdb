@@ -454,6 +454,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // such query would pin O(maxDepth) parsers (and their grown scratch pools) for the compiler
     // lifetime and pay that cost on every subsequent clear(). Typical query nesting is one or two
     // levels, so retaining a small head covers realistic reuse while releasing pathological depth.
+    // Upper bound on LIMIT lo, hi planned as LongTopKRecordCursorFactory to bound O(hi)
+    // insertion shifts and per-worker DirectLongLongSortedList memory.
+    private static final int MAX_LONG_TOP_K_OFFSET_LIMIT = 65_536;
     private static final int MAX_RETAINED_WHERE_CLAUSE_PARSERS = 8;
     private static final ModelOperator RESTORE_WHERE_CLAUSE = IQueryModel::restoreWhereClause;
     private static final SetRecordCursorFactoryConstructor SET_EXCEPT_ALL_CONSTRUCTOR = ExceptAllRecordCursorFactory::new;
@@ -10315,12 +10318,92 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                 if (recordCursorFactory.recordCursorSupportsRandomAccess()) {
                     if (canSortAndLimitBeOptimized(model, executionContext, loFunc, hiFunc)) {
-                        if (!preSortedByTs && loFunc.isConstant() && hiFunc == null) {
-                            final long lo = loFunc.getLong(null);
-                            if (lo > 0 && lo <= Integer.MAX_VALUE) {
-                                // Long top K has decent performance even though being single-threaded,
-                                // so we prefer it over the parallel top K factory.
-                                if (listColumnFilterA.size() == 1) {
+                        if (!preSortedByTs && loFunc != null && loFunc.isConstant()) {
+                            if (hiFunc == null) {
+                                final long lo = loFunc.getLong(null);
+                                if (lo > 0 && lo <= Integer.MAX_VALUE) {
+                                    // Long top K has decent performance even though being single-threaded,
+                                    // so we prefer it over the parallel top K factory.
+                                    if (listColumnFilterA.size() == 1) {
+                                        final int index = listColumnFilterA.getQuick(0);
+                                        final int columnIndex = (index > 0 ? index : -index) - 1;
+                                        if (recordCursorFactory.recordCursorSupportsLongTopK(columnIndex)) {
+                                            return new LongTopKRecordCursorFactory(
+                                                    orderedMetadata,
+                                                    recordCursorFactory,
+                                                    columnIndex,
+                                                    (int) lo,
+                                                    index > 0
+                                            );
+                                        }
+                                    }
+
+                                    // Unified parallel top-K gate: handles the direct page-frame,
+                                    // direct filter-stealing, and projection-peel shapes through a
+                                    // single branch. The wrapper (if any) answers two questions via
+                                    // default methods on RecordCursorFactory: how to translate an
+                                    // ORDER BY column index into the base metadata, and how to
+                                    // re-wrap the freshly-built top-K so the output shape is
+                                    // preserved. See io.questdb.cairo.sql.RecordCursorFactory
+                                    // for the default methods and the per-wrapper overrides.
+                                    final boolean parallelTopKEnabled = executionContext.isParallelTopKEnabled();
+                                    if (parallelTopKEnabled && canReachPageFrameLeafForTopK(recordCursorFactory)) {
+                                        final RecordCursorFactory projectionWrapper = recordCursorFactory.canPeelForTopK()
+                                                ? recordCursorFactory : null;
+                                        final RecordCursorFactory filterFactory = projectionWrapper != null
+                                                ? projectionWrapper.getBaseFactory() : recordCursorFactory;
+                                        // A factory may support BOTH page frames and filter stealing
+                                        // (the runtime-const gate). Riding its page frames directly
+                                        // dominates stealing - zero per-row filter cost, zero frames
+                                        // when false - so unwrap only when page frames are missing.
+                                        // Must stay consistent with buildAsyncTopKOverStolenFilter's
+                                        // steal condition.
+                                        final RecordCursorFactory pageFrameLeaf = !filterFactory.supportsPageFrameCursor() && filterFactory.supportsFilterStealing()
+                                                ? filterFactory.getBaseFactory() : filterFactory;
+
+                                        if (pageFrameLeaf != null && pageFrameLeaf.supportsPageFrameCursor()) {
+                                            final RecordMetadata baseMetadata = pageFrameLeaf.getMetadata();
+                                            final ListColumnFilter baseOrderByFilter = new ListColumnFilter();
+                                            int baseFirstOrderByIdx = -1;
+                                            boolean allKeysResolved = true;
+                                            for (int i = 0, n = listColumnFilterA.size(); i < n; i++) {
+                                                int signed = listColumnFilterA.getQuick(i);
+                                                int projectedIdx = (signed > 0 ? signed : -signed) - 1;
+                                                int baseIdx = recordCursorFactory.translateOrderByColumnToBase(projectedIdx);
+                                                if (baseIdx < 0) {
+                                                    allKeysResolved = false;
+                                                    break;
+                                                }
+                                                baseOrderByFilter.add(signed > 0 ? (baseIdx + 1) : -(baseIdx + 1));
+                                                if (i == 0) {
+                                                    baseFirstOrderByIdx = baseIdx;
+                                                }
+                                            }
+
+                                            if (allKeysResolved) {
+                                                IQueryModel.restoreWhereClause(expressionNodePool, model);
+
+                                                final RecordCursorFactory topK = buildAsyncTopKOverStolenFilter(
+                                                        executionContext,
+                                                        filterFactory,
+                                                        pageFrameLeaf,
+                                                        baseMetadata,
+                                                        baseOrderByFilter,
+                                                        baseFirstOrderByIdx,
+                                                        lo
+                                                );
+
+                                                return projectionWrapper == null
+                                                        ? topK
+                                                        : projectionWrapper.rewrapOverTopK(topK, orderedMetadata);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (hiFunc.isConstant() && listColumnFilterA.size() == 1) {
+                                final long lo = loFunc.getLong(null);
+                                final long hi = hiFunc.getLong(null);
+                                if (lo >= 0 && hi > lo && hi <= MAX_LONG_TOP_K_OFFSET_LIMIT) {
                                     final int index = listColumnFilterA.getQuick(0);
                                     final int columnIndex = (index > 0 ? index : -index) - 1;
                                     if (recordCursorFactory.recordCursorSupportsLongTopK(columnIndex)) {
@@ -10329,70 +10412,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 recordCursorFactory,
                                                 columnIndex,
                                                 (int) lo,
+                                                (int) hi,
                                                 index > 0
                                         );
-                                    }
-                                }
-
-                                // Unified parallel top-K gate: handles the direct page-frame,
-                                // direct filter-stealing, and projection-peel shapes through a
-                                // single branch. The wrapper (if any) answers two questions via
-                                // default methods on RecordCursorFactory: how to translate an
-                                // ORDER BY column index into the base metadata, and how to
-                                // re-wrap the freshly-built top-K so the output shape is
-                                // preserved. See io.questdb.cairo.sql.RecordCursorFactory
-                                // for the default methods and the per-wrapper overrides.
-                                final boolean parallelTopKEnabled = executionContext.isParallelTopKEnabled();
-                                if (parallelTopKEnabled && canReachPageFrameLeafForTopK(recordCursorFactory)) {
-                                    final RecordCursorFactory projectionWrapper = recordCursorFactory.canPeelForTopK()
-                                            ? recordCursorFactory : null;
-                                    final RecordCursorFactory filterFactory = projectionWrapper != null
-                                            ? projectionWrapper.getBaseFactory() : recordCursorFactory;
-                                    // A factory may support BOTH page frames and filter stealing
-                                    // (the runtime-const gate). Riding its page frames directly
-                                    // dominates stealing - zero per-row filter cost, zero frames
-                                    // when false - so unwrap only when page frames are missing.
-                                    // Must stay consistent with buildAsyncTopKOverStolenFilter's
-                                    // steal condition.
-                                    final RecordCursorFactory pageFrameLeaf = !filterFactory.supportsPageFrameCursor() && filterFactory.supportsFilterStealing()
-                                            ? filterFactory.getBaseFactory() : filterFactory;
-
-                                    if (pageFrameLeaf != null && pageFrameLeaf.supportsPageFrameCursor()) {
-                                        final RecordMetadata baseMetadata = pageFrameLeaf.getMetadata();
-                                        final ListColumnFilter baseOrderByFilter = new ListColumnFilter();
-                                        int baseFirstOrderByIdx = -1;
-                                        boolean allKeysResolved = true;
-                                        for (int i = 0, n = listColumnFilterA.size(); i < n; i++) {
-                                            int signed = listColumnFilterA.getQuick(i);
-                                            int projectedIdx = (signed > 0 ? signed : -signed) - 1;
-                                            int baseIdx = recordCursorFactory.translateOrderByColumnToBase(projectedIdx);
-                                            if (baseIdx < 0) {
-                                                allKeysResolved = false;
-                                                break;
-                                            }
-                                            baseOrderByFilter.add(signed > 0 ? (baseIdx + 1) : -(baseIdx + 1));
-                                            if (i == 0) {
-                                                baseFirstOrderByIdx = baseIdx;
-                                            }
-                                        }
-
-                                        if (allKeysResolved) {
-                                            IQueryModel.restoreWhereClause(expressionNodePool, model);
-
-                                            final RecordCursorFactory topK = buildAsyncTopKOverStolenFilter(
-                                                    executionContext,
-                                                    filterFactory,
-                                                    pageFrameLeaf,
-                                                    baseMetadata,
-                                                    baseOrderByFilter,
-                                                    baseFirstOrderByIdx,
-                                                    lo
-                                            );
-
-                                            return projectionWrapper == null
-                                                    ? topK
-                                                    : projectionWrapper.rewrapOverTopK(topK, orderedMetadata);
-                                        }
                                     }
                                 }
                             }
@@ -15760,7 +15782,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     ) throws SqlException {
         final IQueryModel orderByModel = lastSeenOrderByModel;
         if (orderByModel == null || orderByModel.getOrderBy().size() != 1 || orderByModel.getLimitLo() == null
-                || orderByModel.getLimitHi() != null || model.getUnionModel() != null || model.getWhereClause() != null
+                || model.getUnionModel() != null || model.getWhereClause() != null
                 || hasNonNoneFill(model)) {
             return false;
         }
@@ -15791,14 +15813,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             return false;
         }
         final Function loFunc = getLoFunction(orderByModel, executionContext);
+        final Function hiFunc = getHiFunction(orderByModel, executionContext);
         try {
-            if (!loFunc.isConstant()) {
+            if (loFunc == null || !loFunc.isConstant()) {
+                return false;
+            }
+            if (hiFunc == null) {
+                final long lo = loFunc.getLong(null);
+                return lo > 0 && lo <= Integer.MAX_VALUE;
+            }
+            if (!hiFunc.isConstant()) {
                 return false;
             }
             final long lo = loFunc.getLong(null);
-            return lo > 0 && lo <= Integer.MAX_VALUE;
+            final long hi = hiFunc.getLong(null);
+            return lo >= 0 && hi > lo && hi <= MAX_LONG_TOP_K_OFFSET_LIMIT;
         } finally {
             Misc.free(loFunc);
+            Misc.free(hiFunc);
         }
     }
 
