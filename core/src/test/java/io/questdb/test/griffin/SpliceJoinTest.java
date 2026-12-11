@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.security.AllowAllSecurityContext;
@@ -46,6 +47,7 @@ import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
@@ -131,6 +133,192 @@ public class SpliceJoinTest extends AbstractCairoTest {
                 unregisterSources(engine.getFunctionFactoryCache());
             }
         });
+    }
+
+    @Test
+    public void testCoveringIndexSide() throws Exception {
+        assertMemoryLeak(() -> {
+            createCoveringSpliceTables();
+            final String[] subqueries = {
+                    "SELECT * FROM %s WHERE sym = 'A'",
+                    "SELECT * FROM %s WHERE sym IN ('A', 'B')",
+                    "SELECT * FROM %s WHERE sym = 'A' AND true",
+                    "SELECT * FROM %s WHERE sym = 'A' AND false",
+                    "SELECT * FROM %s WHERE sym = 'A' AND price > 1.0",
+                    "SELECT * FROM %s WHERE sym IN ('A', 'B') AND price > 0 LIMIT -2",
+                    "SELECT * FROM %s WHERE sym = 'A' AND price > 0 LIMIT -2",
+                    "SELECT * FROM %s WHERE sym = 'A' LIMIT 2",
+                    "SELECT * FROM %s WHERE sym = 'A' LIMIT -2",
+                    "SELECT ts, sym, price + 1.0 p FROM %s WHERE sym = 'A'",
+                    "SELECT ts, sym, price + 1.0 p FROM %s WHERE sym = 'A' AND price > 1.0",
+                    "SELECT * FROM %s WHERE sym ~ '^A'",
+                    "SELECT * FROM %s WHERE sym = 'A' LATEST ON ts PARTITION BY sym",
+                    "SELECT * FROM %s WHERE sym IN ('A', 'B') LATEST ON ts PARTITION BY sym",
+                    "SELECT ts, sym, price + 1.0 p FROM %s WHERE sym = 'A' LATEST ON ts PARTITION BY sym",
+                    "SELECT ts, sym, price FROM %s WHERE sym = 'A' EXCEPT SELECT ts, sym, price FROM excl",
+                    "SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym = 'A') WHERE rnd_double() < 2",
+                    "SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym = 'A' LIMIT 2) WHERE rnd_double() < 2"
+            };
+            for (boolean isParallel : new boolean[]{true, false}) {
+                sqlExecutionContext.setParallelFilterEnabled(isParallel);
+                for (String sub : subqueries) {
+                    assertSpliceMatchesPlain(
+                            "SELECT * FROM (" + sub.formatted("ci") + ") w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            "SELECT * FROM (" + sub.formatted("plain") + ") w SPLICE JOIN quotes q ON (w.sym = q.sym)"
+                    );
+                    assertSpliceMatchesPlain(
+                            "SELECT * FROM quotes q SPLICE JOIN (" + sub.formatted("ci") + ") w ON (q.sym = w.sym)",
+                            "SELECT * FROM quotes q SPLICE JOIN (" + sub.formatted("plain") + ") w ON (q.sym = w.sym)"
+                    );
+                }
+                // Residual filter and symbol pattern keep the covering index when parallel filtering supplies random access.
+                final String residualSql = "SELECT * FROM (SELECT * FROM ci WHERE sym = 'A' AND price > 1.0) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                final String patternSql = "SELECT * FROM (SELECT * FROM ci WHERE sym ~ '^A') w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                final String unfusedSql = "SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') WHERE rnd_double() < 2) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                if (isParallel) {
+                    assertQuery(residualSql).noLeakCheck().assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
+                    assertQuery(patternSql).noLeakCheck().assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
+                    assertQuery(unfusedSql).noLeakCheck().assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
+                } else {
+                    assertQuery(residualSql).noLeakCheck().assertsPlanNotContaining("CoveringIndex on: sym");
+                    assertQuery(patternSql).noLeakCheck().assertsPlanNotContaining("CoveringIndex on: sym");
+                    assertQuery(unfusedSql).noLeakCheck().assertsPlanNotContaining("CoveringIndex on: sym");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCoveringIndexSideWithBindVariables() throws Exception {
+        assertMemoryLeak(() -> {
+            createCoveringSpliceTables();
+            for (boolean isParallel : new boolean[]{true, false}) {
+                sqlExecutionContext.setParallelFilterEnabled(isParallel);
+
+                // Bind-variable key keeps a backup plan, so the covering scan lacks random access even with parallel filters enabled.
+                for (String key : new String[]{"A", "B", null}) {
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, key);
+                    assertSpliceMatchesPlain(
+                            "SELECT * FROM (SELECT * FROM ci WHERE sym = $1 AND price > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            "SELECT * FROM (SELECT * FROM plain WHERE sym = $1 AND price > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)"
+                    );
+                    assertSpliceMatchesPlain(
+                            "SELECT * FROM quotes q SPLICE JOIN (SELECT * FROM ci WHERE sym = $1 AND price > 0) w ON (q.sym = w.sym)",
+                            "SELECT * FROM quotes q SPLICE JOIN (SELECT * FROM plain WHERE sym = $1 AND price > 0) w ON (q.sym = w.sym)"
+                    );
+                }
+
+                // NULL literal key.
+                bindVariableService.clear();
+                assertSpliceMatchesPlain(
+                        "SELECT * FROM (SELECT * FROM ci WHERE sym = null) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                        "SELECT * FROM (SELECT * FROM plain WHERE sym = null) w SPLICE JOIN quotes q ON (w.sym = q.sym)"
+                );
+
+                // force_use_covering suppresses the backup plan, allowing parallel filtering over the covering scan.
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "A");
+                final String forcedSql = "SELECT * FROM (SELECT /*+ force_use_covering(ci) */ * FROM ci WHERE sym = $1 AND price > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                assertSpliceMatchesPlain(
+                        forcedSql,
+                        "SELECT * FROM (SELECT * FROM plain WHERE sym = $1 AND price > 0) w SPLICE JOIN quotes q ON (w.sym = q.sym)"
+                );
+                if (isParallel) {
+                    assertQuery(forcedSql).noLeakCheck().assertsPlanContaining("Async Filter", "CoveringIndex on: sym");
+                } else {
+                    assertQuery(forcedSql).noLeakCheck().assertsPlanNotContaining("CoveringIndex on: sym");
+                }
+
+                // Runtime-constant WHERE gate, fused and unfused.
+                for (boolean gate : new boolean[]{true, false}) {
+                    bindVariableService.clear();
+                    bindVariableService.setBoolean(0, gate);
+                    assertSpliceMatchesPlain(
+                            "SELECT * FROM (SELECT * FROM ci WHERE sym = 'A' AND $1) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            "SELECT * FROM (SELECT * FROM plain WHERE sym = 'A' AND $1) w SPLICE JOIN quotes q ON (w.sym = q.sym)"
+                    );
+                    assertSpliceMatchesPlain(
+                            "SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') WHERE $1) w SPLICE JOIN quotes q ON (w.sym = q.sym)",
+                            "SELECT * FROM (SELECT * FROM (SELECT ts, sym, price FROM plain WHERE sym = 'A') WHERE $1) w SPLICE JOIN quotes q ON (w.sym = q.sym)"
+                    );
+                }
+
+                // Multi-key scan with bind-variable LIMIT that may be negative, reusing one compiled factory.
+                final String limitCiSql = "SELECT * FROM (SELECT * FROM ci WHERE sym IN ('A', 'B') AND price > 0 LIMIT $1) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                final String limitPlainSql = "SELECT * FROM (SELECT * FROM plain WHERE sym IN ('A', 'B') AND price > 0 LIMIT $1) w SPLICE JOIN quotes q ON (w.sym = q.sym)";
+                bindVariableService.clear();
+                bindVariableService.setLong(0, -2L);
+                try (
+                        RecordCursorFactory coveringFactory = select(limitCiSql);
+                        RecordCursorFactory plainFactory = select(limitPlainSql)
+                ) {
+                    final StringSink expected = new StringSink();
+                    final StringSink actual = new StringSink();
+                    for (long limit : new long[]{-2L, 2L, 0L}) {
+                        bindVariableService.setLong(0, limit);
+                        expected.clear();
+                        actual.clear();
+                        try (RecordCursor cursor = plainFactory.getCursor(sqlExecutionContext)) {
+                            CursorPrinter.println(cursor, plainFactory.getMetadata(), expected);
+                        }
+                        try (RecordCursor cursor = coveringFactory.getCursor(sqlExecutionContext)) {
+                            CursorPrinter.println(cursor, coveringFactory.getMetadata(), actual);
+                        }
+                        TestUtils.assertEquals(limitCiSql, expected, actual);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCoveringIndexOnBothSpliceSides() throws Exception {
+        assertMemoryLeak(() -> {
+            createCoveringSpliceTables();
+            for (boolean isParallel : new boolean[]{true, false}) {
+                sqlExecutionContext.setParallelFilterEnabled(isParallel);
+                assertSpliceMatchesPlain(
+                        "WITH c AS (SELECT ts, sym, price FROM ci WHERE sym = 'A') SELECT * FROM c a SPLICE JOIN c b ON (a.sym = b.sym)",
+                        "WITH c AS (SELECT ts, sym, price FROM plain WHERE sym = 'A') SELECT * FROM c a SPLICE JOIN c b ON (a.sym = b.sym)"
+                );
+                assertSpliceMatchesPlain(
+                        "SELECT w.ts, w.price, q.bid FROM (SELECT ts, price FROM ci WHERE sym = 'A') w SPLICE JOIN quotes q",
+                        "SELECT w.ts, w.price, q.bid FROM (SELECT ts, price FROM plain WHERE sym = 'A') w SPLICE JOIN quotes q"
+                );
+            }
+        });
+    }
+
+    private void assertSpliceMatchesPlain(String coveringSql, String plainSql) throws SqlException {
+        final StringSink expected = new StringSink();
+        final StringSink actual = new StringSink();
+        printSql(plainSql, expected);
+        printSql(coveringSql, actual);
+        TestUtils.assertEquals(coveringSql, expected, actual);
+    }
+
+    private void createCoveringSpliceTables() throws SqlException {
+        execute("CREATE TABLE ci (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING INCLUDE (price), price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE plain (ts TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE excl (ts TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+        final String rows = """
+                ('2024-01-01T09:00:00Z', 'A', 1.0),
+                ('2024-01-01T09:00:02Z', null, 1.5),
+                ('2024-01-01T09:00:05Z', 'B', 2.0),
+                ('2024-01-01T09:00:10Z', 'A', 3.0),
+                ('2024-01-02T09:00:00Z', 'A', 4.0)""";
+        execute("INSERT INTO ci VALUES " + rows);
+        execute("INSERT INTO plain VALUES " + rows);
+        execute("""
+                INSERT INTO quotes VALUES
+                    ('2024-01-01T09:00:00Z', 'A', 100.0),
+                    ('2024-01-01T09:00:02Z', null, 150.0),
+                    ('2024-01-01T09:00:05Z', 'B', 200.0),
+                    ('2024-01-01T09:00:07Z', 'A', 102.0),
+                    ('2024-01-02T09:00:01Z', 'A', 104.0)""");
+        execute("INSERT INTO excl VALUES ('2024-01-01T09:00:00Z', 'A', 1.0)");
     }
 
     @Test

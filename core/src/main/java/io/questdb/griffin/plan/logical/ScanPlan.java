@@ -76,8 +76,9 @@ public final class ScanPlan extends LeafPlan {
     private IntervalScan intervalScan = IntervalScan.NONE;
     private boolean isExpiringRead;
     private boolean isRandomAccess = true;
-    private boolean isSequencedUpdate;
     private boolean isRewound;
+    private boolean isRowIdRead;
+    private boolean isSequencedUpdate;
     private boolean isTimestampDropped;
     private boolean isUpdate;
     private WindowJoinStep joinIntervalStep;
@@ -93,6 +94,7 @@ public final class ScanPlan extends LeafPlan {
     private BoundExpression residual;
     private FilterPlan.Algorithm residualAlgorithm;
     private TableRowCountProbe rowCountProbe;
+    private LogicalPlan rowIdFrameReader;
     private RowOrder rowOrder = RowOrder.REQUIRED;
     private SortDirection scanDirection = SortDirection.ASCENDING;
     private TableToken tableToken;
@@ -123,7 +125,9 @@ public final class ScanPlan extends LeafPlan {
         isSequencedUpdate = false;
         isRandomAccess = true;
         isRewound = false;
+        isRowIdRead = false;
         rowCountProbe = null;
+        rowIdFrameReader = null;
         rowOrder = RowOrder.REQUIRED;
         scanDirection = SortDirection.ASCENDING;
         hints = 0;
@@ -430,6 +434,15 @@ public final class ScanPlan extends LeafPlan {
         return rowCountProbe;
     }
 
+    /**
+     * The plan above the scan that may read the page frames of its rows in parallel instead of reading them back by
+     * row id, see {@link #isRowIdRead}: a filter, or the HORIZON JOIN, or the aggregate over it, whose master the rows
+     * are; null when none does.
+     */
+    public LogicalPlan getRowIdFrameReader() {
+        return rowIdFrameReader;
+    }
+
     public RowOrder getRowOrder() {
         return rowOrder;
     }
@@ -584,6 +597,14 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
+     * True when a consumer reads the scan's rows back by row id without a sort between them, unless a frame reader
+     * takes their page frames in parallel instead, see {@link #getRowIdFrameReader}.
+     */
+    public boolean isRowIdRead() {
+        return isRowIdRead;
+    }
+
+    /**
      * Whether the access path emits rows out of designated timestamp order, so its metadata declares no timestamp.
      */
     public boolean isTimestampDropped() {
@@ -629,6 +650,12 @@ public final class ScanPlan extends LeafPlan {
      */
     public void markExpiringRead() {
         isExpiringRead = true;
+    }
+
+    public void markRowIdRead(LogicalPlan frameReader) {
+        checkRewritable("ScanPlan.markRowIdRead");
+        isRowIdRead = true;
+        rowIdFrameReader = frameReader;
     }
 
     /**
@@ -802,6 +829,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.fact("intervalScan", intervalScan);
         visitor.fact("isRandomAccess", isRandomAccess);
         visitor.fact("isRewound", isRewound);
+        visitor.fact("isRowIdRead", isRowIdRead);
         visitor.fact("isSequencedUpdate", isSequencedUpdate);
         visitor.fact("isTimestampDropped", isTimestampDropped);
         visitor.fact("isUpdate", isUpdate);
@@ -815,6 +843,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.fact("nativeTimestampType", nativeTimestampType);
         visitor.fact("residualAlgorithm", residualAlgorithm);
         visitor.fact("rowCountProbe", rowCountProbe);
+        visitor.fact("rowIdFrameReader", rowIdFrameReader);
         visitor.fact("rowOrder", rowOrder);
         visitor.fact("scanDirection", scanDirection);
         visitor.facts("staticIntervals", staticIntervals);

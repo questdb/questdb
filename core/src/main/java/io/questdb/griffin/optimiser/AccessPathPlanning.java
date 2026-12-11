@@ -434,11 +434,39 @@ final class AccessPathPlanning implements Mutable {
             return;
         }
         scan.setIndexKeys(keys.getValues());
+        scan.setAccessPath(ScanPlan.AccessPath.SYMBOL_INDEX, filter);
         final boolean isCovering = context.getExecutionContext().isCoveringIndexEnabled() && !scan.isUpdate()
                 && (keyCount == 1 || indexOrder != IndexOrder.KEY) && !scan.hasHint(ScanPlan.HINT_NO_COVERING)
-                && table.isCovering(tableKeyIndex, tableColumnIndexes);
+                && table.isCovering(tableKeyIndex, tableColumnIndexes)
+                && isCoveringRandomAccessSatisfied(scan, false);
         scan.setIndex(keyId, isCovering ? ScanPlan.IndexRead.COVERING : ScanPlan.IndexRead.INDEX);
-        scan.setAccessPath(ScanPlan.AccessPath.SYMBOL_INDEX, filter);
+    }
+
+    /**
+     * True when a covering index scan on {@code scan} satisfies a row-id consumer above it, see
+     * {@link ScanPlan#isRowIdRead}. A HORIZON JOIN, or the aggregate over it, keeps its covering master as
+     * {@link JoinOperatorPlanning} handles it; any other row-id consumer needs random access from the scan itself
+     * (through a parallel filter over its residual, or over a pattern scan) or from a parallel frame reader above a
+     * covering scan without a residual or backup.
+     */
+    private boolean isCoveringRandomAccessSatisfied(ScanPlan scan, boolean isLatestBy) {
+        if (!scan.isRowIdRead()) {
+            return true;
+        }
+        final LogicalPlan frameReader = scan.getRowIdFrameReader();
+        if (frameReader instanceof HorizonJoinPlan || frameReader instanceof AggregatePlan) {
+            return true;
+        }
+        if (isLatestBy) {
+            return false;
+        }
+        if (scan.getAccessPath() == ScanPlan.AccessPath.SYMBOL_PATTERN) {
+            return context.isParallelFilterEnabled();
+        }
+        assert scan.getAccessPath() == ScanPlan.AccessPath.SYMBOL_INDEX;
+        return scan.getResidual() == null
+                ? !scan.hasCoveringBackup() && operatorPlanning.isParallelFrameReader(frameReader)
+                : context.isParallelFilterEnabled() && OperatorPlanning.isParallelResidual(scan);
     }
 
     private void planLatestBy(
@@ -478,7 +506,8 @@ final class AccessPathPlanning implements Mutable {
         final int excludedCount = latestKeys == null ? 0 : latestKeys.getExcludedValues().size();
         if (valueCount > 0 || excludedCount > 0) {
             final boolean isCovered = context.getExecutionContext().isCoveringIndexEnabled() && !scan.hasHint(ScanPlan.HINT_NO_COVERING)
-                    && table.isCovering(tableKeyIndex, tableColumnIndexes);
+                    && table.isCovering(tableKeyIndex, tableColumnIndexes)
+                    && isCoveringRandomAccessSatisfied(scan, true);
             scan.setIndexKeys(latestKeys.getValues());
             scan.setExcludedKeys(latestKeys.getExcludedValues());
             scan.setIndex(keyId, !isIndexed || excludedCount > 0 ? ScanPlan.IndexRead.NONE
@@ -539,13 +568,14 @@ final class AccessPathPlanning implements Mutable {
             return false;
         }
         final int keyId = ((ColumnExpression) MatchSymbolFunctionFactory.positivePattern(pattern).argumentAt(0)).getColumnId();
-        final boolean isCovering = context.getExecutionContext().isCoveringIndexEnabled() && !scan.hasHint(ScanPlan.HINT_NO_COVERING)
-                && !isNegated && table.isCovering(tableColumnIndex(output, keyId), tableColumnIndexes);
         scan.setKeyPattern(pattern);
-        scan.setIndex(keyId, isCovering ? ScanPlan.IndexRead.COVERING : ScanPlan.IndexRead.INDEX);
         scan.setIndexOrder(scan.isNativeTimestampOrderRequested() ? IndexOrder.TABLE
                 : unrequestedIndexOrder(scan), SortDirection.ASCENDING);
         scan.setAccessPath(ScanPlan.AccessPath.SYMBOL_PATTERN, residual);
+        final boolean isCovering = context.getExecutionContext().isCoveringIndexEnabled() && !scan.hasHint(ScanPlan.HINT_NO_COVERING)
+                && !isNegated && table.isCovering(tableColumnIndex(output, keyId), tableColumnIndexes)
+                && isCoveringRandomAccessSatisfied(scan, false);
+        scan.setIndex(keyId, isCovering ? ScanPlan.IndexRead.COVERING : ScanPlan.IndexRead.INDEX);
         return true;
     }
 

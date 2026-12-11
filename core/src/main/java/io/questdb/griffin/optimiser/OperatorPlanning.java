@@ -275,7 +275,7 @@ final class OperatorPlanning implements Mutable {
      * is enabled: over page frames and within a pattern scan; over a covering index without a backup index scan,
      * unless a LIMIT that may be negative asks a multi-key covering index for the backward frames it cannot serve.
      */
-    private static boolean isParallelResidual(ScanPlan scan) {
+    static boolean isParallelResidual(ScanPlan scan) {
         return switch (scan.getAccessPath()) {
             case PAGE_FRAMES, SYMBOL_PATTERN -> true;
             case SYMBOL_INDEX -> {
@@ -744,11 +744,12 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * True when the frame reader of a sort, see {@link SortPlan#getRowIdFrameReader}, reads the page frames of rows the
-     * sort passes on without random access in parallel: a filter that runs in parallel over them, which supplies the
-     * random access itself, or a HORIZON JOIN that reads them in parallel.
+     * True when the frame reader of a sort or scan, see {@link SortPlan#getRowIdFrameReader} and
+     * {@link ScanPlan#getRowIdFrameReader}, reads the page frames of rows without random access in parallel: a filter
+     * that runs in parallel over them, which supplies the random access itself, or a HORIZON JOIN that reads them in
+     * parallel.
      */
-    private boolean isParallelFrameReader(LogicalPlan frameReader) {
+    boolean isParallelFrameReader(LogicalPlan frameReader) {
         return switch (frameReader) {
             case FilterPlan filter -> filterAlgorithm(filter, true) == FilterPlan.Algorithm.PARALLEL;
             case HorizonJoinPlan horizon -> joinPlanning.isParallelHorizon(horizon, true, false);

@@ -384,6 +384,9 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         clone.getRequestedOrder().copyFrom(scan.getRequestedOrder());
         clone.setLimit(scan.getLimitLo(), scan.getLimitHi());
         clone.setRewound(scan.isRewound());
+        if (scan.isRowIdRead()) {
+            clone.markRowIdRead(scan.getRowIdFrameReader());
+        }
         clone.setRowOrder(scan.getRowOrder());
         clone.setScanDirection(scan.getScanDirection());
         return clone;

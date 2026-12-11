@@ -26,6 +26,7 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
@@ -55,6 +56,7 @@ final class OrderRequirement implements Mutable {
     private boolean isJoinSlaveInput;
     private boolean isRandomAccessRequired;
     private boolean isRewound;
+    private boolean isRowIdSorted;
     private boolean isRowOrderRequired = true;
     private boolean isSingleGroupInput;
     private LimitPlan limit;
@@ -71,6 +73,7 @@ final class OrderRequirement implements Mutable {
         isJoinSlaveInput = false;
         isRandomAccessRequired = false;
         isRewound = false;
+        isRowIdSorted = false;
         isRowOrderRequired = true;
         isSingleGroupInput = false;
         limit = null;
@@ -148,6 +151,7 @@ final class OrderRequirement implements Mutable {
         isJoinSlaveInput = consumer.isJoinSlaveInput;
         isRandomAccessRequired = consumer.isRandomAccessRequired;
         isRewound = consumer.isRewound;
+        isRowIdSorted = consumer.isRowIdSorted;
         isSingleGroupInput = consumer.isSingleGroupInput;
         return this;
     }
@@ -201,6 +205,14 @@ final class OrderRequirement implements Mutable {
     }
 
     /**
+     * True when a consumer reads a scan beneath this requirement by row id without a sort between them to supply
+     * random access.
+     */
+    boolean isScanRowIdRead() {
+        return isRandomAccessRequired && !isRowIdSorted;
+    }
+
+    /**
      * True when an aggregate without keys reads the plan through projections and filters.
      */
     boolean isSingleGroupInput() {
@@ -214,6 +226,7 @@ final class OrderRequirement implements Mutable {
     OrderRequirement joinSlave(boolean isRandomAccessRequired) {
         this.isJoinSlaveInput = true;
         this.isRandomAccessRequired = isRandomAccessRequired;
+        this.isRowIdSorted = false;
         this.frameReader = null;
         return this;
     }
@@ -225,6 +238,7 @@ final class OrderRequirement implements Mutable {
      */
     OrderRequirement randomAccessRequired(boolean isRandomAccessRequired, LogicalPlan frameReader) {
         this.isRandomAccessRequired = isRandomAccessRequired;
+        this.isRowIdSorted = false;
         this.frameReader = isRandomAccessRequired ? frameReader : null;
         return this;
     }
@@ -303,12 +317,16 @@ final class OrderRequirement implements Mutable {
     void passTo(LogicalPlan plan) {
         isRandomAccessRequired &= plan instanceof ProjectPlan project && isInputRecordRead(project)
                 || plan instanceof FilterPlan || plan instanceof LimitPlan || plan instanceof SortPlan
+                || plan instanceof LatestByPlan || plan instanceof ScanPlan
                 || plan instanceof SetOperationPlan operation && !operation.getOperation().isUnion();
+        if (!isRandomAccessRequired) {
+            isRowIdSorted = false;
+        }
         frameReader = !isRandomAccessRequired ? null : switch (plan) {
-            case FilterPlan filter when !PlanToFactoryRules.isFusedFilter(filter) -> filter;
+            case FilterPlan filter -> PlanToFactoryRules.isFusedFilter(filter) ? frameReader : filter;
             case ProjectPlan project when PlanToFactoryRules.projectionFactory(project) == PlanToFactoryRules.ProjectionFactory.SELECTION ->
                     frameReader;
-            case SortPlan _ -> frameReader;
+            case SortPlan _, ScanPlan _ -> frameReader;
             default -> null;
         };
         isSingleGroupInput &= plan instanceof ProjectPlan || plan instanceof FilterPlan || plan instanceof ScanPlan;
@@ -329,6 +347,11 @@ final class OrderRequirement implements Mutable {
      */
     OrderRequirement rewound(boolean isRewound) {
         this.isRewound |= isRewound;
+        return this;
+    }
+
+    OrderRequirement rowIdSorted(boolean isRowIdSorted) {
+        this.isRowIdSorted |= isRowIdSorted;
         return this;
     }
 

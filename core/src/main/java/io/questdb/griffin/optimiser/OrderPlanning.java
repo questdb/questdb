@@ -505,7 +505,7 @@ final class OrderPlanning implements OptimiserPass {
             case LatestByPlan latest -> {
                 final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
                 if (scan != null) {
-                    requireUnfilteredScan(scan, SortDirection.DESCENDING, requirement.isRewound());
+                    requireUnfilteredScan(scan, SortDirection.DESCENDING, requirement);
                 } else {
                     // a LATEST BY that does not scan a table reads its input twice, in ascending designated timestamp
                     // order: the latest row of each key, then the rows at their positions, which the input must
@@ -523,7 +523,7 @@ final class OrderPlanning implements OptimiserPass {
             }
             case ScanPlan scan -> requireUnfilteredScan(scan, requirement.getOrderColumnId() >= 0
                     ? scanDirection(scan, requirement.getOrderColumnId(), requirement.getDirection())
-                    : SortDirection.ASCENDING, requirement.isRewound());
+                    : SortDirection.ASCENDING, requirement);
             case FunctionSourcePlan _, ReadPlan _ -> {
             }
             case DistinctPlan distinct -> requireNothing(distinct.getChild(), requirement);
@@ -631,12 +631,15 @@ final class OrderPlanning implements OptimiserPass {
         require(plan, requirements.next().inputOf(consumer));
     }
 
-    private static void requireUnfilteredScan(ScanPlan scan, SortDirection direction, boolean isRewound) {
+    private static void requireUnfilteredScan(ScanPlan scan, SortDirection direction, OrderRequirement requirement) {
         scan.setScanDirection(direction);
         scan.getRequestedOrder().clear();
-        scan.setRewound(isRewound);
+        scan.setRewound(requirement.isRewound());
         scan.setLimit(null, null);
         scan.setRowOrder(ScanPlan.RowOrder.REQUIRED);
+        if (requirement.isScanRowIdRead()) {
+            scan.markRowIdRead(requirement.getFrameReader());
+        }
     }
 
     private void requireScan(ScanPlan scan, SortDirection direction, OrderRequirement requirement) {
@@ -645,6 +648,9 @@ final class OrderPlanning implements OptimiserPass {
         scan.getRequestedOrder().copyFrom(requirement.getOrder());
         scan.setRewound(requirement.isRewound());
         scan.setLimit(limit == null ? null : limit.getLo(), limit == null ? null : limit.getHi());
+        if (requirement.isScanRowIdRead()) {
+            scan.markRowIdRead(requirement.getFrameReader());
+        }
         if (requirement.isRowOrderRequired()) {
             scan.setRowOrder(ScanPlan.RowOrder.REQUIRED);
         } else {
@@ -672,6 +678,7 @@ final class OrderPlanning implements OptimiserPass {
             sort.markRowIdRead(requirement.getFrameReader());
         }
         final OrderRequirement input = requirements.next().inputOf(requirement).rowOrderRequired(false)
+                .rowIdSorted(requirement.isRandomAccessRequired())
                 .topK(sort.getColumnIds().size() == 1 ? orderColumnId : -1, limit);
         if (!requirement.isJoinSlaveInput() || direction != SortDirection.DESCENDING || sort.isReversal()) {
             input.orderBy(orderColumnId, direction).order(sort).limit(limit);
