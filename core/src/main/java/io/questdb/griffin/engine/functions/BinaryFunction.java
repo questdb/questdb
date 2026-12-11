@@ -104,6 +104,11 @@ public interface BinaryFunction extends Function {
         return getLeft().isRandom() || getRight().isRandom();
     }
 
+    @Override
+    default boolean isStableWithinCursor() {
+        return getLeft().isStableWithinCursor() && getRight().isStableWithinCursor();
+    }
+
     // Within-execution stability composes independently of determinism: an arg may be
     // non-deterministic yet stable (bind variable, now()), or appear deterministic through
     // isNonDeterministic() yet be unstable (a cursor arg wrapping an rnd_* projection).
@@ -114,9 +119,15 @@ public interface BinaryFunction extends Function {
 
     @Override
     default boolean isRuntimeConstant() {
-        final Function l = getLeft();
         final Function r = getRight();
-        return (l.isConstant() && r.isRuntimeConstant()) || (r.isConstant() && l.isRuntimeConstant()) || (l.isRuntimeConstant() && r.isRuntimeConstant());
+        if (r.isConstant()) {
+            return getLeft().isRuntimeConstant();
+        }
+        if (r.isRuntimeConstant()) {
+            final Function l = getLeft();
+            return l.isConstant() || l.isRuntimeConstant();
+        }
+        return false;
     }
 
     @Override

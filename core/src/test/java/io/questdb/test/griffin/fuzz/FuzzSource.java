@@ -29,6 +29,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 import io.questdb.test.griffin.fuzz.types.LongType;
+import io.questdb.test.griffin.fuzz.types.SymbolType;
 
 /**
  * A FROM-clause source: what the clause plugs in after {@code FROM }.
@@ -41,7 +42,9 @@ import io.questdb.test.griffin.fuzz.types.LongType;
  * drawn at random:
  * <ul>
  *   <li>{@code SELECT * FROM base} (default);</li>
- *   <li>{@code SELECT * FROM base WHERE p [LIMIT N]} (filtered);</li>
+ *   <li>{@code SELECT * FROM base WHERE p [LIMIT N]} (filtered &mdash; a
+ *       NULL test of a SYMBOL column keys it, see
+ *       {@link FuzzColumn#asKeyedBySource});</li>
  *   <li>{@code SELECT col AS r0, col AS r1, ts AS rts FROM base}
  *       (renaming projection &mdash; outer sees the aliases);</li>
  *   <li>{@code SELECT keyCol AS k, count() AS cnt FROM base}
@@ -59,13 +62,24 @@ import io.questdb.test.griffin.fuzz.types.LongType;
  * To keep the grammar bounded, a subquery or CTE always takes a
  * {@code direct} or {@code longSequence} base; no wrap-of-wrap.
  * <p>
- * One more subquery serves as a side of SPLICE JOIN and as the left-hand side
- * of HORIZON JOIN, over direct tables only: a WINDOW JOIN of two tables ordered
- * by the master's designated timestamp (see {@link #rowIdJoinSide}). Its rows
+ * More subqueries serve as a side of SPLICE JOIN and as the left-hand side of
+ * HORIZON JOIN, over direct tables only (see {@link #rowIdJoinSide}): a WINDOW
+ * JOIN of two tables ordered by the master's designated timestamp, whose rows
  * already arrive in that order, so ORDER BY skips its sort unless a SPLICE JOIN
- * or a single-threaded HORIZON JOIN reads them by row id.
+ * or a single-threaded HORIZON JOIN reads them by row id; a covering-index
+ * scan of one key under filters that read its page frames or pass them up: one
+ * that is unstable within a cursor runs serially, so it has to copy the rows it
+ * passes for those joins; and, as a side of SPLICE JOIN only, a stream GROUP BY
+ * ordered by its designated timestamp under filters, which get its rows without
+ * page frames or random access, so the join copies them above every filter.
  */
 public final class FuzzSource {
+    // Out of 100: how often rowIdJoinSide() reads a filtered covering-index scan instead of a table whose sym column has
+    // a posting index with INCLUDE columns.
+    private static final int ROW_ID_JOIN_SIDE_FILTERED_COVERING_PCT = 20;
+    // Out of 100: how often rowIdJoinSide() reads a filtered stream GROUP BY of the table instead of the table, when the
+    // caller allows it.
+    private static final int ROW_ID_JOIN_SIDE_FILTERED_STREAM_PCT = 20;
     // Out of 100: how often rowIdJoinSide() reads a WINDOW JOIN sub-query instead of the table.
     private static final int ROW_ID_JOIN_SIDE_WINDOW_JOIN_PCT = 20;
     private static final String[] SAMPLE_INTERVALS = {"15m", "1h", "1d"};
@@ -122,12 +136,36 @@ public final class FuzzSource {
 
     /**
      * A side of SPLICE JOIN or the left-hand side of HORIZON JOIN, which those
-     * joins read by row id when they run single-threaded: the table itself or,
-     * one time in five, a WINDOW JOIN of it with the other table (see
-     * {@link #windowJoin}).
+     * joins read by row id when they run single-threaded: the table itself, one
+     * time in five a WINDOW JOIN of it with the other table (see
+     * {@link #windowJoin}), when its sym column has a posting index with
+     * INCLUDE columns, another time in five a filtered covering-index scan
+     * (see {@link #filteredCoveringScan}), and, when
+     * {@code isStreamGroupByAllowed}, a third time in five a filtered stream
+     * GROUP BY of it (see {@link #filteredStreamGroupBy}).
      */
-    public static FuzzSource rowIdJoinSide(Rnd rnd, FuzzTable table, FuzzTable other) {
-        return rnd.nextInt(100) < ROW_ID_JOIN_SIDE_WINDOW_JOIN_PCT ? windowJoin(rnd, table, other) : direct(table);
+    public static FuzzSource rowIdJoinSide(Rnd rnd, FuzzTable table, FuzzTable other, boolean isStreamGroupByAllowed) {
+        final int side = rnd.nextInt(100);
+        if (side < ROW_ID_JOIN_SIDE_WINDOW_JOIN_PCT) {
+            return windowJoin(rnd, table, other);
+        }
+        if (side < ROW_ID_JOIN_SIDE_WINDOW_JOIN_PCT + ROW_ID_JOIN_SIDE_FILTERED_COVERING_PCT) {
+            for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+                final FuzzColumn column = table.getColumn(i);
+                final FuzzIndex index = column.getIndex();
+                // HORIZON JOIN keys on sym, so the scan reads the posting index of sym
+                if (column.getName().equals("sym") && index != null && index.isPosting()
+                        && index.coveringColumns() != null && index.coveringColumns().size() > 0) {
+                    return filteredCoveringScan(rnd, table, column);
+                }
+            }
+            return direct(table);
+        }
+        if (isStreamGroupByAllowed
+                && side < ROW_ID_JOIN_SIDE_WINDOW_JOIN_PCT + ROW_ID_JOIN_SIDE_FILTERED_COVERING_PCT + ROW_ID_JOIN_SIDE_FILTERED_STREAM_PCT) {
+            return filteredStreamGroupBy(rnd, table);
+        }
+        return direct(table);
     }
 
     /**
@@ -240,7 +278,130 @@ public final class FuzzSource {
         if (rnd.nextBoolean()) {
             sb.put(" LIMIT ").put(10 + rnd.nextInt(91));
         }
-        return new InnerQuery(sb.toString(), base.getTable(), base.isOrderStable());
+        if (col.getType() != SymbolType.INSTANCE) {
+            return new InnerQuery(sb.toString(), base.getTable(), base.isOrderStable());
+        }
+        // the NULL test keys a SYMBOL column, which the outer WHERE meets in the scan it reads
+        final ObjList<FuzzColumn> keyed = new ObjList<>();
+        for (int i = 0, n = cols.size(); i < n; i++) {
+            keyed.add(cols.getQuick(i) == col ? col.asKeyedBySource() : cols.getQuick(i));
+        }
+        return new InnerQuery(sb.toString(), new FuzzTable(base.getTable().getName(), keyed, base.getTable().getTsColumnName()), base.isOrderStable());
+    }
+
+    /**
+     * Inline subquery that reads the rows of one sym through the covering index
+     * of sym for SPLICE JOIN and HORIZON JOIN, which read it by row id. The
+     * scan, {@code <scan>} = {@code SELECT sym, <covered>, ts FROM t WHERE sym = 'v'},
+     * offers page frames but no random access, and each of the six forms puts
+     * filters over it that keep every row, so the storages stay comparable:
+     * <ul>
+     *   <li>{@code rnd_double() < 2.0}, a filter that is unstable within a
+     *       cursor, joins a stable predicate on a covered column in the residual
+     *       of the scan: {@code (<scan> AND c IS [NOT] NULL AND rnd_double() < 2.0)};</li>
+     *   <li>a runtime-constant WHERE between the scan and the unstable filter
+     *       passes the scan's page frames up to it:
+     *       {@code (SELECT * FROM (SELECT * FROM (<scan>) WHERE now() > '1970-01-01') WHERE rnd_double() < 2.0)};</li>
+     *   <li>an ORDER BY on the designated timestamp, which skips its sort when a
+     *       WHERE above it may read the page frames, under the unstable filter:
+     *       {@code (SELECT * FROM (<scan> ORDER BY ts) WHERE rnd_double() < 2.0)};</li>
+     *   <li>the same with the runtime-constant WHERE between them:
+     *       {@code (SELECT * FROM (SELECT * FROM (<scan> ORDER BY ts) WHERE now() > '1970-01-01') WHERE rnd_double() < 2.0)};</li>
+     *   <li>the ORDER BY under the runtime-constant WHERE and a constant-true one,
+     *       which pass the page frames up without reading them:
+     *       {@code (SELECT * FROM (SELECT * FROM (<scan> ORDER BY ts) WHERE now() > '1970-01-01') WHERE 1 = 1)};</li>
+     *   <li>the ORDER BY under the runtime-constant WHERE and a sub-query filter,
+     *       which is stable within a cursor and reads the page frames as a
+     *       parallel filter:
+     *       {@code (SELECT * FROM (SELECT * FROM (<scan> ORDER BY ts) WHERE now() > '1970-01-01') WHERE (SELECT count() FROM t) >= 0)}.</li>
+     * </ul>
+     * Where no parallel filter reads the page frames, a filter copies the rows
+     * it passes for those joins: the unstable one, or the topmost WHERE above
+     * the ORDER BY. The outer query sees sym, as the key of the scan (see
+     * {@link FuzzColumn#asCoveringScanKey}), the covered columns and the
+     * designated timestamp.
+     */
+    private static FuzzSource filteredCoveringScan(Rnd rnd, FuzzTable table, FuzzColumn sym) {
+        final ObjList<String> covered = sym.getIndex().coveringColumns();
+        final ObjList<FuzzColumn> cols = new ObjList<>();
+        cols.add(sym.asCoveringScanKey());
+        for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+            final FuzzColumn column = table.getColumn(i);
+            if (covered.contains(column.getName())) {
+                cols.add(column);
+            }
+        }
+        // the designated timestamp is the last column of a table
+        cols.add(table.getColumn(table.getColumnCount() - 1));
+        final StringSink scan = new StringSink();
+        scan.put("SELECT ");
+        for (int i = 0, n = cols.size(); i < n; i++) {
+            if (i > 0) {
+                scan.put(", ");
+            }
+            scan.put(cols.getQuick(i).getName());
+        }
+        scan.put(" FROM ").put(table.getName())
+                .put(" WHERE ").put(sym.getName()).put(" = '").put(SymbolType.DOMAIN[rnd.nextInt(SymbolType.DOMAIN.length)]).put('\'');
+        final String ordered = "(" + scan + " ORDER BY " + table.getTsColumnName() + ")";
+        final String orderedUnderNow = "(SELECT * FROM " + ordered + " WHERE now() > '1970-01-01')";
+        final String sql = switch (rnd.nextInt(6)) {
+            case 0 ->
+                    "(" + scan + " AND " + covered.getQuick(rnd.nextInt(covered.size())) + (rnd.nextBoolean() ? " IS NOT NULL" : " IS NULL")
+                            + " AND rnd_double() < 2.0)";
+            case 1 ->
+                    "(SELECT * FROM (SELECT * FROM (" + scan + ") WHERE now() > '1970-01-01') WHERE rnd_double() < 2.0)";
+            case 2 -> "(SELECT * FROM " + ordered + " WHERE rnd_double() < 2.0)";
+            case 3 -> "(SELECT * FROM " + orderedUnderNow + " WHERE rnd_double() < 2.0)";
+            case 4 -> "(SELECT * FROM " + orderedUnderNow + " WHERE 1 = 1)";
+            default ->
+                    "(SELECT * FROM " + orderedUnderNow + " WHERE (SELECT count() FROM " + table.getName() + ") >= 0)";
+        };
+        return new FuzzSource("", sql, new FuzzTable(table.getName(), cols, table.getTsColumnName()), false, true);
+    }
+
+    /**
+     * Inline subquery that reads a stream GROUP BY of the table for SPLICE JOIN,
+     * which reads it by row id. The stream, {@code <stream>} =
+     * {@code (SELECT * FROM (SELECT ts AS ts, count() AS cnt FROM t SAMPLE BY i) ORDER BY ts)},
+     * offers neither page frames nor random access, and its rows arrive in
+     * timestamp order, so its ORDER BY skips the sort. Each of the five forms
+     * puts filters over it that keep every row:
+     * <ul>
+     *   <li>{@code rnd_double() < 2.0}, a filter that is unstable within a cursor:
+     *       {@code (SELECT * FROM <stream> WHERE rnd_double() < 2.0)};</li>
+     *   <li>the unstable filter above a runtime-constant WHERE:
+     *       {@code (SELECT * FROM (SELECT * FROM <stream> WHERE now() > '1970-01-01') WHERE rnd_double() < 2.0)};</li>
+     *   <li>the unstable filter above another unstable filter:
+     *       {@code (SELECT * FROM (SELECT * FROM <stream> WHERE rnd_double() < 3.0) WHERE rnd_double() < 2.0)};</li>
+     *   <li>a sub-query filter, which is stable within a cursor, above the
+     *       runtime-constant WHERE:
+     *       {@code (SELECT * FROM (SELECT * FROM <stream> WHERE now() > '1970-01-01') WHERE (SELECT count() FROM t) >= 0)};</li>
+     *   <li>the unstable filter above a projection of the runtime-constant WHERE:
+     *       {@code (SELECT * FROM (SELECT ts, cnt * 2 AS cnt FROM (SELECT * FROM <stream> WHERE now() > '1970-01-01')) WHERE rnd_double() < 2.0)}.</li>
+     * </ul>
+     * None of the filters can read page frames of the stream, so none copies its
+     * rows, and the join copies them above every filter. The outer query sees
+     * the designated timestamp ts and the LONG cnt.
+     */
+    private static FuzzSource filteredStreamGroupBy(Rnd rnd, FuzzTable table) {
+        final String stream = "(SELECT * FROM (SELECT " + table.getTsColumnName() + " AS ts, count() AS cnt FROM " + table.getName()
+                + " SAMPLE BY " + SAMPLE_INTERVALS[rnd.nextInt(SAMPLE_INTERVALS.length)] + ") ORDER BY ts)";
+        final String streamUnderNow = "(SELECT * FROM " + stream + " WHERE now() > '1970-01-01')";
+        final String sql = switch (rnd.nextInt(5)) {
+            case 0 -> "(SELECT * FROM " + stream + " WHERE rnd_double() < 2.0)";
+            case 1 -> "(SELECT * FROM " + streamUnderNow + " WHERE rnd_double() < 2.0)";
+            case 2 ->
+                    "(SELECT * FROM (SELECT * FROM " + stream + " WHERE rnd_double() < 3.0) WHERE rnd_double() < 2.0)";
+            case 3 -> "(SELECT * FROM " + streamUnderNow + " WHERE (SELECT count() FROM " + table.getName() + ") >= 0)";
+            default ->
+                    "(SELECT * FROM (SELECT ts, cnt * 2 AS cnt FROM " + streamUnderNow + ") WHERE rnd_double() < 2.0)";
+        };
+        final ObjList<FuzzColumn> cols = new ObjList<>();
+        // the designated timestamp is the last column of a table
+        cols.add(new FuzzColumn("ts", table.getColumn(table.getColumnCount() - 1).getType()));
+        cols.add(new FuzzColumn("cnt", LongType.INSTANCE));
+        return new FuzzSource("", sql, new FuzzTable(table.getName(), cols, "ts"), false, true);
     }
 
     private static InnerQuery projected(Rnd rnd, FuzzSource base) {

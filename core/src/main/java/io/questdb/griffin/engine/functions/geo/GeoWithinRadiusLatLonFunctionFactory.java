@@ -280,9 +280,25 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
                     && (lonFunc.isConstant() || lonFunc.isRuntimeConstant());
         }
 
+        // reads only its arguments and constants, and offerStateTo() hands the state of the arguments to the
+        // worker clones, so it is as stable within a cursor as its arguments
+        @Override
+        public boolean isStableWithinCursor() {
+            return latFunc.isStableWithinCursor() && lonFunc.isStableWithinCursor();
+        }
+
         @Override
         public boolean isThreadSafe() {
             return latFunc.isThreadSafe() && lonFunc.isThreadSafe();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            // a worker clone compiles from the same expression, so it is of this class with the same constants
+            if (that instanceof ConstCenterGeoWithinRadiusLatLonFunction other) {
+                latFunc.offerStateTo(other.latFunc);
+                lonFunc.offerStateTo(other.lonFunc);
+            }
         }
 
         @Override
@@ -476,6 +492,17 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
                     && (radiusFunc.isConstant() || radiusFunc.isRuntimeConstant());
         }
 
+        // reads only its arguments, and offerStateTo() hands the state of the arguments to the worker clones, so it
+        // is as stable within a cursor as its arguments
+        @Override
+        public boolean isStableWithinCursor() {
+            return latFunc.isStableWithinCursor()
+                    && lonFunc.isStableWithinCursor()
+                    && centerLatFunc.isStableWithinCursor()
+                    && centerLonFunc.isStableWithinCursor()
+                    && radiusFunc.isStableWithinCursor();
+        }
+
         @Override
         public boolean isThreadSafe() {
             return latFunc.isThreadSafe()
@@ -483,6 +510,18 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
                     && centerLatFunc.isThreadSafe()
                     && centerLonFunc.isThreadSafe()
                     && radiusFunc.isThreadSafe();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            // a worker clone compiles from the same expression, so it is of this class
+            if (that instanceof GeoWithinRadiusLatLonFunction other) {
+                latFunc.offerStateTo(other.latFunc);
+                lonFunc.offerStateTo(other.lonFunc);
+                centerLatFunc.offerStateTo(other.centerLatFunc);
+                centerLonFunc.offerStateTo(other.centerLonFunc);
+                radiusFunc.offerStateTo(other.radiusFunc);
+            }
         }
 
         @Override

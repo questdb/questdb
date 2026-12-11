@@ -85,6 +85,11 @@ public interface UnaryFunction extends Function {
         return getArg().isRandom();
     }
 
+    @Override
+    default boolean isStableWithinCursor() {
+        return getArg().isStableWithinCursor();
+    }
+
     // Within-execution stability composes independently of determinism: an arg may be
     // non-deterministic yet stable (bind variable, now()), or appear deterministic through
     // isNonDeterministic() yet be unstable (a cursor arg wrapping an rnd_* projection).

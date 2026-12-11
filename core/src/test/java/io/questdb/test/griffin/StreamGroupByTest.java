@@ -1010,6 +1010,107 @@ public class StreamGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRowIdJoinsCopyStreamsAboveWhereClauses() throws Exception {
+        // A WHERE above the ORDER BY of a stream GROUP BY side reads rows that arrive with neither page frames nor random
+        // access, so no WHERE copies them, and the join copies them above every WHERE. A constant-true or
+        // runtime-constant WHERE does not copy them under its gate, and a serial WHERE does not copy them under the
+        // WHEREs above it. Under a projection, a LIMIT or a set operation, a copy under the gate would also hold the rows
+        // that the unstable WHERE above rejects, and filter them again on a rewind.
+        // test_latched_counter() passes every row without a callback, which it takes as it compiles.
+        TestLatchedCounterFunctionFactory.reset(null);
+        try {
+            run((engine, compiler, context) -> {
+                engine.execute("CREATE TABLE t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY", context);
+                engine.execute("INSERT INTO t SELECT (x * 3_600_000_000L)::TIMESTAMP, x::INT FROM long_sequence(48)", context);
+                engine.execute("CREATE TABLE u (ts TIMESTAMP, y INT) TIMESTAMP(ts) PARTITION BY DAY", context);
+                engine.execute("INSERT INTO u SELECT (x * 3_600_000_000L + 1_800_000_000L)::TIMESTAMP, x::INT FROM long_sequence(48)", context);
+                final String stream = "(SELECT * FROM (SELECT ts, count() c FROM t SAMPLE BY 1h) ORDER BY ts)";
+                final String nowGate = "Filter filter: 1970-01-01T00:00:00\\.000000Z<now\\(\\)";
+                final String unstableFilter = "Filter filter: rnd_double\\(\\)<2";
+
+                // runtime-constant gates that pass every row or none: now() against a constant and against a bind
+                // variable, which the helper binds to -5 and 5, a boolean sub-query, and a gate in a CTE
+                assertRowIdJoinsCopy(compiler, context, "(SELECT * FROM " + stream + " WHERE now() > '1970-01-01')", nowGate);
+                assertRowIdJoinsCopy(
+                        compiler,
+                        context,
+                        "(SELECT * FROM " + stream + " WHERE now() < '1970-01-01')",
+                        "Filter filter: now\\(\\)<1970-01-01T00:00:00\\.000000Z"
+                );
+                assertRowIdJoinsCopy(
+                        compiler,
+                        context,
+                        "(SELECT * FROM " + stream + " WHERE now() > $1::TIMESTAMP)",
+                        "Filter filter: \\$0::long::timestamp<now\\(\\)"
+                );
+                assertRowIdJoinsCopy(
+                        compiler,
+                        context,
+                        "(SELECT * FROM " + stream + " WHERE now() < $1::TIMESTAMP)",
+                        "Filter filter: now\\(\\)<\\$0::long::timestamp"
+                );
+                assertRowIdJoinsCopy(compiler, context, "(SELECT * FROM " + stream + " WHERE (SELECT count() > 0 FROM u))", "Filter filter: cursor ");
+                assertRowIdJoinsCopy(compiler, context, "(WITH s AS " + stream + " SELECT * FROM s WHERE now() > '1970-01-01')", nowGate);
+                // a gate above an unstable WHERE
+                assertRowIdJoinsCopy(
+                        compiler,
+                        context,
+                        "(SELECT * FROM (SELECT * FROM " + stream + " WHERE rnd_double() < 2) WHERE now() > '1970-01-01')",
+                        nowGate
+                );
+
+                // an unstable WHERE above a projection over a runtime-constant or constant-true WHERE, above a LIMIT
+                // and above a set operation whose first branch is the gate
+                for (String gate : new String[]{"now() > '1970-01-01'", "1 = 1"}) {
+                    assertRowIdJoinsCopy(
+                            compiler,
+                            context,
+                            "(SELECT * FROM (SELECT ts, c * 2 c FROM (SELECT * FROM " + stream + " WHERE " + gate + ")) WHERE rnd_double() < 2)",
+                            unstableFilter
+                    );
+                }
+                assertRowIdJoinsCopy(
+                        compiler,
+                        context,
+                        "(SELECT * FROM (SELECT * FROM " + stream + " WHERE now() > '1970-01-01' LIMIT 100) WHERE rnd_double() < 2)",
+                        unstableFilter
+                );
+                for (String setOperation : new String[]{"EXCEPT", "INTERSECT"}) {
+                    assertRowIdJoinsCopy(
+                            compiler,
+                            context,
+                            "(SELECT * FROM ((SELECT * FROM " + stream + " WHERE now() > '1970-01-01') " + setOperation
+                                    + " (SELECT ts, count() c FROM t WHERE x % 2 = 0 SAMPLE BY 1h)) WHERE rnd_double() < 2)",
+                            unstableFilter
+                    );
+                }
+
+                // serial WHEREs: two unstable ones, which run as one filter, and two that are stable within a cursor
+                // but run serially without page frames: a scalar sub-query comparison and test_latched_counter()
+                assertRowIdJoinsCopy(
+                        compiler,
+                        context,
+                        "(SELECT * FROM (SELECT * FROM " + stream + " WHERE rnd_double() < 2) WHERE rnd_double() < 3)",
+                        "Filter filter: \\(rnd_double\\(\\)<2 and rnd_double\\(\\)<3\\)"
+                );
+                assertRowIdJoinsCopy(
+                        compiler,
+                        context,
+                        "(SELECT * FROM " + stream + " WHERE (SELECT count() FROM u) > 0)",
+                        "Filter filter: 0 \\[thread-safe\\] < cursor "
+                );
+                assertRowIdJoinsCopy(compiler, context, "(SELECT * FROM " + stream + " WHERE test_latched_counter())", "Filter filter: test_latched_counter\\(\\)");
+
+                // a single constant-true or unstable WHERE is the top of the side, so the copy sits there either way
+                assertRowIdJoinsCopy(compiler, context, "(SELECT * FROM " + stream + " WHERE 1 = 1)", "(Async )?Stream Group By");
+                assertRowIdJoinsCopy(compiler, context, "(SELECT * FROM " + stream + " WHERE rnd_double() < 2)", unstableFilter);
+            });
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
+    }
+
+    @Test
     public void testRowIdJoinsCopyStreamsInsteadOfSorting() throws Exception {
         run((engine, compiler, context) -> {
             engine.execute("CREATE TABLE t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY", context);

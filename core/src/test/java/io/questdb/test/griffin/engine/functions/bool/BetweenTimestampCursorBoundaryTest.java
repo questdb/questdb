@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.test.TestRuntimeConstTimestampCounter
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.engine.functions.test.SubQueryWorkerCloneAssert;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -451,6 +452,44 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
             assertQuery("SELECT x FROM t WHERE ts BETWEEN (SELECT lo FROM b_null) AND (SELECT lo FROM b_null)")
                     .withPlanContaining("Interval forward scan on: t", "intervals: []")
                     .returns("x\n");
+        });
+    }
+
+    @Test
+    public void testWorkerCloneEvaluatesFrameWithDonatedUnprovenSubQueryState() throws Exception {
+        // The DISTINCTs of the bound sub-queries do not prove themselves stable within an execution, yet the BETWEEN
+        // runs in the parallel filter, under count() and taken over by a keyed parallel GROUP BY. The query thread runs
+        // each bound's sub-query once, and every worker clone reads the bounds it hands over: ts2 runs from 0 to
+        // 9_999s, and [5_000s, 99_999s] keeps x from 5_001 to 10_000, the rows whose ts2 is above 4_999.999999s.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1000);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 4);
+        assertMemoryLeak(() -> {
+            try (WorkerPool pool = new WorkerPool(() -> 4)) {
+                TestUtils.execute(pool, (_, compiler, ctx) -> {
+                    execute(compiler, "CREATE TABLE src (lo TIMESTAMP, hi TIMESTAMP)", ctx);
+                    execute(compiler, "INSERT INTO src VALUES (5_000_000_000, 99_999_000_000)", ctx);
+                    execute(
+                            compiler,
+                            "CREATE TABLE t AS (" +
+                                    "  SELECT x, timestamp_sequence(0, 1_000_000) ts, timestamp_sequence(0, 1_000_000) ts2" +
+                                    "  FROM long_sequence(10_000)" +
+                                    ") TIMESTAMP(ts) PARTITION BY DAY",
+                            ctx
+                    );
+                    final String filter = "test_worker_clone(ts2::varchar::timestamp BETWEEN "
+                            + "(SELECT DISTINCT test_timestamp_counter(lo) FROM src) AND (SELECT DISTINCT test_timestamp_counter(hi) FROM src), "
+                            + "ts2::long::double)";
+                    SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                            compiler, ctx, "SELECT count() c FROM t WHERE " + filter, 5, 4_999_999_999.0, 10_000,
+                            TestTimestampCounterFactory.COUNTER, 2, "c\n5000\n"
+                    );
+                    SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                            compiler, ctx, "SELECT x % 2 k, count() c FROM t WHERE " + filter + " GROUP BY k ORDER BY k", 9, 4_999_999_999.0, 10_000,
+                            TestTimestampCounterFactory.COUNTER, 2, "k\tc\n0\t2500\n1\t2500\n"
+                    );
+                }, configuration, LOG);
+            }
         });
     }
 

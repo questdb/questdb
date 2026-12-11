@@ -93,6 +93,14 @@ public interface QuaternaryFunction extends Function {
         return getFunc0().isRandom() || getFunc1().isRandom() || getFunc2().isRandom() || getFunc3().isRandom();
     }
 
+    @Override
+    default boolean isStableWithinCursor() {
+        return getFunc0().isStableWithinCursor()
+                && getFunc1().isStableWithinCursor()
+                && getFunc2().isStableWithinCursor()
+                && getFunc3().isStableWithinCursor();
+    }
+
     // Within-execution stability composes independently of determinism: an arg may be
     // non-deterministic yet stable (bind variable, now()), or appear deterministic through
     // isNonDeterministic() yet be unstable (a cursor arg wrapping an rnd_* projection).

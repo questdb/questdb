@@ -95,6 +95,13 @@ public interface TernaryFunction extends Function {
         return getLeft().isRandom() || getCenter().isRandom() || getRight().isRandom();
     }
 
+    @Override
+    default boolean isStableWithinCursor() {
+        return getLeft().isStableWithinCursor()
+                && getCenter().isStableWithinCursor()
+                && getRight().isStableWithinCursor();
+    }
+
     // Within-execution stability composes independently of determinism: an arg may be
     // non-deterministic yet stable (bind variable, now()), or appear deterministic through
     // isNonDeterministic() yet be unstable (a cursor arg wrapping an rnd_* projection).

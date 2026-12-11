@@ -105,6 +105,17 @@ public interface MultiArgFunction extends Function {
         return false;
     }
 
+    @Override
+    default boolean isStableWithinCursor() {
+        final ObjList<Function> args = args();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            if (!args.getQuick(i).isStableWithinCursor()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Within-execution stability composes independently of determinism: an arg may be
     // non-deterministic yet stable (bind variable, now()), or appear deterministic through
     // isNonDeterministic() yet be unstable (a cursor arg wrapping an rnd_* projection).
@@ -190,6 +201,19 @@ public interface MultiArgFunction extends Function {
         for (int i = 0, n = args.size(); i < n; i++) {
             final Function function = args.getQuick(i);
             if (!function.supportsParallelism()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // An argument that returns another value when evaluated out of sequence, such as timestamp_sequence(), makes the
+    // function do the same; toTop() resets such an argument along with the others.
+    @Override
+    default boolean supportsRandomAccess() {
+        final ObjList<Function> args = args();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            if (!args.getQuick(i).supportsRandomAccess()) {
                 return false;
             }
         }

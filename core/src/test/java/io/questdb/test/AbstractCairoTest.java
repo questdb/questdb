@@ -801,6 +801,36 @@ public abstract class AbstractCairoTest extends AbstractTest {
         });
     }
 
+    // Asserts that the plan of the query copies exactly `copies` row-id join sides, each copy directly above a serial
+    // filter that starts with `filter`, whatever that filter reads.
+    protected static void assertPlanCopiesAboveFilter(String query, String filter, int copies) throws SqlException {
+        assertPlanCopiesAboveFilter(query, filter, null, copies);
+    }
+
+    // Asserts that the plan of the query copies exactly `copies` row-id join sides, each copy directly above a serial
+    // filter that starts with `filter` and, unless `input` is null, reads an input that starts with `input`.
+    protected static void assertPlanCopiesAboveFilter(String query, String filter, @Nullable String input, int copies) throws SqlException {
+        final StringSink explained = new StringSink();
+        printSql("EXPLAIN " + query, explained);
+        final String plan = explained.toString();
+        final String[] lines = plan.split("\n");
+        int copyCount = 0;
+        for (int i = 0; i < lines.length; i++) {
+            final int indent = lines[i].indexOf("Materialize");
+            if (indent > -1) {
+                final String filterIndent = " ".repeat(indent + 4);
+                Assert.assertTrue(
+                        plan,
+                        i + 1 < lines.length
+                                && lines[i + 1].startsWith(filterIndent + "Filter filter: " + filter)
+                                && (input == null || (i + 2 < lines.length && lines[i + 2].startsWith(filterIndent + "    " + input)))
+                );
+                copyCount++;
+            }
+        }
+        Assert.assertEquals(plan, copies, copyCount);
+    }
+
     protected static void assertSqlCursors(CharSequence expectedSql, CharSequence actualSql) throws SqlException {
         try (SqlCompiler sqlCompiler = engine.getSqlCompiler()) {
             TestUtils.assertSqlCursors(

@@ -35,6 +35,7 @@ import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.view.ViewDefinition;
@@ -47,6 +48,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.BinFunction;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.ByteFunction;
 import io.questdb.griffin.engine.functions.DateFunction;
@@ -54,8 +56,10 @@ import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.FloatFunction;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
+import io.questdb.griffin.engine.functions.QuaternaryFunction;
 import io.questdb.griffin.engine.functions.ShortFunction;
 import io.questdb.griffin.engine.functions.StrFunction;
+import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.array.ArrayCreateFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.InStrFunctionFactory;
@@ -135,6 +139,166 @@ import static io.questdb.cairo.ColumnType.OVERLOAD_NONE;
 import static org.junit.Assert.*;
 
 public class FunctionParserTest extends BaseFunctionFactoryTest {
+
+    @Test
+    public void testBinaryFunctionIsRuntimeConstantLinearOnDeepChains() {
+        final int depth = 50;
+        final int maxAllowedCalls = depth * 2;
+
+        // Left-associative non-constant chain with constant RHS: ((((x + 1) + 1) ...) + 1)
+        final CountingIntFunction nonConstLeaf = new CountingIntFunction(false, false, maxAllowedCalls);
+        Function leftNonConst = nonConstLeaf;
+        for (int i = 0; i < depth; i++) {
+            leftNonConst = new SimpleBinaryIntFunction(leftNonConst, IntConstant.newInstance(1));
+        }
+        assertFalse(leftNonConst.isRuntimeConstant());
+        assertEquals(1, nonConstLeaf.runtimeConstCalls);
+
+        // Left-associative runtime-constant chain with constant RHS: (((($1 + 1) + 1) ...) + 1)
+        final CountingIntFunction runtimeConstLeaf = new CountingIntFunction(false, true, maxAllowedCalls);
+        Function leftRuntimeConst = runtimeConstLeaf;
+        for (int i = 0; i < depth; i++) {
+            leftRuntimeConst = new SimpleBinaryIntFunction(leftRuntimeConst, IntConstant.newInstance(1));
+        }
+        assertTrue(leftRuntimeConst.isRuntimeConstant());
+        assertEquals(1, runtimeConstLeaf.runtimeConstCalls);
+
+        // Right-associative non-constant chain with constant LHS: (1 + (1 + ... + x))
+        final CountingIntFunction rightNonConstLeaf = new CountingIntFunction(false, false, maxAllowedCalls);
+        Function rightNonConst = rightNonConstLeaf;
+        for (int i = 0; i < depth; i++) {
+            rightNonConst = new SimpleBinaryIntFunction(IntConstant.newInstance(1), rightNonConst);
+        }
+        assertFalse(rightNonConst.isRuntimeConstant());
+        assertEquals(1, rightNonConstLeaf.runtimeConstCalls);
+
+        // Right-associative runtime-constant chain with constant LHS: (1 + (1 + ... + $1))
+        final CountingIntFunction rightRuntimeConstLeaf = new CountingIntFunction(false, true, maxAllowedCalls);
+        Function rightRuntimeConst = rightRuntimeConstLeaf;
+        for (int i = 0; i < depth; i++) {
+            rightRuntimeConst = new SimpleBinaryIntFunction(IntConstant.newInstance(1), rightRuntimeConst);
+        }
+        assertTrue(rightRuntimeConst.isRuntimeConstant());
+        assertEquals(1, rightRuntimeConstLeaf.runtimeConstCalls);
+
+        // Left-associative all-runtime-constant chain: (((($1 + $1) + $1) ...) + $1)
+        final CountingIntFunction allRcLeaf = new CountingIntFunction(false, true, maxAllowedCalls);
+        Function allRcChain = allRcLeaf;
+        for (int i = 0; i < depth; i++) {
+            allRcChain = new SimpleBinaryIntFunction(allRcChain, new CountingIntFunction(false, true, maxAllowedCalls));
+        }
+        assertTrue(allRcChain.isRuntimeConstant());
+        assertEquals(1, allRcLeaf.runtimeConstCalls);
+    }
+
+    @Test
+    public void testBinaryFunctionIsRuntimeConstantTruthTable() {
+        final Function c = new CountingIntFunction(true, false, 10);
+        final Function rc = new CountingIntFunction(false, true, 10);
+        final Function nc = new CountingIntFunction(false, false, 10);
+
+        assertFalse(new SimpleBinaryIntFunction(c, c).isRuntimeConstant());
+        assertTrue(new SimpleBinaryIntFunction(c, rc).isRuntimeConstant());
+        assertFalse(new SimpleBinaryIntFunction(c, nc).isRuntimeConstant());
+
+        assertTrue(new SimpleBinaryIntFunction(rc, c).isRuntimeConstant());
+        assertTrue(new SimpleBinaryIntFunction(rc, rc).isRuntimeConstant());
+        assertFalse(new SimpleBinaryIntFunction(rc, nc).isRuntimeConstant());
+
+        assertFalse(new SimpleBinaryIntFunction(nc, c).isRuntimeConstant());
+        assertFalse(new SimpleBinaryIntFunction(nc, rc).isRuntimeConstant());
+        assertFalse(new SimpleBinaryIntFunction(nc, nc).isRuntimeConstant());
+    }
+
+    @Test
+    public void testChainedBinaryOpsCompileFast() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE fact (id INT)");
+            execute("CREATE TABLE dim (id INT, x INT)");
+            execute("INSERT INTO fact VALUES (1), (2), (3), (4)");
+            execute("INSERT INTO dim VALUES (1, -50), (2, -49), (3, NULL), (4, 10)");
+
+            final int depth = 50;
+            final StringBuilder leftChain = new StringBuilder("d.x");
+            for (int i = 0; i < depth; i++) {
+                leftChain.append(" + 1");
+            }
+            assertQuery(
+                    "SELECT f.id, d.x FROM fact f LEFT JOIN dim d ON f.id = d.id AND (" + leftChain + ") > 0 ORDER BY f.id"
+            ).returns(
+                    """
+                            id\tx
+                            1\tnull
+                            2\t-49
+                            3\tnull
+                            4\t10
+                            """
+            );
+
+            final StringBuilder whereLeftChain = new StringBuilder("x");
+            for (int i = 0; i < depth; i++) {
+                whereLeftChain.append(" + 1");
+            }
+            assertQuery(
+                    "SELECT id, x FROM dim WHERE (" + whereLeftChain + ") > 0 ORDER BY id"
+            ).returns(
+                    """
+                            id\tx
+                            2\t-49
+                            4\t10
+                            """
+            );
+
+            final StringBuilder rightChain = new StringBuilder();
+            for (int i = 0; i < depth; i++) {
+                rightChain.append("1 + (");
+            }
+            rightChain.append("x");
+            for (int i = 0; i < depth; i++) {
+                rightChain.append(")");
+            }
+            assertQuery(
+                    "SELECT id, x FROM dim WHERE (" + rightChain + ") > 0 ORDER BY id"
+            ).returns(
+                    """
+                            id\tx
+                            2\t-49
+                            4\t10
+                            """
+            );
+
+            final StringBuilder bindChain = new StringBuilder("$1");
+            for (int i = 0; i < depth; i++) {
+                bindChain.append(" + 1");
+            }
+            bindVariableService.clear();
+            bindVariableService.setInt(0, -100);
+            assertQuery(
+                    "SELECT id, x FROM dim WHERE x > (" + bindChain + ") ORDER BY id"
+            ).returns(
+                    """
+                            id\tx
+                            2\t-49
+                            4\t10
+                            """
+            );
+
+            bindVariableService.setInt(0, -50);
+            assertQuery(
+                    "SELECT id, x FROM dim WHERE x > (" + bindChain + ") ORDER BY id"
+            ).returns(
+                    """
+                            id\tx
+                            4\t10
+                            """
+            );
+
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            assertQuery(
+                    "SELECT id, x FROM dim WHERE x > (" + bindChain + ") ORDER BY id"
+            ).returns("id\tx\n");
+        });
+    }
 
     @Test
     public void overloadFromCharToDoubleDoesNotExist() {
@@ -1831,6 +1995,212 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testIsStableWithinCursor() throws Exception {
+        // A sub-query predicate runs its sub-query once per cursor and hands the result to the clones of the workers,
+        // so it is stable within a cursor when its other arguments are, whatever its sub-query computes, and stable
+        // within an execution only when the factory of the sub-query proves it. A DISTINCT, an ORDER BY ... LIMIT
+        // over a non-timestamp key and a filtered count prove nothing, a plain scan does. An expression without a
+        // sub-query is as stable within a cursor as within an execution, and NOT, AND, OR, the flattened ANDs and
+        // CASE are stable when every argument is.
+        assertMemoryLeak(() -> {
+            createStabilityTables();
+            final String in = "(SELECT DISTINCT sym FROM dim WHERE grp > 0)";
+            final String scalar = "(SELECT price FROM dim ORDER BY price DESC LIMIT 1)";
+            final String tsScalar = "(SELECT ts FROM dim ORDER BY price DESC LIMIT 1)";
+            final String rndTs = "rnd_timestamp('2024-01-01', '2024-01-02', 0)";
+            // the filter, the end of the name of the class at its root or null, then whether it is stable within a
+            // cursor and within an execution
+            final ObjList<Object[]> cases = new ObjList<>();
+            // sub-queries whose factory proves nothing, or proves stability
+            cases.add(new Object[]{"sym IN " + in, "$SymbolInCursorFunc", true, false});
+            cases.add(new Object[]{"sym IN (SELECT sym FROM dim)", "$SymbolInCursorFunc", true, true});
+            cases.add(new Object[]{"sym IN (SELECT sym FROM dim WHERE rnd_double() < 2)", "$SymbolInCursorFunc", true, false});
+            cases.add(new Object[]{"substring(sym, 1, 1)::SYMBOL IN " + in, "$StrInCursorFunc", true, false});
+            cases.add(new Object[]{"rnd_symbol('A', 'B') IN " + in, "$StrInCursorFunc", false, false});
+            cases.add(new Object[]{"rnd_str('A', 'B')::SYMBOL IN " + in, "$StrInCursorFunc", false, false});
+            // a left operand that is a column, a bind variable, a constant, or unstable, at each comparison width
+            for (String[] op : new String[][]{{"=", "Eq"}, {"<", "Lt"}, {">", "Gt"}}) {
+                cases.add(new Object[]{"price " + op[0] + ' ' + scalar, op[1] + "DoubleCursorFunction", true, false});
+                cases.add(new Object[]{"rnd_double() " + op[0] + ' ' + scalar, op[1] + "DoubleCursorFunction", false, false});
+                cases.add(new Object[]{"q " + op[0] + " (SELECT grp FROM dim ORDER BY price DESC LIMIT 1)", op[1] + "IntCursorFunction", true, false});
+                cases.add(new Object[]{"rnd_int() " + op[0] + " (SELECT grp FROM dim ORDER BY price DESC LIMIT 1)", op[1] + "IntCursorFunction", false, false});
+                cases.add(new Object[]{"qty " + op[0] + " (SELECT count() FROM dim WHERE grp > 0)", op[1] + "LongCursorFunction", true, false});
+                cases.add(new Object[]{"rnd_long() " + op[0] + " (SELECT count() FROM dim WHERE grp > 0)", op[1] + "LongCursorFunction", false, false});
+            }
+            cases.add(new Object[]{"$1 > " + scalar, "GtDoubleCursorFunction", true, false});
+            cases.add(new Object[]{"0.0 < " + scalar, "LtDoubleCursorFunction", true, false});
+            // TIMESTAMP comparisons with a TIMESTAMP, TIMESTAMP_NS, STRING and VARCHAR sub-query column
+            for (String[] op : new String[][]{{"=", "EqTimestampCursorFunctionFactory"}, {"<", "LtTimestampCursorFunctionFactory"}, {">", "GtTimestampCursorFunctionFactory"}}) {
+                for (String[] column : new String[][]{
+                        {"ts", "$TimestampCursorFunc"},
+                        {"ts::TIMESTAMP_NS", "$LeftConvertTimestampCursorFunc"},
+                        {"ts::STRING", "$StrCursorFunc"},
+                        {"ts::VARCHAR", "$VarcharCursorFunc"}
+                }) {
+                    final String subQuery = " (SELECT " + column[0] + " FROM dim ORDER BY price DESC LIMIT 1)";
+                    cases.add(new Object[]{"ts2 " + op[0] + subQuery, op[1] + column[1], true, false});
+                    cases.add(new Object[]{rndTs + ' ' + op[0] + subQuery, op[1] + column[1], false, false});
+                }
+            }
+            // BETWEEN two sub-queries, a sub-query and a constant, a sub-query and a column on either side
+            cases.add(new Object[]{"ts2 BETWEEN " + tsScalar + " AND " + tsScalar, "$DualCursorFunc", true, false});
+            cases.add(new Object[]{rndTs + " BETWEEN " + tsScalar + " AND " + tsScalar, "$DualCursorFunc", false, false});
+            cases.add(new Object[]{"ts2 BETWEEN " + tsScalar + " AND '2024-01-02'", "$CursorScalarFunc", true, false});
+            cases.add(new Object[]{rndTs + " BETWEEN " + tsScalar + " AND '2024-01-02'", "$CursorScalarFunc", false, false});
+            cases.add(new Object[]{"ts2 BETWEEN '2024-01-01' AND " + tsScalar, "$CursorScalarFunc", true, false});
+            cases.add(new Object[]{"ts2 BETWEEN " + tsScalar + " AND ts", "$CursorLoFunc", true, false});
+            cases.add(new Object[]{rndTs + " BETWEEN " + tsScalar + " AND ts", "$CursorLoFunc", false, false});
+            cases.add(new Object[]{"ts2 BETWEEN " + tsScalar + " AND " + rndTs, "$CursorLoFunc", false, false});
+            cases.add(new Object[]{"ts2 BETWEEN ts AND " + tsScalar, "$CursorHiFunc", true, false});
+            cases.add(new Object[]{rndTs + " BETWEEN ts AND " + tsScalar, "$CursorHiFunc", false, false});
+            cases.add(new Object[]{"ts2 BETWEEN " + rndTs + " AND " + tsScalar, "$CursorHiFunc", false, false});
+            // a boolean sub-query, alone and beside a comparison
+            cases.add(new Object[]{"(SELECT grp > 0 FROM dim ORDER BY price DESC LIMIT 1)", "BooleanSubQueryFunction", true, false});
+            cases.add(new Object[]{"price > 0 AND (SELECT grp > 0 FROM dim ORDER BY price DESC LIMIT 1)", "$AndBooleanFunction", true, false});
+            // NOT, AND and OR with an unstable argument on either side
+            cases.add(new Object[]{"NOT (sym IN " + in + ")", "NotFunctionFactory$Func", true, false});
+            cases.add(new Object[]{"NOT (rnd_boolean())", "NotFunctionFactory$Func", false, false});
+            cases.add(new Object[]{"sym IN " + in + " AND ts2 < now()", "$AndBooleanFunction", true, false});
+            cases.add(new Object[]{"sym IN " + in + " AND rnd_double() < 2", "$AndBooleanFunction", false, false});
+            cases.add(new Object[]{"rnd_double() < 2 AND sym IN " + in, "$AndBooleanFunction", false, false});
+            cases.add(new Object[]{"sym IN " + in + " OR price > 5", "OrFunctionFactory$MyBooleanFunction", true, false});
+            cases.add(new Object[]{"sym IN " + in + " OR rnd_double() < 0.5", "OrFunctionFactory$MyBooleanFunction", false, false});
+            cases.add(new Object[]{"rnd_double() < 0.5 OR sym IN " + in, "OrFunctionFactory$MyBooleanFunction", false, false});
+            // three and four conjuncts, an unstable one in each position
+            final String[] three = {"sym IN " + in, "price > 0", "qty > 0"};
+            final String[] four = {"sym IN " + in, "price > 0", "qty > 0", "q > 0"};
+            cases.add(new Object[]{String.join(" AND ", three), "$TernaryAndBooleanFunction", true, false});
+            cases.add(new Object[]{String.join(" AND ", four), "$QuaternaryAndBooleanFunction", true, false});
+            for (int i = 0; i < 4; i++) {
+                if (i < 3) {
+                    final String[] conjuncts = three.clone();
+                    conjuncts[i] = "rnd_double() < 2";
+                    conjuncts[i == 0 ? 1 : 0] = "sym IN " + in;
+                    cases.add(new Object[]{String.join(" AND ", conjuncts), "$TernaryAndBooleanFunction", false, false});
+                }
+                final String[] conjuncts = four.clone();
+                conjuncts[i] = "rnd_double() < 2";
+                conjuncts[i == 0 ? 1 : 0] = "sym IN " + in;
+                cases.add(new Object[]{String.join(" AND ", conjuncts), "$QuaternaryAndBooleanFunction", false, false});
+            }
+            // CASE, whose condition or value may be unstable
+            cases.add(new Object[]{"CASE WHEN price > 5 THEN sym IN " + in + " WHEN price > 1 THEN true ELSE false END", "BooleanCaseFunction", true, false});
+            cases.add(new Object[]{"CASE WHEN rnd_double() < 2 THEN sym IN " + in + " WHEN price > 1 THEN true ELSE false END", "BooleanCaseFunction", false, false});
+            cases.add(new Object[]{"CASE WHEN price > 5 THEN sym IN " + in + " WHEN price > 1 THEN rnd_boolean() ELSE false END", "BooleanCaseFunction", false, false});
+            // no sub-query: as stable within a cursor as within an execution
+            cases.add(new Object[]{"ts2 < now()", null, true, true});
+            cases.add(new Object[]{"rnd_double() < 2", null, false, false});
+            cases.add(new Object[]{"ts2 < systimestamp()", null, false, false});
+            cases.add(new Object[]{"ts2 > timestamp_shuffle('2024-01-01', '2024-01-02')", null, false, false});
+
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, 1.0);
+            assertFilterStability(cases);
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
+    public void testIsStableWithinCursorWithCursorStableOperand() throws Exception {
+        // A CASE over a sub-query predicate, whose DISTINCT proves nothing, is stable within a cursor and not within
+        // an execution. Each sub-query predicate asks its other arguments whether they are stable within a cursor, so
+        // with that CASE as the left operand, as the value of IN or as the other bound of BETWEEN, it is stable within
+        // a cursor, and the CASE keeps it unstable within an execution.
+        assertMemoryLeak(() -> {
+            createStabilityTables();
+            final String in = "(SELECT DISTINCT sym FROM dim WHERE grp > 0)";
+            final String tsScalar = "(SELECT ts FROM dim ORDER BY price DESC LIMIT 1)";
+            final String priceCase = "CASE WHEN sym IN " + in + " THEN price ELSE 0.0 END";
+            final String tsCase = "CASE WHEN sym IN " + in + " THEN ts2 ELSE ts END";
+            // the filter, the end of the name of the class at its root or null, then whether it is stable within a
+            // cursor and within an execution
+            final ObjList<Object[]> cases = new ObjList<>();
+            // the CASE compared with a constant
+            cases.add(new Object[]{priceCase + " > 1.0", null, true, false});
+            cases.add(new Object[]{tsCase + " > '2024-01-01'", null, true, false});
+            // the CASE on the left of a comparison with a scalar sub-query, at each width
+            cases.add(new Object[]{priceCase + " > (SELECT price FROM dim ORDER BY price DESC LIMIT 1)", "GtDoubleCursorFunction", true, false});
+            cases.add(new Object[]{
+                    "CASE WHEN sym IN " + in + " THEN q ELSE 0 END = (SELECT grp FROM dim ORDER BY price DESC LIMIT 1)",
+                    "EqIntCursorFunction",
+                    true,
+                    false
+            });
+            cases.add(new Object[]{
+                    "CASE WHEN sym IN " + in + " THEN qty ELSE 0 END < (SELECT count() FROM dim WHERE grp > 0)",
+                    "LtLongCursorFunction",
+                    true,
+                    false
+            });
+            // the CASE on the left of a TIMESTAMP comparison with a TIMESTAMP, TIMESTAMP_NS, STRING and VARCHAR sub-query
+            for (String[] op : new String[][]{{"=", "EqTimestampCursorFunctionFactory"}, {"<", "LtTimestampCursorFunctionFactory"}, {">", "GtTimestampCursorFunctionFactory"}}) {
+                for (String[] column : new String[][]{
+                        {"ts", "$TimestampCursorFunc"},
+                        {"ts::TIMESTAMP_NS", "$LeftConvertTimestampCursorFunc"},
+                        {"ts::STRING", "$StrCursorFunc"},
+                        {"ts::VARCHAR", "$VarcharCursorFunc"}
+                }) {
+                    cases.add(new Object[]{
+                            tsCase + ' ' + op[0] + " (SELECT " + column[0] + " FROM dim ORDER BY price DESC LIMIT 1)",
+                            op[1] + column[1],
+                            true,
+                            false
+                    });
+                }
+            }
+            // the CASE between two sub-queries, a sub-query and a constant, and a sub-query and a column, and as the
+            // bound that is not a sub-query
+            cases.add(new Object[]{tsCase + " BETWEEN " + tsScalar + " AND " + tsScalar, "$DualCursorFunc", true, false});
+            cases.add(new Object[]{tsCase + " BETWEEN " + tsScalar + " AND '2024-01-02'", "$CursorScalarFunc", true, false});
+            cases.add(new Object[]{tsCase + " BETWEEN " + tsScalar + " AND ts", "$CursorLoFunc", true, false});
+            cases.add(new Object[]{"ts2 BETWEEN " + tsScalar + " AND " + tsCase, "$CursorLoFunc", true, false});
+            cases.add(new Object[]{tsCase + " BETWEEN ts AND " + tsScalar, "$CursorHiFunc", true, false});
+            cases.add(new Object[]{"ts2 BETWEEN " + tsCase + " AND " + tsScalar, "$CursorHiFunc", true, false});
+            // a symbol cast of the CASE, whose symbol table is not static, as the value of IN
+            cases.add(new Object[]{
+                    "(CASE WHEN sym IN " + in + " THEN sym ELSE 'none' END)::SYMBOL IN " + in,
+                    "$StrInCursorFunc",
+                    true,
+                    false
+            });
+            assertFilterStability(cases);
+        });
+    }
+
+    @Test
+    public void testIsStableWithinCursorWithSubQueryInEachConjunct() throws Exception {
+        // The flattened ANDs of three and four conjuncts ask every argument whether it is stable within a cursor, so
+        // a sub-query predicate keeps them stable within a cursor, and unstable within an execution, whichever
+        // argument it is.
+        assertMemoryLeak(() -> {
+            createStabilityTables();
+            final String in = "sym IN (SELECT DISTINCT sym FROM dim WHERE grp > 0)";
+            final String[][] others = {{"price > 0", "qty > 0"}, {"price > 0", "qty > 0", "q > 0"}};
+            for (String[] other : others) {
+                final int conjunctCount = other.length + 1;
+                for (int position = 0; position < conjunctCount; position++) {
+                    final StringBuilder sql = new StringBuilder("SELECT * FROM fact WHERE ");
+                    for (int i = 0, j = 0; i < conjunctCount; i++) {
+                        if (i > 0) {
+                            sql.append(" AND ");
+                        }
+                        sql.append(i == position ? in : other[j++]);
+                    }
+                    try (RecordCursorFactory factory = select(sql)) {
+                        final Function filter = findFilter(factory);
+                        final String rootClass = conjunctCount == 3 ? "$TernaryAndBooleanFunction" : "$QuaternaryAndBooleanFunction";
+                        assertTrue(sql + ": " + filter.getClass().getName(), filter.getClass().getName().endsWith(rootClass));
+                        final Function conjunct = conjunctAt(filter, position);
+                        assertTrue(sql + ": " + conjunct.getClass().getName(), conjunct.getClass().getName().endsWith("$SymbolInCursorFunc"));
+                        assertTrue("stable within a cursor: " + sql, filter.isStableWithinCursor());
+                        assertFalse("stable within an execution: " + sql, filter.isStableWithinExecution());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testNoArgFunction() throws SqlException {
         functions.add(new SysdateFunctionFactory());
         functions.add(new ToStrDateFunctionFactory());
@@ -2580,6 +2950,42 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         return closeCount;
     }
 
+    // Compiles SELECT * FROM fact WHERE <filter> for each case and asserts the end of the name of the class at the
+    // root of the filter, when the case names one, and whether the filter is stable within a cursor and within an
+    // execution.
+    private static void assertFilterStability(ObjList<Object[]> cases) throws SqlException {
+        for (int i = 0, n = cases.size(); i < n; i++) {
+            final Object[] c = cases.getQuick(i);
+            final String sql = "SELECT * FROM fact WHERE " + c[0];
+            try (RecordCursorFactory factory = select(sql)) {
+                final Function filter = findFilter(factory);
+                if (c[1] != null) {
+                    assertTrue(sql + ": " + filter.getClass().getName(), filter.getClass().getName().endsWith((String) c[1]));
+                }
+                assertEquals("stable within a cursor: " + sql, c[2], filter.isStableWithinCursor());
+                assertEquals("stable within an execution: " + sql, c[3], filter.isStableWithinExecution());
+            }
+        }
+    }
+
+    // Returns the argument at the position of a flattened AND of three or four conjuncts.
+    private static Function conjunctAt(Function and, int position) {
+        if (and instanceof TernaryFunction ternary) {
+            return switch (position) {
+                case 0 -> ternary.getLeft();
+                case 1 -> ternary.getCenter();
+                default -> ternary.getRight();
+            };
+        }
+        final QuaternaryFunction quaternary = (QuaternaryFunction) and;
+        return switch (position) {
+            case 0 -> quaternary.getFunc0();
+            case 1 -> quaternary.getFunc1();
+            case 2 -> quaternary.getFunc2();
+            default -> quaternary.getFunc3();
+        };
+    }
+
     // A factory with the given execution requirements that counts the functions it constructs.
     private static FunctionFactory countingFactory(String signature, int executionRequirements, AtomicInteger constructionCount) {
         return new FunctionFactory() {
@@ -2605,6 +3011,20 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                 return BooleanConstant.TRUE;
             }
         };
+    }
+
+    // The tables of the stability tests: fact, whose WHERE they compile, and dim, which their sub-queries read.
+    private static void createStabilityTables() throws SqlException {
+        execute("CREATE TABLE fact (ts TIMESTAMP, sym SYMBOL, price DOUBLE, qty LONG, q INT, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE dim (ts TIMESTAMP, sym SYMBOL, grp INT, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+    }
+
+    // Returns the filter of the first factory down the tree that has one.
+    private static Function findFilter(RecordCursorFactory factory) {
+        while (factory.getFilter() == null) {
+            factory = factory.getBaseFactory();
+        }
+        return factory.getFilter();
     }
 
     // A parent factory that matches on signature but must never have newInstance() invoked, used for
@@ -2812,6 +3232,63 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
         @Override
         public void toPlan(PlanSink sink) {
             sink.val("nondet_alloc()");
+        }
+    }
+
+    private static final class CountingIntFunction extends IntFunction {
+        private final boolean constant;
+        private final int maxCalls;
+        private final boolean runtimeConstant;
+        private int runtimeConstCalls;
+
+        private CountingIntFunction(boolean constant, boolean runtimeConstant, int maxCalls) {
+            this.constant = constant;
+            this.runtimeConstant = runtimeConstant;
+            this.maxCalls = maxCalls;
+        }
+
+        @Override
+        public int getInt(Record rec) {
+            return 0;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return constant;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            runtimeConstCalls++;
+            if (runtimeConstCalls > maxCalls) {
+                throw new AssertionError("exponential isRuntimeConstant() recursion: " + runtimeConstCalls + " calls");
+            }
+            return runtimeConstant;
+        }
+    }
+
+    private static final class SimpleBinaryIntFunction extends IntFunction implements BinaryFunction {
+        private final Function left;
+        private final Function right;
+
+        private SimpleBinaryIntFunction(Function left, Function right) {
+            this.left = left;
+            this.right = right;
+        }
+
+        @Override
+        public int getInt(Record rec) {
+            return left.getInt(rec) + right.getInt(rec);
+        }
+
+        @Override
+        public Function getLeft() {
+            return left;
+        }
+
+        @Override
+        public Function getRight() {
+            return right;
         }
     }
 }

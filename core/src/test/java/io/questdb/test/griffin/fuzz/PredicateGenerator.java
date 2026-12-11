@@ -30,10 +30,18 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
+import io.questdb.test.griffin.fuzz.expr.ConstantExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
+import io.questdb.test.griffin.fuzz.expr.FuzzConstant;
 import io.questdb.test.griffin.fuzz.types.CharType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
+import io.questdb.test.griffin.fuzz.types.DoubleType;
+import io.questdb.test.griffin.fuzz.types.FloatType;
+import io.questdb.test.griffin.fuzz.types.FuzzColumnType;
+import io.questdb.test.griffin.fuzz.types.IntType;
+import io.questdb.test.griffin.fuzz.types.LongType;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
+import io.questdb.test.griffin.fuzz.types.TimestampType;
 
 /**
  * Produces WHERE-clause predicates over a given column list. The
@@ -61,10 +69,32 @@ import io.questdb.test.griffin.fuzz.types.SymbolType;
  * so a BOOLEAN operand it builds is only ever a column, a constant or a cast.
  * {@link #appendNestedComparisonPredicate} names the defect the shape stands
  * for.
+ * <p>
+ * A WHERE clause that {@link #appendWhere} emits can also compare a column with
+ * an uncorrelated sub-query, {@link #appendSubQueryPredicate}, or test numeric
+ * columns with a spatial function, {@link #appendSpatialPredicate}. Only that
+ * entry point emits the two leaves: the ON-clause predicates of
+ * {@code HashJoinGroupByClause} come from {@link #generate}, and an ON clause
+ * takes no sub-query.
+ * <p>
+ * A SYMBOL sub-query leaf keys the scan it filters, and so does the key of a
+ * covering-index side. {@link #appendWhere} keeps every other key off the
+ * SYMBOL columns of such a WHERE; the comment at the sub-query draw of
+ * {@code appendLeafPredicate} names the bugs a second key reaches.
  */
 public final class PredicateGenerator {
     private static final String[] COMPARISON_OPS = {"=", "!=", "<", "<=", ">", ">="};
     private static final String[] EQUALITY_OPS = {"=", "!="};
+    private static final String[] ORDERING_OPS = {"<", "<=", ">", ">="};
+    private static final String[] SPATIAL_FUNCTIONS = {"within_box", "within_radius", "geo_within_radius_latlon"};
+    // One WHERE leaf in this many tests numeric columns with a spatial
+    // function, when the table holds a numeric column.
+    private static final int SPATIAL_LEAF_ODDS = 20;
+    // The operators a scalar sub-query comparison takes: =(DC), <(NC) and the rest.
+    private static final String[] SUB_QUERY_COMPARISON_OPS = {"=", "<", ">"};
+    // Out of 10: how often a WHERE leaf whose anchor takes a sub-query compares
+    // with one.
+    private static final int SUB_QUERY_LEAF_TENTHS = 1;
     // Numbers spelled without quotes, for comparison against a SYMBOL or CHAR
     // column. The parser splits a negative one into a unary minus over a bare
     // token, so the constant reaches the filter compiler without its sign
@@ -74,12 +104,26 @@ public final class PredicateGenerator {
     // (deferred) code path.
     private static final String[] UNQUOTED_NUMBER_LITERALS = {"5", "-5", "42", "-42"};
 
+    private final boolean isWhereClause;
     private final int maxDepth;
     private final Rnd rnd;
+    // The WHERE reads a column that the WHERE of its source keys.
+    private boolean hasKeyedBySourceColumn;
+    // A leaf of the WHERE with a STRING_LIKE anchor took the usual draws, which
+    // can key a SYMBOL column.
+    private boolean hasStringLikeLeaf;
+    // Every key on a SYMBOL column of the WHERE is taken: it reads the key of a
+    // covering-index scan, or it holds a SYMBOL sub-query leaf.
+    private boolean isSymbolKeyExclusive;
 
     public PredicateGenerator(Rnd rnd, int maxDepth) {
+        this(rnd, maxDepth, false);
+    }
+
+    private PredicateGenerator(Rnd rnd, int maxDepth, boolean isWhereClause) {
         this.rnd = rnd;
         this.maxDepth = maxDepth;
+        this.isWhereClause = isWhereClause;
     }
 
     /**
@@ -109,14 +153,23 @@ public final class PredicateGenerator {
         if (injectFaultFn) {
             sql.put(TestFaultFunctionFactory.CALL);
             if (hasWhere) {
-                sql.put(" AND ").put(new PredicateGenerator(rnd, maxDepth).generate(columns, qualifier, ctx));
+                sql.put(" AND ").put(new PredicateGenerator(rnd, maxDepth, true).generate(columns, qualifier, ctx));
             }
         } else {
-            sql.put(new PredicateGenerator(rnd, maxDepth).generate(columns, qualifier, ctx));
+            sql.put(new PredicateGenerator(rnd, maxDepth, true).generate(columns, qualifier, ctx));
         }
     }
 
     public String generate(ObjList<FuzzColumn> columns, String qualifier, BindContext ctx) {
+        // appendWhere() builds a generator per WHERE, which starts with the keys
+        // of the sources of its columns
+        if (isWhereClause) {
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                final FuzzColumn column = columns.getQuick(i);
+                hasKeyedBySourceColumn |= column.isKeyedBySource();
+                isSymbolKeyExclusive |= column.isCoveringScanKey();
+            }
+        }
         StringSink sink = new StringSink();
         ExpressionGenerator exprGen = new ExpressionGenerator(rnd, columns, qualifier, 2);
         appendPredicate(sink, columns, exprGen, qualifier, ctx, 0);
@@ -131,6 +184,18 @@ public final class PredicateGenerator {
      */
     private static boolean acceptsUnquotedNumber(FuzzColumn column) {
         return column.getType() == SymbolType.INSTANCE || column.getType() == CharType.INSTANCE;
+    }
+
+    // Returns the numeric column of the given ordinal among the numeric
+    // columns of the list.
+    private static FuzzColumn numericColumnAt(ObjList<FuzzColumn> columns, int ordinal) {
+        for (int i = 0, n = columns.size(), seen = 0; i < n; i++) {
+            final FuzzColumn column = columns.getQuick(i);
+            if (column.getType().getKind() == ColumnKind.NUMERIC && seen++ == ordinal) {
+                return column;
+            }
+        }
+        throw new AssertionError("the list holds no numeric column of ordinal " + ordinal);
     }
 
     /**
@@ -161,10 +226,21 @@ public final class PredicateGenerator {
      */
     private void appendComparison(StringSink sink, ExpressionGenerator exprGen, BindContext ctx, ColumnKind kind) {
         String[] ops = kind.isOrderable() ? COMPARISON_OPS : EQUALITY_OPS;
-        String op = ops[rnd.nextInt(ops.length)];
+        appendComparison(sink, exprGen, ctx, kind, ops[rnd.nextInt(ops.length)]);
+    }
+
+    // Emits <expr> <op> <expr> with both operands drawn from kind.
+    private void appendComparison(StringSink sink, ExpressionGenerator exprGen, BindContext ctx, ColumnKind kind, String op) {
         exprGen.generateOfKind(kind).appendSql(sink, ctx);
         sink.put(' ').put(op).put(' ');
         exprGen.generateOfKind(kind).appendSql(sink, ctx);
+    }
+
+    // Emits a whole number of degrees from -maxDegrees to maxDegrees as a
+    // bindable DOUBLE constant.
+    private void appendDegrees(StringSink sink, BindContext ctx, int maxDegrees) {
+        final String degrees = (rnd.nextInt(2 * maxDegrees + 1) - maxDegrees) + ".0";
+        new ConstantExpr(ColumnKind.NUMERIC, new FuzzConstant(degrees, "DOUBLE", degrees)).appendSql(sink, ctx);
     }
 
     private void appendInPredicate(StringSink sink, ExpressionGenerator exprGen, BindContext ctx, ColumnKind kind) {
@@ -197,6 +273,51 @@ public final class PredicateGenerator {
         // ExpressionGenerator can always find a compatible leaf.
         FuzzColumn anchor = columns.getQuick(rnd.nextInt(columns.size()));
         ColumnKind kind = anchor.getType().getKind();
+
+        // Drawn only for a WHERE clause, so the leaves generate() makes for an
+        // ON clause keep their draws.
+        //
+        // A SYMBOL sub-query leaf keys the scan of an indexed column, and the
+        // WHERE clause parser mishandles a second key on a SYMBOL column of that
+        // scan (bugs): an equality or IN list on the column drops out of the
+        // filter, also under LATEST ON PARTITION BY the column without an index,
+        // and with a literal but not with a bind variable; a second IN
+        // (sub-query) on it fails with "Multiple lambda expressions not
+        // supported"; a key on a more selective indexed column makes the
+        // sub-query look its values up in that column. A covering-index side
+        // keys sym to one value, and HORIZON JOIN pushes the WHERE over the side
+        // into its scan, where a key on a SYMBOL column that contradicts the
+        // side's key makes an indexed table fold the scan to an empty table
+        // before it compiles the rest of the WHERE; a table without the index
+        // compiles it, so a part that fails to compile fails on one storage only
+        // (a bug). The parser reads the keys in the order the optimizer leaves the
+        // conjuncts in, which differs in join models and after NOT
+        // normalization, and LATEST ON keys a column without an index, so neither
+        // the order of the leaves nor the indexes tell the pairs that reach the
+        // bugs. The SYMBOL sub-query leaf therefore stays the only key on SYMBOL
+        // columns of its scan: no leaf of the usual STRING_LIKE draws comes
+        // before it, no source keys a SYMBOL column under it, no second one
+        // follows it, and after it, as over a covering-index side, a STRING_LIKE
+        // leaf compares by order, which keys no column.
+        if (isWhereClause
+                && rnd.nextInt(10) < SUB_QUERY_LEAF_TENTHS
+                && (anchor.getType() != SymbolType.INSTANCE || !(hasStringLikeLeaf || isSymbolKeyExclusive || hasKeyedBySourceColumn))
+                && appendSubQueryPredicate(sink, anchor, qualifier, ctx)) {
+            isSymbolKeyExclusive |= anchor.getType() == SymbolType.INSTANCE;
+            return;
+        }
+        if (isWhereClause
+                && rnd.nextInt(SPATIAL_LEAF_ODDS) == 0
+                && appendSpatialPredicate(sink, columns, qualifier, ctx)) {
+            return;
+        }
+        if (isWhereClause && kind == ColumnKind.STRING_LIKE) {
+            if (isSymbolKeyExclusive) {
+                appendComparison(sink, exprGen, ctx, kind, ORDERING_OPS[rnd.nextInt(ORDERING_OPS.length)]);
+                return;
+            }
+            hasStringLikeLeaf = true;
+        }
 
         int choice = rnd.nextInt(10);
         // 0-1: IS NULL / IS NOT NULL; 2: IN / NOT IN, unless the anchor is an
@@ -344,6 +465,151 @@ public final class PredicateGenerator {
         sink.put(op);
         appendPredicate(sink, columns, exprGen, qualifier, ctx, depth + 1);
         sink.put(')');
+    }
+
+    // Emits the column as a point argument of a spatial function, its
+    // remainder of maxDegrees, which stays within the range of a latitude or
+    // a longitude, unless maxDegrees is 0.
+    private void appendSpatialPoint(StringSink sink, FuzzColumn column, String qualifier, BindContext ctx, int maxDegrees) {
+        if (maxDegrees == 0) {
+            new ColumnRefExpr(rnd, column, qualifier).appendSql(sink, ctx);
+            return;
+        }
+        sink.put('(');
+        new ColumnRefExpr(rnd, column, qualifier).appendSql(sink, ctx);
+        sink.put(" % ").put(maxDegrees).put(')');
+    }
+
+    /**
+     * Emits a spatial predicate over the numeric columns of the list and returns
+     * true, or emits nothing and returns false when the list holds none:
+     * <ul>
+     *     <li>{@code within_box(x, y, minX, minY, maxX, maxY)} and
+     *     {@code within_radius(x, y, centerX, centerY, radius)} over two numeric
+     *     columns, the same one when the list holds one, whose bounds are DOUBLE
+     *     constants or, one in four, numeric columns;</li>
+     *     <li>{@code geo_within_radius_latlon((a % 90), (b % 180), lat, lon,
+     *     radius)}, whose remainders keep every point in the valid range, as
+     *     the function throws for a latitude or longitude out of it, and whose
+     *     center and radius are DOUBLE constants in range.</li>
+     * </ul>
+     * In one leaf of four the first point argument stands under
+     * {@code CASE WHEN <col> <op> (SELECT ...) THEN <point> ELSE <constant> END},
+     * whose comparison {@link #appendSubQueryPredicate} builds over that column:
+     * the spatial function then hands the result of the sub-query to the worker
+     * clones of a parallel filter. The DOUBLE constants but NULL are bindable,
+     * so the bind variant passes the bounds as bind variables, which keep the
+     * filter parallel as they are stable within a cursor.
+     */
+    boolean appendSpatialPredicate(StringSink sink, ObjList<FuzzColumn> columns, String qualifier, BindContext ctx) {
+        int numericCount = 0;
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            if (columns.getQuick(i).getType().getKind() == ColumnKind.NUMERIC) {
+                numericCount++;
+            }
+        }
+        if (numericCount == 0) {
+            return false;
+        }
+        final FuzzColumn x = numericColumnAt(columns, rnd.nextInt(numericCount));
+        final FuzzColumn y = numericColumnAt(columns, rnd.nextInt(numericCount));
+        final int function = rnd.nextInt(SPATIAL_FUNCTIONS.length);
+        final boolean isLatLon = function == 2;
+        sink.put(SPATIAL_FUNCTIONS[function]).put('(');
+        final StringSink subQueryCondition = new StringSink();
+        if (rnd.nextInt(4) == 0 && appendSubQueryPredicate(subQueryCondition, x, qualifier, ctx)) {
+            sink.put("CASE WHEN ").put(subQueryCondition).put(" THEN ");
+            appendSpatialPoint(sink, x, qualifier, ctx, isLatLon ? 90 : 0);
+            sink.put(" ELSE ");
+            if (isLatLon) {
+                appendDegrees(sink, ctx, 90);
+            } else {
+                new ConstantExpr(ColumnKind.NUMERIC, DoubleType.INSTANCE.generateConstant(rnd)).appendSql(sink, ctx);
+            }
+            sink.put(" END");
+        } else {
+            appendSpatialPoint(sink, x, qualifier, ctx, isLatLon ? 90 : 0);
+        }
+        sink.put(", ");
+        appendSpatialPoint(sink, y, qualifier, ctx, isLatLon ? 180 : 0);
+        if (isLatLon) {
+            sink.put(", ");
+            appendDegrees(sink, ctx, 90);
+            sink.put(", ");
+            appendDegrees(sink, ctx, 180);
+            // a radius of up to 20_000 km, half the circumference of the Earth
+            final String radius = (1 + rnd.nextInt(20_000_000)) + ".0";
+            sink.put(", ");
+            new ConstantExpr(ColumnKind.NUMERIC, new FuzzConstant(radius, "DOUBLE", radius)).appendSql(sink, ctx);
+        } else {
+            for (int i = 0, n = function == 0 ? 4 : 3; i < n; i++) {
+                sink.put(", ");
+                if (rnd.nextInt(4) == 0) {
+                    new ColumnRefExpr(rnd, numericColumnAt(columns, rnd.nextInt(numericCount)), qualifier).appendSql(sink, ctx);
+                } else {
+                    new ConstantExpr(ColumnKind.NUMERIC, DoubleType.INSTANCE.generateConstant(rnd)).appendSql(sink, ctx);
+                }
+            }
+        }
+        sink.put(')');
+        return true;
+    }
+
+    /**
+     * Emits a comparison of the anchor column with an uncorrelated sub-query and
+     * returns true, or emits nothing and returns false when the anchor's type
+     * takes no sub-query. The sub-queries read {@code long_sequence()}, so every
+     * storage and table returns the same rows for them, and none of their
+     * factories proves itself stable within an execution: the predicate is
+     * stable within a cursor but not within an execution, which takes it to the
+     * parallel filter through the sub-query functions alone.
+     * <ul>
+     *     <li>a SYMBOL column: {@code [NOT] IN} two symbols of
+     *     {@link SymbolType#DOMAIN} through {@code ORDER BY 1 LIMIT 2};</li>
+     *     <li>an INT, LONG, FLOAT or DOUBLE column: {@code =}, {@code <} or
+     *     {@code >} against the highest of three multiples of a step, through
+     *     {@code ORDER BY 1 DESC LIMIT 1};</li>
+     *     <li>a TIMESTAMP column: the same comparison with a day of early 2024,
+     *     or {@code BETWEEN} the lowest and the highest of those days.</li>
+     * </ul>
+     * The steps put the bounds inside the range the column's random values
+     * take, so a comparison keeps some rows and drops others.
+     */
+    boolean appendSubQueryPredicate(StringSink sink, FuzzColumn anchor, String qualifier, BindContext ctx) {
+        final FuzzColumnType type = anchor.getType();
+        final String scalar;
+        if (type == SymbolType.INSTANCE) {
+            scalar = null;
+        } else if (type == IntType.INSTANCE) {
+            scalar = "(x * 100_000)::INT";
+        } else if (type == LongType.INSTANCE) {
+            scalar = "x * 100_000";
+        } else if (type == DoubleType.INSTANCE || type == FloatType.INSTANCE) {
+            scalar = "x * 0.25";
+        } else if (type == TimestampType.INSTANCE) {
+            scalar = "dateadd('d', (x * 15)::INT, '2024-01-01'::TIMESTAMP)";
+        } else {
+            return false;
+        }
+        new ColumnRefExpr(rnd, anchor, qualifier).appendSql(sink, ctx);
+        if (scalar == null) {
+            final String[] domain = SymbolType.DOMAIN;
+            sink.put(rnd.nextInt(3) == 0 ? " NOT IN " : " IN ")
+                    .put("(SELECT CASE WHEN x % 2 = 0 THEN '")
+                    .put(domain[rnd.nextInt(domain.length)])
+                    .put("' ELSE '")
+                    .put(domain[rnd.nextInt(domain.length)])
+                    .put("' END FROM long_sequence(2) ORDER BY 1 LIMIT 2)");
+            return true;
+        }
+        if (type == TimestampType.INSTANCE && rnd.nextInt(3) == 0) {
+            sink.put(" BETWEEN (SELECT ").put(scalar).put(" FROM long_sequence(3) ORDER BY 1 LIMIT 1)")
+                    .put(" AND (SELECT ").put(scalar).put(" FROM long_sequence(3) ORDER BY 1 DESC LIMIT 1)");
+            return true;
+        }
+        sink.put(' ').put(SUB_QUERY_COMPARISON_OPS[rnd.nextInt(SUB_QUERY_COMPARISON_OPS.length)])
+                .put(" (SELECT ").put(scalar).put(" FROM long_sequence(3) ORDER BY 1 DESC LIMIT 1)");
+        return true;
     }
 
     /**
