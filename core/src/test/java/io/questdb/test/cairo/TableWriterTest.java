@@ -585,6 +585,59 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testActivityStampWalApplyFoldsOnlyPastTheStampedSecond() throws Exception {
+        // An apply commit folds the max timestamps of the transactions it applies into the activity tracker only when
+        // it falls past the stamped second: the stamp holds whole seconds, so no other commit in that second reads the
+        // tracker.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommit = liveDay + 12 * Micros.HOUR_MICROS + 200 * Micros.MILLI_MICROS;
+            setCurrentMicros(firstCommit);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-02T01:00:00.000000Z')");
+                drainWalQueue();
+                final TableToken token = engine.verifyTableName("t");
+                final long stampedSecond = liveDay + 12 * Micros.HOUR_MICROS + Micros.SECOND_MICROS;
+                assertActivityStamp(token, stampedSecond);
+                final long folds = getWalTxnActivityFoldCount(token);
+
+                // Later in the stamped second, and exactly at its end: the apply commits fold nothing.
+                setCurrentMicros(firstCommit + 300 * Micros.MILLI_MICROS);
+                execute("INSERT INTO t VALUES (2, '2024-01-02T02:00:00.000000Z')");
+                execute("INSERT INTO t VALUES (3, '2024-01-02T03:00:00.000000Z')");
+                drainWalQueue();
+                setCurrentMicros(stampedSecond);
+                execute("INSERT INTO t VALUES (4, '2024-01-02T04:00:00.000000Z')");
+                drainWalQueue();
+                assertActivityStamp(token, stampedSecond);
+                Assert.assertEquals(folds, getWalTxnActivityFoldCount(token));
+
+                // The first apply commit past it folds its transaction and moves the stamp.
+                setCurrentMicros(stampedSecond + 1);
+                execute("INSERT INTO t VALUES (5, '2024-01-02T05:00:00.000000Z')");
+                drainWalQueue();
+                assertActivityStamp(token, stampedSecond + Micros.SECOND_MICROS);
+                Assert.assertEquals(folds + 1, getWalTxnActivityFoldCount(token));
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-02T01:00:00.000000Z
+                                2\t2024-01-02T02:00:00.000000Z
+                                3\t2024-01-02T03:00:00.000000Z
+                                4\t2024-01-02T04:00:00.000000Z
+                                5\t2024-01-02T05:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
     public void testAddColumnAndOpenWriterByDay() throws Exception {
         testAddColumnAndOpenWriter(PartitionBy.DAY, 1000);
     }
@@ -4443,6 +4496,12 @@ public class TableWriterTest extends AbstractCairoTest {
         r.putSym(0, rnd.nextString(5));
         r.putSym(1, rnd.nextString(5));
         r.append();
+    }
+
+    private static long getWalTxnActivityFoldCount(TableToken token) {
+        try (TableWriter writer = getWriter(token)) {
+            return writer.getWalTxnActivityFoldCount();
+        }
     }
 
     private static long populateRow(TableWriter writer, Rnd rnd, long ts, long increment) {

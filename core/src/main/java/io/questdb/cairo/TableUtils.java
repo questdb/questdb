@@ -1445,12 +1445,12 @@ public final class TableUtils {
             TxReader txReader,
             TimestampDriver timestampDriver,
             long wallClockMicros,
-            boolean wallClockEnabled
+            boolean isWallClockEnabled
     ) {
         long maxTimestamp = txReader.getMaxTimestamp();
         // When wall clock mode is enabled (default), use the minimum of maxTimestamp and current wall clock time.
         // This prevents accidental data loss when future timestamps are inserted into a table with TTL enabled.
-        if (wallClockEnabled) {
+        if (isWallClockEnabled) {
             final long wallClockTimestamp = timestampDriver.fromMicros(wallClockMicros);
             maxTimestamp = Math.min(maxTimestamp, wallClockTimestamp);
         }
@@ -1724,12 +1724,12 @@ public final class TableUtils {
             TxReader txReader,
             TimestampDriver timestampDriver,
             long wallClockMicros,
-            boolean wallClockEnabled
+            boolean isWallClockEnabled
     ) {
         if (txReader.getMaxTimestamp() == Long.MIN_VALUE) {
             return Long.MIN_VALUE;
         }
-        return txReader.getPartitionFloor(getMaxTimestamp(txReader, timestampDriver, wallClockMicros, wallClockEnabled));
+        return txReader.getPartitionFloor(getMaxTimestamp(txReader, timestampDriver, wallClockMicros, isWallClockEnabled));
     }
 
     public static int getSymbolCapacity(MemoryR metaMem, int columnIndex) {

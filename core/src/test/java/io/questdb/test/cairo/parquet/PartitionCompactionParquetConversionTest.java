@@ -673,24 +673,7 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
     public void testDeclinesALicensedActiveDayWithWalLag() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         assertMemoryLeak(() -> {
-            // Real clock: the apply job's time quota only trips when the clock moves between transactions.
-            setCurrentMicros(-1);
-            execute("CREATE TABLE ll (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO ll VALUES (1, '2020-01-01T00')");
-            execute("INSERT INTO ll VALUES (2, '2020-01-01T01')");
-            execute("INSERT INTO ll VALUES (3, '2020-01-01T02')");
-            execute("INSERT INTO ll VALUES (4, '2020-01-01T03')");
-            execute("INSERT INTO ll VALUES (5, '2020-01-01T02')");
-            final TableToken token = engine.verifyTableName("ll");
-
-            // One transaction per apply run: the fourth stays in LAG because the fifth is still pending.
-            node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
-            for (int i = 0; i < 4; i++) {
-                engine.getTableSequencerAPI().getTxnTracker(token).getMemPressureControl().setMaxBlockRowCount(1);
-                try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
-                    walApplyJob.run();
-                }
-            }
+            final TableToken token = createTableWithDayInWalLag("ll");
             try (TableWriter writer = engine.getWriter(token, "licence")) {
                 writer.getTxWriter().setPartitionConversionLicensed(0, true);
                 writer.bumpPartitionTableVersion();
@@ -744,24 +727,7 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
         // A merge-append table takes no LAG at all, and the test default turns merge-append on.
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         assertMemoryLeak(() -> {
-            // Real clock: the apply job's time quota only trips when the clock moves between transactions.
-            setCurrentMicros(-1);
-            execute("CREATE TABLE wl (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO wl VALUES (1, '2020-01-01T00')");
-            execute("INSERT INTO wl VALUES (2, '2020-01-01T01')");
-            execute("INSERT INTO wl VALUES (3, '2020-01-01T02')");
-            execute("INSERT INTO wl VALUES (4, '2020-01-01T03')");
-            execute("INSERT INTO wl VALUES (5, '2020-01-01T02')");
-            final TableToken token = engine.verifyTableName("wl");
-
-            // One transaction per apply run: the fourth stays in LAG because the fifth is still pending.
-            node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
-            for (int i = 0; i < 4; i++) {
-                engine.getTableSequencerAPI().getTxnTracker(token).getMemPressureControl().setMaxBlockRowCount(1);
-                try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
-                    walApplyJob.run();
-                }
-            }
+            final TableToken token = createTableWithDayInWalLag("wl");
             try (TableWriter writer = engine.getWriter(token, "seal")) {
                 writer.getTxWriter().setPartitionReadOnly(0, true);
                 writer.bumpPartitionTableVersion();

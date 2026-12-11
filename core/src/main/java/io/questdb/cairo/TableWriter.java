@@ -700,6 +700,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // Row limit of WAL apply blocks grown above cairo.wal.apply.block.size, 0 until the first growth.
     private long walBlockRows;
     private long walRowsProcessed;
+    // Cumulative since the writer opened: the applied WAL transactions whose max timestamp
+    // commitWalInsertTransactions() folded into the activity tracker. Tests assert that only the first apply commit
+    // past the stamped second does.
+    private long walTxnActivityFoldCount;
     private WalTxnDetails walTxnDetails;
 
     public TableWriter(
@@ -2441,11 +2445,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (committed) {
             assert txWriter.getLagRowCount() == 0;
 
-            for (long committedSeqTxn = firstSeqTxn; committedSeqTxn <= seqTxn; committedSeqTxn++) {
-                maxTimestampSinceLastCommit = Math.max(
-                        maxTimestampSinceLastCommit,
-                        walTxnDetails.getMaxTimestamp(committedSeqTxn)
-                );
+            // Only a commit past the stamped second reads the tracker, see prepareDataCommit(). Every other apply
+            // commit in that second would walk the metadata of each transaction it applies for nothing.
+            if (!isInStampedSecond(wallClockMicros)) {
+                for (long committedSeqTxn = firstSeqTxn; committedSeqTxn <= seqTxn; committedSeqTxn++) {
+                    maxTimestampSinceLastCommit = Math.max(
+                            maxTimestampSinceLastCommit,
+                            walTxnDetails.getMaxTimestamp(committedSeqTxn)
+                    );
+                }
+                walTxnActivityFoldCount += seqTxn - firstSeqTxn + 1;
             }
             txWriter.setSeqTxn(seqTxn);
             txWriter.setLagTxnCount(0);
@@ -4427,6 +4436,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     @TestOnly
     public double getWalBlockCopyRatioRewrite() {
         return walBlockCopyRatioRewrite;
+    }
+
+    @TestOnly
+    public long getWalTxnActivityFoldCount() {
+        return walTxnActivityFoldCount;
     }
 
     public long getWriterId() {
@@ -13569,6 +13583,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
+     * Whether a commit at {@code commitMicros} falls in the wall-clock second the activity stamp holds, or before it.
+     * The stamp holds whole seconds and only rises (TxWriter.setActivePartitionLastCommitMicros), so such a commit
+     * cannot move it.
+     */
+    private boolean isInStampedSecond(long commitMicros) {
+        return commitMicros <= txWriter.getActivePartitionLastCommitMicros();
+    }
+
+    /**
      * Whether the last partition refuses to be opened and positioned for an in-place append, so every commit into it
      * has to go through the O3 path instead: it is parquet, it is composite, it is Delta-active, or the table is a
      * merge-append table. An empty table has no last partition to block. For the table-wide rule, which holds from the
@@ -16416,10 +16439,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (maxTimestampSinceLastCommit == Long.MIN_VALUE || txWriter.getMaxTimestamp() == Long.MIN_VALUE) {
             return;
         }
-        // The stamp holds whole seconds and only rises (TxWriter.setActivePartitionLastCommitMicros), so a commit no
-        // later than it cannot move it. Skip the floor work below, which searches the partition list: every commit
-        // after the first in a wall-clock second would pay for it.
-        if (commitMicros <= txWriter.getActivePartitionLastCommitMicros()) {
+        // Skip the floor work below, which searches the partition list: every commit after the first in a wall-clock
+        // second would pay for it.
+        if (isInStampedSecond(commitMicros)) {
             return;
         }
         liveRangeCheckCount++;
