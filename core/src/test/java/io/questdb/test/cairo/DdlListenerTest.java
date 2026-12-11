@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DdlListener;
 import io.questdb.cairo.DefaultDdlListener;
 import io.questdb.cairo.SecurityContext;
@@ -37,6 +38,7 @@ import io.questdb.metrics.QueryTracingJob;
 import io.questdb.std.Chars;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.wal.FailingWalSegmentMetaFilesFacade;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
@@ -125,6 +127,143 @@ public class DdlListenerTest extends AbstractCairoTest {
             for (int callbackCounter : callbackCounters) {
                 Assert.assertEquals(1, callbackCounter);
             }
+        });
+    }
+
+    @Test
+    public void testDdlListenerHearsOfColumnChangesTheWriterFailsToApply() throws Exception {
+        // A WAL writer applies a column change to itself only once the sequencer has committed it, so the change stands
+        // when the writer fails to apply it. No writer that replays the change calls the listener, see
+        // testDdlListenerNotCalledWhenWalWriterReplaysColumnChanges(), so the writer that fails does.
+        final FailingWalSegmentMetaFilesFacade ff = new FailingWalSegmentMetaFilesFacade();
+        // as the overload without a FilesFacade does, before the leak check counts the open files
+        engine.clear();
+        assertMemoryLeak(ff, () -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(newColumnChangeRecorder(calls, false));
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x INT, y INT, z INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("tab");
+            try (WalWriter laggingWriter = getWalWriter("tab")) {
+                // a row it has not committed keeps this writer busy, so each ALTER takes a writer of its own
+                final TableWriter.Row row = laggingWriter.newRow(0);
+                row.putInt(1, 42);
+                row.append();
+
+                ff.arm(tableToken, laggingWriter.getWalId());
+                assertExceptionNoLeakCheck("ALTER TABLE tab DROP COLUMN y", 0, "could not open read-write");
+                ff.arm(tableToken, laggingWriter.getWalId());
+                assertExceptionNoLeakCheck("ALTER TABLE tab RENAME COLUMN z TO v", 0, "could not open read-write");
+                Assert.assertEquals(2, ff.getFailureCount());
+                assertEquals(
+                        """
+                                dropped y
+                                renamed z to v
+                                """,
+                        calls
+                );
+
+                // replays both changes, and calls the listener for neither
+                laggingWriter.commit();
+            }
+            drainWalQueue();
+            assertEquals(
+                    """
+                            dropped y
+                            renamed z to v
+                            """,
+                    calls
+            );
+            assertQuery("SELECT * FROM tab").expectSize().timestamp("ts").returns("""
+                    ts\tx\tv
+                    1970-01-01T00:00:00.000000Z\t42\tnull
+                    """);
+        });
+    }
+
+    @Test
+    public void testDdlListenerFailureDoesNotHideTheWriterFailure() throws Exception {
+        // The writer that fails to apply a column change reports its own failure, with that of the listener it calls
+        // then, see testDdlListenerHearsOfColumnChangesTheWriterFailsToApply().
+        final FailingWalSegmentMetaFilesFacade ff = new FailingWalSegmentMetaFilesFacade();
+        // as the overload without a FilesFacade does, before the leak check counts the open files
+        engine.clear();
+        assertMemoryLeak(ff, () -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(newColumnChangeRecorder(calls, true));
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x INT, y INT, z INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("tab");
+            try (WalWriter laggingWriter = getWalWriter("tab")) {
+                // keeps this writer busy, see testDdlListenerHearsOfColumnChangesTheWriterFailsToApply()
+                final TableWriter.Row row = laggingWriter.newRow(0);
+                row.putInt(1, 42);
+                row.append();
+
+                ff.arm(tableToken, laggingWriter.getWalId());
+                assertWriterFailureWithListenerFailure("ALTER TABLE tab DROP COLUMN y", "onColumnDropped");
+                ff.arm(tableToken, laggingWriter.getWalId());
+                assertWriterFailureWithListenerFailure("ALTER TABLE tab RENAME COLUMN z TO v", "onColumnRenamed");
+                Assert.assertEquals(2, ff.getFailureCount());
+                laggingWriter.commit();
+            }
+            drainWalQueue();
+            assertEquals(
+                    """
+                            dropped y
+                            renamed z to v
+                            """,
+                    calls
+            );
+            assertQuery("SELECT * FROM tab").expectSize().timestamp("ts").returns("""
+                    ts\tx\tv
+                    1970-01-01T00:00:00.000000Z\t42\tnull
+                    """);
+        });
+    }
+
+    @Test
+    public void testDdlListenerNotCalledWhenWalWriterFailsToReplayColumnChanges() throws Exception {
+        // A writer that fails to replay a column change does not call the listener either, as the writer that made the
+        // change has, see testDdlListenerNotCalledWhenWalWriterReplaysColumnChanges().
+        final FailingWalSegmentMetaFilesFacade ff = new FailingWalSegmentMetaFilesFacade();
+        // as the overload without a FilesFacade does, before the leak check counts the open files
+        engine.clear();
+        assertMemoryLeak(ff, () -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(newColumnChangeRecorder(calls, false));
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x INT, y INT, z INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("tab");
+            for (String alter : new String[]{"ALTER TABLE tab DROP COLUMN y", "ALTER TABLE tab RENAME COLUMN z TO v"}) {
+                try (WalWriter laggingWriter = getWalWriter("tab")) {
+                    final TableWriter.Row row = laggingWriter.newRow(0);
+                    row.putInt(1, 42);
+                    row.append();
+                    execute(alter);
+
+                    ff.armForWal(tableToken, laggingWriter.getWalId());
+                    try {
+                        laggingWriter.commit();
+                        Assert.fail("the replay of " + alter + " was expected to fail");
+                    } catch (CairoException e) {
+                        assertContains(e.getFlyweightMessage(), "could not open read-write");
+                    }
+                }
+            }
+            Assert.assertEquals(2, ff.getFailureCount());
+            drainWalQueue();
+            assertEquals(
+                    """
+                            dropped y
+                            renamed z to v
+                            """,
+                    calls
+            );
+            // the rows of the writers that failed are not committed
+            assertQuery("SELECT * FROM tab").expectSize().timestamp("ts").returns("""
+                    ts\tx\tv
+                    """);
         });
     }
 
@@ -1148,6 +1287,39 @@ public class DdlListenerTest extends AbstractCairoTest {
             }
             Assert.fail("expected cause with message '" + expectedMessage + "' but got: " + t);
         }
+    }
+
+    private static void assertWriterFailureWithListenerFailure(String sql, String listenerMessage) throws Exception {
+        try {
+            execute(sql);
+            Assert.fail("expected the writer to fail: " + sql);
+        } catch (CairoException e) {
+            assertContains(e.getFlyweightMessage(), "could not open read-write");
+            final Throwable[] suppressed = e.getSuppressed();
+            Assert.assertEquals(1, suppressed.length);
+            Assert.assertEquals(listenerMessage, suppressed[0].getMessage());
+        }
+    }
+
+    // Records the column changes the listener hears of, and throws after each when isThrowing is set.
+    private static DdlListener newColumnChangeRecorder(StringSink calls, boolean isThrowing) {
+        return new DefaultDdlListener() {
+            @Override
+            public void onColumnDropped(TableToken tableToken, CharSequence columnName) {
+                calls.put("dropped ").put(columnName).put('\n');
+                if (isThrowing) {
+                    throw new RuntimeException("onColumnDropped");
+                }
+            }
+
+            @Override
+            public void onColumnRenamed(TableToken tableToken, CharSequence oldColumnName, CharSequence newColumnName) {
+                calls.put("renamed ").put(oldColumnName).put(" to ").put(newColumnName).put('\n');
+                if (isThrowing) {
+                    throw new RuntimeException("onColumnRenamed");
+                }
+            }
+        };
     }
 
     @FunctionalInterface

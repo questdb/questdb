@@ -3923,46 +3923,58 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 String columnName = metadata.getColumnName(columnIndex);
                 int type = metadata.getColumnType(columnIndex);
                 if (type > 0) {
-                    if (currentTxnStartRowNum > 0) {
-                        // Roll last transaction to new segment
-                        rollUncommittedToNewSegment(-1, -1);
-                    }
-
-                    if (currentTxnStartRowNum == 0 || segmentRowCount == currentTxnStartRowNum) {
-                        int index = metadata.getColumnIndex(columnName);
-                        metadata.removeColumn(columnName);
-                        columnCount = metadata.getColumnCount();
-
-                        if (!rollSegmentOnNextRow) {
-                            // this means we have rolled uncommitted rows to a new segment already
-                            // we should switch metadata to this new segment
-                            path.trimTo(pathSize).slash().put(segmentId);
-                            // this will close old _meta file and create the new one
-                            metadata.switchTo(path, path.size(), isTruncateFilesOnClose());
+                    try {
+                        if (currentTxnStartRowNum > 0) {
+                            // Roll last transaction to new segment
+                            rollUncommittedToNewSegment(-1, -1);
                         }
-                        // if we did not have to roll uncommitted rows to a new segment
-                        // it will switch metadata file on next row write
-                        // as part of rolling to a new segment
 
-                        markColumnRemoved(index, type);
+                        if (currentTxnStartRowNum == 0 || segmentRowCount == currentTxnStartRowNum) {
+                            int index = metadata.getColumnIndex(columnName);
+                            metadata.removeColumn(columnName);
+                            columnCount = metadata.getColumnCount();
 
-                        try {
-                            // Only the writer that made the change calls the listener, as in addColumn(): one that
-                            // replays it from the sequencer, see applyMetadataChangeLog(), has no security context,
-                            // and the column may have been added again since.
-                            if (securityContext != null) {
-                                ddlListener.onColumnDropped(metadata.getTableToken(), columnName);
+                            if (!rollSegmentOnNextRow) {
+                                // this means we have rolled uncommitted rows to a new segment already
+                                // we should switch metadata to this new segment
+                                path.trimTo(pathSize).slash().put(segmentId);
+                                // this will close old _meta file and create the new one
+                                metadata.switchTo(path, path.size(), isTruncateFilesOnClose());
                             }
-                        } finally {
-                            path.trimTo(pathSize);
+                            // if we did not have to roll uncommitted rows to a new segment
+                            // it will switch metadata file on next row write
+                            // as part of rolling to a new segment
+
+                            markColumnRemoved(index, type);
+                        } else {
+                            throw CairoException.critical(0)
+                                    .put("column was removed, cannot apply commit because of concurrent table definition change")
+                                    .put(" [column=").put(columnName).put(']');
                         }
-                        LOG.info().$("removed column from WAL [path=").$substr(pathRootSize, path).$(Files.SEPARATOR).$(segmentId)
-                                .$(", columnName=").$safe(columnName).I$();
-                    } else {
-                        throw CairoException.critical(0)
-                                .put("column was removed, cannot apply commit because of concurrent table definition change")
-                                .put(" [column=").put(columnName).put(']');
+                    } catch (Throwable th) {
+                        // The writer that makes a change applies it to itself only once the sequencer has committed
+                        // it, see applyStructural(), so the column is dropped whether this writer applies it or not.
+                        // The writers that replay the change do not call the listener, see below, so this one does.
+                        if (securityContext != null) {
+                            try {
+                                ddlListener.onColumnDropped(metadata.getTableToken(), columnName);
+                            } catch (Throwable listenerTh) {
+                                th.addSuppressed(listenerTh);
+                            }
+                        }
+                        throw th;
+                    } finally {
+                        path.trimTo(pathSize);
                     }
+
+                    // Only the writer that made the change calls the listener, as in addColumn(): one that replays it
+                    // from the sequencer, see applyMetadataChangeLog(), has no security context, and the column may
+                    // have been added again since.
+                    if (securityContext != null) {
+                        ddlListener.onColumnDropped(metadata.getTableToken(), columnName);
+                    }
+                    LOG.info().$("removed column from WAL [path=").$substr(pathRootSize, path).$(Files.SEPARATOR).$(segmentId)
+                            .$(", columnName=").$safe(columnName).I$();
                 }
             } else {
                 throw CairoException.nonCritical().put("column does not exist [column=").put(columnNameSeq).put(']');
@@ -3980,60 +3992,71 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 String columnName = metadata.getColumnName(columnIndex);
                 int columnType = metadata.getColumnType(columnIndex);
                 if (columnType > 0) {
-                    if (currentTxnStartRowNum > 0) {
-                        // Roll last transaction to new segment
-                        rollUncommittedToNewSegment(-1, -1);
-                    }
-
-                    if (currentTxnStartRowNum == 0 || segmentRowCount == currentTxnStartRowNum) {
-                        metadata.renameColumn(columnName, newColumnName);
-                        // We are not going to do any special for symbol readers which point
-                        // to the files in the root of the table.
-                        // We keep the symbol readers open against files with old name.
-                        // Inconsistency between column name and symbol file names in the root
-                        // does not matter, these files are for re-lookup only for the WAL writer
-                        // and should not be serialised to the WAL segment.
-
-                        if (!rollSegmentOnNextRow) {
-                            // this means we have rolled uncommitted rows to a new segment already
-                            // we should switch metadata to this new segment
-                            path.trimTo(pathSize).slash().put(segmentId);
-                            // Rename before publishing. The segment _meta written by switchTo names the column by its new
-                            // name, and apply resolves that name to a file. The kernel can write _meta back at any time, so a
-                            // power loss between publish and rename would leave a segment that can never be applied. Move the
-                            // files into place, fsync the segment directory so the renames are durable (a rename changes an
-                            // entry in the parent, which needs its own barrier), and only then publish the metadata.
-                            final int segPathLen = path.size();
-                            renameColumnFiles(columnType, columnName, newColumnName);
-                            if (CommitMode.isPowerLossDurable(walCommitMode())) {
-                                // fsyncDirDurable: skips the barrier on a restricted (Windows) file system,
-                                // which cannot open a directory for fsync.
-                                TableUtils.fsyncDirDurable(ff, path.trimTo(segPathLen).$());
-                            }
-                            metadata.switchTo(path.trimTo(segPathLen), segPathLen, isTruncateFilesOnClose());
+                    try {
+                        if (currentTxnStartRowNum > 0) {
+                            // Roll last transaction to new segment
+                            rollUncommittedToNewSegment(-1, -1);
                         }
-                        // if we did not have to roll uncommitted rows to a new segment
-                        // it will switch metadata file on next row write
-                        // as part of rolling to a new segment
 
-                        try {
-                            // not on a replay, see removeColumn()
-                            if (securityContext != null) {
+                        if (currentTxnStartRowNum == 0 || segmentRowCount == currentTxnStartRowNum) {
+                            metadata.renameColumn(columnName, newColumnName);
+                            // We are not going to do any special for symbol readers which point
+                            // to the files in the root of the table.
+                            // We keep the symbol readers open against files with old name.
+                            // Inconsistency between column name and symbol file names in the root
+                            // does not matter, these files are for re-lookup only for the WAL writer
+                            // and should not be serialised to the WAL segment.
+
+                            if (!rollSegmentOnNextRow) {
+                                // this means we have rolled uncommitted rows to a new segment already
+                                // we should switch metadata to this new segment
+                                path.trimTo(pathSize).slash().put(segmentId);
+                                // Rename before publishing. The segment _meta written by switchTo names the column by
+                                // its new name, and apply resolves that name to a file. The kernel can write _meta
+                                // back at any time, so a power loss between publish and rename would leave a segment
+                                // that can never be applied. Move the files into place, fsync the segment directory so
+                                // the renames are durable (a rename changes an entry in the parent, which needs its
+                                // own barrier), and only then publish the metadata.
+                                final int segPathLen = path.size();
+                                renameColumnFiles(columnType, columnName, newColumnName);
+                                if (CommitMode.isPowerLossDurable(walCommitMode())) {
+                                    // fsyncDirDurable: skips the barrier on a restricted (Windows) file system,
+                                    // which cannot open a directory for fsync.
+                                    TableUtils.fsyncDirDurable(ff, path.trimTo(segPathLen).$());
+                                }
+                                metadata.switchTo(path.trimTo(segPathLen), segPathLen, isTruncateFilesOnClose());
+                            }
+                            // if we did not have to roll uncommitted rows to a new segment
+                            // it will switch metadata file on next row write
+                            // as part of rolling to a new segment
+                        } else {
+                            throw CairoException.critical(0)
+                                    .put("column was removed, cannot apply commit because of concurrent table definition change")
+                                    .put(" [column=").put(columnName).put(']');
+                        }
+                    } catch (Throwable th) {
+                        // the rename stands, as the sequencer has committed it, see removeColumn()
+                        if (securityContext != null) {
+                            try {
                                 ddlListener.onColumnRenamed(metadata.getTableToken(), columnName, newColumnName);
+                            } catch (Throwable listenerTh) {
+                                th.addSuppressed(listenerTh);
                             }
-                        } finally {
-                            path.trimTo(pathSize);
                         }
-                        LOG.info().$("renamed column in WAL [path=")
-                                .$substr(pathRootSize, path).$(Files.SEPARATOR).$(segmentId)
-                                .$(", columnName=").$safe(columnName)
-                                .$(", newColumnName=").$safe(newColumnName)
-                                .I$();
-                    } else {
-                        throw CairoException.critical(0)
-                                .put("column was removed, cannot apply commit because of concurrent table definition change")
-                                .put(" [column=").put(columnName).put(']');
+                        throw th;
+                    } finally {
+                        path.trimTo(pathSize);
                     }
+
+                    // not on a replay, see removeColumn()
+                    if (securityContext != null) {
+                        ddlListener.onColumnRenamed(metadata.getTableToken(), columnName, newColumnName);
+                    }
+                    LOG.info().$("renamed column in WAL [path=")
+                            .$substr(pathRootSize, path).$(Files.SEPARATOR).$(segmentId)
+                            .$(", columnName=").$safe(columnName)
+                            .$(", newColumnName=").$safe(newColumnName)
+                            .I$();
                 }
             } else {
                 throw CairoException.nonCritical().put("column does not exist [column=")
