@@ -926,6 +926,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 // The lost _txn record is intact: a reader may already have registered its txn with the scoreboard.
                 // Republish the previous transaction's state under that txn so readers can open before the next commit.
                 txWriter.commit(denseSymbolMapWriters);
+                engine.getTableDiskSizeCache().evict(tableToken);
             }
             this.slaveTxReader = new TxReader(ff);
             commandQueue = new RingQueue<>(
@@ -21726,6 +21727,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         checkPreviousTxnFiles(isTxnTorn, txn, previousColumnVersion);
         txWriter.rollbackTornLiveArea();
+        engine.getTableDiskSizeCache().evict(tableToken);
         LOG.critical().$(isTxnTorn ? "rolled back torn _txn to the previous transaction [table=" : "rolled back _txn past a commit _cv cannot serve [table=")
                 .$(tableToken)
                 .$(", lostTxn=").$(txn)
