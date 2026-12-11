@@ -973,8 +973,7 @@ Java_io_questdb_std_Vect_radixSortManySegmentsIndexAsc(
         jlong minTimestamp,
         jlong maxTimestamp,
         jlong totalRowCount,
-        jbyte resultFormat,
-        jlong txnDest
+        jbyte resultFormat
 ) {
     auto *out = reinterpret_cast<index_l *>(pDataOut);
     auto *cpy = reinterpret_cast<index_l *>(pDataCpy);
@@ -1023,8 +1022,7 @@ Java_io_questdb_std_Vect_radixSortManySegmentsIndexAsc(
             min_ts,
             total_row_count_bytes,
             total_row_count,
-            result_format,
-            reinterpret_cast<uint32_t *>(txnDest)
+            result_format
     );
 
     return merge_index_format((int64_t) sorted_count, total_row_count_bytes, segments_range_bytes, result_format);

@@ -11343,49 +11343,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
-     * Scatters each surviving row's transaction offset from the post-dedup reverse index produced by
-     * {@link Vect#dedupSortedTimestampIndexManyAddresses}. Every input row in {@code segmentCopyInfo}
-     * order corresponds 1-to-1 to its reverse index slot ({@code lag_size == 0} on Delta blocks).
-     */
-    private void fillDedupWalBlockRowTxnOffsets(long timestampAddr, long indexFormat) {
-        final long dedupedRowCount = Vect.readIndexResultRowCount(indexFormat);
-        if (dedupedRowCount == 0) {
-            return;
-        }
-        final int format = (int) (indexFormat >>> 56);
-        final int revBytes = (int) ((indexFormat >>> 52) & 0x0F);
-        assert format == Vect.SHUFFLE_INDEX_FORMAT || format == Vect.DEDUP_SHUFFLE_INDEX_FORMAT;
-        final boolean isDedupFormat = format == Vect.DEDUP_SHUFFLE_INDEX_FORMAT;
-        final long revAddr = timestampAddr + dedupedRowCount * 16L + Long.BYTES;
-        walBlockRowTxnOffsets.setCapacity(dedupedRowCount);
-        final long offsetsAddr = walBlockRowTxnOffsets.getAddress();
-        long ri = 0;
-        for (int txn = 0, n = (int) segmentCopyInfo.getTxnCount(); txn < n; txn++) {
-            final int relativeSeqTxn = segmentCopyInfo.getTxnRelativeSeqTxn(txn);
-            final long txnRowCount = segmentCopyInfo.getTxnRowCount(txn);
-            for (long r = 0; r < txnRowCount; r++, ri++) {
-                final long dst = switch (revBytes) {
-                    case 1 -> Byte.toUnsignedLong(Unsafe.getByte(revAddr + ri));
-                    case 2 -> Short.toUnsignedLong(Unsafe.getShort(revAddr + (ri << 1)));
-                    case 4 -> Integer.toUnsignedLong(Unsafe.getInt(revAddr + (ri << 2)));
-                    case 8 -> Unsafe.getLong(revAddr + (ri << 3));
-                    default -> throw new AssertionError("unexpected reverse index width: " + revBytes);
-                };
-                if (isDedupFormat) {
-                    if (dst != 0) {
-                        assert dst <= dedupedRowCount;
-                        Unsafe.putInt(offsetsAddr + ((dst - 1) << 2), relativeSeqTxn);
-                    }
-                } else {
-                    assert dst < dedupedRowCount;
-                    Unsafe.putInt(offsetsAddr + (dst << 2), relativeSeqTxn);
-                }
-            }
-        }
-        walBlockRowTxnOffsets.setPos(dedupedRowCount);
-    }
-
-    /**
      * Records each row's transaction, as its offset from the block's first, for a block applied without the
      * sort: one segment's transactions in order, indexed relative to {@code rowLo}.
      */
@@ -11402,6 +11359,51 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             Vect.setMemoryInt(offsetsAddr + (row - rowLo) * Integer.BYTES, segmentCopyInfo.getTxnRelativeSeqTxn(txn), txnRowCount);
         }
         walBlockRowTxnOffsets.setPos(totalRows);
+    }
+
+    /**
+     * Scatters each surviving row's transaction offset from the reverse index produced by
+     * {@link Vect#radixSortManySegmentsIndexAsc} ({@link Vect#SHUFFLE_INDEX_FORMAT}) or
+     * {@link Vect#dedupSortedTimestampIndexManyAddresses} ({@link Vect#DEDUP_SHUFFLE_INDEX_FORMAT} /
+     * {@link Vect#SHUFFLE_INDEX_FORMAT}). Every input row in {@code segmentCopyInfo} order corresponds
+     * 1-to-1 to its reverse index slot ({@code lag_size == 0}).
+     */
+    private void fillWalBlockRowTxnOffsetsFromReverseIndex(long timestampAddr, long indexFormat) {
+        final long rowCount = Vect.readIndexResultRowCount(indexFormat);
+        if (rowCount == 0) {
+            return;
+        }
+        final int format = (int) (indexFormat >>> 56);
+        final int revBytes = (int) ((indexFormat >>> 52) & 0x0F);
+        assert format == Vect.SHUFFLE_INDEX_FORMAT || format == Vect.DEDUP_SHUFFLE_INDEX_FORMAT;
+        final boolean isDedupFormat = format == Vect.DEDUP_SHUFFLE_INDEX_FORMAT;
+        final long revAddr = timestampAddr + rowCount * 16L + Long.BYTES;
+        walBlockRowTxnOffsets.setCapacity(rowCount);
+        final long offsetsAddr = walBlockRowTxnOffsets.getAddress();
+        long ri = 0;
+        for (int txn = 0, n = (int) segmentCopyInfo.getTxnCount(); txn < n; txn++) {
+            final int relativeSeqTxn = segmentCopyInfo.getTxnRelativeSeqTxn(txn);
+            final long txnRowCount = segmentCopyInfo.getTxnRowCount(txn);
+            for (long r = 0; r < txnRowCount; r++, ri++) {
+                final long dst = switch (revBytes) {
+                    case 1 -> Byte.toUnsignedLong(Unsafe.getByte(revAddr + ri));
+                    case 2 -> Short.toUnsignedLong(Unsafe.getShort(revAddr + (ri << 1)));
+                    case 4 -> Integer.toUnsignedLong(Unsafe.getInt(revAddr + (ri << 2)));
+                    case 8 -> Unsafe.getLong(revAddr + (ri << 3));
+                    default -> throw new AssertionError("unexpected reverse index width: " + revBytes);
+                };
+                if (isDedupFormat) {
+                    if (dst != 0) {
+                        assert dst <= rowCount;
+                        Unsafe.putInt(offsetsAddr + ((dst - 1) << 2), relativeSeqTxn);
+                    }
+                } else {
+                    assert dst < rowCount;
+                    Unsafe.putInt(offsetsAddr + (dst << 2), relativeSeqTxn);
+                }
+            }
+        }
+        walBlockRowTxnOffsets.setPos(rowCount);
     }
 
     private long findMinSplitPartitionTimestamp() {
@@ -17724,15 +17726,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
             // calculateInsertTransactionBlock() caps every block that reaches this sort to fit the sort key
             assert !WalTxnDetails.isTxnBlockSortKeyOverflow(minTs, maxTs, segmentCopyInfo.getTxnCount());
-            // Non-dedup delta blocks record each row's transaction during the final radix pass; dedup blocks
-            // scatter them from the post-dedup reverse index after deduplication chooses the surviving rows.
-            final long txnDestAddr;
-            if (isDeltaBlock && !needsDedup) {
-                walBlockRowTxnOffsets.setCapacity(totalRows);
-                txnDestAddr = walBlockRowTxnOffsets.getAddress();
-            } else {
-                txnDestAddr = 0;
-            }
             long indexFormat = Vect.radixSortManySegmentsIndexAsc(
                     timestampAddr,
                     o3TimestampMemCpy.addressOf(0),
@@ -17746,8 +17739,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     minTs,
                     maxTs,
                     totalRows,
-                    needsDedup ? Vect.DEDUP_INDEX_FORMAT : Vect.SHUFFLE_INDEX_FORMAT,
-                    txnDestAddr
+                    needsDedup ? Vect.DEDUP_INDEX_FORMAT : Vect.SHUFFLE_INDEX_FORMAT
             );
 
             // the result of the sort is sort index. The format of the index is different
@@ -17764,9 +17756,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         .I$();
 
                 throw CairoException.txnApplyBlockError(tableToken);
-            }
-            if (txnDestAddr != 0) {
-                walBlockRowTxnOffsets.setPos(totalRows);
             }
 
             if (isDeduplicationEnabled()) {
@@ -17816,9 +17805,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 // Swap tsMemory and tsMemoryCopy, result of index dedup is in o3TimestampMemCpy
                 timestampAddr = swapTimestampInMemCols(timestampIndex);
                 totalRows = dedupedRowCount;
-                if (isDeltaBlock) {
-                    fillDedupWalBlockRowTxnOffsets(timestampAddr, indexFormat);
-                }
+            }
+            if (isDeltaBlock) {
+                fillWalBlockRowTxnOffsetsFromReverseIndex(timestampAddr, indexFormat);
             }
 
             LOG.debug().$("shuffling [table=").$(tableToken).$(", columCount=")
