@@ -325,6 +325,7 @@ public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByt
     }
 
     private long getImplPtr() {
+        assert impl != 0;
         return Unsafe.getLong(impl + BYTE_SINK_PTR_OFFSET);
     }
 
