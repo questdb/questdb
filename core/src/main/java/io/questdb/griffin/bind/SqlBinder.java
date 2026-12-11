@@ -392,6 +392,10 @@ public final class SqlBinder implements Mutable {
         if (scope == null || getColumnIndexQuiet(source, alias) >= 0 || getColumnIndexQuiet(scope, alias) >= 0) {
             return;
         }
+        // an alias spelled as a qualified name of an input column, such as "t.v", leaves the name to that column
+        if (FunctionBinder.findQualifiedColumn(GenericLexer.unquote(alias), scope, null) >= 0) {
+            return;
+        }
         final int index = project.getExpressions().size() - 1;
         final BoundExpression expression = project.getExpressions().getQuick(index);
         final int columnId = expression instanceof ColumnExpression column ? column.getColumnId() : project.getOutput().getColumnId(index);

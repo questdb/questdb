@@ -896,6 +896,12 @@ final class WindowBinder implements Mutable {
         }
         final OutputSchema input = window.input.getOutput();
         final boolean isLiteral = expression.type == ExpressionNode.LITERAL && !expression.isWildcard();
+        if (isLiteral && FunctionBinder.isQualifiedInputColumn(expression, input, sourceAlias(source))
+                && selectAliasIndex(model, expression.token) >= 0) {
+            // the input column comes before the alias of that spelling, which the input may hold as a column
+            final int index = FunctionBinder.findColumn(expression, input, sourceAlias(source));
+            return windowColumnReference(input.getColumnId(index), expression.position);
+        }
         final boolean isAlias = isLiteral && FunctionBinder.qualifierEnd(expression, null) < 0 && getColumnIndexQuiet(input, expression.token) < 0;
         final boolean isOuter = isLiteral && ctx.functionBinder.isOuterColumn(expression, input, sourceAlias(source));
         final boolean isWindowArgument = context != AliasContext.SELECT_ITEM;
@@ -911,7 +917,7 @@ final class WindowBinder implements Mutable {
             }
             for (int i = 0, n = model.getColumns().size(); i < n; i++) {
                 final CharSequence columnName = ctx.selectName(model, i);
-                if (!Chars.equalsIgnoreCase(columnName, expression.token)) {
+                if (!isNameSpelling(columnName, expression.token)) {
                     continue;
                 }
                 if (i == columnIndex && isOuter) {
@@ -989,13 +995,14 @@ final class WindowBinder implements Mutable {
     }
 
     /**
-     * The first SELECT column the alias names, or -1.
+     * The first SELECT column the alias, a name the parser unquoted, names, or -1. A SELECT name keeps the quotes of
+     * an alias with a dot, see {@link SqlUtil#isQuoteProtectedAlias}, which the lookup leaves out.
      */
     private int selectAliasIndex(QueryModel model, CharSequence alias) {
         final LowerCaseCharSequenceIntHashMap indexes = ctx.scope().selectAliasIndexes();
         if (indexes.size() == 0) {
             for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-                indexes.putIfAbsent(ctx.selectName(model, i), i);
+                indexes.putIfAbsent(GenericLexer.unquote(ctx.selectName(model, i)), i);
             }
         }
         return indexes.get(alias);
@@ -1102,7 +1109,10 @@ final class WindowBinder implements Mutable {
         if (index < 0) {
             throw new IllegalStateException("window dependency is outside its input");
         }
-        return ctx.bindingExpressions.next().ofColumn(output.getColumnName(index), position);
+        final ExpressionNode reference = ctx.bindingExpressions.next().ofColumn(output.getColumnName(index), position);
+        // the reference names the whole column, so a dot in the name is no table qualifier
+        reference.isQuoted = true;
+        return reference;
     }
 
     /**

@@ -785,6 +785,15 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 | (factory.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM);
     }
 
+    private static int findQualifiedColumn(CharSequence name, int dot, OutputSchema input, CharSequence inputAlias) {
+        if (input.hasColumnQualifiers()) {
+            final CharSequence qualifier = QualifiedNames.findColumnQualifier(input, name, dot);
+            return qualifier != null ? getColumnIndexQuiet(input, qualifier, name, dot + 1, name.length()) : -1;
+        }
+        return QualifiedNames.qualifierEqualsIgnoreCase(name, dot, inputAlias)
+                ? getColumnIndexQuiet(input, null, name, dot + 1, name.length()) : -1;
+    }
+
     private static long foldedReference(int columnId, int position) {
         return (long) columnId << 32 | (position & 0xFFFF_FFFFL);
     }
@@ -1967,12 +1976,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         if (dot < 0) {
             return getColumnIndexQuiet(input, null, name, 0, name.length());
         }
-        if (input.hasColumnQualifiers()) {
-            final CharSequence qualifier = QualifiedNames.findColumnQualifier(input, name, dot);
-            return qualifier != null ? getColumnIndexQuiet(input, qualifier, name, dot + 1, name.length()) : -1;
-        }
-        return QualifiedNames.qualifierEqualsIgnoreCase(name, dot, inputAlias)
-                ? getColumnIndexQuiet(input, null, name, dot + 1, name.length()) : -1;
+        return findQualifiedColumn(name, dot, input, inputAlias);
     }
 
     /**
@@ -1989,10 +1993,27 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     /**
+     * The column of {@code input} that a dotted name names as a qualified name, even where a column of {@code input}
+     * holds the whole name, see {@link #qualifierEnd}; -1 for a name without a dot or a column it does not find.
+     */
+    static int findQualifiedColumn(CharSequence name, OutputSchema input, CharSequence inputAlias) {
+        final int dot = Chars.indexOfLastUnquoted(name, '.');
+        return dot < 0 ? -1 : findQualifiedColumn(name, dot, input, inputAlias);
+    }
+
+    /**
      * The error of a name whose table qualifier names no table of its input.
      */
     static SqlException invalidQualifier(int position) {
         return SqlException.$(position, "Invalid table name or alias");
+    }
+
+    /**
+     * Whether a whole-quoted dotted name, such as {@code "t.v"}, names a column of {@code input} as a qualified name,
+     * which makes it an input column before it is a SELECT alias of the same spelling.
+     */
+    static boolean isQualifiedInputColumn(ExpressionNode node, OutputSchema input, CharSequence inputAlias) {
+        return node.isQuoted && qualifierEnd(node, input) >= 0 && findColumn(node, input, inputAlias) >= 0;
     }
 
     /**
