@@ -53,7 +53,6 @@ import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider;
@@ -1485,10 +1484,14 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     );
                     execute(compiler, "INSERT INTO dim VALUES ('2024-01-01T00:00:00.000000Z', 'A', 'A', 1, 1.0)", sqlExecutionContext);
                 }
-                try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                    Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
-                    assertCursorRows(compiler, sqlExecutionContext, factory, "SELECT * FROM fact WHERE sym IN ('A')");
-                }
+                final StringSink expected = new StringSink();
+                TestUtils.printSql(compiler, sqlExecutionContext, "SELECT * FROM fact WHERE sym IN ('A')", expected);
+                assertQuery(query)
+                        .withContext(sqlExecutionContext)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Async Filter workers: 4\n  filter: ")
+                        .returns(expected.toString());
             }
             bindVariableService.clear();
             resetTaskCapacities();
@@ -1822,16 +1825,15 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             // the types no sub-query comparison takes keep their routing: an unstable UUID filter stays serial and an
             // IPv4 comparison with a constant runs parallel
             execute(compiler, "CREATE TABLE ids AS (SELECT x id, rnd_uuid4() u, rnd_ipv4() ip FROM long_sequence(100))", sqlExecutionContext);
-            try (RecordCursorFactory factory = compiler.compile("SELECT * FROM ids WHERE u = rnd_uuid4()", sqlExecutionContext).getRecordCursorFactory()) {
-                Assert.assertFalse(containsFactoryTree(factory, AsyncFilteredRecordCursorFactory.class));
-                Assert.assertFalse(containsFactoryTree(factory, AsyncJitFilteredRecordCursorFactory.class));
-            }
-            try (RecordCursorFactory factory = compiler.compile("SELECT * FROM ids WHERE ip > '1.2.3.4'", sqlExecutionContext).getRecordCursorFactory()) {
-                Assert.assertTrue(
-                        containsFactoryTree(factory, AsyncFilteredRecordCursorFactory.class)
-                                || containsFactoryTree(factory, AsyncJitFilteredRecordCursorFactory.class)
-                );
-            }
+            assertQuery("SELECT * FROM ids WHERE u = rnd_uuid4()")
+                    .withContext(sqlExecutionContext)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Async Filter", "Async JIT Filter");
+            // the Async Filter or the Async JIT Filter; a serial Filter prints no workers
+            assertQuery("SELECT * FROM ids WHERE ip > '1.2.3.4'")
+                    .withContext(sqlExecutionContext)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Filter workers: ");
             resetTaskCapacities();
         });
     }
@@ -2116,16 +2118,22 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             );
 
             sqlExecutionContext.setParallelFilterEnabled(true);
+            // the ids of a, 1 to 500, whose t, t2 and d run from 2020-01-01T00:00:00 to 00:08:19, one row a second
+            final StringSink idsAfterFirst = new StringSink();
+            for (int id = 2; id <= 500; id++) {
+                idsAfterFirst.put(id).put('\n');
+            }
+            final String everyId = "id\n1\n" + idsAfterFirst;
+            final String everyIdButFirst = "id\n" + idsAfterFirst;
             for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
                 sqlExecutionContext.setJitMode(jitMode);
 
-                // 1. Single-table WHERE with unstable functions must not use async filter.
-                final String[] unstableQueries = {
+                // Unstable WHEREs must not use async filter. The WHEREs of this list draw random values, so their rows
+                // are random too, and the serial cursor only has to read them to the end.
+                final String[] randomRowQueries = {
+                        // 1. Single-table WHERE with unstable functions.
                         "SELECT id FROM a WHERE t > rnd_timestamp('2020-01-01', '2020-01-02', 0)",
                         "SELECT id FROM a WHERE t > timestamp_shuffle('2020-01-01', '2020-01-02')",
-                        "SELECT id FROM a WHERE t < systimestamp()",
-                        "SELECT id FROM a WHERE d < sysdate()",
-                        "SELECT id FROM a WHERE t > timestamp_sequence('2020-01-01', 1000)",
                         "SELECT id FROM a WHERE t2 IN rnd_interval()",
                         "SELECT id FROM a WHERE rnd_boolean()",
                         // 2. Post-join WHERE with column reference + unstable filter.
@@ -2134,29 +2142,74 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                         //    including WINDOW JOIN ON false whose ExtraNullColumnCursorFactory supports page frames.
                         "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE rnd_boolean()",
                         "SELECT a.id, avg(b.v) FROM a WINDOW JOIN b ON false RANGE BETWEEN 1 SECOND PRECEDING AND 1 SECOND FOLLOWING WHERE rnd_boolean()",
-                        // 4. Symbol pattern index (non-covering and covering) with unstable residuals.
-                        "SELECT id FROM a WHERE sym ~ 'a.*' AND t < systimestamp()",
-                        "SELECT id FROM a WHERE sym ~ 'a.*' AND t > timestamp_shuffle('2020-01-01', '2020-01-02')",
+                        // 4. Symbol pattern index with unstable residuals: the covering index, and the non-covering
+                        //    one, which leaves a WHERE on timestamp_shuffle(), a function that is not thread-safe, to the
+                        //    scan path.
                         "SELECT s FROM cov WHERE sym ~ 'a.*' AND rnd_boolean()",
+                        "SELECT id FROM a WHERE sym ~ 'a.*' AND t > timestamp_shuffle('2020-01-01', '2020-01-02')",
                         // 5. Covering index with unstable residual.
                         "SELECT s FROM cov WHERE sym = 'alpha' AND rnd_boolean()",
-                        "SELECT s FROM cov WHERE sym = 'alpha' AND ts < systimestamp()",
-                        // 6. today() with an unstable timezone expression must stay serial.
-                        "SELECT id FROM a WHERE t2 IN today(rnd_str(3, 3, 0))",
                 };
-                for (String sql : unstableQueries) {
-                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                        Assert.assertFalse("must not use AsyncFilteredRecordCursorFactory for: " + sql,
-                                containsFactoryTree(factory, AsyncFilteredRecordCursorFactory.class));
-                        Assert.assertFalse("must not use AsyncJitFilteredRecordCursorFactory for: " + sql,
-                                containsFactoryTree(factory, AsyncJitFilteredRecordCursorFactory.class));
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            while (cursor.hasNext()) {
-                                // drain cleanly
-                            }
+                for (String sql : randomRowQueries) {
+                    assertQuery(sql)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .assertsPlanNotContaining("Async Filter", "Async JIT Filter");
+                    try (
+                            RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
+                            RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                    ) {
+                        while (cursor.hasNext()) {
+                            // drain cleanly
                         }
                     }
                 }
+
+                // The unstable WHEREs below keep fixed rows, and their serial filters return them. The rows of a and
+                // cov are from the first minutes of 2020, older than every reading of the clocks.
+                for (String[] query : new String[][]{
+                        // 1. Single-table WHERE with unstable functions: the clocks keep every row, and the sequence,
+                        //    which starts at t of the first row and steps by a millisecond a row where t steps by a
+                        //    second, keeps every row but the first.
+                        {"SELECT id FROM a WHERE t < systimestamp()", everyId},
+                        {"SELECT id FROM a WHERE d < sysdate()", everyId},
+                        {"SELECT id FROM a WHERE t > timestamp_sequence('2020-01-01', 1000)", everyIdButFirst},
+                }) {
+                    assertQuery(query[0])
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .withPlanNotContaining("Async Filter", "Async JIT Filter")
+                            .returns(query[1]);
+                }
+                // 4. Non-covering symbol pattern index with unstable residuals: the clocks are thread-safe, so the
+                //    pattern index keeps the WHERE, in a serial filter right above it. The regex finds an 'a' in every
+                //    symbol of a, so the clocks keep every row.
+                for (String[] query : new String[][]{
+                        {"SELECT id FROM a WHERE sym ~ 'a.*' AND t < systimestamp()", "sym ~ a.* and t<systimestamp()"},
+                        {"SELECT id FROM a WHERE sym ~ 'a.*' AND d < sysdate()", "sym ~ a.* and d<sysdate()"},
+                }) {
+                    assertQuery(query[0])
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .withPlanContaining("    Filter filter: " + query[1] + "\n        AdaptiveSymbolPattern ")
+                            .withPlanNotContaining("Async Filter", "Async JIT Filter")
+                            .returns(everyId);
+                }
+                // 5. Covering index with unstable residual: both rows of alpha keep, and the covering scan offers no
+                //    random access.
+                assertQuery("SELECT s FROM cov WHERE sym = 'alpha' AND ts < systimestamp()")
+                        .withContext(sqlExecutionContext)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("Async Filter", "Async JIT Filter")
+                        .returns("s\naa\ncccc\n");
+                // 6. today() with an unstable timezone expression must stay serial. No row of a is today, in any time
+                //    zone.
+                assertQuery("SELECT id FROM a WHERE t2 IN today(rnd_str(3, 3, 0))")
+                        .withContext(sqlExecutionContext)
+                        .noLeakCheck()
+                        .withPlanNotContaining("Async Filter", "Async JIT Filter")
+                        .returns("id\n");
 
                 // 7. Stable filters (including stable non-deterministic ones) must still use async filter
                 //    across single-table, symbol-pattern (non-covering and covering), and covering-index paths.
@@ -2172,11 +2225,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                         "SELECT s FROM cov WHERE sym = 'alpha' AND length(s) > 0",
                 };
                 for (String sql : stableQueries) {
-                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                        final boolean isAsync = containsFactoryTree(factory, AsyncFilteredRecordCursorFactory.class)
-                                || containsFactoryTree(factory, AsyncJitFilteredRecordCursorFactory.class);
-                        Assert.assertTrue("stable filter must still use async filter for: " + sql, isAsync);
-                    }
+                    // the Async Filter or the Async JIT Filter; a serial Filter prints no workers
+                    assertQuery(sql)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Filter workers: ");
                 }
             }
 
@@ -2191,40 +2244,16 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                         "SELECT s FROM cov WHERE sym ~ 'a.*' AND length(s) > 0",
                         "SELECT s FROM cov WHERE sym = 'alpha' AND length(s) > 0",
                 }) {
-                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                        Assert.assertFalse("must not use AsyncFilteredRecordCursorFactory when disabled: " + sql,
-                                containsFactoryTree(factory, AsyncFilteredRecordCursorFactory.class));
-                        Assert.assertFalse("must not use AsyncJitFilteredRecordCursorFactory when disabled: " + sql,
-                                containsFactoryTree(factory, AsyncJitFilteredRecordCursorFactory.class));
-                    }
+                    assertQuery(sql)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .assertsPlanNotContaining("Async Filter", "Async JIT Filter");
                 }
             } finally {
                 TestLatchedCounterFunctionFactory.reset(null);
             }
             resetTaskCapacities();
         });
-    }
-
-    private static boolean containsFactoryTree(RecordCursorFactory factory, Class<?> factoryClass) {
-        while (factory != null) {
-            if (factoryClass.isInstance(factory)) {
-                return true;
-            }
-            if (factory instanceof AdaptiveSymbolPatternRecordCursorFactory adaptive) {
-                // Also inspect delegates via plan text when AdaptiveSymbolPatternRecordCursorFactory wraps scanDelegate.
-                final TextPlanSink sink = new TextPlanSink();
-                adaptive.toPlan(sink);
-                final String planText = sink.getSink().toString();
-                if (factoryClass == AsyncFilteredRecordCursorFactory.class && planText.contains("Async Filter")) {
-                    return true;
-                }
-                if (factoryClass == AsyncJitFilteredRecordCursorFactory.class && planText.contains("Async JIT Filter")) {
-                    return true;
-                }
-            }
-            factory = factory.getBaseFactory();
-        }
-        return false;
     }
 
     private static void assertAsyncFilter(RecordCursorFactory factory) {

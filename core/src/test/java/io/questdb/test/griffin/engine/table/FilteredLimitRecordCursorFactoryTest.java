@@ -539,11 +539,11 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                 } finally {
                     faultConfiguration.setArmed(false);
                 }
-                try (RecordCursorFactory factory = faultEngine.select(query, context)) {
-                    try (RecordCursor cursor = factory.getCursor(context)) {
-                        Assert.assertEquals(rangeOf(1, 100), readLongs(cursor));
-                    }
-                }
+                assertQuery(query)
+                        .withEngine(faultEngine)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .returns(xRows(rangeOf(1, 100)));
             }
         });
     }
@@ -582,19 +582,20 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                 } finally {
                     faultConfiguration.setArmed(false);
                 }
-                try (RecordCursorFactory factory = faultEngine.select(query, context)) {
-                    TestUtils.assertEquals("""
-                            SelectedRecord
-                                Filter
-                                  limit: 1704067200000000
-                                  filter: rnd_double()<2
-                                    CoveringIndex on: sym with: x
-                                      filter: sym='A'
-                            """, planOf(factory, context));
-                    try (RecordCursor cursor = factory.getCursor(context)) {
-                        Assert.assertEquals(rangeOf(3, ROW_COUNT, 3), readLongs(cursor));
-                    }
-                }
+                assertQuery(query)
+                        .withEngine(faultEngine)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlan("""
+                                SelectedRecord
+                                    Filter
+                                      limit: 1704067200000000
+                                      filter: rnd_double()<2
+                                        CoveringIndex on: sym with: x
+                                          filter: sym='A'
+                                """)
+                        .returns(xRows(rangeOf(3, ROW_COUNT, 3)));
             }
         });
     }
@@ -606,12 +607,10 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
         // keeps every row.
         assertMemoryLeak(() -> {
             createTable();
-            try (RecordCursorFactory factory = select("SELECT x FROM t WHERE rnd_double() < 2 LIMIT alloc_ts('2024-01-01T00:00:00.000000Z'::TIMESTAMP)::LONG")) {
-                TestUtils.assertContains(planOf(factory, sqlExecutionContext), "limit: 1704067200000000");
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertEquals(rangeOf(1, ROW_COUNT), readLongs(cursor));
-                }
-            }
+            assertQuery("SELECT x FROM t WHERE rnd_double() < 2 LIMIT alloc_ts('2024-01-01T00:00:00.000000Z'::TIMESTAMP)::LONG")
+                    .noLeakCheck()
+                    .withPlanContaining("limit: 1704067200000000")
+                    .returns(xRows(rangeOf(1, ROW_COUNT)));
         });
     }
 

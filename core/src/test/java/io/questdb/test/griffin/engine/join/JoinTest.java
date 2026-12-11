@@ -10327,23 +10327,19 @@ public class JoinTest extends AbstractCairoTest {
             // still copies after it: its sub-query filter is a runtime constant, and the only WHERE above its ORDER BY.
             final String nestedSplice = splice.formatted("(SELECT * FROM " + ordered + " WHERE (SELECT count() > 0 FROM (SELECT * FROM " + ordered
                     + " WHERE rnd_double() < 2) x SPLICE JOIN quotes y ON (x.sym = y.sym)))");
+            // the inner side copies above its filter, the outer one under its sub-query gate
             assertQuery(nestedSplice.formatted("ci"))
                     .noLeakCheck()
                     .noRandomAccess()
+                    .withPlanContaining(
+                            " ".repeat(28) + "Materialize\n"
+                                    + " ".repeat(32) + "Filter filter: rnd_double()<2\n"
+                                    + " ".repeat(36) + "CoveringIndex on: sym with: ts\n",
+                            " ".repeat(12) + "Materialize\n" + " ".repeat(16) + "CoveringIndex on: sym with: ts, price\n"
+                    )
                     .returns(queryResult(nestedSplice.formatted("trades")));
             final String nestedPlan = queryResult("EXPLAIN " + nestedSplice.formatted("ci"));
             Assert.assertEquals(nestedPlan, 2, countOccurrences(nestedPlan, "Materialize"));
-            // the inner side copies above its filter, the outer one under its sub-query gate
-            Assert.assertTrue(
-                    nestedPlan,
-                    nestedPlan.contains(" ".repeat(28) + "Materialize\n"
-                            + " ".repeat(32) + "Filter filter: rnd_double()<2\n"
-                            + " ".repeat(36) + "CoveringIndex on: sym with: ts\n")
-            );
-            Assert.assertTrue(
-                    nestedPlan,
-                    nestedPlan.contains(" ".repeat(12) + "Materialize\n" + " ".repeat(16) + "CoveringIndex on: sym with: ts, price\n")
-            );
         });
     }
 
