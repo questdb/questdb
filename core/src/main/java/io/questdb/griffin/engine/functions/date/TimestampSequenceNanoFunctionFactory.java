@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -56,8 +57,10 @@ public class TimestampSequenceNanoFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             final long start = NanosTimestampDriver.INSTANCE.from(arg.getTimestamp(null), arg.getType());
             if (start == Numbers.LONG_NULL) {
+                Misc.freeObjList(args);
                 return NanosTimestampDriver.INSTANCE.getTimestampConstantNull();
             }
+            Misc.free(arg);
             return new TimestampSequenceFunctionFactory.TimestampSequenceFunction(NAME, start, args.getQuick(1), timestampType);
         } else {
             return new TimestampSequenceFunctionFactory.TimestampSequenceVariableFunction(NAME, args.getQuick(0), args.getQuick(1), timestampType);

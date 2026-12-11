@@ -102,7 +102,6 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
     private static final PageFrameReducer FILTER_AND_AGGREGATE_VECT = AsyncWindowJoinFastRecordCursorFactory::filterAndAggregateVect;
     private static final PageFrameReducer FILTER_AND_AGGREGATE_VECT_PREVAILING = AsyncWindowJoinFastRecordCursorFactory::filterAndAggregateVectWithPrevailing;
 
-    private final SCSequence collectSubSeq = new SCSequence();
     private final int workerCount;
     private AsyncWindowJoinRecordCursor cursor;
     private PageFrameSequence<AsyncWindowJoinFastAtom> frameSequence;
@@ -143,7 +142,7 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
         super(outMetadata);
         this.joinMetadata = joinMetadata;
         assert masterFactory.supportsPageFrameCursor();
-        assert slaveFactory.supportsTimeFrameCursor();
+        assert slaveFactory.supportsConcurrentTimeFrameCursor();
 
         this.masterFactory = masterFactory;
         this.slaveFactory = slaveFactory;
@@ -273,7 +272,7 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         final int masterOrder = masterFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
         final int slaveOrder = slaveFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
-        final PageFrameSequence<AsyncWindowJoinFastAtom> masterFrameSequence = execute(executionContext, collectSubSeq, masterOrder);
+        final PageFrameSequence<AsyncWindowJoinFastAtom> masterFrameSequence = execute(executionContext, null, masterOrder);
         try {
             cursor.of(masterFrameSequence, slaveOrder, executionContext);
             return cursor;
@@ -355,17 +354,24 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinFastAtom atom = task.getFrameSequence(AsyncWindowJoinFastAtom.class).getAtom();
 
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
 
         // The list will hold only group by value slots.
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
         task.setFilteredRowCount(frameRowCount);
+        if (frameRowCount == 0) {
+            // An inexact frame can decode to no rows. It has no first or last master timestamp, and
+            // a slave lookup from NULL bounds would only reset the slave bookmark.
+            return;
+        }
 
         final int masterTimestampIndex = atom.getMasterTimestampIndex();
         final long windowLo = atom.getWindowLo();
@@ -467,10 +473,10 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
                     slaveTimestamps.of(timestampsPtr);
                     assert slaveTimestamps.size() > 0;
 
-                    rowLo = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), slaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
+                    rowLo = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), slaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
                     rowLo = rowLo < 0 ? -rowLo - 1 : rowLo;
                     slaveData.put(idx, 2, rowLo);
-                    long rowHi = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), slaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
+                    long rowHi = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), slaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
                     rowHi = rowHi < 0 ? -rowHi - 1 : rowHi + 1;
                     if (rowLo < rowHi) {
                         for (long i = rowLo; i < rowHi; i++) {
@@ -503,17 +509,24 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinFastAtom atom = task.getFrameSequence(AsyncWindowJoinFastAtom.class).getAtom();
 
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
 
         // The list will hold only group by value slots.
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
         task.setFilteredRowCount(frameRowCount);
+        if (frameRowCount == 0) {
+            // An inexact frame can decode to no rows. It has no first or last master timestamp, and
+            // a slave lookup from NULL bounds would only reset the slave bookmark.
+            return;
+        }
 
         final int masterTimestampIndex = atom.getMasterTimestampIndex();
         final long windowLo = atom.getWindowLo();
@@ -620,10 +633,10 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
                     slaveTimestamps.of(timestampsPtr);
                     assert slaveTimestamps.size() > 0;
 
-                    rowLo = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), slaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
+                    rowLo = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), slaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
                     rowLo = rowLo < 0 ? -rowLo - 1 : rowLo;
                     slaveData.put(idx, 1, rowLo);
-                    long rowHi = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), slaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
+                    long rowHi = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), slaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
                     rowHi = rowHi < 0 ? -rowHi - 1 : rowHi + 1;
                     for (int i = 0; i < groupByFuncCount; i++) {
                         final int mapIndex = mapIndexes.getQuick(i);
@@ -652,17 +665,24 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinFastAtom atom = task.getFrameSequence(AsyncWindowJoinFastAtom.class).getAtom();
 
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
 
         // The list will hold only group by value slots.
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
         task.setFilteredRowCount(frameRowCount);
+        if (frameRowCount == 0) {
+            // An inexact frame can decode to no rows. It has no first or last master timestamp, and
+            // a slave lookup from NULL bounds would only reset the slave bookmark.
+            return;
+        }
 
         final int masterTimestampIndex = atom.getMasterTimestampIndex();
         final long windowLo = atom.getWindowLo();
@@ -780,10 +800,10 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
                     slaveTimestamps.of(timestampsPtr);
                     assert slaveTimestamps.size() > 0;
 
-                    rowLo = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), masterSlaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
+                    rowLo = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), masterSlaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
                     rowLo = rowLo < 0 ? -rowLo - 1 : rowLo;
                     slaveData.put(idx, 1, rowLo);
-                    long rowHi = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), masterSlaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
+                    long rowHi = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), masterSlaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
                     rowHi = rowHi < 0 ? -rowHi - 1 : rowHi + 1;
 
                     if (rowLo >= rowHi || slaveTimestamps.get(rowLo) > masterSlaveTimestampLo) {
@@ -863,17 +883,24 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinFastAtom atom = task.getFrameSequence(AsyncWindowJoinFastAtom.class).getAtom();
 
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
 
         // The list will hold only group by value slots.
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
         task.setFilteredRowCount(frameRowCount);
+        if (frameRowCount == 0) {
+            // An inexact frame can decode to no rows. It has no first or last master timestamp, and
+            // a slave lookup from NULL bounds would only reset the slave bookmark.
+            return;
+        }
 
         final int masterTimestampIndex = atom.getMasterTimestampIndex();
         final long windowLo = atom.getWindowLo();
@@ -973,10 +1000,10 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
                     slaveTimestamps.of(timestampsPtr);
                     assert slaveTimestamps.size() > 0;
 
-                    rowLo = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), masterSlaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
+                    rowLo = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), masterSlaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
                     rowLo = rowLo < 0 ? -rowLo - 1 : rowLo;
                     slaveData.put(idx, 2, rowLo);
-                    long rowHi = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), masterSlaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
+                    long rowHi = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), masterSlaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
                     rowHi = rowHi < 0 ? -rowHi - 1 : rowHi + 1;
 
                     if (rowLo >= rowHi || slaveTimestamps.get(rowLo) > masterSlaveTimestampLo) {
@@ -1046,17 +1073,24 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         assert frameRowCount > 0;
         final AsyncWindowJoinFastAtom atom = task.getFrameSequence(AsyncWindowJoinFastAtom.class).getAtom();
 
         final PageFrameMemory frameMemory = task.populateFrameMemory();
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
 
         // The list will hold only group by value slots.
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
         task.setFilteredRowCount(frameRowCount);
+        if (frameRowCount == 0) {
+            // An inexact frame can decode to no rows. It has no first or last master timestamp, and
+            // a slave lookup from NULL bounds would only reset the slave bookmark.
+            return;
+        }
 
         final int masterTimestampIndex = atom.getMasterTimestampIndex();
         final long windowLo = atom.getWindowLo();
@@ -1156,10 +1190,10 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
                     slaveTimestamps.of(timestampsPtr);
                     assert slaveTimestamps.size() > 0;
 
-                    rowLo = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), masterSlaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
+                    rowLo = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), masterSlaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
                     rowLo = rowLo < 0 ? -rowLo - 1 : rowLo;
                     slaveData.put(idx, 2, rowLo);
-                    long rowHi = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), masterSlaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
+                    long rowHi = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), masterSlaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
                     rowHi = rowHi < 0 ? -rowHi - 1 : rowHi + 1;
 
                     boolean needToFindPrevailing = true;
@@ -1296,6 +1330,8 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
         } else {
             frameMemory = task.populateFrameMemory();
         }
+        // A frame whose row count is inexact reports its decoded count once populated.
+        frameRowCount = task.getFrameRowCount();
         record.init(frameMemory);
         final DirectLongList rows = task.getFilteredRows();
         rows.clear();
@@ -1433,10 +1469,10 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
                         slaveTimestamps.of(timestampsPtr);
                         assert slaveTimestamps.size() > 0;
 
-                        rowLo = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), slaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
+                        rowLo = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), slaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
                         rowLo = rowLo < 0 ? -rowLo - 1 : rowLo;
                         slaveData.put(idx, 2, rowLo);
-                        long rowHi = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), slaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
+                        long rowHi = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), slaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
                         rowHi = rowHi < 0 ? -rowHi - 1 : rowHi + 1;
                         if (rowLo < rowHi) {
                             for (long i = rowLo; i < rowHi; i++) {
@@ -1581,10 +1617,10 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
                         slaveTimestamps.of(timestampsPtr);
                         assert slaveTimestamps.size() > 0;
 
-                        rowLo = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), slaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
+                        rowLo = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), slaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
                         rowLo = rowLo < 0 ? -rowLo - 1 : rowLo;
                         slaveData.put(idx, 1, rowLo);
-                        long rowHi = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), slaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
+                        long rowHi = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), slaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
                         rowHi = rowHi < 0 ? -rowHi - 1 : rowHi + 1;
                         for (int i = 0; i < groupByFuncCount; i++) {
                             final int mapIndex = mapIndexes.getQuick(i);
@@ -1736,10 +1772,10 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
                         slaveTimestamps.of(timestampsPtr);
                         assert slaveTimestamps.size() > 0;
 
-                        rowLo = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), masterSlaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
+                        rowLo = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), masterSlaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
                         rowLo = rowLo < 0 ? -rowLo - 1 : rowLo;
                         slaveData.put(idx, 1, rowLo);
-                        long rowHi = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), masterSlaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
+                        long rowHi = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), masterSlaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
                         rowHi = rowHi < 0 ? -rowHi - 1 : rowHi + 1;
 
                         if (rowLo >= rowHi || slaveTimestamps.get(rowLo) > masterSlaveTimestampLo) {
@@ -1925,10 +1961,10 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
                         slaveTimestamps.of(timestampsPtr);
                         assert slaveTimestamps.size() > 0;
 
-                        rowLo = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), masterSlaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
+                        rowLo = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), masterSlaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
                         rowLo = rowLo < 0 ? -rowLo - 1 : rowLo;
                         slaveData.put(idx, 2, rowLo);
-                        long rowHi = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), masterSlaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
+                        long rowHi = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), masterSlaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
                         rowHi = rowHi < 0 ? -rowHi - 1 : rowHi + 1;
 
                         if (rowLo >= rowHi || slaveTimestamps.get(rowLo) > masterSlaveTimestampLo) {
@@ -2103,10 +2139,10 @@ public class AsyncWindowJoinFastRecordCursorFactory extends AbstractRecordCursor
                         slaveTimestamps.of(timestampsPtr);
                         assert slaveTimestamps.size() > 0;
 
-                        rowLo = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), masterSlaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
+                        rowLo = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), masterSlaveTimestampLo, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_UP);
                         rowLo = rowLo < 0 ? -rowLo - 1 : rowLo;
                         slaveData.put(idx, 2, rowLo);
-                        long rowHi = Vect.binarySearch64Bit(slaveTimestamps.dataPtr(), masterSlaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
+                        long rowHi = Vect.binarySearch64Bit(slaveTimestamps.addressOf(0), masterSlaveTimestampHi, rowLo, slaveTimestamps.size() - 1, Vect.BIN_SEARCH_SCAN_DOWN);
                         rowHi = rowHi < 0 ? -rowHi - 1 : rowHi + 1;
 
                         boolean needToFindPrevailing = true;

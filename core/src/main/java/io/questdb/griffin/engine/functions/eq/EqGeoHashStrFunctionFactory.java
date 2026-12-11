@@ -30,6 +30,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 
@@ -47,7 +48,13 @@ public class EqGeoHashStrFunctionFactory extends EqGeoHashGeoHashFunctionFactory
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        args.set(1, CastStrToGeoHashFunctionFactory.newInstance(position, args.getQuick(0).getType(), args.getQuick(1)));
+        final Function strFunc = args.getQuick(1);
+        args.set(1, CastStrToGeoHashFunctionFactory.newInstance(position, args.getQuick(0).getType(), strFunc));
+        // a constant string becomes a geohash constant that does not reference strFunc,
+        // and args no longer holds strFunc, so this factory closes it here
+        if (strFunc.isConstant()) {
+            Misc.free(strFunc);
+        }
         return super.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
     }
 }

@@ -30,6 +30,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.DoubleConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -61,8 +62,10 @@ public class GeomeanDoubleGroupByFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             final double value = arg.getDouble(null);
             if (Numbers.isNull(value) || value <= 0) {
+                Misc.freeObjList(args);
                 return DoubleConstant.NULL;
             }
+            Misc.freeObjList(args);
             return new DoubleConstant(value);
         }
 

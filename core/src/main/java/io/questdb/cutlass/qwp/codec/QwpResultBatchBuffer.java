@@ -38,6 +38,7 @@ import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpGorillaEncoder;
 import io.questdb.cutlass.qwp.protocol.QwpVarint;
 import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.std.Decimals;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.Long256;
 import io.questdb.std.Misc;
@@ -82,9 +83,10 @@ public class QwpResultBatchBuffer implements QuietCloseable {
     // Reused Gorilla encoder. One instance per batch buffer (i.e. per connection).
     private final QwpGorillaEncoder gorillaEncoder = new QwpGorillaEncoder();
     private final ObjList<QwpColumnScratch> scratches = new ObjList<>();
-    // Snapshot of connection-scoped dict size taken at {@link #beginBatch}. Any conn
-    // ids allocated by this batch's SYMBOL rows sit in [batchDeltaStart..connDict.size()),
-    // which is exactly what {@link #emitDeltaSection} needs to ship.
+    // Connection-scoped dict size the client already holds. beginBatch snapshots it,
+    // and advanceStartRow moves it after every shipped frame. Any conn ids allocated
+    // by unshipped SYMBOL rows sit in [batchDeltaStart..connDict.size()), which is
+    // exactly what {@link #emitDeltaSection} needs to ship.
     private int batchDeltaStart;
     private long batchDeltaWireBytesAtStart;
     private int columnCount;
@@ -113,25 +115,20 @@ public class QwpResultBatchBuffer implements QuietCloseable {
     }
 
     /**
-     * Advances {@code batchDeltaStart} to {@code connDict.size()}. Called from
-     * inside the send functions after a successful partial-emit frame so the
-     * subsequent emit's delta section ships no overlap with the bytes already
-     * sent.
+     * Advances the logical start past {@code k} just-shipped rows. Every frame
+     * ships the whole delta section, so {@code batchDeltaStart} also moves to
+     * {@code connDict.size()}: the next emit ships no overlap, and
+     * {@link #rollbackCurrentBatch} never drops entries the client already
+     * holds. When the advance drains the live row count to zero, scratch
+     * positions reset in place so the next batch reuses the native heap from
+     * byte 0.
      */
-    public void advanceDeltaStart() {
+    public void advanceStartRow(int k) {
+        assert startRow <= Integer.MAX_VALUE - k : "startRow int overflow";
         if (connDict != null) {
             batchDeltaStart = connDict.size();
             batchDeltaWireBytesAtStart = connDict.getTotalWireBytes();
         }
-    }
-
-    /**
-     * Advances the logical start past {@code k} just-shipped rows. When the
-     * advance drains the live row count to zero, scratch positions reset in
-     * place so the next batch reuses the native heap from byte 0.
-     */
-    public void advanceStartRow(int k) {
-        assert startRow <= Integer.MAX_VALUE - k : "startRow int overflow";
         startRow += k;
         if (startRow == physicalRowCount) {
             for (int i = 0; i < columnCount; i++) {
@@ -143,9 +140,9 @@ public class QwpResultBatchBuffer implements QuietCloseable {
     }
 
     /**
-     * Bulk-appends {@code (hi - lo)} rows of the given {@code frame}, driving the
-     * column emit in column-major order when the frame is in NATIVE format. Each
-     * supported column type reads its page memory directly from
+     * Bulk-appends rows {@code lo} to {@code hi - 1} of the given {@code frame},
+     * driving the column emit in column-major order when the frame is in NATIVE
+     * format. Each supported column type reads its page memory directly from
      * {@link PageFrame#getPageAddress} and hands a bulk-append call to the
      * corresponding column scratch; types without a columnar fast path fall
      * back to per-row iteration over {@code record}, touching only the columns
@@ -154,16 +151,25 @@ public class QwpResultBatchBuffer implements QuietCloseable {
      * The parquet-format fallback iterates rows through {@code record} /
      * {@link #appendRow}, preserving correctness without the columnar speedup.
      * Replace with a parquet-specific columnar decoder as a follow-up.
+     * <p>
+     * {@link #appendPageFrameBackward} serves descending scans. Keep the two
+     * directions in separate methods, so that C2 compiles each one from its own
+     * profile. In a method that serves both, the first descending frame on a
+     * server that ascending queries warmed up makes C2 recompile the method
+     * from a profile that holds only a few backward frames. C2 then rates the
+     * backward kernel calls cold, leaves them out of line inside the column
+     * loop, and that loop runs slower for ascending frames too.
      */
     public void appendPageFrame(PageFrame frame, PageFrameMemoryRecord record, long lo, long hi) {
         final int rows = (int) (hi - lo);
         if (rows <= 0) {
             return;
         }
-        if (frame.getFormat() != PartitionFormat.NATIVE) {
-            // Parquet frame: no contiguous column addresses we can memcpy from.
-            // Fall back to per-row using the existing single-row path. Row count
-            // advances via appendRow itself.
+        if (frame.getFormat() != PartitionFormat.NATIVE || frame.getPartitionFrameState() != 0) {
+            // Parquet or custom (Delta) frame: no contiguous column addresses we can
+            // memcpy from; a custom frame reports NATIVE but its addresses point at
+            // the base. Fall back to per-row using the existing single-row path, which
+            // reads the pool-materialized record. Row count advances via appendRow itself.
             for (long r = lo; r < hi; r++) {
                 record.setRowIndex(r);
                 appendRow(record);
@@ -173,6 +179,7 @@ public class QwpResultBatchBuffer implements QuietCloseable {
         final int n = columnCount;
         final QwpColumnScratch[] scs = scratchesArr;
         final byte[] wts = wireTypesArr;
+        final int[] qts = qdbTypesArr;
         final SymbolTable[] sts = symbolTablesArr;
         for (int ci = 0; ci < n; ci++) {
             final QwpColumnScratch scratch = scs[ci];
@@ -184,11 +191,17 @@ public class QwpResultBatchBuffer implements QuietCloseable {
             // vector. Those types take the per-row fallback which uses
             // {@code record.getX} to distinguish correctly.
             switch (wt) {
+                case QwpConstants.TYPE_DECIMAL64:
+                    if (ColumnType.tagOf(qts[ci]) != ColumnType.DECIMAL64) {
+                        // DECIMAL8/16/32 store 1/2/4 bytes per row; widen them per row.
+                        perColumnRowLoop(record, lo, hi, ci);
+                        break;
+                    }
+                    // fall through: DECIMAL64 storage is 8 bytes per row, like LONG
                 case QwpConstants.TYPE_LONG:
                 case QwpConstants.TYPE_DATE:
                 case QwpConstants.TYPE_TIMESTAMP:
-                case QwpConstants.TYPE_TIMESTAMP_NANOS:
-                case QwpConstants.TYPE_DECIMAL64: {
+                case QwpConstants.TYPE_TIMESTAMP_NANOS: {
                     long base = frame.getPageAddress(ci);
                     if (base == 0) {
                         fillNulls(scratch, rows);
@@ -299,6 +312,145 @@ public class QwpResultBatchBuffer implements QuietCloseable {
     }
 
     /**
+     * Bulk-appends rows {@code hi - 1} down to {@code lo} of the given
+     * {@code frame}, last row first: the descending twin of
+     * {@link #appendPageFrame}, whose documentation explains why the two
+     * directions stay in separate methods. A backward page-frame cursor hands out frames newest first, but each frame
+     * stores its rows oldest first, so a descending scan reads every frame from
+     * its top, as the engine's own {@code PageFrameBwdRowCursor} does. Each
+     * columnar case calls the backward twin of the kernel that
+     * {@link #appendPageFrame} calls, which walks the page memory down.
+     * Column-top handling and the per-row fallbacks match
+     * {@link #appendPageFrame} case for case.
+     */
+    public void appendPageFrameBackward(PageFrame frame, PageFrameMemoryRecord record, long lo, long hi) {
+        final int rows = (int) (hi - lo);
+        if (rows <= 0) {
+            return;
+        }
+        if (frame.getFormat() != PartitionFormat.NATIVE || frame.getPartitionFrameState() != 0) {
+            // Parquet or custom (Delta) frame: per-row fallback, as in appendPageFrame,
+            // walking the rows down.
+            for (long r = hi - 1; r >= lo; r--) {
+                record.setRowIndex(r);
+                appendRow(record);
+            }
+            return;
+        }
+        final int n = columnCount;
+        final QwpColumnScratch[] scs = scratchesArr;
+        final byte[] wts = wireTypesArr;
+        final int[] qts = qdbTypesArr;
+        final SymbolTable[] sts = symbolTablesArr;
+        for (int ci = 0; ci < n; ci++) {
+            final QwpColumnScratch scratch = scs[ci];
+            final byte wt = wts[ci];
+            // See appendPageFrame for why the column-top check sits inside each
+            // fixed-width case and why the column-top fills differ by type.
+            switch (wt) {
+                case QwpConstants.TYPE_DECIMAL64:
+                    if (ColumnType.tagOf(qts[ci]) != ColumnType.DECIMAL64) {
+                        perColumnRowLoopBackward(record, lo, hi, ci);
+                        break;
+                    }
+                    // fall through: DECIMAL64 storage is 8 bytes per row, like LONG
+                case QwpConstants.TYPE_LONG:
+                case QwpConstants.TYPE_DATE:
+                case QwpConstants.TYPE_TIMESTAMP:
+                case QwpConstants.TYPE_TIMESTAMP_NANOS: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        fillNulls(scratch, rows);
+                    } else {
+                        scratch.appendColumnLong8WithSentinelBwd(base + lo * 8L, rows);
+                    }
+                    break;
+                }
+                case QwpConstants.TYPE_DOUBLE: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        fillNulls(scratch, rows);
+                    } else {
+                        scratch.appendColumnDouble8Bwd(base + lo * 8L, rows);
+                    }
+                    break;
+                }
+                case QwpConstants.TYPE_INT: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        fillNulls(scratch, rows);
+                    } else {
+                        scratch.appendColumnInt4WithSentinelBwd(base + lo * 4L, rows, Numbers.INT_NULL);
+                    }
+                    break;
+                }
+                case QwpConstants.TYPE_IPV4: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        fillNulls(scratch, rows);
+                    } else {
+                        scratch.appendColumnInt4WithSentinelBwd(base + lo * 4L, rows, Numbers.IPv4_NULL);
+                    }
+                    break;
+                }
+                case QwpConstants.TYPE_FLOAT: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        fillNulls(scratch, rows);
+                    } else {
+                        scratch.appendColumnFloat4Bwd(base + lo * 4L, rows);
+                    }
+                    break;
+                }
+                case QwpConstants.TYPE_SHORT:
+                case QwpConstants.TYPE_CHAR: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        scratch.appendColumnFixedZero(rows, 2);
+                    } else {
+                        scratch.appendColumnFixedNoNullBwd(base + lo * 2L, rows, 2);
+                    }
+                    break;
+                }
+                case QwpConstants.TYPE_BYTE: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        scratch.appendColumnFixedZero(rows, 1);
+                    } else {
+                        scratch.appendColumnFixedNoNullBwd(base + lo, rows, 1);
+                    }
+                    break;
+                }
+                case QwpConstants.TYPE_BOOLEAN: {
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        scratch.appendColumnBooleanZero(rows);
+                    } else {
+                        scratch.appendColumnBooleanBwd(base + lo, rows);
+                    }
+                    break;
+                }
+                case QwpConstants.TYPE_SYMBOL: {
+                    SymbolTable st = sts[ci];
+                    long base = frame.getPageAddress(ci);
+                    if (base == 0) {
+                        fillNulls(scratch, rows);
+                    } else if (st != null) {
+                        scratch.appendColumnSymbolKeysBwd(base + lo * 4L, rows, st, connDict);
+                    } else {
+                        perColumnRowLoopBackward(record, lo, hi, ci);
+                    }
+                    break;
+                }
+                default:
+                    perColumnRowLoopBackward(record, lo, hi, ci);
+            }
+        }
+        assert physicalRowCount <= Integer.MAX_VALUE - rows : "physicalRowCount int overflow";
+        physicalRowCount += rows;
+    }
+
+    /**
      * Appends one row's worth of values from the given record.
      */
     public void appendRow(Record record) {
@@ -394,14 +546,19 @@ public class QwpResultBatchBuffer implements QuietCloseable {
     }
 
     /**
-     * Like {@link #resetForNewQuery} but without the buffer-size shrink pass, so a
-     * following {@code beginStreaming} owns the single shrink and the previous
-     * query's sizing isn't discarded.
+     * Called after the connection dict is cleared. Like {@link #resetForNewQuery}
+     * but without the buffer-size shrink pass, so a following
+     * {@code beginStreaming} owns the single shrink and the previous query's
+     * sizing isn't discarded. Also rewinds the delta start to the empty dict;
+     * otherwise {@link #rollbackCurrentBatch} on an error before the next
+     * {@link #beginBatch} would target entries the dict no longer has, and throw.
      */
     public void clearConnKeyMaps() {
         for (int i = 0, n = scratches.size(); i < n; i++) {
             scratches.getQuick(i).clearConnKeyMap();
         }
+        batchDeltaStart = 0;
+        batchDeltaWireBytesAtStart = 0;
     }
 
     @Override
@@ -545,8 +702,8 @@ public class QwpResultBatchBuffer implements QuietCloseable {
 
     /**
      * Undoes any dict entries committed by the current batch and discards any
-     * un-shipped scratch rows. Called from the server's error path before
-     * {@code endStreaming}: a batch that called
+     * un-shipped scratch rows. Called from the server's error and cancel paths
+     * before {@code endStreaming}: a batch that called
      * {@link QwpEgressConnSymbolDict#addEntry} but never shipped its
      * {@code RESULT_BATCH} frame must not leave orphan entries in the connection
      * dict, because a subsequent query could hit the dedup map on the same bytes,
@@ -766,6 +923,30 @@ public class QwpResultBatchBuffer implements QuietCloseable {
         return count;
     }
 
+    /**
+     * Reads a DECIMAL8/16/32/64 cell as a DECIMAL64 mantissa, mapping each narrow
+     * type's NULL sentinel to {@link Decimals#DECIMAL64_NULL}. The narrow sentinels
+     * (the type's MIN_VALUE) lie outside the type's precision, so no real value
+     * collides with them.
+     */
+    private static long readDecimal64(Record record, int col, int questdbColumnType) {
+        return switch (ColumnType.tagOf(questdbColumnType)) {
+            case ColumnType.DECIMAL8 -> {
+                byte v = record.getDecimal8(col);
+                yield v == Decimals.DECIMAL8_NULL ? Decimals.DECIMAL64_NULL : v;
+            }
+            case ColumnType.DECIMAL16 -> {
+                short v = record.getDecimal16(col);
+                yield v == Decimals.DECIMAL16_NULL ? Decimals.DECIMAL64_NULL : v;
+            }
+            case ColumnType.DECIMAL32 -> {
+                int v = record.getDecimal32(col);
+                yield v == Decimals.DECIMAL32_NULL ? Decimals.DECIMAL64_NULL : v;
+            }
+            default -> record.getDecimal64(col);
+        };
+    }
+
     private static long readGeoBits(Record record, int col, int precisionBits) {
         if (precisionBits <= 7) return record.getGeoByte(col);
         if (precisionBits <= 15) return record.getGeoShort(col);
@@ -937,7 +1118,7 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                 break;
             }
             case QwpConstants.TYPE_DECIMAL64:
-                scratch.appendLongOrNull(record.getDecimal64(ci));
+                scratch.appendLongOrNull(readDecimal64(record, ci, qt));
                 break;
             case QwpConstants.TYPE_DECIMAL128: {
                 record.getDecimal128(ci, scratch.decimal128Sink);
@@ -1262,6 +1443,23 @@ public class QwpResultBatchBuffer implements QuietCloseable {
         final QwpEgressColumnDef def = defsArr[ci];
         final SymbolTable st = symbolTablesArr[ci];
         for (long r = lo; r < hi; r++) {
+            record.setRowIndex(r);
+            appendCell(record, ci, scratch, wt, qt, def, st);
+        }
+    }
+
+    /**
+     * Descending twin of {@link #perColumnRowLoop}, used by
+     * {@link #appendPageFrameBackward}: walks rows {@code hi - 1} down to
+     * {@code lo} and writes only column {@code ci}.
+     */
+    private void perColumnRowLoopBackward(PageFrameMemoryRecord record, long lo, long hi, int ci) {
+        final QwpColumnScratch scratch = scratchesArr[ci];
+        final byte wt = wireTypesArr[ci];
+        final int qt = qdbTypesArr[ci];
+        final QwpEgressColumnDef def = defsArr[ci];
+        final SymbolTable st = symbolTablesArr[ci];
+        for (long r = hi - 1; r >= lo; r--) {
             record.setRowIndex(r);
             appendCell(record, ci, scratch, wt, qt, def, st);
         }

@@ -30,6 +30,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
@@ -49,6 +50,7 @@ public class DoubleArraySortDescFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         boolean descending = args.getQuick(1).getBool(null);
+        Misc.free(args.getQuick(1));
         return new DoubleArraySortFunctionFactory.Func(configuration, args.getQuick(0), descending, descending, position);
     }
 }

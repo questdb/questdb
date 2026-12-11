@@ -168,6 +168,46 @@ public class InDoubleTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstCaseElementWithColumnElement() throws Exception {
+        // The function parser does not fold a constant CASE of type NULL into a literal. Next to
+        // a column the list must take the per-row form: a IN (NULL, b, 0.5) is
+        // a IS NULL OR a = b OR a = 0.5.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (rn INT, a DOUBLE, b DOUBLE)");
+            execute("""
+                    INSERT INTO x VALUES
+                        (1, 0.5, 9.0),
+                        (2, 7.25, 7.25),
+                        (3, null, 3.0),
+                        (4, 4.0, 9.0),
+                        (5, 2.0, null),
+                        (6, null, null)
+                    """);
+            assertQuery("SELECT rn FROM x WHERE a IN (CASE WHEN false THEN null END, b, 0.5)")
+                    .noLeakCheck()
+                    .returns("""
+                            rn
+                            1
+                            2
+                            3
+                            6
+                            """);
+            assertQuery("SELECT rn, a IN (CASE WHEN false THEN null END, b, 0.5) matches FROM x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            rn\tmatches
+                            1\ttrue
+                            2\ttrue
+                            3\ttrue
+                            4\tfalse
+                            5\tfalse
+                            6\ttrue
+                            """);
+        });
+    }
+
+    @Test
     public void testNulls() throws Exception {
         // when more than one argument supplied, the function will match exact values from the list
         final ObjList<BindVarTuple> cases = new ObjList<>();

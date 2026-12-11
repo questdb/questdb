@@ -78,6 +78,7 @@ public class SymbolMapWriter implements Closeable, MapWriter {
     private static long cacheKeyBufferLimit = DirectCharSequenceIntHashMap.MAX_KEY_BUFFER_CAPACITY;
     private final MemoryMARW charMem;
     private final int columnIndex; // column index in the table writer metadata
+    private final FilesFacade ff;
     private final BitmapIndexWriter indexWriter;
     private final SymbolValueCountCollector valueCountCollector;
     private DirectCharSequenceIntHashMap cache;
@@ -88,6 +89,11 @@ public class SymbolMapWriter implements Closeable, MapWriter {
     private int symbolCapacity;
     private int symbolIndexInTxWriter;
 
+    /**
+     * Keeps the full-extent msync of the symbol char memory, which every caller outside {@link TableWriter}
+     * wants: only a table column under {@link CommitMode#ADAPTIVE} may narrow it.
+     */
+    @TestOnly
     public SymbolMapWriter(
             CairoConfiguration configuration,
             Path path,
@@ -98,9 +104,39 @@ public class SymbolMapWriter implements Closeable, MapWriter {
             @NotNull SymbolValueCountCollector valueCountCollector,
             int columnIndex
     ) {
+        this(
+                configuration,
+                path,
+                columnName,
+                columnNameTxn,
+                symbolCount,
+                symbolIndexInTxWriter,
+                valueCountCollector,
+                columnIndex,
+                false
+        );
+    }
+
+    /**
+     * @param charMemAppendOnly true to narrow the symbol char memory's msync to the appended range (safe
+     *                          only for {@link CommitMode#ADAPTIVE} table columns); false keeps the
+     *                          full-extent msync
+     */
+    public SymbolMapWriter(
+            CairoConfiguration configuration,
+            Path path,
+            CharSequence columnName,
+            long columnNameTxn,
+            int symbolCount,
+            int symbolIndexInTxWriter,
+            @NotNull SymbolValueCountCollector valueCountCollector,
+            int columnIndex,
+            boolean charMemAppendOnly
+    ) {
         final int plen = path.size();
         try {
             final FilesFacade ff = configuration.getFilesFacade();
+            this.ff = ff;
             // this constructor does not create index. Index must exist,
             // and we use "offset" file to store "header"
             if (!ff.exists(offsetFileName(path.trimTo(plen), columnName, columnNameTxn))) {
@@ -146,6 +182,11 @@ public class SymbolMapWriter implements Closeable, MapWriter {
                     MemoryTag.MMAP_INDEX_WRITER,
                     configuration.getWriterFileOpenOpts()
             );
+            // The char memory only appends (charMem.putStr) and moves its cursor with jumpTo or truncate; it
+            // never writes in place, so its msync may narrow to the written range, under ADAPTIVE only (see
+            // the charMemAppendOnly parameter). offsetMem stays full-extent (updateNullFlag writes in place at
+            // offset 0), and so do the bitmap index .k/.v files (random-access writes below the cursor).
+            charMem.setAppendOnly(charMemAppendOnly);
 
             // move append pointer for symbol values in the correct place
             jumpCharMemToSymbolCount(symbolCount);
@@ -176,6 +217,38 @@ public class SymbolMapWriter implements Closeable, MapWriter {
             throw e;
         } finally {
             path.trimTo(plen);
+        }
+    }
+
+    /**
+     * Tells whether the symbol map of {@code columnName} under {@code tableDir} holds {@code symbolCount} symbols:
+     * whether its offset file records, at {@link #keyToOffset(int) keyToOffset(symbolCount)}, an end of the chars of
+     * those symbols that a writer opening with that count accepts, see {@link #jumpCharMemToSymbolCount(int)}. An
+     * emptied map holds zeros there, or its offset file ends before. Throws when the offset file cannot be opened or
+     * read, which tells nothing about the map.
+     */
+    public static boolean hasSymbolCount(
+            FilesFacade ff,
+            Path tableDir,
+            CharSequence columnName,
+            long columnNameTxn,
+            int symbolCount,
+            long tempMem8b
+    ) {
+        final int tableDirLen = tableDir.size();
+        try {
+            final LPSZ offsetFile = offsetFileName(tableDir, columnName, columnNameTxn);
+            final long fd = TableUtils.openRO(ff, offsetFile, LOG);
+            try {
+                final long offset = keyToOffset(symbolCount);
+                return ff.length(fd) >= offset + Long.BYTES
+                        && TableUtils.readLongOrFail(ff, fd, offset, tempMem8b, offsetFile)
+                        >= calculateMinCharFileSize(symbolCount);
+            } finally {
+                ff.close(fd);
+            }
+        } finally {
+            tableDir.trimTo(tableDirLen);
         }
     }
 
@@ -451,6 +524,17 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         }
     }
 
+    /**
+     * Re-applies the CHAR memory's append-only narrowing (see the ctor's {@code charMemAppendOnly}
+     * javadoc). Called by {@code TableWriter.reapplyColumnCommitMode} when enrolment moves an already-open
+     * writer to {@link CommitMode#ADAPTIVE}, so the flag does not stay stale until this symbol writer
+     * reopens.
+     */
+    @Override
+    public void setAppendOnly(boolean isAppendOnly) {
+        charMem.setAppendOnly(isAppendOnly);
+    }
+
     @Override
     public void setSymbolIndexInTxWriter(int symbolIndexInTxWriter) {
         this.symbolIndexInTxWriter = symbolIndexInTxWriter;
@@ -464,10 +548,53 @@ public class SymbolMapWriter implements Closeable, MapWriter {
     }
 
     @Override
+    public void fsyncFiles() {
+        // offsetMem/charMem are the data, the index is derived from them; flush data before index to
+        // match sync()'s ordering discipline.
+        fsyncIfOpen(charMem.getFd());
+        fsyncIfOpen(offsetMem.getFd());
+        indexWriter.fsyncFiles();
+    }
+
+    private void fsyncIfOpen(long fd) {
+        if (fd != -1) {
+            ff.fsync(fd);
+        }
+    }
+
+    @Override
+    public void syncFlushDrain() {
+        // Order-free (see syncFlushKick).
+        charMem.syncFlushDrain();
+        offsetMem.syncFlushDrain();
+        indexWriter.syncFlushDrain();
+    }
+
+    @Override
+    public void syncFlushFinishIfExtended() {
+        // Same order as sync(): char (data), then offset (the pointer into char), then the index. The order
+        // matters only for a memory whose stage 3 flushes by itself; the others are already durable through
+        // the batch's syncfs.
+        charMem.syncFlushFinishIfExtended();
+        offsetMem.syncFlushFinishIfExtended();
+        indexWriter.syncFlushFinishIfExtended();
+    }
+
+    @Override
+    public void syncFlushKick() {
+        // Order-free (no device flush, no durability ordering yet).
+        charMem.syncFlushKick();
+        offsetMem.syncFlushKick();
+        indexWriter.syncFlushKick();
+    }
+
+    @Override
     public void truncate() {
-        final int symbolCapacity = offsetMem.getInt(HEADER_CAPACITY);
-        offsetMem.truncate();
-        offsetMem.putInt(HEADER_CAPACITY, symbolCapacity);
+        // TableWriter.truncate0() publishes a _txn that counts no symbols in this map before it empties the map, so
+        // readers and the next writer open need nothing from its files but the headers. The offset file keeps its
+        // header here, and the index key file keeps its own, see BitmapIndexWriter.truncate(): a process killed at any
+        // instant leaves an empty map that both accept.
+        offsetMem.truncateKeepHeader(HEADER_SIZE);
         offsetMem.putBool(HEADER_CACHE_ENABLED, isCached());
         updateNullFlag(false);
         offsetMem.jumpTo(keyToOffset(0) + Long.BYTES);
@@ -521,6 +648,12 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         nullValue = flag;
     }
 
+    // The least the chars of symbolCount symbols take in the char file: one char each, but one of them may be the
+    // empty string
+    private static long calculateMinCharFileSize(int symbolCount) {
+        return symbolCount * Vm.getStorageLength(1) - 2;
+    }
+
     private int calculateMaxHashFromCapacity() {
         return Math.max(Numbers.ceilPow2(symbolCapacity / 2) - 1, 1);
     }
@@ -544,7 +677,7 @@ public class SymbolMapWriter implements Closeable, MapWriter {
     private void jumpCharMemToSymbolCount(int symbolCount) {
         if (symbolCount > 0) {
             long cFileSize = offsetMem.getLong(keyToOffset(symbolCount));
-            long minExpectedSize = symbolCount * Vm.getStorageLength(1) - 2;
+            long minExpectedSize = calculateMinCharFileSize(symbolCount);
             if (cFileSize < minExpectedSize) {
                 // There should be at least 1 character per symbol
                 // the size read from .o file is less than that
@@ -608,17 +741,47 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         // offsetMem has N+1 entries, where N is the number of symbols
         // Last entry is the length of the symbol (.c) file after N symbols are already written
         final long nOffsetOffset = offsetMem.getAppendOffset() - 8L;
-        final long nPlusOneValue = charMem.putStr(symbol);
+        long prevValueMemSize = -1;
+        try {
+            final long nPlusOneValue = charMem.putStr(symbol);
 
-        // Here we're adding the offset of in the offset file where the symbol started
-        indexWriter.add(hash, nOffsetOffset);
+            // Here we're adding the offset of in the offset file where the symbol started
+            prevValueMemSize = indexWriter.getValueMemSize();
+            indexWriter.add(hash, nOffsetOffset);
 
-        // Here we are adding a new symbol and writing offset file the offset AFTER the new symbol
-        offsetMem.putLong(nPlusOneValue);
+            // Here we are adding a new symbol and writing offset file the offset AFTER the new symbol
+            offsetMem.putLong(nPlusOneValue);
+        } catch (Throwable th) {
+            takeBackFailedPut(offsetToKey(nOffsetOffset), hash, prevValueMemSize, th);
+            throw th;
+        }
 
         final int symIndex = offsetToKey(nOffsetOffset);
         countCollector.collectValueCount(symbolIndexInTxWriter, symIndex + 1);
         return symIndex;
+    }
+
+    // A put that failed part way, when a file of the map could not grow on a full disk for one, can leave the chars of
+    // the symbol in the char file and its offset in the index, but not the offset after it in the offset file. Left
+    // there, they make the next symbol take this key, its chars start after this one's and the key read as this
+    // symbol. Take back only what the put changed (not every key of the index), and leave the cache and the symbol
+    // count, which the put did not change. When they cannot be taken back, close the map: the CairoError tells the
+    // table writer not to use it.
+    private void takeBackFailedPut(int symbolCount, int hash, long prevValueMemSize, Throwable failure) {
+        try {
+            if (!charMem.isOpen() || !offsetMem.isOpen()) {
+                throw CairoException.critical(0).put("symbol map writer is closed");
+            }
+            if (prevValueMemSize >= 0) {
+                indexWriter.rollbackValues(hash, keyToOffset(symbolCount - 1), prevValueMemSize);
+            }
+            offsetMem.jumpTo(keyToOffset(symbolCount) + Long.BYTES);
+            jumpCharMemToSymbolCount(symbolCount);
+        } catch (Throwable takeBackFailure) {
+            failure.addSuppressed(takeBackFailure);
+            closeNoTruncate();
+            throw new CairoError(failure);
+        }
     }
 
     /**

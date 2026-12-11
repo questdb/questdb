@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.TableRecordMetadata;
@@ -48,7 +49,9 @@ import io.questdb.cutlass.qwp.protocol.QwpTableBlockCursor;
 import io.questdb.cutlass.qwp.protocol.QwpTimestampColumnCursor;
 import io.questdb.std.Decimals;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cutlass.qwp.protocol.QwpConstants.*;
 
@@ -70,11 +73,6 @@ public class QwpWalAppender implements QuietCloseable {
     private final int maxFileNameLength;
     private final int maxMetadataChangeRetries;
 
-    // Reusable mapping arrays
-    private int[] columnIndexMap;  // Maps QWP column index to QuestDB column index
-    private int[] columnTypeMap;   // QuestDB column types
-    private byte[] qwpTypes;       // QWP type codes for conversion
-
     // Optional symbol ID cache for performance optimization
     // Maps clientSymbolId → tableSymbolId to avoid string lookups
     private ConnectionSymbolCache symbolCache;
@@ -89,9 +87,6 @@ public class QwpWalAppender implements QuietCloseable {
         this.autoCreateNewColumns = autoCreateNewColumns;
         this.maxFileNameLength = maxFileNameLength;
         this.maxMetadataChangeRetries = maxMetadataChangeRetries;
-        this.columnIndexMap = new int[64];
-        this.columnTypeMap = new int[64];
-        this.qwpTypes = new byte[64];
     }
 
     /**
@@ -145,12 +140,27 @@ public class QwpWalAppender implements QuietCloseable {
     public void appendToWalStreaming(
             SecurityContext securityContext,
             QwpTableBlockCursor tableBlock,
-            TableUpdateDetails tud
+            WalTableUpdateDetails tud
+    ) throws CommitFailedException, QwpParseException {
+        appendToWalStreaming(securityContext, tableBlock, tud, true);
+    }
+
+    /**
+     * {@link #appendToWalStreaming(SecurityContext, QwpTableBlockCursor, WalTableUpdateDetails)}
+     * with column creation optionally refused.
+     *
+     * @return false when {@code isColumnCreationAllowed} is false and the block names a
+     * column the writer does not have; nothing is appended then
+     */
+    public boolean appendToWalStreaming(
+            SecurityContext securityContext,
+            QwpTableBlockCursor tableBlock,
+            WalTableUpdateDetails tud,
+            boolean isColumnCreationAllowed
     ) throws CommitFailedException, QwpParseException {
         for (int retryCount = 0; !tud.isDropped(); retryCount++) {
             try {
-                appendToWalStreaming0(securityContext, tableBlock, tud);
-                return;
+                return appendToWalStreaming0(securityContext, tableBlock, tud, isColumnCreationAllowed);
             } catch (MetadataChangedException e) {
                 if (retryCount == maxMetadataChangeRetries) {
                     throw CairoException.nonCritical().put("metadata changed too many times during WAL append");
@@ -158,11 +168,23 @@ public class QwpWalAppender implements QuietCloseable {
                 tableBlock.resetRowIteration();
             }
         }
+        return true;
     }
 
     @Override
     public void close() {
         // No resources to clean up - columnar path uses WalColumnarRowAppender's own resources
+    }
+
+    /**
+     * True when Phase 1 last mapped exactly this schema object onto existing columns of
+     * this table's writer, and the writer's metadata version has not changed since:
+     * appending such a block skips Phase 1.
+     */
+    @TestOnly
+    public boolean isSchemaSettled(ObjList<QwpColumnDef> schema, WalTableUpdateDetails tud) {
+        final ColumnMapping mapping = tud.getQwpColumnMapping();
+        return mapping != null && mapping.isResolvedFor(schema, tud.getWriter().getMetadataVersion());
     }
 
     /**
@@ -175,6 +197,82 @@ public class QwpWalAppender implements QuietCloseable {
      */
     public void setSymbolCache(ConnectionSymbolCache symbolCache) {
         this.symbolCache = symbolCache;
+    }
+
+    // Adds a column that a block names and the table's writer lacks, and returns its index. Adding the column catches
+    // the writer up with the table's structure, and a RENAME TABLE among the changes it replays would rebind the
+    // writer to the renamed table, where this block and the later blocks for the old name would commit. So a table
+    // that the lookup found renamed gets no catch-up, as QwpTudCache.applyPendingStructureChanges() gives it none,
+    // unless a RENAME back to its name has landed since. A RENAME that lands after the lookup, and that the add
+    // replays, refuses the block before its rows reach the writer; the table's next lookup discards its entry. Both
+    // refusals are retriable: a WebSocket client replays the frame on a new connection, whose lookup resolves the
+    // table's name afresh. Each replayed RENAME gives the writer a new token, so the checks compare tokens by value,
+    // as the sequencer does at commit: a table renamed away and back has an equal token, and keeps the block.
+    private static int addColumn(
+            SecurityContext securityContext,
+            WalTableUpdateDetails tud,
+            TableWriterAPI writer,
+            TableRecordMetadata metadata,
+            String columnName,
+            int columnType
+    ) {
+        final TableToken tableToken = writer.getTableToken();
+        if (tud.isRenamedAtLookup() && tud.isRenamed()) {
+            throw tableRenamedException(tableToken);
+        }
+        final int columnIndex;
+        try {
+            columnIndex = addColumn0(securityContext, writer, metadata, columnName, columnType);
+        } catch (CairoException e) {
+            if (!tableToken.equals(writer.getTableToken())) {
+                throw tableRenamedException(tableToken);
+            }
+            throw e;
+        }
+        if (!tableToken.equals(writer.getTableToken())) {
+            throw tableRenamedException(tableToken);
+        }
+        return columnIndex;
+    }
+
+    // Another connection may have added the column since the table lookup caught the writer up with the table's
+    // structure. addColumn() catches the writer up itself, but a refusal ahead of it does not, so a refused add
+    // catches the writer up and stands only when the column is still missing, as QwpTudCache serves a refused
+    // connection the table another connection has just created.
+    private static int addColumn0(
+            SecurityContext securityContext,
+            TableWriterAPI writer,
+            TableRecordMetadata metadata,
+            String columnName,
+            int columnType
+    ) {
+        try {
+            securityContext.authorizeAlterTableAddColumn(writer.getTableToken());
+            // Checked ahead of addColumn(): the column commits before the DDL listener grants it to this owner,
+            // so a refusal there would leave the column behind.
+            securityContext.authorizeAutoCreateOwner();
+        } catch (CairoException e) {
+            // a read-only node refuses whatever the table's structure, and its writer is left as it is
+            if (e.isReadOnlyAccessRefusal() || !(writer instanceof WalWriter walWriter)) {
+                throw e;
+            }
+            walWriter.goActive();
+            final int columnIndex = metadata.getColumnIndexQuiet(columnName);
+            if (columnIndex < 0) {
+                throw e;
+            }
+            return columnIndex;
+        }
+        try {
+            writer.addColumn(columnName, columnType, securityContext);
+        } catch (CairoException e) {
+            final int columnIndex = metadata.getColumnIndexQuiet(columnName);
+            if (columnIndex < 0) {
+                throw e;
+            }
+            return columnIndex;
+        }
+        return metadata.getColumnIndexQuiet(columnName);
     }
 
     /**
@@ -297,23 +395,36 @@ public class QwpWalAppender implements QuietCloseable {
      * @param tableBlock table block cursor positioned on the column
      * @param colIndex   column index
      * @return QuestDB column type, or {@link ColumnType#UNDEFINED} if cursor metadata is out of range
+     * or a decimal column has no value in this block to take its scale from
+     * @throws CairoException a schema mismatch, if a decimal block's scale exceeds the precision of its type
      */
     public static int mapQwpTypeToQuestDB(int qwpType, QwpTableBlockCursor tableBlock, int colIndex) {
         switch (qwpType) {
-            case TYPE_DECIMAL64 -> {
-                int scale = tableBlock.getDecimalColumn(colIndex).getScale() & 0xFF;
-                int precision = Decimals.getDecimalTagPrecision(ColumnType.DECIMAL64);
-                return ColumnType.getDecimalType(ColumnType.DECIMAL64, precision, scale);
-            }
-            case TYPE_DECIMAL128 -> {
-                int scale = tableBlock.getDecimalColumn(colIndex).getScale() & 0xFF;
-                int precision = Decimals.getDecimalTagPrecision(ColumnType.DECIMAL128);
-                return ColumnType.getDecimalType(ColumnType.DECIMAL128, precision, scale);
-            }
-            case TYPE_DECIMAL256 -> {
-                int scale = tableBlock.getDecimalColumn(colIndex).getScale() & 0xFF;
-                int precision = Decimals.getDecimalTagPrecision(ColumnType.DECIMAL256);
-                return ColumnType.getDecimalType(ColumnType.DECIMAL256, precision, scale);
+            case TYPE_DECIMAL64, TYPE_DECIMAL128, TYPE_DECIMAL256 -> {
+                QwpDecimalColumnCursor decimalCursor = tableBlock.getDecimalColumn(colIndex);
+                // Clients send a placeholder scale while a column holds only
+                // NULLs, so only a block with a value can set the column's scale.
+                if (!decimalCursor.hasValues()) {
+                    return ColumnType.UNDEFINED;
+                }
+                int tag = mapQwpTypeToQuestDB(qwpType);
+                int precision = Decimals.getDecimalTagPrecision(tag);
+                int scale = decimalCursor.getScale() & 0xFF;
+                // The scale counts fractional digits, so it cannot exceed the
+                // digits the type holds. SQL rejects such a column type too.
+                if (scale > precision) {
+                    throw CairoException.schemaMismatch()
+                            .put("decimal scale exceeds ")
+                            .put(QwpConstants.getTypeName((byte) qwpType))
+                            .put(" precision [column=")
+                            .put(tableBlock.getColumnDef(colIndex).getName())
+                            .put(", scale=")
+                            .put(scale)
+                            .put(", maxScale=")
+                            .put(precision)
+                            .put(']');
+                }
+                return ColumnType.getDecimalType(tag, precision, scale);
             }
             case TYPE_GEOHASH -> {
                 int bits = tableBlock.getGeoHashColumn(colIndex).getPrecision();
@@ -328,10 +439,22 @@ public class QwpWalAppender implements QuietCloseable {
         }
     }
 
-    private static boolean shouldDeferMissingArrayColumnCreation(byte qwpType, int columnType) {
-        return qwpType == TYPE_DOUBLE_ARRAY
-                && ColumnType.isArray(columnType)
-                && ColumnType.decodeWeakArrayDimensionality(columnType) == -1;
+    private static boolean shouldDeferMissingColumnCreation(byte qwpType, int columnType) {
+        return switch (qwpType) {
+            case TYPE_DOUBLE_ARRAY -> ColumnType.decodeWeakArrayDimensionality(columnType) == -1;
+            // mapQwpTypeToQuestDB() leaves an all-NULL decimal column undefined
+            case TYPE_DECIMAL64, TYPE_DECIMAL128, TYPE_DECIMAL256 -> columnType == ColumnType.UNDEFINED;
+            default -> false;
+        };
+    }
+
+    // The retriable refusal of a block for a table renamed since the connection cached its writer, the same that
+    // QwpTudCache gives a lookup whose catch-up replays a RENAME.
+    private static CairoException tableRenamedException(TableToken tableToken) {
+        return CairoException.nonCritical()
+                .put("table is being renamed, cannot ingest [table=")
+                .put(tableToken.getTableName())
+                .put(']');
     }
 
     /**
@@ -383,6 +506,7 @@ public class QwpWalAppender implements QuietCloseable {
      *
      * @param tableBlock             streaming table block cursor
      * @param walWriter              the WAL writer
+     * @param mapping                the block's columns resolved onto the writer's
      * @param timestampColumnInBlock index of designated timestamp in block, or -1
      * @param columnCount            number of columns
      * @param rowCount               number of rows
@@ -391,12 +515,16 @@ public class QwpWalAppender implements QuietCloseable {
     private void appendToWalColumnar(
             QwpTableBlockCursor tableBlock,
             WalWriter walWriter,
+            ColumnMapping mapping,
             int timestampColumnInBlock,
             int columnCount,
             int rowCount,
             TableUpdateDetails tud,
             long metadataVersion
     ) throws QwpParseException, CommitFailedException, MetadataChangedException {
+        final int[] columnIndexMap = mapping.columnIndexMap;
+        final int[] columnTypeMap = mapping.columnTypeMap;
+        final byte[] qwpTypes = mapping.qwpTypes;
         ColumnarRowAppender appender = walWriter.getColumnarRowAppender();
         appender.beginColumnarWrite(rowCount);
 
@@ -917,23 +1045,23 @@ public class QwpWalAppender implements QuietCloseable {
         }
     }
 
-    private void appendToWalStreaming0(
+    private boolean appendToWalStreaming0(
             SecurityContext securityContext,
             QwpTableBlockCursor tableBlock,
-            TableUpdateDetails tud
+            WalTableUpdateDetails tud,
+            boolean isColumnCreationAllowed
     ) throws CommitFailedException, MetadataChangedException, QwpParseException {
         int columnCount = tableBlock.getColumnCount();
         int rowCount = tableBlock.getRowCount();
 
         if (rowCount == 0) {
-            return;
+            return true;
         }
 
-        // Ensure mapping arrays are large enough
-        if (columnIndexMap.length < columnCount) {
-            columnIndexMap = new int[columnCount];
-            columnTypeMap = new int[columnCount];
-            qwpTypes = new byte[columnCount];
+        ColumnMapping mapping = tud.getQwpColumnMapping();
+        if (mapping == null) {
+            mapping = new ColumnMapping();
+            tud.setQwpColumnMapping(mapping);
         }
 
         TableWriterAPI writer = tud.getWriter();
@@ -946,6 +1074,22 @@ public class QwpWalAppender implements QuietCloseable {
         TableRecordMetadata metadata = writer.getMetadata();
         int timestampIndex = tud.getTimestampIndex();
         long metadataVersion = writer.getMetadataVersion();
+
+        final ObjList<QwpColumnDef> schema = tableBlock.getSchema();
+        // Array columns check their dimensions against each block's data, so a schema
+        // with one goes through Phase 1 every time.
+        if (!mapping.hasArrayColumn && mapping.isResolvedFor(schema, metadataVersion)) {
+            appendToWalColumnar(tableBlock, (WalWriter) writer, mapping, mapping.timestampColumnInBlock, columnCount, rowCount, tud, metadataVersion);
+            return true;
+        }
+        mapping.schema = null;
+        mapping.ensureCapacity(columnCount);
+        final int[] columnIndexMap = mapping.columnIndexMap;
+        final int[] columnTypeMap = mapping.columnTypeMap;
+        final byte[] qwpTypes = mapping.qwpTypes;
+        // A deferred missing column (-1) is created later, so it leaves the schema unresolved.
+        boolean isResolved = schema != null;
+        boolean hasArrayColumn = false;
 
         // Phase 1: Resolve column indices and create missing columns
         int timestampColumnInBlock = -1;
@@ -973,11 +1117,13 @@ public class QwpWalAppender implements QuietCloseable {
                             .put(']');
                 }
                 columnWriterIndex = timestampIndex;
-                timestampColumnInBlock = i;
             } else {
                 columnWriterIndex = metadata.getColumnIndexQuiet(columnName);
 
                 if (columnWriterIndex < 0) {
+                    if (!isColumnCreationAllowed) {
+                        return false;
+                    }
                     if (autoCreateNewColumns && TableUtils.isValidColumnName(columnName, maxFileNameLength)) {
                         final int newColumnType;
                         if (colType == TYPE_DOUBLE_ARRAY) {
@@ -987,19 +1133,10 @@ public class QwpWalAppender implements QuietCloseable {
                         } else {
                             newColumnType = mapQwpTypeToQuestDB(colDef.getTypeCode(), tableBlock, i);
                         }
-                        if (shouldDeferMissingArrayColumnCreation(colType, newColumnType)) {
+                        if (shouldDeferMissingColumnCreation(colType, newColumnType)) {
                             columnWriterIndex = -1;
                         } else {
-                            try {
-                                securityContext.authorizeAlterTableAddColumn(writer.getTableToken());
-                                writer.addColumn(columnName, newColumnType, securityContext);
-                                columnWriterIndex = metadata.getColumnIndexQuiet(columnName);
-                            } catch (CairoException e) {
-                                columnWriterIndex = metadata.getColumnIndexQuiet(columnName);
-                                if (columnWriterIndex < 0) {
-                                    throw e;
-                                }
-                            }
+                            columnWriterIndex = addColumn(securityContext, tud, writer, metadata, columnName, newColumnType);
                         }
                     } else if (!autoCreateNewColumns) {
                         throw CairoException.schemaMismatch()
@@ -1017,10 +1154,18 @@ public class QwpWalAppender implements QuietCloseable {
                                 .put(']');
                     }
                 }
+            }
 
-                if (columnWriterIndex == timestampIndex) {
-                    timestampColumnInBlock = i;
+            if (columnWriterIndex >= 0 && columnWriterIndex == timestampIndex) {
+                if (timestampColumnInBlock >= 0) {
+                    throw CairoException.schemaMismatch()
+                            .put("multiple QWP columns resolve to the same table column [table=")
+                            .put(tud.getTableNameUtf16())
+                            .put(", column=")
+                            .put(metadata.getColumnName(columnWriterIndex))
+                            .put(']');
                 }
+                timestampColumnInBlock = i;
             }
 
             int columnType = columnWriterIndex >= 0 ? metadata.getColumnType(columnWriterIndex) : ColumnType.UNDEFINED;
@@ -1029,6 +1174,8 @@ public class QwpWalAppender implements QuietCloseable {
             }
             columnIndexMap[i] = columnWriterIndex;
             columnTypeMap[i] = columnType;
+            isResolved &= columnWriterIndex >= 0;
+            hasArrayColumn |= colType == TYPE_DOUBLE_ARRAY;
         }
 
         // A concurrent ALTER TABLE (e.g., ALTER COLUMN TYPE) can change the
@@ -1037,10 +1184,57 @@ public class QwpWalAppender implements QuietCloseable {
         if (writer.getMetadataVersion() != metadataVersion) {
             throw MetadataChangedException.INSTANCE;
         }
+        if (isResolved) {
+            mapping.schema = schema;
+            mapping.metadataVersion = metadataVersion;
+            mapping.timestampColumnInBlock = timestampColumnInBlock;
+            mapping.hasArrayColumn = hasArrayColumn;
+        }
 
         // Phase 2: Write data - always use columnar path
         // Writer is always a WalWriter in this context (QWP v1 only supports WAL tables)
         WalWriter walWriter = (WalWriter) writer;
-        appendToWalColumnar(tableBlock, walWriter, timestampColumnInBlock, columnCount, rowCount, tud, metadataVersion);
+        appendToWalColumnar(tableBlock, walWriter, mapping, timestampColumnInBlock, columnCount, rowCount, tud, metadataVersion);
+        return true;
+    }
+
+    /**
+     * Phase 1's result for one table: where each column of a block goes in the
+     * table's writer. Each table keeps its own on its {@link WalTableUpdateDetails},
+     * so a connection that interleaves frames of several tables resolves each
+     * table's columns once, not at every switch between tables.
+     * <p>
+     * The mapping arrays describe the block Phase 1 last resolved. {@link #schema}
+     * and {@link #metadataVersion} say what they were resolved for, and are set only
+     * when every column mapped onto an existing writer column. The block cursor hands
+     * back the same schema list for a byte-identical schema section of the same table,
+     * and the same list at the same metadata version of the table's writer resolves
+     * the same way. A table's writer stays the same for the life of its
+     * {@link WalTableUpdateDetails}, which holds the mapping. Phase 1 is the only
+     * writer of the mapping arrays and clears {@link #schema} first.
+     */
+    static final class ColumnMapping {
+        int[] columnIndexMap = new int[16];  // Maps QWP column index to QuestDB column index
+        int[] columnTypeMap = new int[16];   // QuestDB column types
+        boolean hasArrayColumn;
+        long metadataVersion = -1;
+        byte[] qwpTypes = new byte[16];      // QWP type codes for conversion
+        ObjList<QwpColumnDef> schema;
+        int timestampColumnInBlock;
+
+        void ensureCapacity(int columnCount) {
+            if (columnIndexMap.length < columnCount) {
+                columnIndexMap = new int[columnCount];
+                columnTypeMap = new int[columnCount];
+                qwpTypes = new byte[columnCount];
+            }
+        }
+
+        // Whether Phase 1 can be skipped for this block. A parsed block always has a schema,
+        // and an unresolved mapping has none.
+        boolean isResolvedFor(ObjList<QwpColumnDef> schema, long metadataVersion) {
+            assert schema != null;
+            return schema == this.schema && metadataVersion == this.metadataVersion;
+        }
     }
 }

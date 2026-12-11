@@ -470,11 +470,8 @@ public class EllipticCurveAuthConnectionContextTest extends BaseLineTcpContextTe
         // legitimate non-ASCII characters would be locked out with no backstop, so pin that a
         // valid 2-, 3- and 4-byte sequence passes it
         final String multiByteKeyId = "\u00fcser\u4e2d\ud83d\ude00";
-        // readKeyId() logs the key id through $safe(), which renders a 4-byte character as '??'
-        // (Utf8s.put4ByteSafe pushes the decoded surrogate pair into a Utf8Sink, and
-        // Utf8Sink.put(char) replaces surrogates), so the assertion stops before the emoji.
         // readKeyId() logs this line at all only when validateUtf8() accepted the whole key id
-        final String loggedKeyId = "authentication read key id [keyId=\u00fcser\u4e2d";
+        final String loggedKeyId = "authentication read key id [keyId=" + multiByteKeyId + ']';
         final LogCapture capture = new LogCapture();
         try {
             capture.start();

@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.DoubleFunction;
 
 import io.questdb.griffin.engine.functions.constants.DoubleConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class DegreesDoubleFunctionFactory implements FunctionFactory {
@@ -53,7 +54,9 @@ public class DegreesDoubleFunctionFactory implements FunctionFactory {
     ) {
         Function angleRad = args.getQuick(0);
         if (angleRad.isConstant()) {
-            return new DoubleConstant(Math.toDegrees(angleRad.getDouble(null)));
+            final Function result = new DoubleConstant(Math.toDegrees(angleRad.getDouble(null)));
+            Misc.freeObjList(args);
+            return result;
         }
         return new FromRadians(args.getQuick(0));
     }

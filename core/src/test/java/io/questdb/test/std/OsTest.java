@@ -24,12 +24,25 @@
 
 package io.questdb.test.std;
 
+import io.questdb.mp.CarrierIdentity;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.FilesFacadeImpl;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.Path;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,6 +53,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.Assert.assertTrue;
 
 public class OsTest {
+    // how many times a major fault test tries to count no major fault on its thread
+    private static final int MAJOR_FAULT_ATTEMPTS = 3;
+    // every byte of the files that the major fault tests map
+    private static final byte PAGE_VALUE = 42;
+    @Rule
+    public final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @Test
     public void rustSmokeTest() {
@@ -103,37 +122,109 @@ public class OsTest {
         Assert.assertNotEquals(0, Os.getRss());
     }
 
+    @Test
+    public void testGetThreadMajorFaults() throws Exception {
+        // Linux counts the major faults of each thread: a read through a mapping of a page that
+        // is not in memory waits for storage, and counts on the reading thread only, whether a
+        // worker thread, which binds as a carrier, see CarrierIdentity, or a thread that does not.
+        if (!Os.isLinux()) {
+            Assert.assertEquals(-1, Os.getThreadMajorFaults());
+            Assert.assertEquals(-1, FilesFacadeImpl.INSTANCE.getThreadMajorFaults());
+            return;
+        }
+        TestUtils.assertMemoryLeak(() -> {
+            Assert.assertTrue(Os.getThreadMajorFaults() >= 0);
+            assertSomeAttemptCountsNoMajorFault(
+                    "the fault of a reader counted on this thread",
+                    () -> majorFaultsWhileReaderFaults(false)
+            );
+            assertSomeAttemptCountsNoMajorFault(
+                    "the fault of a carrier reader counted on this thread",
+                    () -> majorFaultsWhileReaderFaults(true)
+            );
+        });
+    }
+
+    @Test
+    public void testGetThreadMajorFaultsIgnoresMinorFaults() throws Exception {
+        // A read through a mapping of a page that is in memory takes a minor fault: the OS maps
+        // the page without reading it from storage, and counts no major fault.
+        Assume.assumeTrue("only Linux counts the faults of a thread", Os.isLinux());
+        TestUtils.assertMemoryLeak(() -> assertSomeAttemptCountsNoMajorFault(
+                "a minor fault counted as a major one",
+                () -> withMappedPage(false, (fd, address) -> {
+                    // a read through one mapping brings the page into memory, on any file system
+                    Assert.assertEquals(PAGE_VALUE, Unsafe.getByte(address));
+                    // another mapping has yet to map the page, so a read through it takes a minor fault
+                    final long otherAddress = Files.mmapNoCache(fd, Files.PAGE_SIZE, 0, Files.MAP_RO, MemoryTag.MMAP_DEFAULT);
+                    Assert.assertNotEquals(FilesFacade.MAP_FAILED, otherAddress);
+                    try {
+                        final long faults = Os.getThreadMajorFaults();
+                        final byte value = Unsafe.getByte(otherAddress);
+                        final long faultsAfter = Os.getThreadMajorFaults();
+                        Assert.assertEquals(PAGE_VALUE, value);
+                        return faultsAfter - faults;
+                    } finally {
+                        Files.munmap(otherAddress, Files.PAGE_SIZE, MemoryTag.MMAP_DEFAULT);
+                    }
+                })
+        ));
+    }
+
+    @Test
+    public void testGetThreadMajorFaultsIgnoresReadSyscalls() throws Exception {
+        // read(2) of a page that is not in memory waits for storage, but takes no page fault,
+        // and counts no major fault.
+        Assume.assumeTrue("only Linux counts the faults of a thread", Os.isLinux());
+        TestUtils.assertMemoryLeak(() -> assertSomeAttemptCountsNoMajorFault(
+                "a read(2) counted as a major fault",
+                () -> withMappedPage(true, (fd, address) -> {
+                    // The read goes through the file descriptor; the mapping only tells that the
+                    // page is not in memory. calloc() writes the buffer, so that the read faults
+                    // none of its pages in.
+                    final long buffer = Unsafe.calloc(Files.PAGE_SIZE, MemoryTag.NATIVE_DEFAULT);
+                    try {
+                        final long faults = Os.getThreadMajorFaults();
+                        final long bytesRead = Files.read(fd, buffer, Files.PAGE_SIZE, 0);
+                        final long faultsAfter = Os.getThreadMajorFaults();
+                        Assert.assertEquals(Files.PAGE_SIZE, bytesRead);
+                        Assert.assertEquals(PAGE_VALUE, Unsafe.getByte(buffer));
+                        return faultsAfter - faults;
+                    } finally {
+                        Unsafe.free(buffer, Files.PAGE_SIZE, MemoryTag.NATIVE_DEFAULT);
+                    }
+                })
+        ));
+    }
+
     /**
-     * QuestDB ships native libraries for exactly four platforms. x86-64 (Intel) macOS is not
-     * one of them: no CI job builds or tests it, so the repository commits no
-     * {@code darwin-x86-64} binary. A committed-but-never-rebuilt library is worse than none
-     * at all - it freezes while every other platform moves, so the next native ABI change
-     * hands Intel Mac users a stale dylib that fails at an arbitrary later call, or corrupts
-     * memory silently, instead of failing cleanly at load. This test fails when one of the
-     * {@code darwin-x86-64} libraries named below returns to the classpath, or when a shipped
-     * platform disappears. It pins the sqllogictest test resource to the same platform set,
-     * because the same CI jobs build it.
+     * QuestDB ships C++ and sqllogictest native libraries for exactly four platforms. The
+     * Rust Maven plugin builds libquestdbr from source for the current host, while the release
+     * workflow gathers the four supported builds into the cross-platform jar. x86-64 (Intel)
+     * macOS remains source-buildable but is not an officially shipped platform.
      */
     @Test
-    public void testOnlySupportedPlatformNativeLibsAreShipped() {
+    public void testNativeLibraryPlatformCoverage() {
         assertShipped("/io/questdb/bin/darwin-aarch64/libquestdb.dylib");
-        assertShipped("/io/questdb/bin/darwin-aarch64/libquestdbr.dylib");
         assertShipped("/io/questdb/bin/linux-x86-64/libquestdb.so");
-        assertShipped("/io/questdb/bin/linux-x86-64/libquestdbr.so");
         assertShipped("/io/questdb/bin/linux-aarch64/libquestdb.so");
-        assertShipped("/io/questdb/bin/linux-aarch64/libquestdbr.so");
         assertShipped("/io/questdb/bin/windows-x86-64/libquestdb.dll");
-        assertShipped("/io/questdb/bin/windows-x86-64/questdbr.dll");
 
-        // libqdbsqllogictest is a test resource, built by the same CI jobs for the same platforms
+        // libqdbsqllogictest is a test resource, built by the same CI jobs for the same platforms.
         assertShipped("/io/questdb/bin/darwin-aarch64/libqdbsqllogictest.dylib");
         assertShipped("/io/questdb/bin/linux-x86-64/libqdbsqllogictest.so");
         assertShipped("/io/questdb/bin/linux-aarch64/libqdbsqllogictest.so");
         assertShipped("/io/questdb/bin/windows-x86-64/qdbsqllogictest.dll");
 
         assertNotShipped("/io/questdb/bin/darwin-x86-64/libquestdb.dylib");
-        assertNotShipped("/io/questdb/bin/darwin-x86-64/libquestdbr.dylib");
         assertNotShipped("/io/questdb/bin/darwin-x86-64/libqdbsqllogictest.dylib");
+
+        // The host Rust library needs no assertion here: Os.<clinit> already fails class load when it is absent.
+        // rust-maven-plugin copies the crate's CLI binaries next to it; the build must have removed them.
+        final String hostPlatformDir = "/io/questdb/bin/" + Os.name + '-' + Os.archName + '/';
+        final String executableSuffix = Os.isWindows() ? ".exe" : "";
+        assertNotShipped(hostPlatformDir + "pm_inspect" + executableSuffix);
+        assertNotShipped(hostPlatformDir + "pm_generate" + executableSuffix);
     }
 
     @Test
@@ -311,5 +402,119 @@ public class OsTest {
 
     private static void assertShipped(String resource) {
         Assert.assertNotNull("missing shipped native library: " + resource, OsTest.class.getResource(resource));
+    }
+
+    // Runs the attempt until this thread counts no major fault across it. A thread takes a major
+    // fault of its own now and then: memory pressure can evict a page it uses, such as one of the
+    // code it runs, or swap one out, and the thread reads it back in. A count that takes in faults
+    // it must not, of another thread or of another kind, takes them in every attempt.
+    private static void assertSomeAttemptCountsNoMajorFault(String what, MajorFaultAttempt attempt) throws Exception {
+        final StringBuilder counts = new StringBuilder();
+        for (int i = 0; i < MAJOR_FAULT_ATTEMPTS; i++) {
+            final long majorFaults = attempt.run();
+            if (majorFaults == 0) {
+                return;
+            }
+            counts.append(i == 0 ? "" : ", ").append(majorFaults);
+        }
+        Assert.fail(what + ", major faults of this thread in each attempt: " + counts);
+    }
+
+    // Has a new thread read the first byte of a page that is not in memory, which takes a major
+    // fault that counts on the reader, and returns how many major faults this thread counted.
+    private long majorFaultsWhileReaderFaults(boolean isCarrier) throws Exception {
+        return withMappedPage(true, (fd, address) -> {
+            final long[] readerFaults = new long[2];
+            final byte[] values = new byte[1];
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final CountDownLatch counted = new CountDownLatch(1);
+            final Thread reader = new Thread(() -> {
+                try {
+                    if (isCarrier) {
+                        CarrierIdentity.bind();
+                    }
+                    try {
+                        counted.await();
+                        readerFaults[0] = Os.getThreadMajorFaults();
+                        values[0] = Unsafe.getByte(address);
+                        // the files facade asks the OS
+                        readerFaults[1] = FilesFacadeImpl.INSTANCE.getThreadMajorFaults();
+                    } finally {
+                        if (isCarrier) {
+                            CarrierIdentity.unbind();
+                        }
+                    }
+                } catch (Throwable th) {
+                    failure.set(th);
+                }
+            });
+            // The reader starts before this thread counts its faults, and reads once it has: to
+            // create and start a thread may fault on this thread, such as when it loads a class or
+            // reuses the stack of an exited thread that memory pressure swapped out. Between its
+            // two counts this thread only releases the reader and joins it.
+            reader.start();
+            final long faults;
+            try {
+                faults = Os.getThreadMajorFaults();
+            } finally {
+                // a failed count must not leave the reader waiting, or reading after the unmap
+                counted.countDown();
+                reader.join();
+            }
+            final long faultsAfter = Os.getThreadMajorFaults();
+            if (failure.get() != null) {
+                throw new AssertionError("reader failed, carrier=" + isCarrier, failure.get());
+            }
+            Assert.assertEquals(PAGE_VALUE, values[0]);
+            Assert.assertTrue(readerFaults[0] >= 0);
+            Assert.assertTrue("carrier=" + isCarrier + ", before=" + readerFaults[0] + ", after=" + readerFaults[1], readerFaults[1] > readerFaults[0]);
+            return faultsAfter - faults;
+        });
+    }
+
+    // Maps a new file of one page, each byte PAGE_VALUE, and runs the code on the mapping. With
+    // isCold, the page leaves memory first, so that the first read of it waits for storage.
+    private long withMappedPage(boolean isCold, MappedPageCode code) throws Exception {
+        final File file = temporaryFolder.newFile();
+        final byte[] page = new byte[(int) Files.PAGE_SIZE];
+        Arrays.fill(page, PAGE_VALUE);
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(page);
+            out.getFD().sync();
+        }
+        try (Path path = new Path().of(file.getAbsolutePath())) {
+            final long fd = Files.openRO(path.$());
+            Assert.assertNotEquals(-1, fd);
+            try {
+                if (isCold) {
+                    // POSIX_FADV_DONTNEED on Linux: drop the file's clean pages from memory
+                    Files.fadvise(fd, 0, Files.PAGE_SIZE, 4);
+                }
+                final long address = Files.mmap(fd, Files.PAGE_SIZE, 0, Files.MAP_RO, MemoryTag.MMAP_DEFAULT);
+                Assert.assertNotEquals(FilesFacade.MAP_FAILED, address);
+                try {
+                    if (isCold) {
+                        // a file system that keeps the pages, such as tmpfs, never reads from storage
+                        Assume.assumeFalse("the file system keeps the pages in memory", Files.isPageCacheResident(address, Files.PAGE_SIZE));
+                    }
+                    return code.run(fd, address);
+                } finally {
+                    Files.munmap(address, Files.PAGE_SIZE, MemoryTag.MMAP_DEFAULT);
+                }
+            } finally {
+                Files.close(fd);
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface MajorFaultAttempt {
+        // returns how many major faults this thread counted across the attempt
+        long run() throws Exception;
+    }
+
+    @FunctionalInterface
+    private interface MappedPageCode {
+        long run(long fd, long address) throws Exception;
     }
 }

@@ -66,7 +66,7 @@ public class ModeDoubleGroupByFunction extends DoubleFunction implements UnaryFu
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
         double value = arg.getDouble(record);
         if (!Numbers.isNull(value)) {
-            mapA.of(0).inc(Double.doubleToRawLongBits(value));
+            mapA.of(0).inc(toKey(value));
             mapValue.putLong(valueIndex, mapA.ptr());
         } else {
             mapValue.putLong(valueIndex, 0);
@@ -78,7 +78,7 @@ public class ModeDoubleGroupByFunction extends DoubleFunction implements UnaryFu
         final double value = arg.getDouble(record);
         if (!Numbers.isNull(value)) {
             mapA.of(mapValue.getLong(valueIndex));
-            mapA.inc(Double.doubleToRawLongBits(value));
+            mapA.inc(toKey(value));
             mapValue.putLong(valueIndex, mapA.ptr());
         }
     }
@@ -149,14 +149,20 @@ public class ModeDoubleGroupByFunction extends DoubleFunction implements UnaryFu
 
     @Override
     public void merge(MapValue destValue, MapValue srcValue) {
-        final long destPtr = destValue.getLong(valueIndex);
-        mapA.of(destPtr);
-
         final long srcPtr = srcValue.getLong(valueIndex);
+        if (srcPtr <= 0) {
+            // src saw only NULLs and adds nothing
+            return;
+        }
+        final long destPtr = destValue.getLong(valueIndex);
+        if (destPtr <= 0) {
+            // dest saw only NULLs and takes over src's map; the caller discards src after the merge
+            destValue.putLong(valueIndex, srcPtr);
+            return;
+        }
+        mapA.of(destPtr);
         mapB.of(srcPtr);
-
         final long outPtr = mapA.size() > mapB.size() ? mapA.mergeAdd(mapB) : mapB.mergeAdd(mapA);
-
         destValue.putLong(valueIndex, outPtr);
     }
 
@@ -184,5 +190,11 @@ public class ModeDoubleGroupByFunction extends DoubleFunction implements UnaryFu
     @Override
     public void toTop() {
         UnaryFunction.super.toTop();
+    }
+
+    // -0.0 has the bit pattern of LONG_NULL, the map's empty-slot marker, which the map skips as
+    // a key. It also compares equal to 0.0, so both zeros count under the key of 0.0.
+    private static long toKey(double value) {
+        return value == 0.0 ? 0L : Double.doubleToRawLongBits(value);
     }
 }

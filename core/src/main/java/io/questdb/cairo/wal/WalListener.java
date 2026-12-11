@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.wal;
 
+import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.TableToken;
 
 public interface WalListener {
@@ -39,6 +40,14 @@ public interface WalListener {
     void tableDropped(TableToken tableToken, long txn, long timestamp);
 
     void tableRenamed(TableToken tableToken, long txn, long timestamp, TableToken oldTableToken);
+
+    /**
+     * Called by the WAL apply job right after it suspended a table whose transactions it could not
+     * apply, with the tag and message the table is suspended with. A suspension an operator asks
+     * for, such as {@code ALTER TABLE SUSPEND WAL}, does not call it.
+     */
+    default void tableSuspendedOnApplyFailure(TableToken tableToken, ErrorTag errorTag, CharSequence errorMessage) {
+    }
 
     void walClosed(TableToken tableToken, long txn, int walId);
 }

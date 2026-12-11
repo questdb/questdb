@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.DoubleList;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -89,7 +90,9 @@ public class RndSymbolZipfNFunctionFactory implements FunctionFactory {
             throw SqlException.$(argPositions.getQuick(1), "alpha must be positive");
         }
 
-        return new Func(symbolCount, alpha);
+        final Function result = new Func(symbolCount, alpha);
+        Misc.freeObjList(args);
+        return result;
     }
 
     private static final class Func extends SymbolFunction implements Function {

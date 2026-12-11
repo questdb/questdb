@@ -64,7 +64,10 @@ public class SampleByFillNullNotKeyedRecordCursorFactory extends AbstractSampleB
             Function sampleFromFunc,
             int sampleFromFuncPos,
             Function sampleToFunc,
-            int sampleToFuncPos
+            int sampleToFuncPos,
+            boolean isFromToUtc,
+            boolean isSubDayUnit,
+            boolean isRuntimeBoundUtc
     ) throws SqlException {
         super(base, groupByMetadata, recordFunctions, timezoneNameFunc, offsetFunc, sampleFromFunc, sampleToFunc);
         try {
@@ -90,8 +93,11 @@ public class SampleByFillNullNotKeyedRecordCursorFactory extends AbstractSampleB
                     sampleFromFunc,
                     sampleFromFuncPos,
                     sampleToFunc,
-                    sampleToFuncPos
+                    sampleToFuncPos,
+                    isFromToUtc,
+                    isSubDayUnit
             );
+            cursor.setRuntimeBoundUtc(isRuntimeBoundUtc);
             peeker.setCursor(cursor);
         } catch (Throwable th) {
             Misc.free(this, th);
@@ -118,12 +124,13 @@ public class SampleByFillNullNotKeyedRecordCursorFactory extends AbstractSampleB
         this.value = null;
         final SimpleMapValue valueB = this.valueB;
         this.valueB = null;
-        Throwable failure = closeSampleByOwnersBestEffort(null);
+        // the cursor releases the functions' cursor state on close, so it closes before them
+        Throwable failure = Misc.freeBestEffort(null, cursor);
+        failure = closeSampleByOwnersBestEffort(failure);
         failure = Misc.freeBestEffort(failure, value);
         if (valueB != value) {
             failure = Misc.freeBestEffort(failure, valueB);
         }
-        failure = Misc.freeBestEffort(failure, cursor);
         CairoException.rethrowCleanupFailure(failure);
     }
 

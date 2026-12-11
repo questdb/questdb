@@ -41,6 +41,7 @@ import io.questdb.std.Long256;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -258,7 +259,8 @@ public abstract class SymbolFunction implements Function, SymbolTable {
 
     @Override
     public final int getVarcharSize(Record rec) {
-        throw new UnsupportedOperationException();
+        final CharSequence cs = getSymbol(rec);
+        return cs != null ? Utf8s.utf8Bytes(cs) : TableUtils.NULL_LEN;
     }
 
     /**
@@ -267,6 +269,16 @@ public abstract class SymbolFunction implements Function, SymbolTable {
      * @return true if the symbol table is static
      */
     public abstract boolean isSymbolTableStatic();
+
+    // The type conversion getters of this class write to per-instance sinks, so several
+    // threads cannot share one instance. A subclass may report true only when it replaces
+    // those getters with stateless ones and its arguments are thread-safe. For an aggregate
+    // function the flag means that workers can aggregate through one instance; see
+    // Function.isThreadSafe().
+    @Override
+    public boolean isThreadSafe() {
+        return false;
+    }
 
     /**
      * A symbol table to enable concurrent SQL execution. During such execution the returned

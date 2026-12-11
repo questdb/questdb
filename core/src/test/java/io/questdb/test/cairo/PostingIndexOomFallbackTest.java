@@ -74,6 +74,1035 @@ import static io.questdb.cairo.TableUtils.COLUMN_NAME_TXN_NONE;
 public class PostingIndexOomFallbackTest extends AbstractCairoTest {
 
     private static final Log LOG = LogFactory.getLog(PostingIndexOomFallbackTest.class);
+    // The PostingIndexWriter.PENDING_SLOT_CAPACITY values of a pending slot
+    private static final long PENDING_SLOT_BYTES = 8 * Long.BYTES;
+
+    @Test
+    public void testAddOomAllocatingPendingBuffersLeaksNothing() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    long row = 0;
+                    writer.setNextTxnAtSeal(1);
+                    for (int key = 0; key < 10; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                    // seal() frees the pending buffers. The next add() allocates the values of 64 slots, then their
+                    // counts, which run out of memory.
+                    writer.seal();
+                    final long memUsed = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER);
+                    final long mallocCount = Unsafe.getMallocCount();
+                    assertAddRunsOutOfMemory(writer, 3, row, 64 * PENDING_SLOT_BYTES);
+                    Assert.assertEquals(mallocCount + 1, Unsafe.getMallocCount());
+                    Assert.assertEquals(memUsed, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+
+                    addRow(writer, model, 3, row++);
+                    addRow(writer, model, 70, row++);
+                    writer.setMaxValue(row - 1);
+                    writer.setNextTxnAtSeal(2);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testAddOomGrowingPendingSlotsKeepsBuffers() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    writer.setDirectKeyFloorForTesting(0);
+                    long row = 0;
+                    // 64 sparse keys take the compact slots 64 to 127
+                    for (int i = 0; i < 64; i++) {
+                        addRow(writer, model, 1_000 + 337 * i, row++);
+                    }
+                    Assert.assertEquals(128, writer.getKeyCapacityForTesting());
+                    // The next one doubles the buffers: the counts grow, and the values run out of memory
+                    final long memUsed = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER);
+                    final long reallocCount = Unsafe.getReallocCount();
+                    assertAddRunsOutOfMemory(writer, 1_000 + 337 * 64, row, 128 * Integer.BYTES);
+                    // The counts shrink back
+                    Assert.assertEquals(reallocCount + 2, Unsafe.getReallocCount());
+                    Assert.assertEquals(memUsed, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+                    Assert.assertEquals(128, writer.getKeyCapacityForTesting());
+                    Assert.assertEquals(64, writer.getSparseKeyCountForTesting());
+
+                    for (int i = 64; i < 100; i++) {
+                        addRow(writer, model, 1_000 + 337 * i, row++);
+                    }
+                    Assert.assertEquals(256, writer.getKeyCapacityForTesting());
+                    Assert.assertEquals(100, writer.getSparseKeyCountForTesting());
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testAddOomGrowingSparseKeyMapRollsBack() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    writer.setDirectKeyFloorForTesting(0);
+                    long row = 0;
+                    for (int key = 0; key < 64; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                    final long committedRow = row - 1;
+
+                    // The map of compact slots doubles when its 16th key fills it, and runs out of memory. TableWriter
+                    // rolls the index back to its committed rows after the failed commit.
+                    for (int i = 0; i < 15; i++) {
+                        writer.add(1_000 + 337 * i, row++);
+                    }
+                    final long mallocCount = Unsafe.getMallocCount();
+                    assertAddRunsOutOfMemory(writer, 1_000 + 337 * 15, row, 0);
+                    Assert.assertEquals(mallocCount, Unsafe.getMallocCount());
+                    writer.rollbackValues(committedRow);
+                    Assert.assertEquals(0, writer.getSparseKeyCountForTesting());
+
+                    // The next batch takes compact slots for the same keys, and the keys 64 to 2,063 make it dense
+                    row = committedRow + 1;
+                    for (int i = 0; i < 20; i++) {
+                        addRow(writer, model, 1_000 + 337 * i, row++);
+                    }
+                    Assert.assertEquals(20, writer.getSparseKeyCountForTesting());
+                    for (int key = 64; key < 2_064; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    Assert.assertEquals(0, writer.getSparseKeyCountForTesting());
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testAddOomGrowingSpillSlotsKeepsSparseKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    writer.setDirectKeyFloorForTesting(0);
+                    long row = 0;
+                    // Key 499 takes the compact slot 64 and spills its ninth row, while the buffers have 128 slots
+                    for (int r = 0; r < 9; r++) {
+                        addRow(writer, model, 499, row++);
+                    }
+                    // The keys 100 to 163 take the compact slots 65 to 128, which double the buffers to 256 slots
+                    for (int key = 100; key < 164; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    for (int key = 0; key < 64; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    Assert.assertEquals(65, writer.getSparseKeyCountForTesting());
+                    Assert.assertEquals(256, writer.getKeyCapacityForTesting());
+
+                    // With 130 keys, key 200 makes the batch dense up to key 499. The buffers grow to its 500 slots,
+                    // and the spill arrays, which must reach them before the sparse keys move, run out of memory.
+                    final long memUsed = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER);
+                    final long bufferGrowth = (500 - 256) * (Integer.BYTES + PENDING_SLOT_BYTES);
+                    assertAddRunsOutOfMemory(writer, 200, row, bufferGrowth);
+                    Assert.assertEquals(memUsed + bufferGrowth, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+                    Assert.assertEquals(500, writer.getKeyCapacityForTesting());
+                    Assert.assertEquals(65, writer.getSparseKeyCountForTesting());
+
+                    addRow(writer, model, 200, row++);
+                    Assert.assertEquals(0, writer.getSparseKeyCountForTesting());
+                    // The moved key keeps its pending and spilled rows and spills again
+                    for (int r = 0; r < 10; r++) {
+                        addRow(writer, model, 499, row++);
+                    }
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testCompactSlotsDoubleBelowKeyCount() throws Exception {
+        assertMemoryLeak(() -> {
+            final int keyCount = 3_000;
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    long row = 0;
+                    for (int key = 0; key < keyCount; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                    writer.close();
+
+                    writer.of(path, "idx", COLUMN_NAME_TXN_NONE);
+                    writer.setNextTxnAtSeal(1);
+                    writer.setDirectKeyFloorForTesting(keyCount - 1);
+                    // The direct range of the reopened index ends one slot below its key count
+                    addRow(writer, model, keyCount - 2, row++);
+                    Assert.assertEquals(keyCount - 1, writer.getKeyCapacityForTesting());
+                    // The compact slots of the new keys double the buffers rather than grow them to each new
+                    // key count, one slot at a time
+                    for (int key = keyCount; key < keyCount + 100; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    Assert.assertEquals(100, writer.getSparseKeyCountForTesting());
+                    Assert.assertEquals(2 * (keyCount - 1), writer.getKeyCapacityForTesting());
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testDenseKeysInRandomOrderUseDirectSlots() throws Exception {
+        assertMemoryLeak(() -> {
+            // The IDs [keyCount, 2 * keyCount) in random order. A quarter of them is too sparse to index directly:
+            // they fill an eighth of the IDs up to the highest one. All of them fill half.
+            final int keyCount = 20_000;
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            final int[] keys = new int[keyCount];
+            for (int i = 0; i < keyCount; i++) {
+                keys[i] = keyCount + i;
+            }
+            shuffle(keys, rnd);
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    writer.setDirectKeyFloorForTesting(0);
+                    long row = 0;
+                    for (int i = 0; i < keyCount / 4; i++) {
+                        addRow(writer, model, keys[i], row++);
+                    }
+                    Assert.assertEquals(keyCount / 4, writer.getSparseKeyCountForTesting());
+                    for (int i = keyCount / 4; i < keyCount; i++) {
+                        addRow(writer, model, keys[i], row++);
+                    }
+                    Assert.assertEquals(0, writer.getSparseKeyCountForTesting());
+                    shuffle(keys, rnd);
+                    for (int key : keys) {
+                        addRow(writer, model, key, row++);
+                    }
+                    Assert.assertEquals(0, writer.getSparseKeyCountForTesting());
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testDirectKeyFloorFollowsDebugProperty() throws Exception {
+        // The fuzz tests lower the floor through the property, so that the few symbols of their tables take
+        // compact slots
+        node1.setProperty(PropertyKey.DEBUG_CAIRO_POSTING_INDEX_DIRECT_KEY_FLOOR, 64);
+        assertMemoryLeak(() -> {
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    long row = 0;
+                    // The key below the floor keeps its own slot, and the ten keys above it take compact slots
+                    addRow(writer, model, 63, row++);
+                    for (int i = 0; i < 10; i++) {
+                        addRow(writer, model, 1_000 + 337 * i, row++);
+                    }
+                    Assert.assertEquals(10, writer.getSparseKeyCountForTesting());
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testDirectKeyFloorIndexesSparseBatchByKey() throws Exception {
+        assertMemoryLeak(() -> {
+            // Every 16th ID below the floor, in random order: too sparse to index by key above the floor
+            final int floor = PostingIndexWriter.DIRECT_KEY_FLOOR;
+            final int[] keys = new int[floor / 16];
+            for (int i = 0; i < keys.length; i++) {
+                keys[i] = 15 + 16 * i;
+            }
+            shuffle(keys, TestUtils.generateRandom(LOG));
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    long row = 0;
+                    // The first key grows the direct range to floor / 2 + 16 slots, and doubling it for the second
+                    // would pass the floor
+                    addRow(writer, model, floor / 2 + 15, row++);
+                    addRow(writer, model, floor - 1, row++);
+                    for (int key : keys) {
+                        addRow(writer, model, key, row++);
+                    }
+                    Assert.assertEquals(0, writer.getSparseKeyCountForTesting());
+                    Assert.assertEquals(floor, writer.getKeyCapacityForTesting());
+                    // The key at the floor takes a compact slot, and the keys below it keep their own
+                    addRow(writer, model, floor, row++);
+                    for (int key : keys) {
+                        addRow(writer, model, key, row++);
+                    }
+                    Assert.assertEquals(1, writer.getSparseKeyCountForTesting());
+                    Assert.assertEquals(2 * floor, writer.getKeyCapacityForTesting());
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testDirectRangeMovesSparseKeysInPlace() throws Exception {
+        assertMemoryLeak(() -> {
+            // The sparse keys take the compact slots 64 to 83 in this order. Their own slots hold a key in its
+            // own slot (64), a cycle of two keys (65, 66), a chain that leaves the compact slots (67, 127), a
+            // cycle of three keys (69, 70, 71) and twelve keys whose own slots are past the compact ones.
+            final int[] sparseKeys = {64, 66, 65, 127, 67, 70, 71, 69, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121};
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    writer.setDirectKeyFloorForTesting(0);
+                    long row = 0;
+                    // The keys of the chain and the cycles get ten rows each and spill
+                    for (int r = 0; r < 10; r++) {
+                        for (int i = 0, n = r == 0 ? sparseKeys.length : 8; i < n; i++) {
+                            addRow(writer, model, sparseKeys[i], row++);
+                        }
+                    }
+                    for (int key = 0; key < 11; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    Assert.assertEquals(20, writer.getSparseKeyCountForTesting());
+                    Assert.assertEquals(64, writer.getSparseKeySlotCapacityForTesting());
+                    Assert.assertEquals(128, writer.getKeyCapacityForTesting());
+
+                    // Key 100 makes the batch dense. The buffers already have its 128 slots, so moving the sparse
+                    // keys to their own slots allocates nothing, and the map of compact slots shrinks.
+                    final long mallocCount = Unsafe.getMallocCount();
+                    addRow(writer, model, 100, row++);
+                    Assert.assertEquals(mallocCount, Unsafe.getMallocCount());
+                    Assert.assertEquals(0, writer.getSparseKeyCountForTesting());
+                    Assert.assertEquals(32, writer.getSparseKeySlotCapacityForTesting());
+                    Assert.assertEquals(128, writer.getKeyCapacityForTesting());
+
+                    // The moved keys keep their pending and spilled rows and spill again
+                    for (int r = 0; r < 10; r++) {
+                        for (int i = 0; i < 8; i++) {
+                            addRow(writer, model, sparseKeys[i], row++);
+                        }
+                    }
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testDirectRangeReusesBuffersOfSparseKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    writer.setDirectKeyFloorForTesting(0);
+                    long row = 0;
+                    // 300 sparse keys take the compact slots 64 to 363, which grow the buffers to 512 slots.
+                    for (int i = 0; i < 300; i++) {
+                        addRow(writer, model, 1_000 + 337 * i, row++);
+                    }
+                    Assert.assertEquals(300, writer.getSparseKeyCountForTesting());
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+
+                    for (int key = 0; key < 64; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    final long memUsed = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER);
+                    // Key 64 makes the batch dense. The direct range takes all 512 slots the buffers already
+                    // have, so neither it nor the keys up to 511 allocate.
+                    for (int key = 64; key < 512; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    Assert.assertEquals(0, writer.getSparseKeyCountForTesting());
+                    Assert.assertEquals(memUsed, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER));
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testDirectRangeSwapsSparseKeysWithoutSpillArrays() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    writer.setDirectKeyFloorForTesting(0);
+                    long row = 0;
+                    // Direct key 0 comes first in the batch, then keys 65 and 64 take the compact slots 64 and 65,
+                    // a cycle of two. No key spills, so the writer has no spill arrays.
+                    addRow(writer, model, 0, row++);
+                    for (int r = 0; r < 3; r++) {
+                        addRow(writer, model, 65, row++);
+                        addRow(writer, model, 64, row++);
+                    }
+                    for (int key = 1; key < 16; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    Assert.assertEquals(2, writer.getSparseKeyCountForTesting());
+
+                    // Key 66 makes the batch dense, and keys 64 and 65 swap slots
+                    addRow(writer, model, 66, row++);
+                    Assert.assertEquals(0, writer.getSparseKeyCountForTesting());
+                    Assert.assertEquals(128, writer.getKeyCapacityForTesting());
+                    for (int r = 0; r < 3; r++) {
+                        addRow(writer, model, 64, row++);
+                        addRow(writer, model, 65, row++);
+                    }
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testDirectRangeTakesSparseKeysWithSpilledRows() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    writer.setDirectKeyFloorForTesting(0);
+                    long row = 0;
+                    // A sparse batch of 350 keys spread over 100,000 IDs takes the compact slots 64 to 413, in the
+                    // order the keys arrive. Every other key gets ten rows and spills its first eight into a spill
+                    // buffer of its slot, so the even slots 64 to 412 keep an emptied buffer after the flush.
+                    for (int i = 0; i < 350; i++) {
+                        addRow(writer, model, 1_000 + 337 * i, row++);
+                    }
+                    for (int r = 1; r < 10; r++) {
+                        for (int i = 0; i < 350; i += 2) {
+                            addRow(writer, model, 1_000 + 337 * i, row++);
+                        }
+                    }
+                    Assert.assertEquals(350, writer.getSparseKeyCountForTesting());
+                    writer.setMaxValue(row - 1);
+                    writer.commitDense();
+
+                    // The next batch indexes the direct keys 0 to 63 and 25 keys too sparse to join them.
+                    for (int key = 0; key < 64; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    // Four keys with one row take the slots 64 to 67: two move an emptied buffer to their own
+                    // slots, which hold none, and two have none to move.
+                    for (int key = 381; key < 420; key += 10) {
+                        addRow(writer, model, key, row++);
+                    }
+                    // 21 keys spill. Their own slots hold the emptied buffers of the first batch.
+                    for (int r = 0; r < 10; r++) {
+                        for (int key = 300; key <= 340; key += 2) {
+                            addRow(writer, model, key, row++);
+                        }
+                    }
+                    Assert.assertEquals(25, writer.getSparseKeyCountForTesting());
+                    // The keys 0 to 999 fill the IDs densely, so the batch is indexed directly before it holds
+                    // 186 sparse keys, and their compact slots stay below the own slots of the keys above.
+                    final int[] keys = new int[1_000];
+                    for (int key = 0; key < keys.length; key++) {
+                        keys[key] = key;
+                    }
+                    shuffle(keys, TestUtils.generateRandom(LOG));
+                    for (int key : keys) {
+                        addRow(writer, model, key, row++);
+                    }
+                    Assert.assertEquals(0, writer.getSparseKeyCountForTesting());
+                    // The moved keys keep their pending and spilled rows and spill again.
+                    for (int r = 0; r < 10; r++) {
+                        for (int key = 300; key <= 340; key += 2) {
+                            addRow(writer, model, key, row++);
+                        }
+                    }
+                    writer.setMaxValue(row - 1);
+                    writer.setNextTxnAtSeal(2);
+                    writer.commit();
+                    Assert.assertEquals(2, writer.getGenCount());
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testPendingSlotsMatchModel() throws Exception {
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        if (rnd.nextBoolean()) {
+            // A small spill budget makes add() flush the batch in the middle, and seal it inline
+            node1.getConfigurationOverrides().setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 256L + rnd.nextInt(64 * 1024));
+        }
+        assertMemoryLeak(() -> {
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                final int rootLen = path.size();
+                // Floor 0 leaves the sparse batches to the compact slots. A floor within the key range mixes
+                // batches that it makes direct with batches of compact slots.
+                final int[] floors = {0, rnd.nextInt(30_000)};
+                for (int i = 0; i < floors.length; i++) {
+                    final int floor = floors[i];
+                    final String name = "idx" + i;
+                    final ObjList<LongList> model = new ObjList<>();
+                    try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path.trimTo(rootLen), name, COLUMN_NAME_TXN_NONE)) {
+                        writer.setDirectKeyFloorForTesting(floor);
+                        long row = 0;
+                        for (int batch = 0; batch < 16; batch++) {
+                            // A batch uses every step-th ID from a random first one: from one in 64, too sparse
+                            // to index directly, to all of them. Up to 12 rows per key make keys spill.
+                            final int step = switch (rnd.nextInt(4)) {
+                                case 0 -> 64;
+                                case 1 -> 8;
+                                case 2 -> 3;
+                                default -> 1;
+                            };
+                            final int firstKey = rnd.nextInt(10_000);
+                            final int keyCount = 1 + rnd.nextInt(20_000 / step);
+                            final int rowCount = keyCount * (1 + rnd.nextInt(12));
+                            final boolean isAscending = rnd.nextInt(4) == 0;
+                            for (int r = 0; r < rowCount; r++) {
+                                final int k = isAscending ? r % keyCount : rnd.nextInt(keyCount);
+                                addRow(writer, model, firstKey + k * step, row++);
+                            }
+                            writer.setMaxValue(row - 1);
+                            writer.setNextTxnAtSeal(batch + 1);
+                            if (batch == 0 && rnd.nextBoolean()) {
+                                writer.commitDense();
+                            } else if (rnd.nextInt(4) == 0) {
+                                writer.seal();
+                            } else {
+                                writer.commit();
+                            }
+                            // The next batch starts on a reopened, rolled back or truncated index
+                            switch (rnd.nextInt(8)) {
+                                case 0 -> {
+                                    writer.close();
+                                    writer.of(path.trimTo(rootLen), name, COLUMN_NAME_TXN_NONE);
+                                    writer.setDirectKeyFloorForTesting(floor);
+                                }
+                                case 1 -> {
+                                    final long maxRow = rnd.nextLong(row);
+                                    writer.rollbackValues(maxRow);
+                                    removeRowsAbove(model, maxRow);
+                                    row = maxRow + 1;
+                                }
+                                case 2 -> {
+                                    writer.truncate();
+                                    model.clear();
+                                    row = 0;
+                                }
+                                default -> {
+                                }
+                            }
+                        }
+                    }
+                    assertRowsMatchModel(path.trimTo(rootLen), name, model);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testReopenedIndexGrowsPendingSlotsToItsKeyCount() throws Exception {
+        assertMemoryLeak(() -> {
+            // No power of two: doubling the slots past the 3,000 keys of the index would take 4,096
+            final int keyCount = 3_000;
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                final int rootLen = path.size();
+                for (boolean isShuffled : new boolean[]{false, true}) {
+                    final String name = isShuffled ? "shuffled" : "ascending";
+                    final ObjList<LongList> model = new ObjList<>();
+                    final int[] keys = new int[keyCount];
+                    for (int key = 0; key < keyCount; key++) {
+                        keys[key] = key;
+                    }
+                    try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path.trimTo(rootLen), name, COLUMN_NAME_TXN_NONE)) {
+                        long row = 0;
+                        for (int key : keys) {
+                            addRow(writer, model, key, row++);
+                        }
+                        writer.setMaxValue(row - 1);
+                        writer.commit();
+                        writer.close();
+
+                        writer.of(path.trimTo(rootLen), name, COLUMN_NAME_TXN_NONE);
+                        writer.setNextTxnAtSeal(1);
+                        if (isShuffled) {
+                            shuffle(keys, rnd);
+                        }
+                        for (int key : keys) {
+                            addRow(writer, model, key, row++);
+                        }
+                        Assert.assertEquals(0, writer.getSparseKeyCountForTesting());
+                        Assert.assertEquals(keyCount, writer.getKeyCapacityForTesting());
+                        // A key new to the index doubles the slots again
+                        addRow(writer, model, keyCount, row++);
+                        Assert.assertEquals(2 * keyCount, writer.getKeyCapacityForTesting());
+                        writer.setMaxValue(row - 1);
+                        writer.commit();
+                    }
+                    assertRowsMatchModel(path.trimTo(rootLen), name, model);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSparseBatchGrowsActiveKeySlots() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    writer.setDirectKeyFloorForTesting(0);
+                    long row = 0;
+                    // Each batch stays sparse. The second has more keys than the buffers had slots at the first
+                    // flush (128), and the third fewer.
+                    for (int keyCount : new int[]{2, 300, 10}) {
+                        for (int i = 0; i < keyCount; i++) {
+                            addRow(writer, model, 1_000 + 337 * i, row++);
+                        }
+                        Assert.assertEquals(keyCount, writer.getSparseKeyCountForTesting());
+                        writer.setMaxValue(row - 1);
+                        writer.commit();
+                    }
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testSparseKeySlotsShrinkAfterLargerBatch() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<LongList> model = new ObjList<>();
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    writer.setDirectKeyFloorForTesting(0);
+                    long row = 0;
+                    // The map doubles whenever half of it fills, so 10,000 sparse keys grow it from 32 entries to
+                    // 32,768. A flush clears every entry, and a batch as large as the one that grew it keeps them.
+                    for (int batch = 0; batch < 2; batch++) {
+                        for (int i = 0; i < 10_000; i++) {
+                            addRow(writer, model, 1_000 + 337 * i, row++);
+                        }
+                        writer.setMaxValue(row - 1);
+                        writer.commit();
+                        Assert.assertEquals(32_768, writer.getSparseKeySlotCapacityForTesting());
+                    }
+                    // The flush of a batch with three sparse keys returns the map to its initial size
+                    for (int i = 0; i < 3; i++) {
+                        addRow(writer, model, 1_000 + 337 * i, row++);
+                    }
+                    Assert.assertEquals(3, writer.getSparseKeyCountForTesting());
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                    Assert.assertEquals(32, writer.getSparseKeySlotCapacityForTesting());
+
+                    for (int i = 0; i < 10_000; i++) {
+                        addRow(writer, model, 1_000 + 337 * i, row++);
+                    }
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                    Assert.assertEquals(32_768, writer.getSparseKeySlotCapacityForTesting());
+                    // So does a small batch that turns dense: the keys 70 to 92 are sparse, key 93 moves them to
+                    // their own slots.
+                    for (int key = 70; key < 100; key++) {
+                        addRow(writer, model, key, row++);
+                    }
+                    Assert.assertEquals(0, writer.getSparseKeyCountForTesting());
+                    Assert.assertEquals(32, writer.getSparseKeySlotCapacityForTesting());
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            }
+        });
+    }
+
+    @Test
+    public void testSparseKeysFlushedBySpillBudgetTakeNewSlots() throws Exception {
+        // A tiny spill budget makes add() flush the batch every few spills, more than MAX_GEN_COUNT times, so the
+        // writer seals inline too. Each flush clears the compact slots, and the row that triggered it must take a
+        // new one: in its old slot, the next sparse key of the batch would share its rows.
+        node1.getConfigurationOverrides().setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 256L);
+        assertMemoryLeak(() -> {
+            final int keyCount = 30;
+            final int rowsPerKey = 1_200;
+            final ObjList<LongList> model = new ObjList<>();
+            PostingIndexWriter.COVERING_AUTOSEAL_COUNT.set(0);
+            PostingIndexWriter.COVERING_COUNTERS_ENABLED = true;
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "idx", COLUMN_NAME_TXN_NONE)) {
+                    writer.setDirectKeyFloorForTesting(0);
+                    long row = 0;
+                    for (int r = 0; r < rowsPerKey; r++) {
+                        for (int i = 0; i < keyCount; i++) {
+                            addRow(writer, model, 1_000 + 337 * i, row++);
+                        }
+                        if (r == 0) {
+                            Assert.assertEquals(keyCount, writer.getSparseKeyCountForTesting());
+                            Assert.assertEquals(0, writer.getGenCount());
+                        }
+                    }
+                    Assert.assertEquals(1, PostingIndexWriter.COVERING_AUTOSEAL_COUNT.get());
+                    Assert.assertTrue(writer.getGenCount() > 0);
+                    writer.setMaxValue(row - 1);
+                    writer.commit();
+                }
+                assertRowsMatchModel(path, "idx", model);
+            } finally {
+                PostingIndexWriter.COVERING_COUNTERS_ENABLED = false;
+            }
+        });
+    }
+
+    @Test
+    public void testSparseSymbolsIndexedUnderSpillBudget() throws Exception {
+        // The second partition uses 30 of the symbols above the direct key floor, 40 rows each, so ADD INDEX
+        // indexes it through compact slots and the tiny spill budget flushes it in the middle of the batch.
+        node1.getConfigurationOverrides().setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 256L);
+        assertMemoryLeak(() -> {
+            final int firstKey = PostingIndexWriter.DIRECT_KEY_FLOOR + 1_000;
+            execute("CREATE TABLE t (s SYMBOL CAPACITY 262_144, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t
+                    SELECT 's' || (x - 1), x, '2024-01-01'::TIMESTAMP + x * 100_000L
+                    FROM long_sequence(%d)
+                    """.formatted(firstKey + 10_000));
+            execute("""
+                    INSERT INTO t
+                    SELECT 's' || (%d + 337 * ((x - 1) %% 30)), 100_000 + x, '2024-01-02'::TIMESTAMP + x * 1_000_000L
+                    FROM long_sequence(1_200)
+                    """.formatted(firstKey));
+            execute("ALTER TABLE t ALTER COLUMN s ADD INDEX TYPE POSTING");
+            for (int i = 0; i < 30; i++) {
+                final int key = firstKey + 337 * i;
+                // The first partition holds the row v = key + 1. The second holds v = 100_000 + x for
+                // x = i + 1 + 30 * r, r = 0..39, whose sum is 4_000_000 + 40 * (i + 1) + 30 * 780.
+                final long sum = key + 1 + 4_000_000L + 40L * (i + 1) + 30L * 780;
+                assertQuery("SELECT count(), sum(v) FROM t WHERE s = 's" + key + "'")
+                        .noLeakCheck()
+                        .expectSize()
+                        .noRandomAccess()
+                        .withPlanContaining("Index forward scan on: s")
+                        .returns("count\tsum\n41\t" + sum + "\n");
+            }
+        });
+    }
+
+    @Test
+    public void testSparseSymbolsKeepCoveredValues() throws Exception {
+        // The second partition uses 30 of the symbols above the direct key floor, so the covering index writes
+        // their INCLUDE values from compact slots. Two commits bring the keys in opposite orders.
+        assertMemoryLeak(() -> {
+            final int firstKey = PostingIndexWriter.DIRECT_KEY_FLOOR + 1_000;
+            for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                final String table = walMode.equals("WAL") ? "t_wal" : "t_bypass_wal";
+                execute("CREATE TABLE " + table + " (s SYMBOL CAPACITY 524_288 INDEX TYPE POSTING INCLUDE (v, vc, st), " +
+                        "v LONG, vc VARCHAR, st STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walMode);
+                execute("""
+                        INSERT INTO %s
+                        SELECT 's' || (x - 1), x, 'a' || x, 'b' || x, '2024-01-01'::TIMESTAMP + x * 100_000L
+                        FROM long_sequence(%d)
+                        """.formatted(table, firstKey + 11_000));
+                drainWalQueue();
+                execute("""
+                        INSERT INTO %s
+                        SELECT 's' || (%d + 337 * ((x - 1) %% 30)), 100_000 + x,
+                               CASE WHEN x %% 7 = 0 THEN NULL ELSE 'vc-' || x || '-payload-long' END,
+                               CASE WHEN x %% 11 = 0 THEN NULL ELSE 'st' || x END,
+                               '2024-01-02'::TIMESTAMP + x * 1_000_000L
+                        FROM long_sequence(1_200)
+                        """.formatted(table, firstKey));
+                drainWalQueue();
+                execute("""
+                        INSERT INTO %s
+                        SELECT 's' || (%d + 337 * (29 - (x - 1) %% 30)), 900_000 + x, 'w' || x, 't' || x,
+                               '2024-01-02T06:00:00'::TIMESTAMP + x * 1_000_000L
+                        FROM long_sequence(600)
+                        """.formatted(table, firstKey));
+                drainWalQueue();
+                for (int i = 0; i < 30; i++) {
+                    final int key = firstKey + 337 * i;
+                    // The first partition holds the row x = key + 1 of the first INSERT
+                    final StringBuilder expected = new StringBuilder("v\tvc\tst\n")
+                            .append(key + 1).append("\ta").append(key + 1).append("\tb").append(key + 1).append('\n');
+                    for (int x = i + 1; x <= 1_200; x += 30) {
+                        expected.append(100_000 + x)
+                                .append('\t').append(x % 7 == 0 ? "" : "vc-" + x + "-payload-long")
+                                .append('\t').append(x % 11 == 0 ? "" : "st" + x)
+                                .append('\n');
+                    }
+                    for (int x = 30 - i; x <= 600; x += 30) {
+                        expected.append(900_000 + x).append("\tw").append(x).append("\tt").append(x).append('\n');
+                    }
+                    assertQuery("SELECT v, vc, st FROM " + table + " WHERE s = 's" + key + "'")
+                            .noLeakCheck()
+                            .expectSize()
+                            .noRandomAccess()
+                            .withPlanContaining("CoveringIndex on: s")
+                            .returns(expected.toString());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSparseSymbolsKeepRowsThroughO3Merge() throws Exception {
+        // With the floor at 0, the 30 symbols of the second partition, spread over IDs 100 to 970, take compact
+        // slots whenever the writer indexes that partition: at each commit and when an O3 merge rebuilds it
+        node1.setProperty(PropertyKey.DEBUG_CAIRO_POSTING_INDEX_DIRECT_KEY_FLOOR, 0);
+        assertMemoryLeak(() -> {
+            for (String include : new String[]{"", " INCLUDE (v, vc)"}) {
+                for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                    final String table = "t" + (include.isEmpty() ? "" : "_include") + (walMode.equals("WAL") ? "_wal" : "_bypass_wal");
+                    // The reference table holds the same rows without an index
+                    for (String name : new String[]{table, table + "_ref"}) {
+                        execute("CREATE TABLE " + name + " (s SYMBOL" + (name.equals(table) ? " INDEX TYPE POSTING" + include : "")
+                                + ", v LONG, vc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walMode);
+                        execute("""
+                                INSERT INTO %s
+                                SELECT 's' || (x - 1), x, 'a' || x, '2024-01-01'::TIMESTAMP + x * 1_000_000L
+                                FROM long_sequence(1_000)
+                                """.formatted(name));
+                        drainWalQueue();
+                        execute("""
+                                INSERT INTO %s
+                                SELECT 's' || (100 + 30 * ((x - 1) %% 30)), 10_000 + x,
+                                       CASE WHEN x %% 7 = 0 THEN NULL ELSE 'b' || x END,
+                                       '2024-01-02'::TIMESTAMP + x * 10_000_000L
+                                FROM long_sequence(600)
+                                """.formatted(name));
+                        drainWalQueue();
+                        // Out of order: each row lands between two rows of the second partition, keys in reverse
+                        execute("""
+                                INSERT INTO %s
+                                SELECT 's' || (100 + 30 * (29 - (x - 1) %% 30)), 20_000 + x, 'c' || x,
+                                       '2024-01-02'::TIMESTAMP + x * 10_000_000L - 5_000_000L
+                                FROM long_sequence(600)
+                                """.formatted(name));
+                        drainWalQueue();
+                    }
+                    for (int i = 0; i < 30; i++) {
+                        final String filter = " WHERE s = 's" + (100 + 30 * i) + "'";
+                        printSql("SELECT v, vc FROM " + table + "_ref" + filter);
+                        assertQuery("SELECT v, vc FROM " + table + filter)
+                                .noLeakCheck()
+                                .supportsRandomAccess(include.isEmpty())
+                                .expectSize(!include.isEmpty())
+                                .withPlanContaining(include.isEmpty() ? "Index forward scan on: s" : "CoveringIndex on: s")
+                                .returns(sink.toString());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSparseKeysFullSealUnderRssLimit() throws Exception {
+        assertMemoryLeak(() -> assertSparseSealUnderRssLimit(false));
+    }
+
+    @Test
+    public void testSparseKeysIncrementalSealUnderRssLimit() throws Exception {
+        assertMemoryLeak(() -> assertSparseSealUnderRssLimit(true));
+    }
+
+    @Test
+    public void testSparseKeysUseOnlyActivePostingSlots() throws Exception {
+        assertMemoryLeak(() -> {
+            int[] keys = {40_000, 1, 85, 20_000};
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                int rootLen = path.size();
+                for (boolean dense : new boolean[]{false, true}) {
+                    String name = dense ? "dense" : "sparse";
+                    long savedLimit = Unsafe.getRssMemLimit();
+                    Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 128 * 1024);
+                    try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path.trimTo(rootLen), name, COLUMN_NAME_TXN_NONE)) {
+                        writer.setDirectKeyFloorForTesting(0);
+                        for (int row = 0; row < 80; row++) {
+                            writer.add(keys[row % keys.length], row);
+                            if (!dense && row == 39) {
+                                writer.commit();
+                            }
+                        }
+                        writer.setMaxValue(79);
+                        if (dense) {
+                            writer.commitDense();
+                        } else {
+                            writer.commit();
+                        }
+                        writer.close();
+                        writer.of(path.trimTo(rootLen), name, COLUMN_NAME_TXN_NONE);
+                        writer.setNextTxnAtSeal(1);
+                        writer.add(keys[0], 80);
+                        writer.setMaxValue(80);
+                        writer.commit();
+                    } finally {
+                        Unsafe.setRssMemLimit(savedLimit);
+                    }
+                    try (PostingIndexFwdReader reader = new PostingIndexFwdReader(configuration, path.trimTo(rootLen), name, COLUMN_NAME_TXN_NONE, -1, 0)) {
+                        for (int i = 0; i < keys.length; i++) {
+                            RowCursor cursor = reader.getCursor(keys[i], 0, Long.MAX_VALUE);
+                            for (int row = i; row <= 80; row += keys.length) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(row, cursor.next());
+                            }
+                            Assert.assertFalse(cursor.hasNext());
+                            Misc.free(cursor);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    private static void addRow(PostingIndexWriter writer, ObjList<LongList> model, int key, long row) {
+        writer.add(key, row);
+        LongList rows = model.getQuiet(key);
+        if (rows == null) {
+            rows = new LongList();
+            model.extendAndSet(key, rows);
+        }
+        rows.add(row);
+    }
+
+    // add() of the row runs out of memory once the writer allocates more than allowedBytes
+    private static void assertAddRunsOutOfMemory(PostingIndexWriter writer, int key, long row, long allowedBytes) {
+        final long savedLimit = Unsafe.getRssMemLimit();
+        Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + allowedBytes);
+        try {
+            final CairoException e = Assert.assertThrows(CairoException.class, () -> writer.add(key, row));
+            Assert.assertTrue(e.isOutOfMemory());
+            TestUtils.assertContains(e.getFlyweightMessage(), "global RSS memory limit exceeded");
+        } finally {
+            Unsafe.setRssMemLimit(savedLimit);
+        }
+    }
+
+    private static void assertPostingRows(PostingIndexFwdReader reader, int key, long... expected) {
+        try (RowCursor cursor = reader.getCursor(key, 0, Long.MAX_VALUE)) {
+            for (long row : expected) {
+                Assert.assertTrue("missing row " + row + " for key " + key, cursor.hasNext());
+                Assert.assertEquals(row, cursor.next());
+            }
+            Assert.assertFalse("extra row for key " + key, cursor.hasNext());
+        }
+    }
+
+    private static void assertRowsMatchModel(Path path, String name, ObjList<LongList> model) {
+        try (PostingIndexFwdReader reader = new PostingIndexFwdReader(configuration, path, name, COLUMN_NAME_TXN_NONE, -1, 0)) {
+            // A rollback can leave the last keys of the model without rows, which the index may or may not count
+            int minKeyCount = model.size();
+            while (minKeyCount > 0 && (model.getQuick(minKeyCount - 1) == null || model.getQuick(minKeyCount - 1).size() == 0)) {
+                minKeyCount--;
+            }
+            final int keyCount = reader.getKeyCount();
+            if (keyCount < minKeyCount || keyCount > model.size()) {
+                Assert.fail("key count " + keyCount + " is outside [" + minKeyCount + ", " + model.size() + ']');
+            }
+            for (int key = 0, n = model.size(); key < n; key++) {
+                final LongList rows = model.getQuiet(key);
+                try (RowCursor cursor = reader.getCursor(key, 0, Long.MAX_VALUE)) {
+                    for (int i = 0, m = rows != null ? rows.size() : 0; i < m; i++) {
+                        Assert.assertTrue("missing row for key " + key, cursor.hasNext());
+                        Assert.assertEquals("key " + key, rows.getQuick(i), cursor.next());
+                    }
+                    Assert.assertFalse("extra row for key " + key, cursor.hasNext());
+                }
+            }
+        }
+    }
+
+    private static void assertSparseSealUnderRssLimit(boolean incremental) {
+        final long savedLimit = Unsafe.getRssMemLimit();
+        try (Path path = new Path().of(configuration.getDbRoot())) {
+            final int rootLen = path.size();
+            final String name = "idx";
+            // The count table fits in 1 MiB. Reserving eight longs for every ID up to 40,000 does not.
+            final long limit = Unsafe.getRssMemUsed() + 1024 * 1024L;
+            Unsafe.setRssMemLimit(limit);
+            try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, name, COLUMN_NAME_TXN_NONE)) {
+                writer.setDirectKeyFloorForTesting(0);
+                writer.setNextTxnAtSeal(1);
+                writer.add(1, 0);
+                writer.add(40_000, 1);
+                writer.add(1, 2);
+                writer.setMaxValue(2);
+                if (incremental) {
+                    writer.commitDense();
+                } else {
+                    writer.commit();
+                }
+
+                writer.setNextTxnAtSeal(2);
+                writer.add(1, 3);
+                writer.add(20_000, 4);
+                writer.setMaxValue(4);
+                writer.commit();
+                Assert.assertEquals(2, writer.getGenCount());
+
+                // Reject the first native allocation before the new generation can be published.
+                Unsafe.setRssMemLimit(1);
+                try {
+                    CairoException error = Assert.assertThrows(CairoException.class, writer::seal);
+                    Assert.assertTrue(error.isOutOfMemory());
+                } finally {
+                    Unsafe.setRssMemLimit(limit);
+                }
+                Assert.assertEquals(2, writer.getGenCount());
+                assertSparsePostingRows(path.trimTo(rootLen), name);
+
+                writer.seal();
+                Assert.assertEquals(1, writer.getGenCount());
+                Assert.assertEquals(incremental, writer.isLastSealIncrementalForTesting());
+            }
+            assertSparsePostingRows(path.trimTo(rootLen), name);
+        } finally {
+            Unsafe.setRssMemLimit(savedLimit);
+        }
+    }
+
+    private static void assertSparsePostingRows(Path path, String name) {
+        try (PostingIndexFwdReader reader = new PostingIndexFwdReader(
+                configuration, path, name, COLUMN_NAME_TXN_NONE, -1, 0
+        )) {
+            assertPostingRows(reader, 1, 0, 2, 3);
+            assertPostingRows(reader, 10_000);
+            assertPostingRows(reader, 20_000, 4);
+            assertPostingRows(reader, 40_000, 1);
+        }
+    }
 
     private static LongList collectAllRowIds(PostingIndexFwdReader reader, int keyCount) {
         LongList all = new LongList();
@@ -87,6 +1116,19 @@ public class PostingIndexOomFallbackTest extends AbstractCairoTest {
             Misc.free(cursor);
         }
         return all;
+    }
+
+    private static void removeRowsAbove(ObjList<LongList> model, long maxRow) {
+        for (int key = 0, n = model.size(); key < n; key++) {
+            final LongList rows = model.getQuick(key);
+            if (rows != null) {
+                int size = rows.size();
+                while (size > 0 && rows.getQuick(size - 1) > maxRow) {
+                    size--;
+                }
+                rows.setPos(size);
+            }
+        }
     }
 
     /**
@@ -2494,6 +3536,15 @@ public class PostingIndexOomFallbackTest extends AbstractCairoTest {
             int b2 = raf.read();
             int b3 = raf.read();
             return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+    }
+
+    private static void shuffle(int[] values, Rnd rnd) {
+        for (int i = values.length - 1; i > 0; i--) {
+            final int j = rnd.nextInt(i + 1);
+            final int value = values[i];
+            values[i] = values[j];
+            values[j] = value;
         }
     }
 }

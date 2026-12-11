@@ -87,6 +87,11 @@ public class TableNameRegistryRO extends AbstractTableNameRegistry {
     }
 
     @Override
+    public TableToken swapTable(TableToken oldToken, String tableName, String newDirName, int newTableId, TableToken.Type type, boolean isWal) {
+        throw CairoException.critical(0).put("instance is read only");
+    }
+
+    @Override
     public synchronized boolean reload(@Nullable ObjList<TableToken> convertedTables) {
         tableNameToTableTokenMap2.clear();
         dirNameToTableTokenMap2.clear();
@@ -103,6 +108,8 @@ public class TableNameRegistryRO extends AbstractTableNameRegistry {
         dirNameToTableTokenMap2 = dirNameToTableTokenMap1;
         dirNameToTableTokenMap1 = tmp2;
 
+        // a reload is the only way a dropped table leaves a read-only instance
+        engine.getTableDiskSizeCache().evictDroppedTables();
         lastReloadTimestampMs = clockMs.getTicks();
         return consistent;
     }

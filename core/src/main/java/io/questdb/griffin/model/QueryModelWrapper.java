@@ -46,7 +46,8 @@ import org.jetbrains.annotations.NotNull;
  * identifies the shared group. The optimizer skips wrapped models during
  * optimization. Getter methods delegate to the underlying model; all mutation
  * methods throw {@link UnsupportedOperationException} to prevent accidental
- * modification of the shared delegate.
+ * modification of the shared delegate, except {@link #setViewNameExpr}, which
+ * leaves the delegate as it is.
  */
 public class QueryModelWrapper implements IQueryModel {
     public static final WrapperFactory FACTORY = new WrapperFactory();
@@ -338,8 +339,23 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public ExpressionNode getExpiryViewNameExpr() {
+        return delegate.getExpiryViewNameExpr();
+    }
+
+    @Override
+    public ObjList<ExpressionNode> getExpiryWindowPartitionBy() {
+        return delegate.getExpiryWindowPartitionBy();
+    }
+
+    @Override
     public ObjList<ExpressionNode> getExpressionModels() {
         return delegate.getExpressionModels();
+    }
+
+    @Override
+    public ExpressionNode getFillBucketKey() {
+        return delegate.getFillBucketKey();
     }
 
     @Override
@@ -375,6 +391,21 @@ public class QueryModelWrapper implements IQueryModel {
     @Override
     public ObjList<ExpressionNode> getGroupBy() {
         return delegate.getGroupBy();
+    }
+
+    @Override
+    public int getGroupByPosition() {
+        return delegate.getGroupByPosition();
+    }
+
+    @Override
+    public ObjList<CharSequence> getGroupingKeyAliases() {
+        return delegate.getGroupingKeyAliases();
+    }
+
+    @Override
+    public ObjList<IntList> getGroupingSets() {
+        return delegate.getGroupingSets();
     }
 
     @Override
@@ -817,6 +848,11 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public boolean hasGroupingSets() {
+        return delegate.hasGroupingSets();
+    }
+
+    @Override
     public boolean hasSharedRefs() {
         return false;
     }
@@ -860,6 +896,21 @@ public class QueryModelWrapper implements IQueryModel {
     @Override
     public boolean isExplicitTimestamp() {
         return delegate.isExplicitTimestamp();
+    }
+
+    @Override
+    public boolean isExpiryKeepFilter() {
+        return delegate.isExpiryKeepFilter();
+    }
+
+    @Override
+    public boolean isExpiryStructuralPolicy() {
+        return delegate.isExpiryStructuralPolicy();
+    }
+
+    @Override
+    public boolean isExpiryWindowBarrier() {
+        return delegate.isExpiryWindowBarrier();
     }
 
     @Override
@@ -913,6 +964,11 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public boolean isScalarExpiryRead() {
+        return delegate.isScalarExpiryRead();
+    }
+
+    @Override
     public boolean isSelectTranslation() {
         return delegate.isSelectTranslation();
     }
@@ -950,6 +1006,11 @@ public class QueryModelWrapper implements IQueryModel {
     @Override
     public boolean isUpdate() {
         return delegate.isUpdate();
+    }
+
+    @Override
+    public boolean isWrittenInView() {
+        return delegate.isWrittenInView();
     }
 
     @Override
@@ -1103,6 +1164,31 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public void setExpiryKeepFilter(boolean isExpiryKeepFilter) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setExpiryStructuralPolicy(boolean isExpiryStructuralPolicy) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setExpiryViewNameExpr(ExpressionNode expiryViewNameExpr) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setExpiryWindowBarrier(boolean isExpiryWindowBarrier) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setFillBucketKey(ExpressionNode fillBucketKey) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void setFillFrom(ExpressionNode fillFrom) {
         throw new UnsupportedOperationException();
     }
@@ -1189,6 +1275,11 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public void setLimitPosition(int limitPosition) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setGroupByPosition(int groupByPosition) {
         throw new UnsupportedOperationException();
     }
 
@@ -1293,6 +1384,11 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public void setScalarExpiryRead(boolean isScalarExpiryRead) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void setSelectModelType(int selectModelType) {
         throw new UnsupportedOperationException();
     }
@@ -1392,14 +1488,36 @@ public class QueryModelWrapper implements IQueryModel {
         throw new UnsupportedOperationException();
     }
 
+    /**
+     * Takes no view name. The view a model reads through cascades from the model that holds it, see
+     * {@link QueryModel#setViewNameExpr}, and reaches the delegate through the place that holds the delegate itself,
+     * which sits in the same view as every wrapper of it, so a cascade that reaches the wrapper leaves the delegate
+     * as it is. It does not walk the delegate again either: the models that nested LATERAL joins share are reached
+     * along a number of paths that grows exponentially with the depth of the joins.
+     */
     @Override
     public void setViewNameExpr(ExpressionNode viewNameExpr) {
-        throw new UnsupportedOperationException();
+        assert delegate.getViewNameExpr() == null || delegate.getViewNameExpr() == viewNameExpr : "a shared model reads through one view";
     }
 
     @Override
     public void setWhereClause(ExpressionNode whereClause) {
         throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setWrittenInView(boolean isWrittenInView) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Takes the delegate's factory. The wrapper rejects {@link #setTableNameFunction}, so the
+     * default take operation, which clears the slot through that setter, has to route the whole
+     * operation to the delegate that owns the field.
+     */
+    @Override
+    public RecordCursorFactory takeTableNameFunction() {
+        return delegate.takeTableNameFunction();
     }
 
     @Override

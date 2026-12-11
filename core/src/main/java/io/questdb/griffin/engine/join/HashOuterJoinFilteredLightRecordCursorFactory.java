@@ -170,8 +170,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             if (joinType == IQueryModel.JOIN_FULL_OUTER) {
                 boolean swapped = false;
                 if (masterFactory.recordCursorSupportsRandomAccess()) {
-                    long masterSize = masterCursor.size();
-                    long slaveSize = slaveCursor.size();
+                    long masterSize = masterCursor.sizeEstimate();
+                    long slaveSize = slaveCursor.sizeEstimate();
 
                     if (masterSize > 0 && slaveSize > 0 && masterSize < slaveSize) {
                         RecordCursor temp = masterCursor;
@@ -256,9 +256,20 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    // The cursors call this from close() to release what filter.init() built. _close() nulls the
+    // filter before it closes the cursor.
+    private void filterCursorClosed() {
+        if (filter != null) {
+            filter.cursorClosed();
+        }
+    }
+
     private class HashFullOuterJoinLightRecordCursor extends AbstractHashOuterJoinLightRecordCursor {
         private final Map matchIdsMap;
         private final FullOuterJoinRecord record;
+        // Tells the master scan from the sweep of unmatched slave rows. record.hasMaster() cannot:
+        // when the sides are swapped, it reports the slave side, which the sweep keeps present.
+        private boolean isScanningMaster;
         private MapRecordCursor mapCursor;
         private RecordSink masterCursorSink;
         private RecordSink slaveCursorSink;
@@ -285,6 +296,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
             super.close();
             mapCursor = Misc.free(mapCursor);
+            filterCursorClosed();
         }
 
         @Override
@@ -310,14 +322,14 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveCursorSink, slaveChain, keyRecord);
                 isMapBuilt = true;
                 hasMaster(true);
-                mapCursor = joinKeyMap.getCursor();
+                isScanningMaster = true;
             }
 
             if (slaveChainCursor != null) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 while (slaveChainCursor.hasNext()) {
                     slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
-                    if (record.hasMaster()) {
+                    if (isScanningMaster) {
                         if (filter.getBool(record)) {
                             MapKey keys = matchIdsMap.withKey();
                             keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
@@ -360,6 +372,11 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
 
             hasMaster(false);
             hasSlave(true);
+            isScanningMaster = false;
+            // Take the cursor only now: the probe's withKey() can grow the map and move its memory.
+            if (mapCursor == null) {
+                mapCursor = joinKeyMap.getCursor();
+            }
             while (mapCursor.hasNext()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 MapRecord mapRecord = mapCursor.getRecord();
@@ -392,10 +409,10 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         public void toTop() {
             super.toTop();
             filter.toTop();
-            if (mapCursor != null) {
-                mapCursor.toTop();
-            }
+            // The next probe can grow the map, so hasNext() takes a fresh cursor after it.
+            mapCursor = null;
             hasMaster(true);
+            isScanningMaster = true;
             if (!isMapBuilt) {
                 matchIdsMap.clear();
             }
@@ -472,6 +489,12 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
             record = new OuterJoinRecord(columnSplit, nullRecord);
             isOpen = false;
+        }
+
+        @Override
+        public void close() {
+            super.close();
+            filterCursorClosed();
         }
 
         @Override
@@ -568,6 +591,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
             super.close();
             mapCursor = Misc.free(mapCursor);
+            filterCursorClosed();
         }
 
         @Override
@@ -582,7 +606,6 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveKeySink, slaveChain, keyRecord);
                 isMapBuilt = true;
                 record.hasMaster(true);
-                mapCursor = joinKeyMap.getCursor();
             }
 
             if (slaveChainCursor != null) {
@@ -626,6 +649,10 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
 
             record.hasMaster(false);
+            // Take the cursor only now: the probe's withKey() can grow the map and move its memory.
+            if (mapCursor == null) {
+                mapCursor = joinKeyMap.getCursor();
+            }
             while (mapCursor.hasNext()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 MapRecord mapRecord = mapCursor.getRecord();
@@ -646,9 +673,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         public void toTop() {
             super.toTop();
             filter.toTop();
-            if (mapCursor != null) {
-                mapCursor.toTop();
-            }
+            // The next probe can grow the map, so hasNext() takes a fresh cursor after it.
+            mapCursor = null;
             record.hasMaster(true);
             if (!isMapBuilt) {
                 matchIdsMap.clear();

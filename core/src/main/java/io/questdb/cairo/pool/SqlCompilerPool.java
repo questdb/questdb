@@ -27,19 +27,24 @@ package io.questdb.cairo.pool;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.BatchCallback;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.ExpiryValidationResult;
 import io.questdb.griffin.ExpressionParserListener;
 import io.questdb.griffin.QueryBuilder;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.InsertModel;
 import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
@@ -131,6 +136,11 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         public void close() {
             // revert any debug flags
             setFullFatJoins(false);
+            // Release what the borrow still owns. A model the caller abandoned - a generateExecutionModel()
+            // result nothing generated from - can still hold a factory, and the compiler sits idle in the
+            // pool until someone borrows it again. A full clear() would also drop the SQL text and the
+            // flyweight CompiledQuery, which the caller may still be reading.
+            freeUntransferredTableNameFunctions();
             final AbstractMultiTenantPool<C> pool = this.pool;
             if (pool != null && entry != null) {
                 if (pool.returnToPool(this)) {
@@ -138,6 +148,17 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
                 }
             }
             delegate.close();
+        }
+
+        @Override
+        public void collectOtherReadDependencies(
+                CharSequence viewSql,
+                SqlExecutionContext executionContext,
+                LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+                SqlUtil.ViewCompileRecord compileRecord,
+                boolean isOrderByKept
+        ) throws SqlException {
+            delegate.collectOtherReadDependencies(viewSql, executionContext, dependencies, compileRecord, isOrderByKept);
         }
 
         @Override
@@ -153,6 +174,21 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         @Override
         public boolean execute(Operation op, SqlExecutionContext executionContext) throws SqlException {
             return delegate.execute(op, executionContext);
+        }
+
+        @Override
+        public long expiryTimestampThreshold(SqlExecutionContext executionContext, RecordMetadata metadata, CharSequence predicate, CharSequence timestampColumn) {
+            return delegate.expiryTimestampThreshold(executionContext, metadata, predicate, timestampColumn);
+        }
+
+        @Override
+        public void freeUntransferredTableNameFunctions() {
+            delegate.freeUntransferredTableNameFunctions();
+        }
+
+        @Override
+        public boolean isExpiryCleanupReclaiming(SqlExecutionContext executionContext, RecordMetadata metadata, CharSequence predicate) {
+            return delegate.isExpiryCleanupReclaiming(executionContext, metadata, predicate);
         }
 
         @Override
@@ -177,6 +213,24 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
                 boolean generateProgressLogger
         ) throws SqlException {
             return delegate.generateSelectWithoutRetries(queryModel, executionContext, generateProgressLogger);
+        }
+
+        @Override
+        public ExecutionModel generateViewExecutionModel(
+                CharSequence viewSql,
+                SqlExecutionContext executionContext,
+                LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
+        ) throws SqlException {
+            return delegate.generateViewExecutionModel(viewSql, executionContext, dependencies);
+        }
+
+        @Override
+        public RecordCursorFactory generateViewMetadataFactory(
+                CharSequence viewSql,
+                SqlExecutionContext executionContext,
+                SqlUtil.ViewCompileRecord compileRecord
+        ) throws SqlException {
+            return delegate.generateViewMetadataFactory(viewSql, executionContext, compileRecord);
         }
 
         @Override
@@ -227,6 +281,11 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         @Override
         public QueryBuilder query() {
             return delegate.query();
+        }
+
+        @Override
+        public ExpiryValidationResult validateExpiryPredicateOnMetadata(SqlExecutionContext executionContext, RecordMetadata metadata, CharSequence predicate, int position) throws SqlException {
+            return delegate.validateExpiryPredicateOnMetadata(executionContext, metadata, predicate, position);
         }
 
         @Override

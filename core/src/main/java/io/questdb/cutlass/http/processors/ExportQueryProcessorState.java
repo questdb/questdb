@@ -32,20 +32,22 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.cutlass.http.HttpChunkedResponse;
 import io.questdb.cutlass.http.HttpConnectionContext;
+import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.HttpResponseArrayWriteState;
 import io.questdb.cutlass.parquet.CopyExportRequestTask;
 import io.questdb.cutlass.parquet.HTTPSerialParquetExporter;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.cutlass.text.CopyExportContext;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlExecutionOwner;
 import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.model.ExportModel;
+import io.questdb.log.LogRecord;
 import io.questdb.network.PeerDisconnectedException;
 import io.questdb.network.PeerIsSlowToReadException;
 import io.questdb.std.DirectLongList;
@@ -68,6 +70,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     private final StringSink errorMessage = new StringSink();
     private final ExportModel exportModel = new ExportModel();
     private final HttpConnectionContext httpConnectionContext;
+    private final QueryVariablesParameter queryVariables = new QueryVariablesParameter();
     private final StringSink selectCacheKeySink = new StringSink();
     private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
     private final ParquetWriteCallback writeCallback = new ParquetWriteCallback();
@@ -101,8 +104,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     private int errorPosition;
     private String parquetExportTableName;
     private boolean queryCacheable = false;
-    // the select cache scope of the principal the query runs for, see getSelectCacheKey()
-    private CharSequence selectCacheScope;
+    private CharSequence selectCacheKey;
     private HTTPSerialParquetExporter serialParquetExporter;
 
     public ExportQueryProcessorState(HttpConnectionContext httpConnectionContext, CopyExportContext copyContext) {
@@ -133,7 +135,8 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
      * Releases everything the state holds, in the order the resources depend on each other. The
      * HTTP exporter closes the task's Rust writer and drops a materialized temporary table while
      * the task identity is still intact, the task itself goes before the cursor unregisters its
-     * tracker, and the execution owner ends last. A closing state frees the pooled task,
+     * tracker, and the execution owner ends before the factory goes back to the shared select
+     * cache. A closing state frees the pooled task,
      * materializer and column data instead of clearing them and never caches its factory back.
      */
     private void release(boolean isClosing) {
@@ -174,15 +177,24 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         }
         firstParquetWriteCall = true;
 
+        // End the owner before the factory goes back to the select cache. Ending it releases the
+        // execution's resources, which include state of the factory's functions, and another
+        // connection can take the factory from the shared cache as soon as it is there.
+        boolean isOwnerEnded = false;
+        try {
+            sqlExecutionOwner.end();
+            isOwnerEnded = true;
+        } catch (Throwable th) {
+            cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+        }
+
         final RecordCursorFactory recordCursorFactory = this.recordCursorFactory;
         this.recordCursorFactory = null;
         if (recordCursorFactory != null) {
-            if (queryCacheable && !isClosing) {
+            if (queryCacheable && !isClosing && isOwnerEnded) {
                 try {
-                    httpConnectionContext.getSelectCache().put(
-                            SelectCacheKey.of(selectCacheScope, sqlText, selectCacheKeySink),
-                            recordCursorFactory
-                    );
+                    assert selectCacheKey != null;
+                    httpConnectionContext.getSelectCache().put(selectCacheKey, recordCursorFactory);
                 } catch (Throwable th) {
                     cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
                 }
@@ -191,8 +203,9 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
             }
         }
         queryCacheable = false;
-        selectCacheScope = null;
+        selectCacheKey = null;
         sqlText.clear();
+        queryVariables.clear();
         queryState = JsonQueryProcessorState.QUERY_SETUP_FIRST_RECORD;
         columnIndex = 0;
         skip = 0;
@@ -220,11 +233,6 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         errorPosition = 0;
         serialExporterInit = false;
         writeCallback.of(null, null);
-        try {
-            sqlExecutionOwner.end();
-        } catch (Throwable th) {
-            cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
-        }
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
@@ -249,13 +257,19 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     }
 
     /**
-     * Returns the select cache key of the query for the principal it runs for, and remembers the
-     * principal's scope, so that clearing the state returns the factory to the same scope it came
-     * from or was compiled in.
+     * Returns the variables the client declared for the query, empty without the variables
+     * parameter, see {@link QueryVariablesParameter}.
+     */
+    public CharSequence getQueryVariables() {
+        return queryVariables.getText();
+    }
+
+    /**
+     * Prepares the lookup key. Both the query and the key sink stay intact until clear() returns the factory.
      */
     public CharSequence getSelectCacheKey(SecurityContext securityContext) {
-        selectCacheScope = securityContext.getSelectCacheScope();
-        return SelectCacheKey.of(selectCacheScope, sqlText, selectCacheKeySink);
+        selectCacheKey = httpConnectionContext.getSelectCacheKey(securityContext, sqlText, queryVariables.getText(), selectCacheKeySink);
+        return selectCacheKey;
     }
 
     public boolean isQueryCacheable() {
@@ -289,6 +303,12 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
             resumeCursorTimer();
             sqlExecutionOwner.mount();
         }
+    }
+
+    @TestOnly
+    public void setFactoryForTest(RecordCursorFactory factory, boolean queryCacheable) {
+        this.recordCursorFactory = factory;
+        this.queryCacheable = queryCacheable;
     }
 
     public void setParquetExportTableName(String tableName) {
@@ -364,13 +384,31 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         this.writeCallback.of(processor, this);
     }
 
+    /**
+     * Decodes the variables parameter of the request.
+     */
+    void parseQueryVariables(HttpRequestHeader request) throws SqlException {
+        queryVariables.of(request);
+    }
+
+    /**
+     * Adds the variables the client declared and the position of an error in what the query was
+     * compiled from to a log record that shows the query's text. The position is the one the
+     * response reports, see {@link #storeError(int, CharSequence)}.
+     */
+    void putErrorLog(LogRecord log, int errorPosition) {
+        queryVariables.putLog(log);
+        queryVariables.putLogPosition(log, ", at=", errorPosition);
+    }
+
     void resumeError(HttpChunkedResponse response) throws PeerIsSlowToReadException, PeerDisconnectedException {
         response.bookmark();
         response.putAscii('{')
                 .putAsciiQuoted("query").putAscii(':').putQuote().escapeJsonStr(sqlText).putQuote().putAscii(',')
                 .putAsciiQuoted("error").putAscii(':').putQuote().escapeJsonStr(errorMessage).putQuote().putAscii(',')
-                .putAsciiQuoted("position").putAscii(':').put(errorPosition)
-                .putAscii('}');
+                .putAsciiQuoted("position").putAscii(':').put(errorPosition);
+        queryVariables.putErrorSource(response);
+        response.putAscii('}');
         queryState = ExportQueryProcessor.QUERY_DONE;
         response.sendChunk(true);
 
@@ -380,8 +418,23 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         this.queryCacheable = queryCacheable;
     }
 
+    /**
+     * Stores an error at a position in what the query was compiled from, which can lie in the
+     * variables, see {@link QueryVariablesParameter#locateError}.
+     */
     void storeError(int errorPosition, CharSequence errorMessage) {
         this.queryState = ExportQueryProcessor.QUERY_SEND_ERROR;
+        this.errorPosition = queryVariables.locateError(errorPosition);
+        this.errorMessage.clear();
+        this.errorMessage.put(errorMessage);
+    }
+
+    /**
+     * Stores an error in the variables parameter itself, at a position in its text.
+     */
+    void storeVariablesError(int errorPosition, CharSequence errorMessage) {
+        this.queryState = ExportQueryProcessor.QUERY_SEND_ERROR;
+        queryVariables.markError();
         this.errorPosition = errorPosition;
         this.errorMessage.clear();
         this.errorMessage.put(errorMessage);

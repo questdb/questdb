@@ -30,6 +30,7 @@ import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.BorrowedArray;
 import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.griffin.SqlException;
@@ -753,12 +754,17 @@ public class WalEventCursor {
                     case ColumnType.UUID:
                         bindVariableService.setUuid(i, readLong(), readLong());
                         break;
-                    case ColumnType.ARRAY:
+                    case ColumnType.ARRAY: {
                         // Multiple arrayView objects might be bind to variables, and in `ArrayBindVariable`,
                         // arrayView does not clone its meta information, so `arrayViewPool` is needed.
                         // Same as `setBin`
-                        bindVariableService.setArray(i, readArray(arrayViewPool.next()));
+                        bindVariableService.define(i, type, 0);
+                        final ArrayView array = readArray(arrayViewPool.next());
+                        if (!array.isNull()) {
+                            bindVariableService.setArray(i, array);
+                        }
                         break;
+                    }
                     case ColumnType.DECIMAL8:
                     case ColumnType.DECIMAL16:
                     case ColumnType.DECIMAL32:
@@ -831,12 +837,6 @@ public class WalEventCursor {
                     case ColumnType.UUID:
                         bindVariableService.setUuid(name, readLong(), readLong());
                         break;
-                    case ColumnType.ARRAY:
-                        // Multiple arrayView objects might be bind to variables, and in `ArrayBindVariable`,
-                        // arrayView does not clone its meta information, so `arrayViewPool` is needed.
-                        // Same as `setBin`
-                        bindVariableService.setArray(i, readArray(arrayViewPool.next()));
-                        break;
                     case ColumnType.DECIMAL8:
                     case ColumnType.DECIMAL16:
                     case ColumnType.DECIMAL32:
@@ -894,7 +894,13 @@ public class WalEventCursor {
     public class ViewDefinitionInfo {
         private final StringSink sink = new StringSink();
         private final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> viewDependencies = new LowerCaseCharSequenceObjHashMap<>();
+        private int formatVersion;
         private String viewSql;
+
+        // the format version of the definition, see ViewDefinition.getFormatVersion()
+        public int getFormatVersion() {
+            return formatVersion;
+        }
 
         public LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> getViewDependencies() {
             return viewDependencies;
@@ -920,6 +926,9 @@ public class WalEventCursor {
                 // they will be used in the view definition
                 viewDependencies.put(tableName, columns);
             }
+            // an event an earlier release wrote, or one of the initial version, ends here, see
+            // WalEventWriter.appendViewDefinition()
+            formatVersion = nextOffset - offset >= Integer.BYTES ? readInt() : ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL;
         }
 
         private String readString() {

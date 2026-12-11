@@ -172,6 +172,12 @@ public class AsyncTopKRecordCursorFactory extends AbstractRecordCursorFactory {
         return base.getTableToken();
     }
 
+    // The metadata and the sort keys refer to the columns of the page frame base it reads, as the base's own do.
+    @Override
+    public boolean hasTableScanTimestamp() {
+        return SortedRecordCursorFactory.hasTableScanTimestamp(getMetadata(), orderByFilter, base);
+    }
+
     @Override
     public boolean implementsLimit() {
         return true;
@@ -210,7 +216,7 @@ public class AsyncTopKRecordCursorFactory extends AbstractRecordCursorFactory {
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
         @SuppressWarnings("unchecked") final AsyncTopKAtom atom = ((UnorderedPageFrameSequence<AsyncTopKAtom>) frameSequence).getAtom();
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
 
         final boolean owner = stealingFrameSequence == frameSequence;
@@ -231,8 +237,12 @@ public class AsyncTopKRecordCursorFactory extends AbstractRecordCursorFactory {
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex, filterCtx.getFilterUsedColumnIndexes());
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                frameRowCount = frameMemory.getRowCount();
             } else {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex);
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                frameRowCount = frameMemory.getRowCount();
             }
             record.init(frameMemory);
 
@@ -287,7 +297,7 @@ public class AsyncTopKRecordCursorFactory extends AbstractRecordCursorFactory {
             // Release the slot even if buffer cleanup throws; a stranded slot never returns (PerWorkerLocks has no reset).
             try {
                 recordB.clear();
-                frameMemoryPool.releaseParquetBuffers();
+                frameMemoryPool.releaseDecodedFrameBuffers();
             } finally {
                 atom.release(slotId);
             }
@@ -302,7 +312,7 @@ public class AsyncTopKRecordCursorFactory extends AbstractRecordCursorFactory {
             @NotNull UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
         @SuppressWarnings("unchecked") final AsyncTopKAtom atom = ((UnorderedPageFrameSequence<AsyncTopKAtom>) frameSequence).getAtom();
 
@@ -315,12 +325,16 @@ public class AsyncTopKRecordCursorFactory extends AbstractRecordCursorFactory {
             if (atom.isEncoded()) {
                 // Only the sort-key columns are read, so only they are decoded.
                 final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex, atom.getSortKeyColumnIndexes());
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                frameRowCount = frameMemory.getRowCount();
                 record.init(frameMemory);
                 final SortKeyEncoder encoder = atom.getEncoder(slotId);
                 final EncodedTopKBuffer topK = atom.getTopK(slotId);
                 encoder.encodeFrame(frameMemory, frameIndex, null, frameRowCount, topK, record);
             } else {
                 final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                frameRowCount = frameMemory.getRowCount();
                 record.init(frameMemory);
                 final LimitedSizeLongTreeChain chain = atom.getTreeChain(slotId);
                 final RecordComparator comparator = atom.getComparator(slotId);
@@ -338,7 +352,7 @@ public class AsyncTopKRecordCursorFactory extends AbstractRecordCursorFactory {
             // Release the slot even if buffer cleanup throws; a stranded slot never returns (PerWorkerLocks has no reset).
             try {
                 recordB.clear();
-                frameMemoryPool.releaseParquetBuffers();
+                frameMemoryPool.releaseDecodedFrameBuffers();
             } finally {
                 atom.release(slotId);
             }

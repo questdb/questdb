@@ -39,6 +39,7 @@ import java.util.Set;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class IDGeneratorTest extends AbstractCairoTest {
 
@@ -47,6 +48,73 @@ public class IDGeneratorTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             Set<Long> set = testGenerateId(configuration, CommitMode.ASYNC, 256, 5000);
             Assert.assertEquals(10000, set.size());
+        });
+    }
+
+    @Test
+    public void testEnsureAtLeastAdvancesFloor() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int commitMode : new int[]{CommitMode.NOSYNC, CommitMode.ASYNC, CommitMode.SYNC, CommitMode.ADAPTIVE}) {
+                for (int step : new int[]{1, 512}) {
+                    final String fileName = "id_generator_floor_" + commitMode + "_" + step + ".test";
+                    final CairoConfiguration cfg = configWithCommitMode(commitMode);
+                    try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(cfg, fileName, step)) {
+                        // Safe no-op before open().
+                        generator.ensureAtLeast(10);
+                        generator.resync();
+                        generator.open();
+                        Assert.assertEquals(1, generator.getNextId());
+
+                        // Floor inside cached batch for step=512 (or above file for step=1).
+                        generator.ensureAtLeast(25);
+                        Assert.assertEquals(26, generator.getNextId());
+
+                        // Floor beyond cached end for both step=1 and step=512.
+                        generator.ensureAtLeast(600);
+                        Assert.assertEquals(601, generator.getNextId());
+
+                        // Lower or non-positive floor must be a no-op.
+                        generator.ensureAtLeast(5);
+                        generator.ensureAtLeast(0);
+                        generator.ensureAtLeast(-1);
+                        Assert.assertEquals(602, generator.getNextId());
+                    }
+
+                    // Floor must survive close + reopen.
+                    try (IDGenerator reopened = IDGeneratorFactory.newIDGenerator(cfg, fileName, step)) {
+                        reopened.open();
+                        Assert.assertTrue(reopened.getNextId() > 602);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testEnsureAtLeastDoesNotReissueExternallyClaimedIds() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int step : new int[]{1, 512}) {
+                final String fileName = "id_generator_external_floor_" + step + ".test";
+                final CairoConfiguration syncCfg = configWithCommitMode(CommitMode.ADAPTIVE);
+                final CairoConfiguration externalCfg = configWithCommitMode(CommitMode.NOSYNC);
+                try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(syncCfg, fileName, step)) {
+                    generator.open();
+                    for (int i = 0; i < 10; i++) {
+                        generator.getNextId();
+                    }
+
+                    // External writer advances the shared mapping past this generator's end.
+                    try (IDGenerator external = IDGeneratorFactory.newIDGenerator(externalCfg, fileName, 1)) {
+                        external.open();
+                        external.ensureAtLeast(600);
+                    }
+
+                    // Calling ensureAtLeast with minId <= base must NOT merge (oldEnd, fileId]
+                    // into this generator's cached batch.
+                    generator.ensureAtLeast(5);
+                    Assert.assertEquals(601, generator.getNextId());
+                }
+            }
         });
     }
 
@@ -96,6 +164,164 @@ public class IDGeneratorTest extends AbstractCairoTest {
             Set<Long> set = testGenerateId(configuration, CommitMode.SYNC, 512, 5000);
             Assert.assertEquals(10000, set.size());
         });
+    }
+
+    @Test
+    public void testSyncModeDoesNotReissueIdsClaimedAfterOpen() throws Exception {
+        // A batching generator caches its watermark at open(), but the file it caches from is not
+        // private to it. A replica's _wal_index.d advances by replication, recording ids the primary
+        // allocated, while the replica's own generator was opened earlier against a file that still
+        // read 0. Promote that replica and the stale watermark hands out ids the old primary already
+        // used: the promoted node writes into a WAL directory that still exists on its peer, the wal
+        // lock is refused, and replication stalls one transaction short indefinitely.
+        //
+        // The non-batching generator is immune -- it re-reads the shared mapping on every call -- so
+        // this only bites once a syncing commit mode is in force.
+        assertMemoryLeak(() -> {
+            final String fileName = "id_generator_claimed.test";
+            final CairoConfiguration syncConfig = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public int getCommitMode() {
+                    return CommitMode.SYNC;
+                }
+            };
+            final CairoConfiguration claimerConfig = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public int getCommitMode() {
+                    return CommitMode.NOSYNC;
+                }
+            };
+
+            try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(syncConfig, fileName, 512)) {
+                generator.open();
+
+                // Someone else claims ids and records that in the very file this generator reads its
+                // watermark from -- exactly what replication does to a replica's _wal_index.d.
+                long claimed = 0;
+                try (IDGenerator claimer = IDGeneratorFactory.newIDGenerator(claimerConfig, fileName, 1)) {
+                    claimer.open();
+                    for (int i = 0; i < 8; i++) {
+                        claimed = claimer.getNextId();
+                    }
+                }
+
+                final long next = generator.getNextId();
+                Assert.assertTrue(
+                        "a generator must not reissue an id already claimed in its own watermark file"
+                                + " [claimed=" + claimed + ", issued=" + next + ']',
+                        next > claimed
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testSyncModeResyncConcurrent() throws Exception {
+        assertMemoryLeak(() -> {
+            final String concFile = "id_generator_resync_concurrent.test";
+            try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(configWithCommitMode(CommitMode.ADAPTIVE), concFile, 16)) {
+                generator.open();
+                final int count = 500;
+                final LongList idsA = new LongList(count);
+                final LongList idsB = new LongList(count);
+                final CyclicBarrier barrier = new CyclicBarrier(3);
+                final AtomicReference<Throwable> error = new AtomicReference<>();
+
+                final Thread t1 = new Thread(() -> {
+                    try {
+                        barrier.await();
+                        for (int i = 0; i < count; i++) {
+                            idsA.add(generator.getNextId());
+                        }
+                    } catch (Throwable th) {
+                        error.compareAndSet(null, th);
+                    }
+                });
+                final Thread t2 = new Thread(() -> {
+                    try {
+                        barrier.await();
+                        for (int i = 0; i < count; i++) {
+                            generator.resync();
+                            generator.ensureAtLeast(i);
+                            generator.getCurrentId();
+                        }
+                    } catch (Throwable th) {
+                        error.compareAndSet(null, th);
+                    }
+                });
+                t1.start();
+                t2.start();
+                barrier.await();
+                for (int i = 0; i < count; i++) {
+                    idsB.add(generator.getNextId());
+                }
+                t1.join();
+                t2.join();
+                if (error.get() != null) {
+                    throw new AssertionError(error.get());
+                }
+
+                final Set<Long> unique = new HashSet<>(count * 2);
+                for (int i = 0; i < idsA.size(); i++) {
+                    Assert.assertTrue(unique.add(idsA.getQuick(i)));
+                }
+                for (int i = 0; i < idsB.size(); i++) {
+                    Assert.assertTrue(unique.add(idsB.getQuick(i)));
+                }
+                Assert.assertEquals(count * 2, unique.size());
+            }
+        });
+    }
+
+    @Test
+    public void testSyncModeResyncDiscardsCachedBatch() throws Exception {
+        assertMemoryLeak(() -> {
+            final CairoConfiguration externalConfig = configWithCommitMode(CommitMode.NOSYNC);
+            for (int commitMode : new int[]{CommitMode.SYNC, CommitMode.ASYNC, CommitMode.ADAPTIVE}) {
+                final String fileName = "id_generator_resync_" + commitMode + ".test";
+                try (IDGenerator generator = IDGeneratorFactory.newIDGenerator(configWithCommitMode(commitMode), fileName, 512)) {
+                    // Safe before open().
+                    Assert.assertEquals(0, generator.getCurrentId());
+                    generator.resync();
+
+                    generator.open();
+                    // Allocates 1, writes 512 to file, keeps base=1, end=512.
+                    Assert.assertEquals(1, generator.getNextId());
+                    Assert.assertEquals(1, generator.getCurrentId());
+
+                    // Another writer claims 2; a monotonic max update leaves the file at 512.
+                    // Resync must discard the cached 2..512 batch and be idempotent.
+                    generator.resync();
+                    generator.resync();
+                    Assert.assertEquals(512, generator.getCurrentId());
+                    Assert.assertEquals(513, generator.getNextId());
+
+                    // External writer advances the file past the cached end (1024 -> 1500).
+                    try (IDGenerator external = IDGeneratorFactory.newIDGenerator(externalConfig, fileName, 1)) {
+                        external.open();
+                        external.ensureAtLeast(1500);
+                    }
+                    Assert.assertEquals(1500, generator.getCurrentId());
+                    generator.resync();
+                    Assert.assertEquals(1501, generator.getNextId());
+
+                    // reset() clears both on-disk and in-memory state.
+                    generator.reset();
+                    Assert.assertEquals(0, generator.getCurrentId());
+                    generator.ensureAtLeast(10);
+                    Assert.assertEquals(11, generator.getNextId());
+                }
+            }
+        });
+    }
+
+    private CairoConfiguration configWithCommitMode(int commitMode) {
+        return new CairoConfigurationWrapper(configuration) {
+            @Override
+            public int getCommitMode() {
+                return commitMode;
+            }
+        };
     }
 
     private Set<Long> testGenerateId(CairoConfiguration configuration, int commitMode, int step, int count) throws Exception {

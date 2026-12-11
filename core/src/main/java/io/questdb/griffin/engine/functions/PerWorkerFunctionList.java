@@ -207,6 +207,39 @@ public final class PerWorkerFunctionList<T extends Function> extends ObjList<T> 
         }
     }
 
+    /**
+     * Calls {@link Function#cursorClosed()} on the functions the list owns, adding failures to the
+     * given chain the way {@link Function#cursorClosedBestEffort(Throwable, ObjList)} does. A
+     * borrowed owner function gets the call from its owner list.
+     */
+    public static @Nullable Throwable cursorClosedBestEffort(
+            @Nullable Throwable primary,
+            @Nullable ObjList<? extends Function> functions
+    ) {
+        if (functions instanceof PerWorkerFunctionList<?> perWorkerFunctions) {
+            for (int i = perWorkerFunctions.ownedFunctions.nextSetBit(0); i > -1; i = perWorkerFunctions.ownedFunctions.nextSetBit(i + 1)) {
+                primary = Function.cursorClosedBestEffort(primary, perWorkerFunctions.getQuick(i));
+            }
+            return primary;
+        }
+        return Function.cursorClosedBestEffort(primary, functions);
+    }
+
+    /**
+     * Calls {@link #cursorClosedBestEffort(Throwable, ObjList)} on each worker's function list.
+     */
+    public static @Nullable Throwable cursorClosedEachBestEffort(
+            @Nullable Throwable primary,
+            @Nullable ObjList<? extends ObjList<? extends Function>> perWorkerFunctions
+    ) {
+        if (perWorkerFunctions != null) {
+            for (int i = 0, n = perWorkerFunctions.size(); i < n; i++) {
+                primary = cursorClosedBestEffort(primary, perWorkerFunctions.getQuick(i));
+            }
+        }
+        return primary;
+    }
+
     public static void init(
             ObjList<? extends Function> functions,
             @Nullable ObjList<? extends Function> ownerFunctions,

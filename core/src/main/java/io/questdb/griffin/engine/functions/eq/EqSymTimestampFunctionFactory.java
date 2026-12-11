@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.BitSet;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 /**
@@ -78,7 +79,9 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
             long symbolConstant = driver.implicitCast(value, ColumnType.SYMBOL);
 
             if (timestampFunc.isConstant()) {
-                return symbolConstant == timestampFunc.getLong(null) ? BooleanConstant.TRUE : BooleanConstant.FALSE;
+                final boolean isEqual = symbolConstant == timestampFunc.getLong(null);
+                Misc.freeObjList(args);
+                return isEqual ? BooleanConstant.TRUE : BooleanConstant.FALSE;
             }
 
             return new ConstSymbolVarTimestampFunction(symbolFunc, timestampFunc, symbolConstant);

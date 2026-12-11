@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
@@ -59,17 +60,22 @@ public class EqVarcharStrFunctionFactory implements FunctionFactory {
     private Function createStrConstantFunc(Function constVarcharFunc, Function varStrFunc) {
         Utf8Sequence constValue = constVarcharFunc.getVarcharA(null);
         if (constValue == null) {
+            Misc.free(constVarcharFunc);
             return new EqStrFunctionFactory.NullCheckFunc(varStrFunc);
         }
-        return new EqStrFunctionFactory.ConstCheckFunc(varStrFunc, Utf8s.toString(constValue));
+        final String strConstValue = Utf8s.toString(constValue);
+        Misc.free(constVarcharFunc);
+        return new EqStrFunctionFactory.ConstCheckFunc(varStrFunc, strConstValue);
     }
 
     private Function createVarcharConstantFunc(Function a, Function b) {
         CharSequence constValue = a.getStrA(null);
         if (constValue == null) {
+            Misc.free(a);
             return new EqVarcharFunctionFactory.NullCheckFunc(b);
         }
         Utf8String utf8ConstValue = new Utf8String(constValue);
+        Misc.free(a);
         return new EqVarcharFunctionFactory.ConstCheckFunc(b, utf8ConstValue);
     }
 

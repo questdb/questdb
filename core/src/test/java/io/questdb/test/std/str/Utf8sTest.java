@@ -1070,6 +1070,25 @@ public class Utf8sTest {
     }
 
     @Test
+    public void testIsAsciiJsonUtf16() {
+        for (int lane = 0; lane < 4; lane++) {
+            int shift = lane * 16;
+            long otherLanes = 0x0061006100610061L & ~(0xffffL << shift);
+            for (int c = 0; c <= Character.MAX_VALUE; c++) {
+                boolean isUnescapedAscii = c >= 32 && c < 128 && c != '"' && c != '\\';
+                Assert.assertEquals(isUnescapedAscii, Utf8s.isAsciiJsonUtf16(otherLanes | ((long) c << shift)));
+            }
+        }
+        for (int first = 0; first < 128; first++) {
+            for (int second = 0; second < 128; second++) {
+                boolean isUnescapedAscii = first >= 32 && first != '"' && first != '\\'
+                        && second >= 32 && second != '"' && second != '\\';
+                Assert.assertEquals(isUnescapedAscii, Utf8s.isAsciiJsonUtf16(((long) first << 48) | ((long) second << 32) | 0x00610061L));
+            }
+        }
+    }
+
+    @Test
     public void testIsAsciiTrailingNonAscii() {
         // Non-ASCII byte in the trailing bytes after the 8-byte loop
         // 9 bytes: 8 ASCII + 1 non-ASCII in the tail
@@ -1207,6 +1226,42 @@ public class Utf8sTest {
             sink.putQuotedEscapedStr("table~1");
             Assert.assertEquals("\"table~1\"", sink.toString());
         }
+    }
+
+    @Test
+    public void testPutSafeFourByteSequence() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final byte[][] sources = {
+                    {b(0xF0), b(0x90), b(0x80), b(0x80)},
+                    {b('a'), b(0xF0), b(0x9F), b(0x98), b(0x80), b('b')},
+                    {b(0xF4), b(0x8F), b(0xBF), b(0xBF)},
+                    {b(0xF0), b(0x8F), b(0xBF), b(0xBF)},
+                    {b(0xF4), b(0x90), b(0x80), b(0x80)},
+            };
+            final String[] expected = {
+                    "\uD800\uDC00",
+                    "a\uD83D\uDE00b",
+                    "\uDBFF\uDFFF",
+                    "\\xF0\\x8F\\xBF\\xBF",
+                    "\\xF4\\x90\\x80\\x80",
+            };
+            try (DirectUtf8Sink source = new DirectUtf8Sink(8)) {
+                final Utf8StringSink sink = new Utf8StringSink();
+                for (int i = 0; i < sources.length; i++) {
+                    source.clear();
+                    for (byte b : sources[i]) {
+                        source.putAny(b);
+                    }
+                    sink.clear();
+                    Utf8s.putSafe(source, sink);
+                    Assert.assertEquals(expected[i], sink.toString());
+
+                    sink.clear();
+                    Utf8s.putSafe(source.lo(), source.hi(), sink);
+                    Assert.assertEquals(expected[i], sink.toString());
+                }
+            }
+        });
     }
 
     @Test
@@ -1353,25 +1408,6 @@ public class Utf8sTest {
             }
         } finally {
             Unsafe.free(buf, 128, MemoryTag.NATIVE_DEFAULT);
-        }
-    }
-
-    @Test
-    public void testPutSafeValidFourByteSequence() {
-        // Valid 4-byte UTF-8 sequence (emoji) via putSafe - exercises put4ByteSafe valid path.
-        // put4ByteSafe emits highSurrogate/lowSurrogate chars, but Utf8Sink.put(char) replaces
-        // lone surrogates with '?', so the output is "??" — this is expected behavior.
-        try (DirectUtf8Sink source = new DirectUtf8Sink(8)) {
-            source.put("\uD83D\uDE00"); // U+1F600 grinning face: F0 9F 98 80
-
-            Utf8StringSink sink = new Utf8StringSink();
-            Utf8s.putSafe(source, sink);
-            Assert.assertEquals("??", sink.toString());
-
-            // Also via pointer path
-            sink.clear();
-            Utf8s.putSafe(source.lo(), source.hi(), sink);
-            Assert.assertEquals("??", sink.toString());
         }
     }
 

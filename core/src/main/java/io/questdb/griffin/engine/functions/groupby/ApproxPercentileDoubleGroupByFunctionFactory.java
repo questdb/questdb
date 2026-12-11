@@ -25,11 +25,13 @@
 package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 
@@ -49,6 +51,14 @@ public class ApproxPercentileDoubleGroupByFunctionFactory implements FunctionFac
     public static void checkPercentile(@NotNull Function percentileFunc, int percentilePos) throws SqlException {
         if (!percentileFunc.isConstant() && !percentileFunc.isRuntimeConstant()) {
             throw SqlException.$(percentilePos, "percentile must be a constant or runtime constant");
+        }
+    }
+
+    public static void checkPercentileArray(@NotNull Function percentileFunc, int percentilePos) throws SqlException {
+        checkPercentile(percentileFunc, percentilePos);
+        // a bind variable may carry weak dimensionality; SqlUtil.getPercentileCount() checks it at runtime
+        if (ColumnType.decodeWeakArrayDimensionality(percentileFunc.getType()) > 1) {
+            throw SqlException.$(percentilePos, "array is not one-dimensional");
         }
     }
 
@@ -76,6 +86,7 @@ public class ApproxPercentileDoubleGroupByFunctionFactory implements FunctionFac
 
         checkPercentile(percentileFunc, argPositions.getQuick(1));
         final int precision = checkAndReturnPrecision(precisionFunc, argPositions.getQuick(2));
+        Misc.free(precisionFunc);
 
         if (precision > 2) {
             return new ApproxPercentileDoublePackedGroupByFunction(exprFunc, percentileFunc, precision, position);

@@ -87,12 +87,13 @@ header is. A reader mmaps the 32-byte header prefix, reads `PARQUET_META_FILE_SI
                  |    byte_range_start  ----------+---------+
                  |    total_compressed            |
                  |    null_count                  |
-                 |    _reserved (0)               |
+                 |    flags                       |
                  |    min_stat, max_stat          |
                  |  chunk col 1: ...              |
                  |  ...                           |
                  | (out-of-line stats)            |
                  | (bloom filter bitsets)         |
+                 | (dedup boundary keys)          |
                  +--------------------------------+
                  | ROW GROUP BLOCK 1              |
                  |  ...                           |
@@ -208,18 +209,21 @@ bytes (still CRC-covered).
 | 0   | BLOOM_FILTERS          | none       | `4 + bloom_col_count * 4` bytes: `[u32 bloom_col_count][u32; bloom_col_count]` column indices (sorted ascending, unique) | `row_group_count * bloom_col_count * 4` bytes: inlined offsets (`>>3`) into `_pm`; `0` = absent                                                |
 | 1   | BLOOM_FILTERS_EXTERNAL | bit 0      | none (shares bit 0 header section)                                                                                       | entry width grows from 4 to 16 bytes: `[(u64 offset, u64 length); row_group_count * bloom_col_count]` into the parquet file; `(0, 0)` = absent |
 | 2   | SORTING_IS_DTS_ASC     | none       | none                                                                                                                     | none                                                                                                                                           |
+| 3   | SQUASH_TRACKER         | none       | 8 bytes: `i64` squash tracker value (set when ≠ -1)                                                                      | none                                                                                                                                           |
 
 Bit 0 is only set when at least one column has a bloom filter. Bit 1 cannot be set without bit 0; the reader rejects the
 file otherwise. Feature sections are ordered by bit position.
 
 **Footer flag bits:**
 
-| bit | name       | footer section                                                                                                                                   |
-| --- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 0   | SEQ_TXN    | 8 bytes: `i64` per-snapshot apply-time `seqTxn`. Set when ≠ -1.                                                                                  |
-| 1   | SCRATCHPAD | Variable size: `[u32 entry_count][(u32 code, u32 length, u8[length] content)*]`. Opaque TLV. Capped at `MAX_SCRATCHPAD_SIZE` (1 MiB) per footer. |
+| bit | name               | footer section                                                                                                                                   |
+| --- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 0   | SEQ_TXN            | 8 bytes: `i64` per-snapshot apply-time `seqTxn`. Set when ≠ -1.                                                                                  |
+| 1   | SCRATCHPAD         | Variable size: `[u32 entry_count][(u32 code, u32 length, u8[length] content)*]`. Opaque TLV. Capped at `MAX_SCRATCHPAD_SIZE` (1 MiB) per footer. Also carries the reserved `DEDP` (`0x44454450`) dedup sort entry when present. |
+| 2   | HEADER_ASCII_VALID | None. Readers trust the `IS_ASCII` column flags of the header for every row group of this snapshot. See "ASCII flags" below.                     |
+| 32  | INDEX_ROW_MAP      | Required. `8 + 8 * ROW_GROUP_COUNT` bytes: `[u64 index_row_count][u64 index_row_lo; ROW_GROUP_COUNT]`. See "Index row map" below.               |
 
-Bit 2 indicates that the partition's sorting order is implicitly the designated timestamp column in ascending order. The
+Header bit 2 (SORTING_IS_DTS_ASC) indicates that the partition's sorting order is implicitly the designated timestamp column in ascending order. The
 on-disk `SORTING_COLUMN_COUNT` is 0 and the SORTING_COLUMNS section is absent, but readers treat the partition as sorted
 by `[DESIGNATED_TIMESTAMP]` ascending. The designated timestamp column's DESCENDING flag must not be set. This flag is
 only valid when `DESIGNATED_TIMESTAMP >= 0`; writers must not set it when `DESIGNATED_TIMESTAMP` is -1.
@@ -228,12 +232,93 @@ QuestDB-managed parquet snapshots represented by `_pm` always normalize `column_
 materialized directly into parquet chunks/pages, and `_pm` pruning relies on per-chunk `NULL_COUNT` rather than
 file-level `column_top` metadata.
 
+### Dedup sort version
+
+Entry `i` claims that the rows of row group `i` are in dedup key order within each designated timestamp.
+
+- Layout: stored as the last TLV entry of the `SCRATCHPAD` section (bit 1) with reserved code `0x44454450` (`"DEDP"`):
+  `[u64 bound_parquet_footer_offset][u32 bound_parquet_footer_length][u32 key_offset_shifted; ROW_GROUP_COUNT][i64 dedup_sort_version; ROW_GROUP_COUNT]` (`12 + 12 * ROW_GROUP_COUNT` bytes).
+  - Binding the entry to `(parquet_footer_offset, parquet_footer_length)` ensures that if an older release copies the
+    scratchpad across an in-place O3 update, the moved footer offset invalidates the entry on re-upgrade. Keeping it
+    inside `SCRATCHPAD` leaves `INDEX_ROW_MAP` (bit 32) immediately before the CRC so older Rust and Java readers both
+    locate `INDEX_ROW_MAP` accurately.
+  - Each `key_offset_shifted` stores the absolute `_pm` byte offset right-shifted by 3 (`actual = value << 3`) of the
+    row group's out-of-line boundary keys entry, or `0` when the row group stores no keys. In-place updates reuse the
+    prior offset for kept row groups without copying their key bytes.
+  - Each out-of-line entry sits at an 8-byte-aligned offset immediately after the row group block's out-of-line region
+    (stats and inlined bloom filters): `[u32 first_len][u32 last_len][u8 first[first_len]][u8 last[last_len]]`. Both
+    lengths must be non-zero, and the entry must fall within `[32, footer_offset)`.
+  - `first` and `last` hold the dedup keys of the first and the last row of the row group, encoded by `dedup_key.rs` so
+    that the bytes compare like the keys. Writers omit both keys (writing offset `0`) when the row group's dedup sort
+    version is `-1`, when either key is empty, or when either encoded key exceeds `MAX_DEDUP_SORT_KEY_BYTES` (4096 bytes /
+    4 KiB).
+  - The versions follow the offset table at `section_start + 4 * ROW_GROUP_COUNT`, so a reader that needs only them
+    reads them directly without reading any out-of-line keys.
+- Value: the table's dedup version (`_meta` offset 64) the rows were sorted under; `-1` makes no claim. A footer
+  without the section makes no claim for any row group.
+- Order: the non-timestamp keys in column id order, compared as WAL apply compares them: fixed-width values as
+  signed integers of their width, variable-width values by length and then bytes. A 32-byte value compares as two
+  signed 16-byte integers, bytes 16 to 31 first.
+- The claim is per row group: a timestamp that crosses a row group boundary is two sorted runs, not one.
+- A reader uses the order only when the entry equals the table's current dedup version.
+- Writers:
+  - An O3 commit that creates the parquet file of a new partition writes the commit's dedup version for every
+    row group: the file holds only O3 rows, which the commit sorted.
+  - An O3 commit that updates or rewrites an existing parquet file keeps the entry of every row group it reuses.
+    It writes its dedup version for a row group it writes with the rows in key order, and `-1` for any other row
+    group it writes.
+  - A commit writes `-1` for every row group it writes when it does not deduplicate, and when its keys are not in
+    column id order: WAL apply compares the keys in the order of the table's columns, and a change of a key's type
+    moves the key to the end of them while it keeps its column id.
+  - In any other commit, a row group of O3 rows only is in key order, and an unsorted dedup merge sorts its merge
+    index and claims the commit's version. A stored-order merge writes the version when the designated timestamp is
+    the only key, when its merged row groups already claim it with ordered boundaries, or (on a tail-append merge)
+    when a scan finds no unordered timestamps.
+  - A rewrite that copies a row group's bytes keeps its entry. A copy that changes the schema (a column added,
+    dropped or with a new type) or re-encodes the row group writes `-1`: a column it drops or reads as NULL may be
+    a key of that version.
+  - A conversion of a native partition writes the table's dedup version for every row group when the partition is
+    plain and has the dedup sorted bit in `_txn`. Otherwise it checks the rows of each row group, and writes the
+    version for a row group in key order and `-1` for any other.
+  - Delta base compaction writes every row group under the dedup version it captured (whenever dedup is enabled).
+- Key types: the claim is for the rows as a reader decodes them. OSS writers write `-1` for every row group when a
+  key has a type whose values parquet does not give back with the bytes the commit sorted them by: `BINARY`,
+  `LONG128` and `ARRAY` keys make no claim (Delta base compaction does not filter these out). `FLOAT` and `DOUBLE`
+  keys do: parquet stores every NaN as a NULL, which decodes as one NaN, and WAL apply compares every NaN as that
+  one NaN.
+
+### Index row map
+
+The symbol indexes of a parquet partition live next to `data.parquet` and store, for each key, the rows that
+hold it. They store **index rows** rather than partition rows. Row group `i` occupies index rows
+`[index_row_lo[i], index_row_lo[i] + NUM_ROWS[i])`; `index_row_count` is the number of index rows the indexes
+cover, rows of replaced row groups included.
+
+Without the `INDEX_ROW_MAP` section, the footer uses the identity map: row group `i` starts at the sum of the
+preceding row groups' `NUM_ROWS`, and `index_row_count` is the partition row count. Writers that build a new
+`data.parquet` (conversion, rewrite, compaction) always produce the identity map and index the file afresh.
+
+An in-place O3 update changes the row layout of the live file. It keeps the index rows of the row groups it
+kept (wherever they sit in the new footer: the parquet writer reports each row group's origin, and the update
+checks it against the byte offset of the first column chunk) and gives the row groups it wrote fresh index rows
+from `index_row_count` upwards, in row group order. A dropped or replaced row group's index rows stay
+unreferenced. The update rebuilds the symbol indexes at these index rows under a new column name txn, next to
+the committed index files that readers of the committed snapshot keep using, and `_cv` moves to the new name in
+the same `_txn`. A reader asks the index for the index rows of each row group it reads, in footer order, and
+maps a result back to its row group position by subtracting `index_row_lo`.
+
+The writer omits the section when the resolved map is the identity map, for example after an update that only
+appended row groups after the last one. The bit is in the required range: a reader that ignored the map would
+resolve index rows at the wrong row group, so an older reader rejects such a footer instead.
+
+The section is the last footer-flag section, immediately before the CRC.
+
 ### File header
 
 | offset | size | field                   | type | description                                                                                                         |
 | ------ | ---- | ----------------------- | ---- | ------------------------------------------------------------------------------------------------------------------- |
 | 0      | 8    | PARQUET_META_FILE_SIZE  | u64  | total committed `_pm` file size; patched last by the writer and acts as the MVCC commit signal (not covered by CRC) |
-| 8      | 8    | FEATURE_FLAGS           | u64  | reserved for future format extensions; currently always 0                                                           |
+| 8      | 8    | FEATURE_FLAGS           | u64  | bitmask of header feature flags (see "Defined feature flags" above)                                                 |
 | 16     | 4    | DESIGNATED_TIMESTAMP    | i32  | index of the designated timestamp in descriptors (or -1)                                                            |
 | 20     | 4    | SORTING_COLUMN_COUNT    | u32  |                                                                                                                     |
 | 24     | 4    | COLUMN_COUNT            | u32  |                                                                                                                     |
@@ -274,10 +359,54 @@ Per-column metadata. Written once in the header, applies across all row groups.
 | bit offset | bit size | field               | type | description                              |
 | ---------- | -------- | ------------------- | ---- | ---------------------------------------- |
 | 0          | 1        | LOCAL_KEY_IS_GLOBAL | i1   | Symbol                                   |
-| 1          | 1        | IS_ASCII            | i1   | Varchar                                  |
+| 1          | 1        | IS_ASCII            | i1   | Varchar, see "ASCII flags"               |
 | 2          | 2        | FIELD_REPETITION    | u2   | 0 = Required, 1 = Optional, 2 = Repeated |
 | 4          | 1        | DESCENDING          | i1   | For sorted column, 1 = Descending        |
 | 5          | 27       | RESERVED            |      | Reserved, must be 0                      |
+
+#### ASCII flags
+
+A reader that knows every value of a VARCHAR chunk is ASCII skips UTF-8 handling. It may assume that
+only when the metadata says so, and a flag that says so wrongly gives wrong query results.
+
+The ASCII flag lives on each column chunk (the `IS_ASCII` bit of the chunk's FLAGS, see "Column
+chunk"): every value of that chunk is ASCII. A row group block never changes, so the flag holds in
+every snapshot that refers to the block. Only a writer that checked the values of the chunk sets it:
+every writer flags the chunks it writes by the bytes of their values, whatever the rest of the column
+holds, and a writer that copies a row group into a new file copies the flags of its chunks from the
+`_pm` of the old file. The per-value ASCII bit of QuestDB's native VARCHAR storage does not count: a
+SQL copy keeps the bit of the value it copies, which a scan of an older version could have set over
+non-ASCII bytes. A flag that describes a whole column, the header's `IS_ASCII` or the `ascii` of the
+QuestDB metadata in the parquet footer, never flags a chunk: no writer checked it chunk by chunk, and
+QuestDB 9.3.4 and 9.3.5 left the footer's true over non-ASCII values. A `_pm` built from the parquet
+file alone, without the `_pm` of the file it describes, flags no chunk.
+
+The header's `IS_ASCII` column flag comes from QuestDB 10.2.0 and older, which set it when they
+created the file and trusted it alone; later versions do not set it. The header is written once and
+every snapshot of the file shares it, so no later update can clear the flag. Readers and writers
+trust it for the first snapshot of the chain without a check, and it can be wrong there: QuestDB
+9.4.0 to 10.2.0 built some first snapshots from a parquet footer whose `ascii` 9.3.4 or 9.3.5 left
+true over non-ASCII values ([#8570](https://github.com/questdb/questdb/issues/8570)).
+
+The `HEADER_ASCII_VALID` footer flag says that every column the header flags is still ASCII in all
+row groups of the snapshot, as far as the writer of the footer knows. An update that adds or
+replaces row groups sets it only when every chunk it writes of a flagged column is flagged ASCII,
+and the previous snapshot carries the answer for the row groups it keeps: it is the first of the
+chain or carries `HEADER_ASCII_VALID`, or the update decoded the flagged columns of those row groups
+and found their values ASCII. The parquet footer's `ascii` cannot answer, for the reason above. A
+footer that keeps the row groups of the previous one inherits its answer. So the flag does not prove
+that the values were checked: an in-place update that writes ASCII values into a file whose first
+snapshot is wrong sets `HEADER_ASCII_VALID` over the wrong flag.
+
+A reader takes a chunk for ASCII when the chunk flag is set, or when the header flags the column
+and the snapshot is the first of the chain (`PREV_PARQUET_META_FILE_SIZE` is 0) or carries
+`HEADER_ASCII_VALID`.
+
+A `_pm` that 10.2.0 or older updated in place has a later footer without `HEADER_ASCII_VALID`, so
+its header flags are unproven and its values read as not ASCII, until an update decodes the flagged
+columns of the row groups it keeps and sets the flag again. The update decodes only when the bit can
+follow, and clears the footer's `ascii` of a column it finds non-ASCII, so a partition pays the decode
+once.
 
 ### Sorting column (4 bytes)
 
@@ -297,8 +426,10 @@ Blocks must be aligned to 8 bytes so that the offset in the footer can be stored
 
 For types > 8 bytes (LONG128, UUID, LONG256), min/max stat values are stored out-of-line immediately after the column
 chunks. When inlined bloom filters are present (feature flag bit 0 set, bit 1 clear), bloom filter bitsets follow the
-out-of-line stats, each padded to 8-byte alignment. All out-of-line data is part of the row group block and written
-together with it. References to the bitsets are in the footer feature section, not in the column chunk struct.
+out-of-line stats, each padded to 8-byte alignment. When a row group stores dedup boundary keys, an 8-byte-aligned
+`[u32 first_len][u32 last_len][first][last]` entry follows after the out-of-line region. All out-of-line data is part
+of the row group block and written together with it. References to the bitsets and dedup boundary keys live in the
+corresponding footer feature sections, not in the column chunk struct.
 
 #### Row group block
 
@@ -317,7 +448,7 @@ Per-column-chunk metadata needed to locate and decode data from the parquet file
 | 1      | 1    | ENCODINGS        | u8   | bitmask: bit 0=PLAIN, 1=RLE_DICTIONARY, 2=DELTA_BINARY_PACKED, 3=DELTA_LENGTH_BYTE_ARRAY, 4=DELTA_BYTE_ARRAY, 5=BYTE_STREAM_SPLIT |
 | 2      | 1    | STAT_FLAGS       | u8   |                                                                                                                                   |
 | 3      | 1    | STAT_SIZES       | u8   | low nibble = MIN_STAT byte size (inline only), high nibble = MAX_STAT byte size (inline only)                                     |
-| 4      | 4    | RESERVED         | u32  | must be 0. Previously held bloom filter offsets, now moved to footer feature sections. Exists for layout preservation.            |
+| 4      | 4    | FLAGS            | u32  | bit 0 = IS_ASCII (Varchar): every value of the chunk is ASCII, see "ASCII flags". Bits 1-31 are reserved, must be 0.              |
 | 8      | 8    | NUM_VALUES       | u64  | total values (may differ from row count for arrays)                                                                               |
 | 16     | 8    | BYTE_RANGE_START | u64  | byte offset in parquet file to chunk start (dictionary page offset if present, else data page offset)                             |
 | 24     | 8    | TOTAL_COMPRESSED | u64  | total compressed bytes of all pages                                                                                               |
@@ -391,7 +522,7 @@ Bloom filter metadata is gated by feature flag bits 0 and 1 in the header.
 
 All indices must satisfy `index < COLUMN_COUNT`. The reader rejects the file otherwise.
 
-**Footer section** (bit 0, after row group entries, before CRC): dense `ROW_GROUP_COUNT * BLOOM_COL_COUNT` matrix,
+**Footer section** (bit 0, after row group entries, before footer-flag sections): dense `ROW_GROUP_COUNT * BLOOM_COL_COUNT` matrix,
 row-major. Entry `[rg_idx * BLOOM_COL_COUNT + pos]` where `pos` is the column's position in `BLOOM_FILTER_COLUMNS`.
 
 - **Inlined (bit 1 = 0)**: each entry is a `u32` — the absolute `_pm` offset right-shifted by 3. `0` = absent for that
@@ -423,7 +554,7 @@ row-major. Entry `[rg_idx * BLOOM_COL_COUNT + pos]` where `pos` is the column's 
 ### Scratchpad
 
 Opaque TLV section gated by footer flag bit 1 (`SCRATCHPAD`). Variable
-size, written after `SEQ_TXN` and before the CRC.
+size, written in footer-flag bit order after `SEQ_TXN`.
 
 | offset                         | size | field       | type | description                                |
 | ------------------------------ | ---- | ----------- | ---- | ------------------------------------------ |
@@ -477,7 +608,7 @@ offset 0. It is located via `FOOTER_LENGTH`: `CRC offset = footer_start + FOOTER
 | 32     | 8    | FOOTER_FEATURE_FLAGS         | u64  | per-footer feature flags; independent of the header's FEATURE_FLAGS                                                                                    |
 | 40     | ..   | ROW_GROUP_ENTRIES            |      | ROW_GROUP_COUNT * Row group entry (4B each)                                                                                                            |
 | ..     | ..   | HEADER_FLAG_FEATURE_SECTIONS |      | Header-flag-gated sections (currently: bloom filter offsets if `BLOOM_FILTERS` set), in bit order                                                      |
-| ..     | ..   | FOOTER_FLAG_FEATURE_SECTIONS |      | Footer-flag-gated sections in ascending bit order: fixed-size (SEQ_TXN, 8B) or variable-size with an on-disk length header (SCRATCHPAD). May be empty. |
+| ..     | ..   | FOOTER_FLAG_FEATURE_SECTIONS |      | Footer-flag-gated sections in ascending bit order (`SEQ_TXN`, `SCRATCHPAD`, `INDEX_ROW_MAP`). May be empty.                                            |
 | ..     | 4    | CHECKSUM                     | u32  | CRC32 over bytes `[8, this field)` — all content after `PARQUET_META_FILE_SIZE`                                                                        |
 | ..     | 4    | FOOTER_LENGTH                | u32  | total bytes from footer start through CHECKSUM (inclusive); NOT covered by CHECKSUM                                                                    |
 
@@ -586,17 +717,17 @@ In QuestDB, the `_txn` file is responsible to tell the reader which partitions e
 Concurrent access between the TxWriter and TxReader relies on A/B double-buffering to remove needs for locks.
 
 When adding a new row-group to a parquet partition, instead of rewriting the whole file, the row-group is appended to
-the file (after the existing footer) and a new footer is written afterwards. The header's `FOOTER_OFFSET` is patched
-last to point to the new footer. The new parquet file size is written to `_txn` field 3 so that readers can identify
-which footer matches their snapshot.
+the file (after the existing footer) and a new footer is written afterwards. The header's `PARQUET_META_FILE_SIZE` is
+patched last to commit the new footer. The new parquet file size is written to `_txn` field 3 so that readers can
+identify which footer matches their snapshot.
 
 Existing readers continue to see their committed data by walking the `PREV_PARQUET_META_FILE_SIZE` chain: each footer links to
 the previous one, and the reader selects the footer whose derived parquet file size matches the parquet file size from
 its `_txn` snapshot.
 
 As this file's purpose is to reflect the underlying parquet file, the same behavior is used to update the file. Whenever
-a new row-group is added to the original parquet file, it's also added to this file. A new footer (with CRC + trailer)is
-appended, the header's `FOOTER_OFFSET` is patched, and the parquet file size is updated in `_txn`.
+a new row-group is added to the original parquet file, it's also added to this file. A new footer (with CRC + trailer) is
+appended, the header's `PARQUET_META_FILE_SIZE` is patched, and the parquet file size is updated in `_txn`.
 
 ## Compaction
 

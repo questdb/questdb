@@ -219,8 +219,23 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return baseCursor == null || baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return baseCursor != null ? baseCursor.sizeEstimate() : -1;
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
     }
 
     @Override
@@ -239,14 +254,10 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
             keyHeap.close();
         }
         // Pre-allocate if size is known
-        long estimatedSize = baseCursor.size();
         long maxEntries = SortKeyEncoder.maxEntries(keyCapBytes, valueCapBytes, keyType);
         long maxEntryMemBytes = maxEntries * entrySize;
-        if (estimatedSize > 0) {
-            if (estimatedSize > maxEntries) {
-                SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes);
-            }
-            entryMem.setCapacity(estimatedSize * longsPerEntry);
+        if (!SortKeyEncoder.presizeEntries(baseCursor, entryMem, maxEntries, longsPerEntry)) {
+            SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
         }
 
         // Collect (key, rowId) entries
@@ -263,22 +274,14 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
                 entryMem.skip(longsPerEntry);
                 count++;
                 if (count * entrySize + keyHeap.getAppendOffset() > maxEntryMemBytes) {
-                    SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes);
+                    SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
                 }
-            }
-        } else if (estimatedSize > 0) {
-            while (baseCursor.hasNext()) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                long addr = entryMem.getAppendAddress();
-                encoder.encode(baseRecord, addr, baseRecord.getRowId());
-                entryMem.skip(longsPerEntry);
-                count++;
             }
         } else {
             while (baseCursor.hasNext()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 if (count >= maxEntries) {
-                    SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes);
+                    SortKeyEncoder.throwSortHeapOverflow(maxEntryMemBytes, true);
                 }
                 entryMem.ensureCapacity(longsPerEntry);
                 long addr = entryMem.getAppendAddress();
@@ -291,9 +294,9 @@ class EncodedSortLightRecordCursor implements DelegatingRecordCursor, RecordCurs
         if (count > 1) {
             if (isVariable) {
                 long heapAddr = keyHeap.getAppendOffset() == 0 ? 0 : keyHeap.addressOf(0);
-                Vect.sortEncodedVarEntries(entryMem.getAddress(), count, heapAddr, parallelThreshold);
+                Vect.sortEncodedVarEntries(entryMem.getAddress(), count, heapAddr, parallelThreshold, 0, 0);
             } else {
-                Vect.sortEncodedEntries(entryMem.getAddress(), count, keyType.keyLength() / Long.BYTES, parallelThreshold);
+                Vect.sortEncodedEntries(entryMem.getAddress(), count, keyType.keyLength() / Long.BYTES, parallelThreshold, 0, 0);
             }
             circuitBreaker.statefulThrowExceptionIfTrippedNoThrottleOrYield();
         }

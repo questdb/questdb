@@ -32,7 +32,7 @@ use crate::parquet_meta_err;
 use crate::row_group::RowGroupBlockReader;
 use crate::types::{
     FooterFeatureFlags, HeaderFeatureFlags, SeqTxn, FOOTER_CHECKSUM_SIZE, FOOTER_FIXED_SIZE,
-    FOOTER_TRAILER_SIZE, HEADER_CRC_AREA_OFF, ROW_GROUP_ENTRY_SIZE,
+    FOOTER_TRAILER_SIZE, HEADER_CRC_AREA_OFF, HEADER_FIXED_SIZE, ROW_GROUP_ENTRY_SIZE,
 };
 
 /// Bloom section size in bytes, derived from header info + the footer's
@@ -68,7 +68,7 @@ fn compute_bloom_section_size(header: &FileHeader, footer_data: &[u8]) -> Parque
 }
 
 fn validate_footer_feature_flags(feature_flags: FooterFeatureFlags) -> ParquetMetaResult<()> {
-    let unknown_required = feature_flags.unknown_required(0);
+    let unknown_required = feature_flags.unknown_required(FooterFeatureFlags::KNOWN_REQUIRED);
     if unknown_required != 0 {
         return Err(parquet_meta_err!(
             ParquetMetaErrorKind::InvalidValue,
@@ -311,6 +311,93 @@ impl<'a> ParquetMetaReader<'a> {
         RowGroupBlockReader::new(block_data, self.header.column_count())
     }
 
+    /// Returns the dedup keys of the first and last row of row group `index`, or `None`
+    /// when the snapshot stores none for it.
+    ///
+    /// Keys are stored once in the row group block's out-of-line region as
+    /// `[u32 first_len][u32 last_len][first][last]` and referenced by a shifted offset
+    /// in the footer. They are in the order of the row group's dedup sort version: the
+    /// non-timestamp keys in column id order, each as bytes that compare like the keys.
+    pub fn row_group_dedup_sort_keys(
+        &self,
+        index: usize,
+    ) -> ParquetMetaResult<Option<(&'a [u8], &'a [u8])>> {
+        let abs_offset = self.footer.row_group_dedup_sort_key_offset_in_pm(index)?;
+        if abs_offset == 0 {
+            return Ok(None);
+        }
+        let footer_offset = usize::try_from(self.footer_offset).map_err(|_| {
+            parquet_meta_err!(
+                ParquetMetaErrorKind::Truncated,
+                "footer offset {} exceeds addressable range",
+                self.footer_offset
+            )
+        })?;
+        let offset = usize::try_from(abs_offset).map_err(|_| {
+            parquet_meta_err!(
+                ParquetMetaErrorKind::Truncated,
+                "dedup sort key offset {} exceeds addressable range",
+                abs_offset
+            )
+        })?;
+        let payload_start = offset.checked_add(8).ok_or_else(|| {
+            parquet_meta_err!(
+                ParquetMetaErrorKind::Truncated,
+                "dedup sort key header offset {} overflows",
+                offset
+            )
+        })?;
+        if offset < HEADER_FIXED_SIZE || payload_start > footer_offset {
+            return Err(parquet_meta_err!(
+                ParquetMetaErrorKind::Truncated,
+                "dedup sort key offset {} out of bounds [{}..{})",
+                offset,
+                HEADER_FIXED_SIZE,
+                footer_offset
+            ));
+        }
+        let first_len =
+            u32::from_le_bytes(self.data[offset..offset + 4].try_into().unwrap()) as usize;
+        let last_len =
+            u32::from_le_bytes(self.data[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        if first_len == 0 || last_len == 0 {
+            return Err(parquet_meta_err!(
+                ParquetMetaErrorKind::InvalidValue,
+                "dedup sort key lengths ({}, {}) must be non-zero at offset {}",
+                first_len,
+                last_len,
+                offset
+            ));
+        }
+        let first_end = payload_start.checked_add(first_len).ok_or_else(|| {
+            parquet_meta_err!(
+                ParquetMetaErrorKind::Truncated,
+                "dedup sort first key length {} overflows",
+                first_len
+            )
+        })?;
+        let last_end = first_end.checked_add(last_len).ok_or_else(|| {
+            parquet_meta_err!(
+                ParquetMetaErrorKind::Truncated,
+                "dedup sort last key length {} overflows",
+                last_len
+            )
+        })?;
+        if last_end > footer_offset {
+            return Err(parquet_meta_err!(
+                ParquetMetaErrorKind::Truncated,
+                "dedup sort keys at {}..{} exceed footer offset {}",
+                offset,
+                last_end,
+                footer_offset
+            ));
+        }
+        Ok(Some((
+            &self.data[payload_start..first_end],
+            &self.data[first_end..last_end],
+        )))
+    }
+
     pub fn parquet_footer_offset(&self) -> u64 {
         self.footer.parquet_footer_offset()
     }
@@ -379,6 +466,17 @@ impl<'a> ParquetMetaReader<'a> {
     /// snapshot (0 if this is the first snapshot in the chain).
     pub fn prev_parquet_meta_file_size(&self) -> u64 {
         self.footer.prev_parquet_meta_file_size()
+    }
+
+    /// Whether readers trust the header's `IS_ASCII` column flags for the row groups of this
+    /// snapshot: it is the first of the chain, whose flags nothing checks, or its footer carries
+    /// [`FooterFeatureFlags::HEADER_ASCII_VALID_BIT`]. Either way the flags can be wrong, see the
+    /// bit. An update that appends a footer cannot clear a header flag, and QuestDB 10.2.0 and
+    /// older appended footers without saying whether the flags still held, so a snapshot they left
+    /// proves nothing about its columns.
+    pub fn is_header_ascii_valid(&self) -> bool {
+        self.footer.prev_parquet_meta_file_size() == 0
+            || self.footer.feature_flags().has_header_ascii_valid()
     }
 
     /// Walks the MVCC chain starting from the latest snapshot to find the
@@ -714,7 +812,7 @@ mod tests {
         // Patch footer feature flags to set an unknown required bit (bit 32).
         let footer_offset = footer_offset_of(&bytes, parquet_meta_file_size);
         let flags_off = footer_offset as usize + FOOTER_FEATURE_FLAGS_OFF;
-        let required_bit: u64 = 1 << 32;
+        let required_bit: u64 = 1 << 33;
         bytes[flags_off..flags_off + 8].copy_from_slice(&required_bit.to_le_bytes());
 
         let err = match ParquetMetaReader::from_file_size(&bytes, parquet_meta_file_size) {
@@ -801,7 +899,7 @@ mod tests {
 
         let latest_footer_offset = footer_offset_of(&updated, updated_meta_size);
         let latest_flags_off = latest_footer_offset as usize + FOOTER_FEATURE_FLAGS_OFF;
-        let required_bit: u64 = 1 << 32;
+        let required_bit: u64 = 1 << 33;
         updated[latest_flags_off..latest_flags_off + 8]
             .copy_from_slice(&required_bit.to_le_bytes());
 
@@ -828,7 +926,7 @@ mod tests {
         assert_eq!(err.kind, ParquetMetaErrorKind::InvalidValue);
         assert_eq!(
             err.msg,
-            "unsupported required footer feature flags [flags=0x100000000]"
+            "unsupported required footer feature flags [flags=0x200000000]"
         );
     }
 
@@ -845,7 +943,7 @@ mod tests {
         let (mut bytes, parquet_meta_file_size) = w.finish().unwrap();
         let footer_offset = footer_offset_of(&bytes, parquet_meta_file_size);
         let flags_off = footer_offset as usize + FOOTER_FEATURE_FLAGS_OFF;
-        let required_bit: u64 = 1 << 32;
+        let required_bit: u64 = 1 << 33;
         bytes[flags_off..flags_off + 8].copy_from_slice(&required_bit.to_le_bytes());
 
         let err = match ParquetMetaReader::find_footer_for_parquet_size(
@@ -859,7 +957,7 @@ mod tests {
         assert_eq!(err.kind, ParquetMetaErrorKind::InvalidValue);
         assert_eq!(
             err.msg,
-            "unsupported required footer feature flags [flags=0x100000000]"
+            "unsupported required footer feature flags [flags=0x200000000]"
         );
     }
 
@@ -1209,5 +1307,63 @@ mod tests {
 
         let reader2 = ParquetMetaReader::from_file_size(&bytes, parquet_meta_file_size).unwrap();
         assert!(reader2.verify_checksum().is_err());
+    }
+
+    #[test]
+    fn dedup_sort_keys_corrupt_offsets_and_lengths_rejected() {
+        let mut w = ParquetMetaWriter::new();
+        w.add_column("a", 0, 5, ColumnFlags::new(), 0, 0, 0, 0);
+        let mut rg = RowGroupBlockBuilder::new(1);
+        rg.set_num_rows(10);
+        rg.set_dedup_sort_version(3);
+        rg.set_dedup_sort_keys(vec![1, 2, 3], vec![4, 5]);
+        w.add_row_group(rg);
+
+        let (bytes, size) = w.finish().unwrap();
+        let reader = ParquetMetaReader::from_file_size(&bytes, size).unwrap();
+        let footer_start = reader.footer_offset() as usize;
+        // Footer layout: FOOTER_FIXED_SIZE + ROW_GROUP_ENTRY_SIZE
+        // + scratchpad entry_count (4) + entry header (code 4 + len 4)
+        // + DEDUP_SORT_SCRATCHPAD_HEADER_SIZE (12) + key_offset_shifted (4).
+        let key_off_field = footer_start
+            + FOOTER_FIXED_SIZE
+            + ROW_GROUP_ENTRY_SIZE
+            + 4
+            + 8
+            + crate::types::DEDUP_SORT_SCRATCHPAD_HEADER_SIZE;
+        let key_abs = reader
+            .footer()
+            .row_group_dedup_sort_key_offset_in_pm(0)
+            .unwrap() as usize;
+        assert_eq!(
+            u32::from_le_bytes(bytes[key_off_field..key_off_field + 4].try_into().unwrap()),
+            (key_abs >> crate::types::BLOCK_ALIGNMENT_SHIFT) as u32
+        );
+
+        // 1. Offset pointing inside the fixed file header (< HEADER_FIXED_SIZE).
+        let mut bad_hdr = bytes.clone();
+        bad_hdr[key_off_field..key_off_field + 4].copy_from_slice(&1u32.to_le_bytes()); // offset 8
+        let r = ParquetMetaReader::from_file_size(&bad_hdr, size).unwrap();
+        assert!(r.row_group_dedup_sort_keys(0).is_err());
+
+        // 2. Offset pointing at or past footer_offset.
+        let mut bad_past = bytes.clone();
+        let past_shifted =
+            ((footer_start as u64) >> crate::types::BLOCK_ALIGNMENT_SHIFT) as u32 + 1;
+        bad_past[key_off_field..key_off_field + 4].copy_from_slice(&past_shifted.to_le_bytes());
+        let r = ParquetMetaReader::from_file_size(&bad_past, size).unwrap();
+        assert!(r.row_group_dedup_sort_keys(0).is_err());
+
+        // 3. Zero first_len at valid offset.
+        let mut bad_zero = bytes.clone();
+        bad_zero[key_abs..key_abs + 4].copy_from_slice(&0u32.to_le_bytes());
+        let r = ParquetMetaReader::from_file_size(&bad_zero, size).unwrap();
+        assert!(r.row_group_dedup_sort_keys(0).is_err());
+
+        // 4. Lengths extending past footer_offset.
+        let mut bad_len = bytes.clone();
+        bad_len[key_abs..key_abs + 4].copy_from_slice(&(size as u32).to_le_bytes());
+        let r = ParquetMetaReader::from_file_size(&bad_len, size).unwrap();
+        assert!(r.row_group_dedup_sort_keys(0).is_err());
     }
 }

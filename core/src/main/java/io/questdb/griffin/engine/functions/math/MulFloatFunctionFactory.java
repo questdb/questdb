@@ -48,12 +48,8 @@ public class MulFloatFunctionFactory implements FunctionFactory {
         final Function right = args.getQuick(1);
         // null * x and x * null always evaluate to null. Fold at construction time so the
         // non-null operand is never read at all at runtime.
-        if (left.isNullConstant()) {
-            Misc.free(right);
-            return FloatConstant.NULL;
-        }
-        if (right.isNullConstant()) {
-            Misc.free(left);
+        if (left.isNullConstant() || right.isNullConstant()) {
+            Misc.freeObjList(args);
             return FloatConstant.NULL;
         }
         return new Func(left, right);

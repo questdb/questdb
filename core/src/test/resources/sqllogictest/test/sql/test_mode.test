@@ -1,0 +1,64 @@
+# name: test/sql/test_mode.test
+# description: Test mode() over groups with NULL values and over -0.0
+# group: [aggregates]
+#
+# Checked against DuckDB's mode(). QuestDB differs on purpose in two places:
+# - -0.0 and 0.0 count as one value in both engines, but QuestDB returns 0.0 where
+#   DuckDB returns the zero it saw first, -0.0 in the cases below.
+# - Among values with the same count, the one returned depends on hash order in both
+#   engines, so every case here has a single most frequent value.
+
+statement ok
+CREATE TABLE m (k SYMBOL, v VARCHAR, s STRING, y SYMBOL, l LONG, d DOUBLE);
+
+statement ok
+INSERT INTO m VALUES
+    ('nulls', NULL, NULL, NULL, NULL, NULL),
+    ('nulls', NULL, NULL, NULL, NULL, NULL),
+    ('mixed', 'a', 'a', 'a', 1, 1.5),
+    ('mixed', NULL, NULL, NULL, NULL, NULL),
+    ('mixed', 'a', 'a', 'a', 1, 1.5),
+    ('mixed', NULL, NULL, NULL, NULL, NULL),
+    ('mixed', 'b', 'b', 'b', 2, 2.5);
+
+# a group of only NULL values has a NULL mode
+query TTTTIR
+SELECT k, mode(v), mode(s), mode(y), mode(l), mode(d) FROM m ORDER BY k
+----
+mixed a a a 1 1.500000
+nulls NULL NULL NULL NULL NULL
+
+query TTTIR
+SELECT mode(v), mode(s), mode(y), mode(l), mode(d) FROM m WHERE k = 'nulls'
+----
+NULL NULL NULL NULL NULL
+
+query TTTIR
+SELECT mode(v), mode(s), mode(y), mode(l), mode(d) FROM m WHERE k = 'none'
+----
+NULL NULL NULL NULL NULL
+
+statement ok
+CREATE TABLE z (g SYMBOL, d DOUBLE);
+
+statement ok
+INSERT INTO z VALUES
+    ('mix', -1.0 * 0.0),
+    ('mix', -1.0 * 0.0),
+    ('mix', -1.0 * 0.0),
+    ('mix', 0.0),
+    ('mix', 0.0),
+    ('mix', 1.0),
+    ('mix', 1.0),
+    ('mix', 1.0),
+    ('mix', 1.0),
+    ('neg', -1.0 * 0.0),
+    ('neg', -1.0 * 0.0);
+
+# three -0.0 and two 0.0 are five equal values, which outnumber four 1.0;
+# DuckDB returns -0.0 for both groups
+query TR
+SELECT g, mode(d) FROM z ORDER BY g
+----
+mix 0.000000
+neg 0.000000

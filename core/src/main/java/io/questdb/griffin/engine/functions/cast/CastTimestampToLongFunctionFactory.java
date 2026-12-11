@@ -32,6 +32,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class CastTimestampToLongFunctionFactory implements FunctionFactory {
@@ -48,6 +49,7 @@ public class CastTimestampToLongFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 
@@ -64,6 +66,11 @@ public class CastTimestampToLongFunctionFactory implements FunctionFactory {
         @Override
         public Function getTimestampArg() {
             return arg;
+        }
+
+        @Override
+        public boolean preservesTimestampOrder() {
+            return true;
         }
 
         @Override

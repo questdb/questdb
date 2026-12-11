@@ -55,6 +55,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8Sink;
+import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -92,6 +93,20 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
 
     public static Status classifyFailureStatus(SqlExecutionCircuitBreaker circuitBreaker) {
         return circuitBreaker.checkIfTrippedNoThrottle() ? Status.CANCELLED : Status.FAILED;
+    }
+
+    /**
+     * The select text that reads a whole table, for an export that materializes through a temp table. The table
+     * name has to go in quoted: a name that needs quoting, such as {@code my table}, otherwise parses as table
+     * {@code my} aliased {@code table}, which exports a DIFFERENT table when one named {@code my} exists and
+     * fails asynchronously when it does not. Nothing inside the name needs escaping - a double quote is one of
+     * the characters {@link io.questdb.cairo.TableUtils#isValidTableName} rejects, so a table name never holds
+     * one.
+     */
+    public static String selectAllText(CharSequence tableName) {
+        final StringSink sink = Misc.getThreadLocalSink();
+        sink.putAscii("SELECT * FROM \"").put(tableName).putAscii('"');
+        return sink.toString();
     }
 
     public static void validateBloomFilterColumns(@Nullable CharSequence columns, RecordMetadata meta, int position) throws SqlException {
@@ -364,6 +379,14 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         this.createOp = createOp;
     }
 
+    /**
+     * Sets whether the rows that the export streams descend by the timestamp, so that the writer marks the file's
+     * designated timestamp descending rather than ascending. Takes effect at the next set-up of the stream exporter.
+     */
+    public void setDescending(boolean descending) {
+        this.descending = descending;
+    }
+
     public void setMemoryTracker(@Nullable MemoryTracker memoryTracker) {
         this.memoryTracker = memoryTracker;
         streamPartitionParquetExporter.setMemoryTracker(memoryTracker);
@@ -398,6 +421,18 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
 
     public void setWriteCallback(@Nullable StreamWriteParquetCallBack writeCallback) {
         this.writeCallback = writeCallback;
+    }
+
+    // The zero-copy paths hand raw page addresses to the streaming writer. A custom
+    // (Delta) frame has none, so reading it would export wrong rows or abort the JVM.
+    // Callers route such cursors row by row; this catches a path that does not.
+    static void checkRawPageFrame(PageFrame frame) {
+        if (frame.getPartitionFrameState() != 0) {
+            throw CairoException.critical(0)
+                    .put("parquet export cannot read a custom page frame [partitionIndex=")
+                    .put(frame.getPartitionIndex())
+                    .put(']');
+        }
     }
 
     protected static void parseBloomFilterColumnIndexes(CharSequence columns, RecordMetadata meta, DirectIntList indexes, int bloomFilterColumnsPosition) {
@@ -477,6 +512,7 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
     public class StreamPartitionParquetExporter implements Mutable, QuietCloseable {
         // Buffer header size: [8 bytes data_len][8 bytes rows_written_to_row_groups]
         private static final int BUFFER_HEADER_SIZE = 2 * Long.BYTES;
+        private final ParquetExportColumnResolver parquetColumnResolver = new ParquetExportColumnResolver();
         private DirectIntList bloomFilterColumnIndexes = new DirectIntList(16, MemoryTag.NATIVE_PARQUET_EXPORTER, true);
         private DirectLongList columnData = new DirectLongList(32, MemoryTag.NATIVE_PARQUET_EXPORTER, true);
         private DirectLongList columnMetadata = new DirectLongList(32, MemoryTag.NATIVE_PARQUET_EXPORTER, true);
@@ -488,6 +524,8 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
         private DirectIntList decodeColumns = new DirectIntList(32, MemoryTag.NATIVE_PARQUET_EXPORTER, true);
         private RowGroupBuffers decodeRowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_EXPORTER, true);
         private boolean exportFinished = false;
+        // Reused per Parquet frame: the file column of each exported column, see ParquetExportColumnResolver.
+        private DirectIntList parquetColumns = new DirectIntList(16, MemoryTag.NATIVE_PARQUET_EXPORTER, true);
         // Cumulative count of rows written to Parquet row groups by Rust.
         // Used to determine when partition memory can be safely released.
         private long rowsWrittenToRowGroups = 0;
@@ -506,6 +544,7 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
             cleanupFailure = Misc.freeBestEffort(cleanupFailure, columnMetadata);
             cleanupFailure = Misc.freeBestEffort(cleanupFailure, bloomFilterColumnIndexes);
             cleanupFailure = Misc.freeBestEffort(cleanupFailure, decodeColumns);
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, parquetColumns);
             try {
                 closeWriter();
             } catch (Throwable th) {
@@ -544,6 +583,9 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
             final DirectIntList decodeColumns = this.decodeColumns;
             this.decodeColumns = null;
             cleanupFailure = Misc.freeBestEffort(cleanupFailure, decodeColumns);
+            final DirectIntList parquetColumns = this.parquetColumns;
+            this.parquetColumns = null;
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, parquetColumns);
             final RowGroupBuffers decodeRowGroupBuffers = this.decodeRowGroupBuffers;
             this.decodeRowGroupBuffers = null;
             cleanupFailure = Misc.freeBestEffort(cleanupFailure, decodeRowGroupBuffers);
@@ -677,9 +719,13 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
          * Unified writer setup for all export modes.
          *
          * @param meta          column metadata to encode
-         * @param pfc           page frame cursor for SYMBOL table lookup (null when cursor-based)
+         * @param pfc           page frame cursor for SYMBOL table lookup, or null for the cursor-based path,
+         *                      whose SYMBOL columns take the plain type, never the no-null hint, since a cursor
+         *                      can return a NULL symbol that the table's symbol map does not hold, and whose
+         *                      writer builds each row group's symbol dictionary from the symbols it uses
          * @param baseColumnMap per-output-column base index for hybrid path, or null for
          *                      direct/temp-table path (where every column is a real table column)
+         *                      and for the cursor-based path
          */
         public void setUp(RecordMetadata meta, PageFrameCursor pfc, IntList baseColumnMap) {
             metadata = meta;
@@ -705,7 +751,9 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
                 // real table column.  In the hybrid path (baseColumnMap != null)
                 // only pass-through columns (baseColumnMap >= 0) qualify;
                 // in the direct path (baseColumnMap == null) every column is real.
+                // The cursor-based path (pfc == null) has none.
                 boolean isPassThroughSymbol = ColumnType.isSymbol(columnType)
+                        && pfc != null
                         && (baseColumnMap == null || baseColumnMap.getQuick(i) >= 0);
 
                 if (isPassThroughSymbol) {
@@ -760,7 +808,8 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
                     bloomFilterIndexesPtr,
                     bloomFilterCount,
                     fpp,
-                    0.0
+                    0.0,
+                    pfc == null
             );
         }
 
@@ -783,6 +832,7 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
 
         public void writePageFrame(PageFrameCursor frameCursor, PageFrame frame) throws Exception {
             assert streamWriter != -1 && writeCallback != null;
+            checkRawPageFrame(frame);
             if (frame.getFormat() == PartitionFormat.NATIVE) {
                 columnData.clear();
                 final long frameRowCount = frame.getPartitionHi() - frame.getPartitionLo();
@@ -858,6 +908,12 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
 
                 final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_EXPORTER);
                 final ParquetDecoder parquetDecoder = frame.getParquetDecoder();
+                // The file keeps its own columns in its own order; read each exported column
+                // from the file column that holds it.
+                parquetColumns.reopen();
+                parquetColumns.clear();
+                parquetColumnResolver.resolve(frameCursor, metadata, parquetDecoder, parquetColumns);
+                final int parquetColumnCount = (int) parquetColumns.size();
                 if (parquetDecoder.getFileAddr() != 0) {
                     // The parquet file is mapped locally, so fast-copy the row group bytes
                     // straight from the mmap.
@@ -867,6 +923,8 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
                             columnData.getAddress(),
                             parquetDecoder.getFileAddr(),
                             parquetDecoder.getFileSize(),
+                            parquetColumns.getAddress(),
+                            parquetColumnCount,
                             frame.getParquetRowGroup(),
                             frame.getParquetRowGroupLo(),
                             frame.getParquetRowGroupHi()
@@ -879,6 +937,8 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
                         buffer = writeStreamingParquetChunkFromRowGroup(
                                 streamWriter,
                                 allocator,
+                                0,
+                                0,
                                 0,
                                 0,
                                 0,
@@ -899,11 +959,14 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
                     if (rowCount > 0) {
                         decodeColumns.reopen();
                         decodeColumns.clear();
-                        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-                            // Materialized column types only (never VARCHAR_SLICE) so the decoded
-                            // buffers are self-owned and survive the decode-resource release below.
-                            decodeColumns.add(i);
-                            decodeColumns.add(metadata.getColumnType(i));
+                        for (int i = 0; i < parquetColumnCount; i++) {
+                            final int parquetColumn = parquetColumns.get(i);
+                            if (parquetColumn != ParquetExportColumnResolver.ABSENT) {
+                                // Materialized column types only (never VARCHAR_SLICE) so the decoded
+                                // buffers are self-owned and survive the decode-resource release below.
+                                decodeColumns.add(parquetColumn);
+                                decodeColumns.add(metadata.getColumnType(i));
+                            }
                         }
                         decodeRowGroupBuffers.reopen();
                         parquetDecoder.decodeRowGroup(decodeRowGroupBuffers, decodeColumns, frame.getParquetRowGroup(), rowLo, rowHi);
@@ -914,6 +977,8 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
                                     allocator,
                                     columnData.getAddress(),
                                     decodeRowGroupBuffers.ptr(),
+                                    parquetColumns.getAddress(),
+                                    parquetColumnCount,
                                     rowCount
                             );
                             while (buffer != 0) {
@@ -924,6 +989,8 @@ public class CopyExportRequestTask implements Mutable, QuietCloseable {
                                 buffer = writeStreamingParquetChunkFromRowGroupBuffers(
                                         streamWriter,
                                         allocator,
+                                        0,
+                                        0,
                                         0,
                                         0,
                                         0

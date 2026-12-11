@@ -66,7 +66,6 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
     private static volatile Runnable constructorFailureHookForTesting;
     private static final PageFrameReducer REDUCER = AsyncFilteredRecordCursorFactory::filter;
     private RecordCursorFactory base;
-    private final SCSequence collectSubSeq = new SCSequence();
     private AsyncFilteredRecordCursor cursor;
     private Function filter;
     private final ExpressionNode filterExpr;
@@ -198,8 +197,7 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         int baseOrder = base.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
         final int order;
         if (limitLoFunction != null) {
-            limitLoFunction.init(frameSequence.getSymbolTableSource(), executionContext);
-            rowsRemaining = limitLoFunction.getLong(null);
+            rowsRemaining = readLimitLo(executionContext);
             // A NULL limit means "no limit", matching the unfiltered path (an unset LIMIT :lim
             // bind variable reaches here as NULL). Numbers.LONG_NULL is Long.MIN_VALUE, so it has
             // to be recognised before the sign flip below: negating it overflows back to a
@@ -231,11 +229,11 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
             if (negativeLimitRows == null) {
                 negativeLimitRows = new DirectLongList(maxNegativeLimit, MemoryTag.NATIVE_OFFLOAD);
             }
-            negativeLimitCursor.of(execute(executionContext, collectSubSeq, order), rowsRemaining, negativeLimitRows);
+            negativeLimitCursor.of(execute(executionContext, null, order), rowsRemaining, negativeLimitRows);
             return negativeLimitCursor;
         }
 
-        cursor.of(execute(executionContext, collectSubSeq, order), rowsRemaining);
+        cursor.of(execute(executionContext, null, order), rowsRemaining);
         return cursor;
     }
 
@@ -276,6 +274,11 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
     }
 
     @Override
+    public boolean hasTableScanTimestamp() {
+        return base.hasTableScanTimestamp();
+    }
+
+    @Override
     public boolean implementsLimit() {
         return limitLoFunction != null;
     }
@@ -313,8 +316,7 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         int order;
         if (limitLoFunction != null) {
             try {
-                limitLoFunction.init(frameSequence.getSymbolTableSource(), sink.getExecutionContext());
-                rowsRemaining = limitLoFunction.getLong(null);
+                rowsRemaining = readLimitLo(sink.getExecutionContext());
             } catch (Exception e) {
                 rowsRemaining = Long.MAX_VALUE;
             }
@@ -365,7 +367,7 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = task.getFrameRowCount();
+        long frameRowCount = task.getFrameRowCount();
         final AsyncFilterAtom atom = task.getFrameSequence(AsyncFilterAtom.class).getAtom();
 
         final boolean isParquetFrame = task.isParquetFrame();
@@ -380,8 +382,12 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
                 frameMemory = task.populateFrameMemory(atom.getFilterUsedColumnIndexes());
+                // A frame whose row count is inexact reports its decoded count once populated.
+                frameRowCount = task.getFrameRowCount();
             } else {
                 frameMemory = task.populateFrameMemory();
+                // A frame whose row count is inexact reports its decoded count once populated.
+                frameRowCount = task.getFrameRowCount();
             }
             record.init(frameMemory);
 
@@ -499,5 +505,16 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, filter);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, limitLoFunction);
         CairoException.rethrowCleanupFailure(cleanupFailure);
+    }
+
+    // Each call reads the limit once, so it releases the function's cursor state as soon as it has
+    // the value.
+    private long readLimitLo(SqlExecutionContext executionContext) throws SqlException {
+        try {
+            limitLoFunction.init(frameSequence.getSymbolTableSource(), executionContext);
+            return limitLoFunction.getLong(null);
+        } finally {
+            limitLoFunction.cursorClosed();
+        }
     }
 }

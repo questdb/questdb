@@ -32,6 +32,7 @@ import io.questdb.cairo.IndexFrameCursor;
 import io.questdb.cairo.sql.RowCursor;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
@@ -55,6 +56,7 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
     @TestOnly
     public static final AtomicLong testRangeCountBlockHops = new AtomicLong();
     private static final Log LOG = LogFactory.getLog(BitmapIndexFwdReader.class);
+    private final AllMatchFrameCursor allMatchFrameCursor = new AllMatchFrameCursor();
     private final ObjList<Cursor> freeCursors = new ObjList<>();
     private final ObjList<NullCursor> freeNullCursors = new ObjList<>();
     private final RangeCountSeeker rangeCountSeeker = new RangeCountSeeker();
@@ -149,7 +151,7 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
         long valueCount;
         long firstValueBlockOffset;
         long lastValueBlockOffset;
-        final long deadline = clock.getTicks() + spinLockTimeoutMs;
+        long deadline = DEADLINE_UNARMED;
         while (true) {
             valueCount = keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_VALUE_COUNT);
 
@@ -164,7 +166,9 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
                 }
             }
 
-            if (clock.getTicks() > deadline) {
+            if (deadline == DEADLINE_UNARMED) {
+                deadline = clock.getTicks() + spinLockTimeoutMs;
+            } else if (clock.getTicks() > deadline) {
                 LOG.error().$(INDEX_CORRUPT).$(" [timeout=").$(spinLockTimeoutMs).$("ms, key=").$(key).$(", offset=").$(offset).$(']').$();
                 throw CairoException.critical(0).put(INDEX_CORRUPT);
             }
@@ -263,9 +267,40 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
 
     @Override
     public IndexFrameCursor getFrameCursor(int key, long minRowId, long maxRowId) {
+        return getFrameCursor(key, minRowId, maxRowId, null, null);
+    }
+
+    @Override
+    public IndexFrameCursor getFrameCursor(
+            int key,
+            long minRowId,
+            long maxRowId,
+            SourceRowResolver sourceRows,
+            DirectLongList frameRows
+    ) {
         stampOperatingThread();
         if (key >= keyCount) {
             updateKeyCount();
+        }
+
+        if (key == 0 && columnTop > 0 && minRowId < columnTop && minRowId <= maxRowId) {
+            if (maxRowId < columnTop) {
+                return allMatchFrameCursor.reset();
+            }
+            if (frameRows != null) {
+                NullCursor nc;
+                if (freeNullCursors.size() > 0) {
+                    nc = freeNullCursors.popLast();
+                    nc.isPooled = false;
+                } else {
+                    nc = new NullCursor();
+                }
+                nc.nullPos = minRowId;
+                nc.nullCount = columnTop;
+                nc.frameRows = frameRows;
+                nc.of(key, minRowId, maxRowId, keyCount);
+                return nc;
+            }
         }
 
         if (key < keyCount) {
@@ -294,8 +329,26 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
         }
     }
 
+    private static final class AllMatchFrameCursor implements IndexFrameCursor {
+        private boolean ready;
+
+        @Override
+        public IndexFrame nextIndexFrame() {
+            if (ready) {
+                ready = false;
+                return IndexFrame.ALL_MATCH;
+            }
+            return IndexFrame.NULL_INSTANCE;
+        }
+
+        private AllMatchFrameCursor reset() {
+            ready = true;
+            return this;
+        }
+    }
+
     private class Cursor implements RowCursor, IndexFrameCursor {
-        private final IndexFrame indexFrame = new IndexFrame();
+        protected final IndexFrame indexFrame = new IndexFrame();
         protected long next;
         protected long position;
         protected long valueCount;
@@ -394,7 +447,7 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
                 long valueCount;
                 long valueBlockOffset;
                 long lastValueBlockOffset;
-                final long deadline = clock.getTicks() + spinLockTimeoutMs;
+                long deadline = DEADLINE_UNARMED;
                 while (true) {
                     valueCount = keyMem.getLong(offset + BitmapIndexUtils.KEY_ENTRY_OFFSET_VALUE_COUNT);
 
@@ -409,7 +462,9 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
                         }
                     }
 
-                    if (clock.getTicks() > deadline) {
+                    if (deadline == DEADLINE_UNARMED) {
+                        deadline = clock.getTicks() + spinLockTimeoutMs;
+                    } else if (clock.getTicks() > deadline) {
                         LOG.error().$(INDEX_CORRUPT).$(" [timeout=").$(spinLockTimeoutMs).$("ms, key=").$(key).$(", offset=").$(offset).$(']').$();
                         throw CairoException.critical(0).put(INDEX_CORRUPT);
                     }
@@ -430,11 +485,13 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
     }
 
     private class NullCursor extends Cursor {
+        private DirectLongList frameRows;
         private long nullCount;
         private long nullPos;
 
         @Override
         public void close() {
+            frameRows = null;
             // See Cursor.close(): re-pool only on the reader's operating thread.
             if (!isPooled && isOperatingThread() && freeNullCursors.size() < MAX_CACHED_FREE_CURSORS) {
                 isPooled = true;
@@ -449,6 +506,21 @@ public class BitmapIndexFwdReader extends AbstractBitmapIndexReader {
                 return true;
             }
             return super.hasNext();
+        }
+
+        @Override
+        public IndexFrame nextIndexFrame() {
+            if (nullPos < nullCount) {
+                final DirectLongList rows = frameRows;
+                frameRows = null;
+                rows.reopen();
+                rows.clear();
+                while (nullPos < nullCount) {
+                    rows.add(nullPos++);
+                }
+                return indexFrame.of(rows.getAddress(), rows.size());
+            }
+            return super.nextIndexFrame();
         }
     }
 
