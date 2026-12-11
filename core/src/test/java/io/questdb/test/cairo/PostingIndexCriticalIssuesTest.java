@@ -6022,6 +6022,77 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testParquetLastTransitionPublishesPostingSealPurgesLeftInOutbox() throws Exception {
+        // the suite turns merge-append on; the writer holds the native partition and its indexers open only on the production default
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        assertMemoryLeak(() -> {
+            final String tableName = "posting_parquet_transition";
+            final long partitionTimestamp = MicrosFormatUtils.parseTimestamp("2022-02-25T00:00:00.000000Z");
+            execute("CREATE TABLE " + tableName + " (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING, sym2 SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO " + tableName + " SELECT timestamp_sequence('2022-02-25', 1_000_000L), 'a', 'a' FROM long_sequence(500)");
+            drainWalQueue();
+            TableToken tableToken = engine.verifyTableName(tableName);
+            ObjList<PostingSealFileNames> oldFiles = new ObjList<>();
+            for (int i = 0; i < 2; i++) {
+                oldFiles.add(resolvePostingSealFileNames(tableName, i == 0 ? "sym" : "sym2", null, partitionTimestamp, -1L));
+                assertPostingSealFilesExist(oldFiles.getQuick(i), true);
+            }
+            drainPostingSealPurgeQueue();
+            fillPostingSealPurgeQueue(tableToken);
+            try {
+                // Each in-order commit adds one generation to the writer's live indexes, and the commit that brings
+                // them to PostingIndexUtils.MAX_GEN_COUNT generations seals them on the writer thread. That seal
+                // supersedes the files of the first commit.
+                final long secondBatchStart = MicrosFormatUtils.parseTimestamp("2022-02-25T01:00:00.000000Z");
+                for (int i = 0; i < 250; i++) {
+                    execute("INSERT INTO " + tableName + " SELECT timestamp_sequence(" + (secondBatchStart + i * 2_000_000L) + ", 1_000_000L), 'a', 'a' FROM long_sequence(2)");
+                    drainWalQueue();
+                }
+                ObjList<PostingSealFileNames> liveFiles = new ObjList<>();
+                for (int i = 0; i < 2; i++) {
+                    liveFiles.add(resolvePostingSealFileNames(tableName, i == 0 ? "sym" : "sym2", null, partitionTimestamp, -1L));
+                    Assert.assertNotEquals("test setup: the in-order commits must publish a new seal", oldFiles.getQuick(i).sealTxn, liveFiles.getQuick(i).sealTxn);
+                    // the full queue refused the purge, so it waits in the indexer's outbox
+                    assertPostingSealFilesExist(oldFiles.getQuick(i), true);
+                }
+
+                execute("ALTER TABLE " + tableName + " SET FORMAT PARQUET");
+                drainWalQueue();
+
+                // Consume the backlog before the transition, so the queue has room when the transition close
+                // drains the outbox entries that the full queue refused earlier. The job stays open until
+                // the later commits.
+                try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
+                    runPostingSealPurgeJob(purgeJob);
+                    execute("INSERT INTO " + tableName + " VALUES ('2022-02-26T00:00:00', 'b', 'b')");
+                    drainWalQueue();
+                    Assert.assertFalse("transition must not suspend WAL", engine.getTableSequencerAPI().isSuspended(tableToken));
+                    try (TableReader reader = engine.getReader(tableToken)) {
+                        Assert.assertFalse(reader.getTxFile().isPartitionParquet(0));
+                        Assert.assertTrue(reader.getTxFile().isPartitionParquet(1));
+                    }
+                    execute("INSERT INTO " + tableName + " VALUES ('2022-02-26T00:00:01', 'c', 'c')");
+                    drainWalQueue();
+                    // The commits above span more than one adaptive save point interval, so a save point can still
+                    // pin a txn the superseded files cover. Both save points must move past them before the purge.
+                    completeDurableEpoch(tableName);
+                    runPostingSealPurgeJob(purgeJob);
+                }
+                assertQuery("SELECT count() FROM " + tableName).noLeakCheck().noRandomAccess().expectSize().returns("count\n1002\n");
+                for (int i = 0; i < 2; i++) {
+                    String columnName = i == 0 ? "sym" : "sym2";
+                    assertQuery("SELECT count() FROM " + tableName + " WHERE " + columnName + " = 'a'")
+                            .noLeakCheck().noRandomAccess().expectSize().returns("count\n1000\n");
+                    assertPostingSealFilesExist(liveFiles.getQuick(i), true);
+                    assertPostingSealFilesExist(oldFiles.getQuick(i), false);
+                }
+            } finally {
+                drainPostingSealPurgeQueue();
+            }
+        });
+    }
+
     /**
      * Concurrent-read integration test for the parquet reseal value-file reclaim
      * (deferPostingSealPurges -> scoreboard-gated PostingSealPurgeJob).
