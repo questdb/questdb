@@ -122,8 +122,18 @@ public class ParallelDayIntervalFunctionTest extends BaseFunctionFactoryTest {
                         ctx.setJitMode(jitMode);
                         if (isParallel) {
                             assertCopiedPerSlot(compiler, ctx, query, FILTER);
+                            assertQuery(query)
+                                    .withEngine(engine)
+                                    .withContext(ctx)
+                                    .noLeakCheck()
+                                    .assertsPlanContaining(ASYNC_FILTER);
+                        } else {
+                            assertQuery(query)
+                                    .withEngine(engine)
+                                    .withContext(ctx)
+                                    .noLeakCheck()
+                                    .assertsPlanNotContaining("Async");
                         }
-                        assertPlan(compiler, ctx, query, isParallel, ASYNC_FILTER);
                         TestUtils.assertSqlCursors(compiler, ctx, "SELECT x FROM t WHERE x % 2 = 0", query, LOG);
                     }
                 }
@@ -356,8 +366,11 @@ public class ParallelDayIntervalFunctionTest extends BaseFunctionFactoryTest {
             final String windowJoin = "SELECT p.ts, p.x, sum(q.v) sv FROM t p WINDOW JOIN q ON (sym) "
                     + "RANGE BETWEEN 1 SECOND PRECEDING AND 1 SECOND FOLLOWING WHERE ";
             assertCopiedPerSlot(compiler, ctx, windowJoin + even, WINDOW_JOIN_MASTER_FILTER);
-            assertPlan(compiler, ctx, windowJoin + even, true, "Async Window Fast Join workers: 4");
-            assertPlan(compiler, ctx, windowJoin + even, true, "master filter: today(S)=today()");
+            assertQuery(windowJoin + even)
+                    .withEngine(engine)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Async Window Fast Join workers: 4", "master filter: today(S)=today()");
             TestUtils.assertSqlCursors(compiler, ctx, windowJoin + "p.x % 2 = 0", windowJoin + even, LOG);
             final String horizonJoin = "SELECT h.offset, count() c FROM t p HORIZON JOIN q ON (p.sym = q.sym) LIST (0s, 1s) AS h WHERE ";
             assertCopiedPerSlot(compiler, ctx, horizonJoin + even + " ORDER BY 1", HORIZON_JOIN_FILTER);
@@ -386,7 +399,11 @@ public class ParallelDayIntervalFunctionTest extends BaseFunctionFactoryTest {
             };
             for (String filter : filters) {
                 assertSharedBySlots(compiler, ctx, filter, FILTER);
-                assertPlan(compiler, ctx, filter, true, ASYNC_FILTER);
+                assertQuery(filter)
+                        .withEngine(engine)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .assertsPlanContaining(ASYNC_FILTER);
                 TestUtils.assertSqlCursors(compiler, ctx, "SELECT x FROM t WHERE x % 2 = 0", filter, LOG);
             }
             final String topK = "SELECT x FROM t WHERE (today('Pacific/Auckland') != today()) = (x % 2 = 0) ORDER BY x DESC LIMIT 5";
@@ -523,14 +540,20 @@ public class ParallelDayIntervalFunctionTest extends BaseFunctionFactoryTest {
 
     @Test
     public void testSymbolPatternResidual() throws Exception {
-        runWithPool((_, compiler, ctx) -> {
+        runWithPool((engine, compiler, ctx) -> {
             // The index on s covers no column. A residual that the workers cannot share takes the
             // scan path that gives every worker its own filter, and the pattern index route goes.
             final String query = "SELECT x FROM t WHERE s ~ '^al' AND " + evenPredicate("today", "x");
-            final StringSink plan = new StringSink();
-            TestUtils.printSql(compiler, ctx, "EXPLAIN " + query, plan);
-            TestUtils.assertNotContains(plan, "AdaptiveSymbolPattern");
-            TestUtils.assertContains(plan, ASYNC_FILTER);
+            assertQuery(query)
+                    .withEngine(engine)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("AdaptiveSymbolPattern");
+            assertQuery(query)
+                    .withEngine(engine)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .assertsPlanContaining(ASYNC_FILTER);
             assertCopiedPerSlot(compiler, ctx, query, FILTER);
             TestUtils.assertSqlCursors(compiler, ctx, "SELECT x FROM t WHERE s = 'alpha' AND x % 2 = 0", query, LOG);
         });
@@ -547,10 +570,11 @@ public class ParallelDayIntervalFunctionTest extends BaseFunctionFactoryTest {
                     """, ctx);
             // the covering index keeps the pattern scan, whose filter gives every worker a copy of the residual
             final String query = "SELECT x FROM t_cov WHERE s ~ '^al' AND " + evenPredicate("today", "x");
-            final StringSink plan = new StringSink();
-            TestUtils.printSql(compiler, ctx, "EXPLAIN " + query, plan);
-            TestUtils.assertContains(plan, ASYNC_FILTER);
-            TestUtils.assertContains(plan, "AdaptiveSymbolPattern");
+            assertQuery(query)
+                    .withEngine(engine)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .assertsPlanContaining(ASYNC_FILTER, "AdaptiveSymbolPattern");
             assertCopiedPerSlot(compiler, ctx, query, FILTER);
             TestUtils.assertSqlCursors(compiler, ctx, "SELECT x FROM t WHERE s = 'alpha' AND x % 2 = 0", query, LOG);
         });
@@ -671,16 +695,6 @@ public class ParallelDayIntervalFunctionTest extends BaseFunctionFactoryTest {
     private static void assertCursor(RecordCursorFactory factory, SqlExecutionContext ctx, String expected) throws SqlException {
         try (RecordCursor cursor = factory.getCursor(ctx)) {
             TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
-        }
-    }
-
-    private static void assertPlan(SqlCompiler compiler, SqlExecutionContext ctx, String query, boolean isParallel, String parallelPlan) throws SqlException {
-        final StringSink plan = new StringSink();
-        TestUtils.printSql(compiler, ctx, "EXPLAIN " + query, plan);
-        if (isParallel) {
-            TestUtils.assertContains(plan, parallelPlan);
-        } else {
-            TestUtils.assertNotContains(plan, "Async");
         }
     }
 

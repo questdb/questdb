@@ -218,7 +218,12 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                             Assert.assertFalse(cursor.hasNext());
                         }
                     }
-                    assertSql(context, "SELECT count() FROM t", "count\n10000\n");
+                    assertQuery("SELECT count() FROM t")
+                            .withContext(context)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n10000\n");
                 }
             } finally {
                 testMicrosClock = defaultMicrosecondClock;
@@ -274,23 +279,22 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                                 Row forward scan
                                 Frame forward scan on: t
                     """;
-            assertPlan(filter + "LIMIT 3", "Limit value: 3 skip-rows-max: 0 take-rows-max: 3\n" + scan);
-            assertPlan(filter + "LIMIT 0", "Limit value: 0 skip-rows-max: 0 take-rows-max: 0\n" + scan);
-            assertPlan(filter + "LIMIT null::long", "Limit value: nullL\n" + scan);
-            assertPlan(filter + "LIMIT null::int", "Limit value: null\n" + scan);
+            assertQuery(filter + "LIMIT 3").noLeakCheck().assertsPlan("Limit value: 3 skip-rows-max: 0 take-rows-max: 3\n" + scan);
+            assertQuery(filter + "LIMIT 0").noLeakCheck().assertsPlan("Limit value: 0 skip-rows-max: 0 take-rows-max: 0\n" + scan);
+            assertQuery(filter + "LIMIT null::long").noLeakCheck().assertsPlan("Limit value: nullL\n" + scan);
+            assertQuery(filter + "LIMIT null::int").noLeakCheck().assertsPlan("Limit value: null\n" + scan);
             // the two-argument forms count the rows with one evaluation and return those of another, at the PR base
             // as well: bug-negative-limit-rewind-unstable-filter
-            assertPlan(filter + "LIMIT -5, -2", "Limit left: -5 right: -2 skip-rows: baseRows-5 take-rows-max: 3\n" + scan);
-            assertPlan(filter + "LIMIT 2, -2", "Limit left: 2 right: -2 skip-rows-max: 2 take-rows: baseRows-4\n" + scan);
-            assertPlan(
-                    "SELECT x, sym FROM t WHERE rnd_double() < 0.5 LATEST ON ts PARTITION BY sym LIMIT -3",
-                    """
+            assertQuery(filter + "LIMIT -5, -2").noLeakCheck().assertsPlan("Limit left: -5 right: -2 skip-rows: baseRows-5 take-rows-max: 3\n" + scan);
+            assertQuery(filter + "LIMIT 2, -2").noLeakCheck().assertsPlan("Limit left: 2 right: -2 skip-rows-max: 2 take-rows: baseRows-4\n" + scan);
+            assertQuery("SELECT x, sym FROM t WHERE rnd_double() < 0.5 LATEST ON ts PARTITION BY sym LIMIT -3")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
                                 LatestByDeferredListValuesFiltered
                                   filter: rnd_double()<0.5
                                     Frame backward scan on: t
-                            """
-            );
+                            """);
 
             final long s0 = 41;
             final long s1 = 43;
@@ -301,7 +305,10 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                         headModel(s0, s1, rangeOf(1, ROW_COUNT), 0.5, 3),
                         readLongs(filter + "LIMIT 3")
                 );
-                Assert.assertEquals(new LongList(), readLongs(filter + "LIMIT 0"));
+                assertQuery(filter + "LIMIT 0")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("x\n");
             } finally {
                 sqlExecutionContext.setRandom(null);
             }
@@ -686,7 +693,7 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                     for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
                         sqlExecutionContext.setParallelFilterEnabled(isParallel);
                         sqlExecutionContext.setJitMode(mode);
-                        assertPlan(query, """
+                        assertQuery(query).noLeakCheck().assertsPlan("""
                                 Filter
                                   limit: 3
                                   filter: rnd_double()<0.5
@@ -782,31 +789,40 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                 sqlExecutionContext.setRandom(null);
             }
 
-            // a LIMIT that cannot be negative, and no LIMIT, keep the serial filter
-            assertPlan("SELECT x FROM ci WHERE sym = 'A' AND rnd_double() < 2 LIMIT 3", """
-                    Limit value: 3 skip-rows-max: 0 take-rows-max: 3
-                        SelectedRecord
-                            Filter filter: rnd_double()<2
-                                CoveringIndex on: sym with: x
-                                  filter: sym='A'
-                    """);
-            Assert.assertEquals(rangeOf(3, 9, 3), readLongs("SELECT x FROM ci WHERE sym = 'A' AND rnd_double() < 2 LIMIT 3"));
-            assertPlan("SELECT x FROM ci WHERE sym = 'A' AND rnd_double() < 2", """
-                    SelectedRecord
-                        Filter filter: rnd_double()<2
-                            CoveringIndex on: sym with: x
-                              filter: sym='A'
-                    """);
-            Assert.assertEquals(rowsOfA, readLongs("SELECT x FROM ci WHERE sym = 'A' AND rnd_double() < 2"));
+            // a LIMIT that cannot be negative, and no LIMIT, keep the serial filter; the covering scan offers no random
+            // access, and neither the Filter nor a positive LIMIT over it knows its size
+            assertQuery("SELECT x FROM ci WHERE sym = 'A' AND rnd_double() < 2 LIMIT 3")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            Limit value: 3 skip-rows-max: 0 take-rows-max: 3
+                                SelectedRecord
+                                    Filter filter: rnd_double()<2
+                                        CoveringIndex on: sym with: x
+                                          filter: sym='A'
+                            """)
+                    .returns("x\n3\n6\n9\n");
+            assertQuery("SELECT x FROM ci WHERE sym = 'A' AND rnd_double() < 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Filter filter: rnd_double()<2
+                                    CoveringIndex on: sym with: x
+                                      filter: sym='A'
+                            """)
+                    .returns(xRows(rowsOfA));
             // the multi-key scan merges its keys forward only, so it keeps the Limit; it counts the rows with one
             // evaluation and returns those of another, at the PR base as well: bug-negative-limit-rewind-unstable-filter
-            assertPlan("SELECT x FROM ci WHERE sym IN ('A', 'B') AND rnd_double() < 0.5 LIMIT -3", """
-                    Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
-                        SelectedRecord
-                            Filter filter: rnd_double()<0.5
-                                CoveringIndex on: sym with: x
-                                  filter: sym IN ['A','B']
-                    """);
+            assertQuery("SELECT x FROM ci WHERE sym IN ('A', 'B') AND rnd_double() < 0.5 LIMIT -3")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                SelectedRecord
+                                    Filter filter: rnd_double()<0.5
+                                        CoveringIndex on: sym with: x
+                                          filter: sym IN ['A','B']
+                            """);
             // an ORDER BY that sorts after the scan takes the LIMIT itself
             assertQuery("SELECT x FROM ci WHERE sym = 'A' AND rnd_double() < 2 ORDER BY x LIMIT -3")
                     .noLeakCheck()
@@ -1012,7 +1028,11 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                         }
                     }
                     sqlExecutionContext.setRandom(new Rnd(s0, s1));
-                    Assert.assertEquals(seeds, rangeOf(3, 3), readLongs("SELECT count() FROM (" + query + ")"));
+                    assertQuery("SELECT count() FROM (" + query + ")")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n3\n");
                 }
             } finally {
                 sqlExecutionContext.setRandom(null);
@@ -1064,14 +1084,14 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
             createTable();
             bindVariableService.clear();
             bindVariableService.setLong("lim", Numbers.LONG_NULL);
-            assertPlan("SELECT x FROM t WHERE rnd_double() < 0.5 LIMIT null::LONG", """
+            assertQuery("SELECT x FROM t WHERE rnd_double() < 0.5 LIMIT null::LONG").noLeakCheck().assertsPlan("""
                     Limit value: nullL
                         Filter filter: rnd_double()<0.5
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: t
                     """);
-            assertPlan("SELECT x FROM t WHERE rnd_double() < 0.5 LIMIT :lim", """
+            assertQuery("SELECT x FROM t WHERE rnd_double() < 0.5 LIMIT :lim").noLeakCheck().assertsPlan("""
                     Filter
                       filter: rnd_double()<0.5
                         PageFrame
@@ -1134,7 +1154,11 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                                 .withPlanNotContaining("limit: 3")
                                 .returns("x\n9998\n9999\n10000\n");
                     }
-                    assertSql(sqlExecutionContext, "SELECT count() FROM t WHERE ts = timestamp_sequence(0, 1_000_000)", "count\n10000\n");
+                    assertQuery("SELECT count() FROM t WHERE ts = timestamp_sequence(0, 1_000_000)")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n10000\n");
 
                     bindVariableService.clear();
                     bindVariableService.setLong("lim", -3);
@@ -1157,14 +1181,16 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
 
                     // with an unstable function as well, neither read is one evaluation of the WHERE, at the PR base
                     // either: bug-negative-limit-rewind-unstable-filter
-                    assertPlan("SELECT x FROM t WHERE rnd_double() < 0.5 AND ts = timestamp_sequence(0, 1_000_000) LIMIT -3", """
-                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
-                                SelectedRecord
-                                    Filter filter: (rnd_double()<0.5 and ts=timestamp_sequence(0,1000000))
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t
-                            """);
+                    assertQuery("SELECT x FROM t WHERE rnd_double() < 0.5 AND ts = timestamp_sequence(0, 1_000_000) LIMIT -3")
+                            .noLeakCheck()
+                            .assertsPlan("""
+                                    Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                        SelectedRecord
+                                            Filter filter: (rnd_double()<0.5 and ts=timestamp_sequence(0,1000000))
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                    """);
                 }
             } finally {
                 sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
@@ -1187,7 +1213,7 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
             final String tail = "(SELECT x FROM t WHERE rnd_double() < 2 LIMIT -3)";
             final String reference = "(SELECT x FROM t LIMIT -3)";
             for (String join : joins) {
-                TestUtils.assertContains(join, planOf(join.formatted(tail)), "limit: 3");
+                assertQuery(join.formatted(tail)).noLeakCheck().assertsPlanContaining("limit: 3");
                 assertSqlCursors(join.formatted(reference), join.formatted(tail));
             }
             // the joins return the unmatched right-hand rows in the order of their hash table, so the rows are sorted
@@ -1252,22 +1278,21 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                 for (boolean isParallel : new boolean[]{true, false}) {
                     sqlExecutionContext.setParallelFilterEnabled(isParallel);
                     for (String query : queries) {
-                        final String plan = planOf(query);
-                        TestUtils.assertContains(query, plan, "Limit value: -3");
-                        TestUtils.assertContains(query, plan, "Filter filter: rnd_double()<2");
-                        TestUtils.assertContains(query, plan, "parquet page frame scan");
-                        assertRows(query, expected);
+                        assertQuery(query)
+                                .noLeakCheck()
+                                .expectSize()
+                                .withPlanContaining("Limit value: -3", "Filter filter: rnd_double()<2", "parquet page frame scan")
+                                .returns(expected);
                     }
-                    assertPlan(
-                            "SELECT * FROM (SELECT * FROM (SELECT * FROM read_parquet('x.parquet') ORDER BY ts) WHERE now() > '1970-01-01') WHERE rnd_double() < 2 LIMIT -3",
-                            """
+                    assertQuery("SELECT * FROM (SELECT * FROM (SELECT * FROM read_parquet('x.parquet') ORDER BY ts) WHERE now() > '1970-01-01') WHERE rnd_double() < 2 LIMIT -3")
+                            .noLeakCheck()
+                            .assertsPlan("""
                                     Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
                                         Filter filter: rnd_double()<2
                                             Filter filter: 1970-01-01T00:00:00.000000Z<now()
                                                 parquet page frame scan
                                                   columns: id,ts
-                                    """
-                    );
+                                    """);
                 }
             } finally {
                 sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
@@ -1317,6 +1342,8 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
             final String splice = "SELECT * FROM %s w SPLICE JOIN quotes q ON (w.sym = q.sym)";
             final String horizon = "SELECT h.offset, w.sym, count() c, sum(w.price) sp, avg(q.bid) ab FROM %s w "
                     + "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2";
+            // the copy sits right above the filter: under the Limit of the SPLICE JOIN side, and under the projection the
+            // HORIZON JOIN puts above its left-hand side
             final String copy = """
                     Materialize
                         Filter filter: rnd_double()<2
@@ -1326,10 +1353,9 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                     sqlExecutionContext.setParallelHorizonJoinEnabled(isParallelHorizon);
                     for (String join : new String[]{splice, horizon}) {
                         final String query = join.formatted(side.formatted("ci"));
-                        final String plan = planOf(query);
-                        TestUtils.assertContains(query, plan, "Limit value: -3");
-                        assertPlanContainsLines(query, plan, copy);
-                        TestUtils.assertContains(query, plan, "CoveringIndex on: sym");
+                        assertQuery(query)
+                                .noLeakCheck()
+                                .assertsPlanContaining("Limit value: -3", copy.indent(join == splice ? 12 : 16), "CoveringIndex on: sym");
                         assertSqlCursors(join.formatted(reference), query);
                     }
                 }
@@ -1338,9 +1364,9 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
             }
             // a scan of a table without row ids offers page frames but no random access too
             final String noRowIds = splice.formatted("(SELECT * FROM '*!*trades' WHERE rnd_double() < 2 LIMIT -3)");
-            final String plan = planOf(noRowIds);
-            TestUtils.assertContains(noRowIds, plan, "Limit value: -3");
-            assertPlanContainsLines(noRowIds, plan, copy);
+            assertQuery(noRowIds)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Limit value: -3", copy.indent(12));
             assertSqlCursors(splice.formatted("(SELECT * FROM trades LIMIT -3)"), noRowIds);
         });
     }
@@ -1357,6 +1383,7 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
             final String splice = "SELECT * FROM %s w SPLICE JOIN quotes q ON (w.sym = q.sym)";
             final String horizon = "SELECT h.offset, w.sym, count() c, sum(w.price) sp, avg(q.bid) ab FROM %s w "
                     + "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2";
+            // the SPLICE JOIN reads the tail read directly, the HORIZON JOIN through the projection of its left-hand side
             final String tailPlan = """
                     Filter
                       limit: 3
@@ -1370,10 +1397,12 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                     sqlExecutionContext.setParallelHorizonJoinEnabled(isParallelHorizon);
                     for (String join : new String[]{splice, horizon}) {
                         final String query = join.formatted(tail);
-                        final String plan = planOf(query);
-                        TestUtils.assertContains(query, plan, join == splice ? "Splice Join" : "Horizon Join");
-                        assertPlanContainsLines(query, plan, tailPlan);
-                        Assert.assertFalse(plan, plan.contains("Materialize"));
+                        assertQuery(query)
+                                .noLeakCheck()
+                                .assertsPlanContaining(join == splice ? "Splice Join" : "Horizon Join", tailPlan.indent(join == splice ? 8 : 12));
+                        assertQuery(query)
+                                .noLeakCheck()
+                                .assertsPlanNotContaining("Materialize");
                         assertSqlCursors(join.formatted(reference), query);
                     }
                 }
@@ -1389,7 +1418,11 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
         // 2^63 - 1: 2_000_000 matches take 16 MB, past 4 MiB above the memory in use.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE big AS (SELECT x, timestamp_sequence(0, 100_000) ts FROM long_sequence(2_000_000)) TIMESTAMP(ts) PARTITION BY HOUR");
-            assertSql(sqlExecutionContext, "SELECT count(), sum(x) FROM big", "count\tsum\n2000000\t2000001000000\n");
+            assertQuery("SELECT count(), sum(x) FROM big")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tsum\n2000000\t2000001000000\n");
             try (RecordCursorFactory factory = select("SELECT x FROM big WHERE rnd_double() < 2 LIMIT -9_223_372_036_854_775_807")) {
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 4 * 1024 * 1024);
@@ -1495,7 +1528,7 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setRandom(null);
             }
-            assertPlan("SELECT * FROM (SELECT * FROM t WHERE now() > '1970-01-01') WHERE rnd_double() < 0.5 LIMIT -3", """
+            assertQuery("SELECT * FROM (SELECT * FROM t WHERE now() > '1970-01-01') WHERE rnd_double() < 0.5 LIMIT -3").noLeakCheck().assertsPlan("""
                     Filter
                       limit: 3
                       filter: rnd_double()<0.5
@@ -1504,7 +1537,7 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
                                 Row backward scan
                                 Frame backward scan on: t
                     """);
-            assertPlan("SELECT * FROM (SELECT x y, ts FROM t WHERE now() > '1970-01-01') WHERE rnd_double() < 0.5 LIMIT -3", """
+            assertQuery("SELECT * FROM (SELECT x y, ts FROM t WHERE now() > '1970-01-01') WHERE rnd_double() < 0.5 LIMIT -3").noLeakCheck().assertsPlan("""
                     Filter
                       limit: 3
                       filter: rnd_double()<0.5
@@ -1531,7 +1564,7 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable();
             final String query = "SELECT x FROM t WHERE ts > timestamp_shuffle(0, 20_000_000_000) LIMIT -3";
-            assertPlan(query, """
+            assertQuery(query).noLeakCheck().assertsPlan("""
                     SelectedRecord
                         Filter
                           limit: 3
@@ -1603,31 +1636,10 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
         }
     }
 
-    // Asserts that the plan holds the lines of the fragment, in order and next to each other, at any depth.
-    private static void assertPlanContainsLines(String query, String plan, String fragment) {
-        TestUtils.assertContains(query, unindent(plan), unindent(fragment));
-    }
-
-    private static void assertPlan(String query, String expectedPlan) throws SqlException {
-        TestUtils.assertEquals(query, expectedPlan, planOf(query));
-    }
-
-    private static void assertRows(String query, String expected) throws SqlException {
-        sink.clear();
-        printSql(query, sink);
-        TestUtils.assertEquals(query, expected, sink);
-    }
-
     private static void assertRows(String what, RecordCursorFactory factory, LongList expected) throws SqlException {
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             Assert.assertEquals(what, expected, readLongs(cursor));
         }
-    }
-
-    private static void assertSql(SqlExecutionContext context, String query, String expected) throws SqlException {
-        final StringSink rows = new StringSink();
-        TestUtils.printSql(engine, context, query, rows);
-        TestUtils.assertEquals(query, expected, rows);
     }
 
     // QueryProgress reads the clock as well, when the rows of a query run out, so the reads of a filter are the reads of
@@ -1710,13 +1722,6 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
         return matches;
     }
 
-    // The plan EXPLAIN prints for the query, without its header.
-    private static String planOf(String query) throws SqlException {
-        final StringSink plan = new StringSink();
-        printSql("EXPLAIN " + query, plan);
-        return plan.toString().substring("QUERY PLAN\n".length());
-    }
-
     private static String planOf(RecordCursorFactory factory, SqlExecutionContext context) {
         final TextPlanSink planSink = new TextPlanSink();
         planSink.of(factory, context);
@@ -1769,14 +1774,6 @@ public class FilteredLimitRecordCursorFactoryTest extends AbstractCairoTest {
             tail.add(values.getQuick(i));
         }
         return tail;
-    }
-
-    private static String unindent(String text) {
-        final StringBuilder lines = new StringBuilder();
-        for (String line : text.split("\n")) {
-            lines.append(line.strip()).append('\n');
-        }
-        return lines.toString();
     }
 
     // One backward evaluation of rnd_double() < p over the candidates, from the last to the first, from a generator
