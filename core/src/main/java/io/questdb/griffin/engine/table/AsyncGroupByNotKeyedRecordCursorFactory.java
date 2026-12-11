@@ -333,6 +333,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         // navigateTo() decodes the frame and can throw, so it must sit inside the try that
         // releases the slot, see PerWorkerLocks.acquireSlot().
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
             // A frame whose row count is inexact reports its decoded count once decoded.
             frameRowCount = frameMemory.getRowCount();
@@ -352,6 +355,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
                     functionUpdater.updateExisting(value, record, rowId++);
                 }
             }
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();
@@ -404,6 +410,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         // navigateTo() can throw; it must sit inside the try that releases the slot. See
         // aggregate() for why a leaked slot is permanent.
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
             // A frame whose row count is inexact reports its decoded count once decoded.
             frameRowCount = frameMemory.getRowCount();
@@ -475,6 +484,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
                     value.setNew(false);
                 }
             }
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();
@@ -537,6 +549,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         // navigateTo() can throw; it must sit inside the try that releases the slot. See
         // aggregate() for why a leaked slot is permanent.
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex, filterCtx.getFilterUsedColumnIndexes());
@@ -578,6 +593,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             }
             long baseRowId = Rows.toRowID(frameIndex, 0);
             aggregateFiltered(record, rows, baseRowId, value, functionUpdater);
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();
