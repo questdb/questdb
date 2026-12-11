@@ -642,17 +642,7 @@ public class BooleanFilterReordererTest extends AbstractCairoTest {
     @Test
     public void testAllStringAndLikeComplexityOverrides() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (id INT, n INT, s STRING, v1 VARCHAR, v2 VARCHAR)");
-            execute(
-                    """
-                            INSERT INTO t VALUES
-                                (1, 1, 'prefix_middle_suffix', 'abcdefghij_prefix_middle_suffix', 'abcdefghij_prefix_middle_suffix'),
-                                (2, 2, 'other', 'foo', 'bar')
-                            """
-            );
-
-            bindVariableService.setVarchar(0, new io.questdb.std.str.Utf8String("abcdefghij_prefix_middle_suffix"));
-            bindVariableService.setStr(1, "%middle%");
+            createStringTableAndBinds();
 
             // Every string/LIKE/ILIKE/starts_with function must cost more than `id = n` and sort after it.
             // `id = n` compares two columns and costs 2, what a function of two columns or bind variables
@@ -734,6 +724,52 @@ public class BooleanFilterReordererTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testBindLikeSortsAfterConstRegexLike() throws Exception {
+        assertMemoryLeak(() -> {
+            createStringTableAndBinds();
+
+            // BindLikeStrFunction compiles its bound pattern to a regex in init(), so it costs
+            // COMPLEXITY_REGEX plus its two arguments (52), one more than ConstLikeStrFunction, which
+            // matches a constant pattern by regex (51): written after one, it stays behind it, where a
+            // cheaper cost class would move it ahead.
+            assertQuery("SELECT id FROM t WHERE s LIKE 'prefix%suffix' AND s LIKE $2 AND id = n")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: (id=n and s ~ prefix.*?suffix and s ~ $1::string [case-sensitive])")
+                    .returns("""
+                            id
+                            1
+                            """);
+        });
+    }
+
+    @Test
+    public void testBinaryVarcharEqAndStartsWithSortBeforeContainsLike() throws Exception {
+        assertMemoryLeak(() -> {
+            createStringTableAndBinds();
+
+            // EqVarcharFunctionFactory.Func (`v1 = v2`) and HalfRuntimeConstFunc (`v1 = $1`) cost
+            // COMPLEXITY_STRING_EQ, and StartsWithVarcharFunctionFactory.Func (`starts_with(v1, v2)`)
+            // COMPLEXITY_STRING_AFFIX, plus their two arguments (5, 5 and 7): each sorts after `id = n` (2)
+            // and before the `LIKE '%a%'` written ahead of it (COMPLEXITY_STRING_OP plus its argument, 11).
+            final String[][] cases = {
+                    {"v1 = v2", "filter: (id=n and v1=v2 and v1 like %a%)"},
+                    {"v1 = $1", "filter: (id=n and v1=$0::varchar and v1 like %a%)"},
+                    {"starts_with(v1, v2)", "filter: (id=n and starts_with(v1, v2) and v1 like %a%)"}
+            };
+
+            for (String[] testCase : cases) {
+                assertQuery("SELECT id FROM t WHERE v1 LIKE '%a%' AND " + testCase[0] + " AND id = n")
+                        .noLeakCheck()
+                        .withPlanContaining(testCase[1])
+                        .returns("""
+                                id
+                                1
+                                """);
+            }
+        });
+    }
+
     // Each worker filters through a copy of its own, which must hold the owner's predicates in the
     // owner's order: the owner offers its state to each copy by position in the tree. The plan of the
     // query shows only the owner's filter.
@@ -748,6 +784,22 @@ public class BooleanFilterReordererTest extends AbstractCairoTest {
             }
             Assert.assertEquals(sql + "\nslot " + slot, ownerPlan, filterPlan(copy));
         }
+    }
+
+    // Table t and the bind variables of the string and LIKE cost tests. `n` equals `id` on both rows, so
+    // `id = n` keeps every row; $1 (VARCHAR) equals row 1's v1 and v2, and $2 (STRING) is a LIKE pattern
+    // that matches row 1's s.
+    private static void createStringTableAndBinds() throws SqlException {
+        execute("CREATE TABLE t (id INT, n INT, s STRING, v1 VARCHAR, v2 VARCHAR)");
+        execute(
+                """
+                        INSERT INTO t VALUES
+                            (1, 1, 'prefix_middle_suffix', 'abcdefghij_prefix_middle_suffix', 'abcdefghij_prefix_middle_suffix'),
+                            (2, 2, 'other', 'foo', 'bar')
+                        """
+        );
+        bindVariableService.setVarchar(0, new io.questdb.std.str.Utf8String("abcdefghij_prefix_middle_suffix"));
+        bindVariableService.setStr(1, "%middle%");
     }
 
     private static String filterPlan(Function filter) {
