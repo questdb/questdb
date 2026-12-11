@@ -34,6 +34,7 @@ import io.questdb.griffin.TextPlanSink;
 import io.questdb.jit.JitUtil;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
@@ -120,26 +121,40 @@ public class JitFilterTest extends AbstractCairoTest {
     @Test
     public void testFilterOnBooleanColumnsNamedLikeComparisonOperators() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE k (\"=\" BOOLEAN, \"!=\" BOOLEAN, \"<>\" BOOLEAN, \"<\" BOOLEAN, \">=\" BOOLEAN, x INT)");
+            execute("CREATE TABLE k_eq (\"=\" BOOLEAN, \"!=\" BOOLEAN, x INT)");
             execute("""
-                    INSERT INTO k VALUES (true, false, true, false, true, 1), (true, false, false, true, false, 2),
-                    (false, true, false, false, true, 3), (false, true, false, true, false, 4), (false, false, true, false, false, 5)""");
-            execute("CREATE TABLE g (\"<>\" BOOLEAN, \">\" BOOLEAN, x INT)");
-            execute("INSERT INTO g VALUES (true, true, 1), (false, false, 2)");
+                    INSERT INTO k_eq VALUES (true, false, 1), (true, false, 2),
+                    (false, true, 3), (false, true, 4), (false, false, 5)""");
+            // Windows file names cannot contain < or >, so column files for "<>", "<", ">=", ">" cannot exist there.
+            final boolean hasAngleBracketColumns = !Os.isWindows();
+            if (hasAngleBracketColumns) {
+                execute("CREATE TABLE k (\"=\" BOOLEAN, \"!=\" BOOLEAN, \"<>\" BOOLEAN, \"<\" BOOLEAN, \">=\" BOOLEAN, x INT)");
+                execute("""
+                        INSERT INTO k VALUES (true, false, true, false, true, 1), (true, false, false, true, false, 2),
+                        (false, true, false, false, true, 3), (false, true, false, true, false, 4), (false, false, true, false, false, 5)""");
+                execute("CREATE TABLE g (\"<>\" BOOLEAN, \">\" BOOLEAN, x INT)");
+                execute("INSERT INTO g VALUES (true, true, 1), (false, false, 2)");
+            }
             final int oldMode = sqlExecutionContext.getJitMode();
             try {
                 for (int mode = SqlJitMode.JIT_MODE_DISABLED; mode >= SqlJitMode.JIT_MODE_ENABLED; mode--) {
                     sqlExecutionContext.setJitMode(mode);
-                    assertRows("SELECT x FROM k WHERE \"<>\"", 1, 5);
-                    assertRows("SELECT x FROM k WHERE \"=\"", 1, 2);
-                    assertRows("SELECT x FROM k WHERE \"!=\"", 3, 4);
-                    assertRows("SELECT x FROM k WHERE x > 0 AND \"<>\"", 1, 5);
-                    assertRows("SELECT x FROM k WHERE NOT (\"=\" OR x > 10)", 3, 4, 5);
-                    assertRows("SELECT x FROM k WHERE NOT (\"<\" OR x > 10)", 1, 3, 5);
-                    assertRows("SELECT x FROM k WHERE NOT (\">=\" OR x > 10)", 2, 4, 5);
-                    assertRows("SELECT x FROM k WHERE NOT (\"!=\" OR x > 10)", 1, 2, 5);
-                    assertRows("SELECT x FROM g WHERE NOT (\"<>\" AND x > 0)", 2);
-                    assertRows("SELECT x FROM g WHERE NOT (\">\" AND x > 0)", 2);
+                    assertRows("SELECT x FROM k_eq WHERE \"=\"", 1, 2);
+                    assertRows("SELECT x FROM k_eq WHERE \"!=\"", 3, 4);
+                    assertRows("SELECT x FROM k_eq WHERE NOT (\"=\" OR x > 10)", 3, 4, 5);
+                    assertRows("SELECT x FROM k_eq WHERE NOT (\"!=\" OR x > 10)", 1, 2, 5);
+                    if (hasAngleBracketColumns) {
+                        assertRows("SELECT x FROM k WHERE \"<>\"", 1, 5);
+                        assertRows("SELECT x FROM k WHERE \"=\"", 1, 2);
+                        assertRows("SELECT x FROM k WHERE \"!=\"", 3, 4);
+                        assertRows("SELECT x FROM k WHERE x > 0 AND \"<>\"", 1, 5);
+                        assertRows("SELECT x FROM k WHERE NOT (\"=\" OR x > 10)", 3, 4, 5);
+                        assertRows("SELECT x FROM k WHERE NOT (\"<\" OR x > 10)", 1, 3, 5);
+                        assertRows("SELECT x FROM k WHERE NOT (\">=\" OR x > 10)", 2, 4, 5);
+                        assertRows("SELECT x FROM k WHERE NOT (\"!=\" OR x > 10)", 1, 2, 5);
+                        assertRows("SELECT x FROM g WHERE NOT (\"<>\" AND x > 0)", 2);
+                        assertRows("SELECT x FROM g WHERE NOT (\">\" AND x > 0)", 2);
+                    }
                 }
             } finally {
                 sqlExecutionContext.setJitMode(oldMode);

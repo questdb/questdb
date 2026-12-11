@@ -186,8 +186,9 @@ final class SampleByLowering implements OptimiserPass {
             final int columnId = planNodes.nextColumnId();
             final CharSequence name = takenNames.take(sample.getOutput().getColumnName(i), characterStore);
             project.getExpressions().add(key);
-            if (key instanceof ColumnExpression column && !column.isCast()) {
+            if (key instanceof ColumnExpression column) {
                 final int index = input.getColumnIndexById(column.getColumnId());
+                assert key.getDataType() == input.getColumnType(index) : "cast column expression changes type";
                 output.addColumnAs(input, index, columnId, name, false);
             } else {
                 output.add(columnId, name, key.getDataType(), false);

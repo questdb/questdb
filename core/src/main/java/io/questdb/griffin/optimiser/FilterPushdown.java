@@ -64,8 +64,10 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.datetime.microtime.Micros;
 
 /**
  * Pushes join filters into join inputs and filters down the plan, derives transitive filters over
@@ -516,8 +518,10 @@ final class FilterPushdown implements OptimiserPass {
      * joined column of {@code targetType}. A text column parses non-text constants on the column side, failing on text
      * that does not parse, and SYMBOL compares integer constants by formatted text while STRING and VARCHAR parse the
      * column; a text join key therefore copies only text constants, or integer constants when both columns are SYMBOL.
-     * TIMESTAMP and TIMESTAMP_NS read constants at different precisions, so a timestamp join key copies only when both
-     * columns share one precision. Regex predicates match text identically across all text types.
+     * TIMESTAMP and TIMESTAMP_NS read numeric and text constants at different precisions, so a cross-precision
+     * timestamp join key copies only a bound timestamp constant whose value converts to {@code targetType} without
+     * overflow (which temporal literal binding rewrites to {@code targetType} or folds to FALSE). Regex predicates
+     * match text identically across all text types.
      */
     private static boolean isTransitiveFilterTypeSafe(
             FunctionExpression call,
@@ -543,7 +547,18 @@ final class FilterPushdown implements OptimiserPass {
             };
         }
         if (ColumnType.isTimestamp(sourceType)) {
-            return sourceType == targetType;
+            if (sourceType == targetType) {
+                return true;
+            }
+            if (!(value instanceof ConstantExpression constant) || !ColumnType.isTimestamp(valueType)) {
+                return false;
+            }
+            if (ColumnType.isTimestampNano(targetType) && ColumnType.isTimestampMicro(valueType)) {
+                final long micros = constant.getLongValue();
+                return micros == Numbers.LONG_NULL
+                        || micros >= Long.MIN_VALUE / Micros.MICRO_NANOS && micros <= Long.MAX_VALUE / Micros.MICRO_NANOS;
+            }
+            return true;
         }
         return true;
     }

@@ -217,6 +217,40 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                     Hash
                                         Empty table
                             """);
+            // Microsecond constants outside TIMESTAMP_NS range must not copy onto a TIMESTAMP_NS join key
+            // and raise ImplicitCastException when no master row matches.
+            assertRowsAndPlan("SELECT b.v FROM lp_trans_m a JOIN lp_trans_s b ON a.ts=b.tn WHERE a.ts='3000-01-01T00:00:00.000000Z'",
+                    "v\n",
+                    """
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: b.tn=a.ts
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: lp_trans_s
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: 3000-01-01T00:00:00.000000Z=ts
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_trans_m
+                            """);
+            assertRowsAndPlan("SELECT b.v FROM lp_trans_m a JOIN lp_trans_s b ON a.ts=b.tn WHERE a.ts='1600-01-01T00:00:00.000000Z'",
+                    "v\n",
+                    """
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: b.tn=a.ts
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: lp_trans_s
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: 1600-01-01T00:00:00.000000Z=ts
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_trans_m
+                            """);
         });
     }
 

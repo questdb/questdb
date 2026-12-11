@@ -711,6 +711,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 final AggregatePlan outside = AggregatePlan.FACTORY.newInstance().of(producer.getChild(), producer.getPosition());
                 outside.getGroupingExpressions().addAll(producer.getGroupingExpressions());
                 outside.getOutput().copyFrom(producer.getOutput());
+                outside.setFactory(producer.getFactory());
                 outside.setAlgorithm(producer.getAlgorithm());
                 outside.setSharedConsumerCount(producer.getSharedConsumerCount());
                 forgetStage(plan);

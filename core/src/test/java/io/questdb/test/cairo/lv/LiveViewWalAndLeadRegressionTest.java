@@ -364,6 +364,10 @@ public class LiveViewWalAndLeadRegressionTest extends AbstractLiveViewTest {
                         ('2026-01-01T00:08:00.000000Z', 8, 'a')""");
                 drainWalQueue();
 
+                // Release pooled writers before truncating ts.d; Windows rejects SetEndOfFile on mmapped WAL files.
+                engine.releaseAllWalWriters();
+                engine.releaseAllWriters();
+
                 // Truncate ts.d shorter than endRow * 16 bytes so lowestRowTsAtOrAbove rejects
                 // it cleanly with a CairoException instead of SIGBUS or an assertion failure.
                 final TableToken baseToken = engine.verifyTableName("base");
@@ -407,6 +411,10 @@ public class LiveViewWalAndLeadRegressionTest extends AbstractLiveViewTest {
                         ('2026-01-01T00:01:00.000000Z', 1, 'a'),
                         ('2026-01-01T00:08:00.000000Z', 8, 'a')""");
                 drainWalQueue();
+
+                // Release pooled writers before deleting ts.d so Windows holds no open handles on the segment file.
+                engine.releaseAllWalWriters();
+                engine.releaseAllWriters();
 
                 // Remove ts.d from the WAL segment so lowestRowTsAtOrAbove hits ENOENT
                 // and triggers rederiveFromAppliedBaseAfterWalLoss once retries exhaust.
@@ -640,6 +648,10 @@ public class LiveViewWalAndLeadRegressionTest extends AbstractLiveViewTest {
      * {@code WAL event file is too small}.
      */
     private void trimWalEventFileTrailingCommit(TableToken baseToken, int walId, int segmentId) throws Exception {
+        // Release pooled writers before truncating _event; Windows rejects SetEndOfFile on mmapped WAL files.
+        engine.releaseAllWalWriters();
+        engine.releaseAllWriters();
+
         final File segDir = new File(
                 configuration.getDbRoot()
                         + File.separator + baseToken.getDirName()

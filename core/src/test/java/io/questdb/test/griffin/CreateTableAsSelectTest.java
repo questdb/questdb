@@ -30,6 +30,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongHashSet;
+import io.questdb.std.Os;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
@@ -227,15 +228,17 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
                     .expectSize()
                     .returns(viewColumn + "\n1\n");
 
-            setProperty(PropertyKey.CAIRO_MAX_FILE_NAME_LENGTH, 200);
-            final String tooLong = "c".repeat(201);
+            // Stay under Windows MAX_PATH (259) after junit's temp dbRoot prefix while still exceeding the 127 default.
+            final int raisedLimit = Os.isWindows() ? 140 : 200;
+            setProperty(PropertyKey.CAIRO_MAX_FILE_NAME_LENGTH, raisedLimit);
+            final String tooLong = "c".repeat(raisedLimit + 1);
             final String sql = "CREATE TABLE dest AS (SELECT x " + tooLong + " FROM long_sequence(1))";
             assertExceptionNoLeakCheck(
                     sql,
                     sql.indexOf("x " + tooLong),
                     "invalid column name [name=" + tooLong + ", position=0]"
             );
-            final String longest = "c".repeat(200);
+            final String longest = "c".repeat(raisedLimit);
             execute("CREATE TABLE dest AS (SELECT x " + longest + " FROM long_sequence(2))");
             assertQuery("SELECT * FROM dest")
                     .noLeakCheck()
