@@ -503,11 +503,12 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         try {
             // The chain has nowhere left to grow, or the debug force-rewrite flag is on: assemble a fresh,
             // ordinary directory instead of letting the normal path write bytes for a plan nothing publishes.
-            // Plain folders and sources already due for squash cannot take a discretionary fresh version.
-            // Do not build a dedup index just to forecast a decision these paths cannot make.
+            // Plain folders and sources already due for squash cannot take a discretionary fresh version, but
+            // their dedup MERGEs still need the forecast: executeCompositePlan reserves file space by it, so a
+            // MERGE that rewrites nothing grows no file, and the MERGE reuses the index the forecast builds.
             final boolean isPendingSquashSource = tableWriter.isPendingSquashSource(partitionIndex);
             final boolean isCompositeSource = txReader.isPartitionComposite(partitionIndex) && !isPendingSquashSource;
-            if (isCompositeSource) {
+            if (isCompositeSource || (mergeCount > 0 && tableWriter.isCommitDedupMode())) {
                 forecastCompositePlan(pathToTable, partitionIndex, geometry, ctx.bounds, plan,
                         sortedTimestampsAddr, oooColumns, tableWriter, dedupColSinkAddr);
             }
@@ -954,8 +955,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         long appendRowCount = 0;
 
         // What the plan writes, worked out before it writes anything: the extent it reaches at most - exact unless
-        // a dedup drops rows - and the source rows it reads, so every column file can be grown once, up front,
-        // instead of once per action per column.
+        // a dedup the forecast did not size drops rows - and the source rows it reads, so every column file can be
+        // grown once, up front, instead of once per action per column. Space reserved and not written stays on disk
+        // when the trim is refused, as on Windows while a reader maps the file.
         long eMax = partitionE;
         o3RangesScratch.clear();
         pieceRangesScratch.clear();
@@ -970,7 +972,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 case MERGE -> {
                     final long pieceLo = O3CompositeMergeStrategy.getRowOffset(bounds, action.pieceIndex);
                     final long pieceRows = O3CompositeMergeStrategy.getRowCount(bounds, action.pieceIndex);
-                    eMax += pieceRows + action.getO3RowCount();
+                    eMax += action.projectedRows > -1 ? action.projectedRows : pieceRows + action.getO3RowCount();
                     o3RangesScratch.add(action.o3Lo, action.o3Hi + 1);
                     pieceRangesScratch.add(pieceLo, pieceLo + pieceRows);
                 }

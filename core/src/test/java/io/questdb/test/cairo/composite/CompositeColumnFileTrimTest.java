@@ -36,6 +36,11 @@ import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.IOException;
+import java.nio.file.Paths;
+import java.util.TreeMap;
+import java.util.stream.Stream;
+
 /**
  * A merge-append plan grows each column file once, up front, to the extent the whole plan can reach, and that extent
  * is an upper bound: a dedup merge that drops rows writes less than it reserved. The column frames the plan writes
@@ -49,6 +54,40 @@ import org.junit.Test;
  */
 public class CompositeColumnFileTrimTest extends AbstractCairoTest {
     private static final String REPLAY = "INSERT INTO x SELECT x + 100_000, 'abc', timestamp_sequence('2024-01-01T01:00:00', 1_000_000L) FROM long_sequence(20_000)";
+
+    /**
+     * A dedup merge the forecast sized reserves the rows it writes, not the piece's rows plus the incoming ones: with
+     * the trim refused, as on Windows while the partition is mapped, an over-estimate would stay on disk.
+     */
+    @Test
+    public void testDedupMergeReservesOnlyRowsItWritesWhenTrimIsRefused() throws Exception {
+        final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade();
+        assertMemoryLeak(ff, () -> {
+            engine.resetFrameFactory();
+            createDedupDay();
+            final TableToken token = engine.verifyTableName("x");
+            try (TableReader reader = engine.getReader(token)) {
+                reader.openPartition(0);
+                execute(REPLAY);
+                drainWalQueue();
+                engine.releaseAllWriters();
+            }
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            try (TableReader reader = engine.getReader(token); Path path = new Path()) {
+                Assert.assertTrue(reader.getTxFile().isPartitionComposite(0));
+                final long e = reader.getGeometry().getE(0);
+                Assert.assertTrue("the merge did not write at the tail [e=" + e + ']', e > 40_000);
+                setPartitionPath(path, reader, token);
+                assertFileLengthExact(ff, path, "v.d", e * Long.BYTES);
+                assertFileLengthExact(ff, path, "ts.d", e * Long.BYTES);
+                assertFileLengthExact(ff, path, "s.i", (e + 1) * Long.BYTES);
+            }
+            assertQuery("SELECT count() c, sum(v) s, count_distinct(s) d FROM x")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("c\ts\td\n40001\t2728020000\t1\n");
+        });
+    }
 
     @Test
     public void testDedupMergeTrimsUnwrittenReservation() throws Exception {
@@ -65,6 +104,31 @@ public class CompositeColumnFileTrimTest extends AbstractCairoTest {
      * files. The trim is best-effort: the refused bytes stay, exactly as they did before files were trimmed, and the
      * close and the commits after it go on.
      */
+    @Test
+    public void testFullyDuplicateCommitLeavesFilesUntouched() throws Exception {
+        assertMemoryLeak(() -> assertFullyDuplicateCommitLeavesFilesUntouched(false, false, false, false));
+    }
+
+    @Test
+    public void testFullyDuplicateCommitLeavesFilesUntouchedOnCompositePartitions() throws Exception {
+        assertMemoryLeak(() -> assertFullyDuplicateCommitLeavesFilesUntouched(false, false, true, false));
+    }
+
+    @Test
+    public void testFullyDuplicateCommitLeavesFilesUntouchedOnIndexedTable() throws Exception {
+        assertMemoryLeak(() -> assertFullyDuplicateCommitLeavesFilesUntouched(false, true, false, false));
+    }
+
+    @Test
+    public void testFullyDuplicateCommitLeavesFilesUntouchedWhenTrimIsRefused() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> assertFullyDuplicateCommitLeavesFilesUntouched(false, false, false, true));
+    }
+
+    @Test
+    public void testFullyDuplicateCommitLeavesFilesUntouchedWithMixedIo() throws Exception {
+        assertMemoryLeak(() -> assertFullyDuplicateCommitLeavesFilesUntouched(true, false, false, false));
+    }
+
     @Test
     public void testRefusedTrimLeavesTheFileUsable() throws Exception {
         final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade();
@@ -105,6 +169,107 @@ public class CompositeColumnFileTrimTest extends AbstractCairoTest {
         } finally {
             partitionPath.trimTo(plen);
         }
+    }
+
+    private static void assertFileLengthExact(FilesFacade ff, Path partitionPath, String fileName, long liveBytes) {
+        final int plen = partitionPath.size();
+        try {
+            Assert.assertEquals(fileName + " kept bytes nobody wrote [liveBytes=" + liveBytes + ']',
+                    Files.ceilPageSize(liveBytes), ff.length(partitionPath.concat(fileName).$()));
+        } finally {
+            partitionPath.trimTo(plen);
+        }
+    }
+
+    /**
+     * Three hourly partitions, the last one included, through a frame cache of two: a commit whose every row matches a
+     * stored one, values included, must leave every file of every partition as it was, as the non-composite path does.
+     * A composite partition appends a geometry record on every commit, so its {@code _geometry} files are left out.
+     */
+    private void assertFullyDuplicateCommitLeavesFilesUntouched(
+            boolean mixedIo,
+            boolean isIndexed,
+            boolean isComposite,
+            boolean isTrimRefused
+    ) throws Exception {
+        node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, mixedIo);
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, 2);
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "1G");
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "10.0");
+        engine.resetFrameFactory();
+        execute("CREATE TABLE x (v LONG, i INT, s STRING, vc VARCHAR, sym SYMBOL" + (isIndexed ? " INDEX" : "")
+                + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL DEDUP UPSERT KEYS(ts, vc)");
+        final String insert = """
+                INSERT INTO x
+                SELECT x + %d, x::INT, 'str' || x, 'vc-' || x, 'sym' || (x %% 7), timestamp_sequence('2024-01-01', 1_000_000L)
+                FROM long_sequence(9_000)
+                """;
+        execute(String.format(insert, 0));
+        drainWalQueue();
+        long vOffset = 0;
+        if (isComposite) {
+            // Every row replaced with another value: each partition merges in place and turns composite.
+            vOffset = 1_000_000;
+            execute(String.format(insert, vOffset));
+            drainWalQueue();
+        }
+        final TableToken token = engine.verifyTableName("x");
+        try (TableReader reader = engine.getReader(token)) {
+            Assert.assertEquals(3, reader.getPartitionCount());
+            for (int p = 0; p < 3; p++) {
+                Assert.assertEquals(isComposite, reader.getTxFile().isPartitionComposite(p));
+            }
+        }
+        final TreeMap<String, Long> before = partitionFileLengths(token, isComposite);
+        final String expected = "c\tv\ti\tvc\tsym\n9000\t" + (40_504_500L + 9_000 * vOffset) + "\t40504500\t9000\t7\n";
+        for (int i = 0; i < 2; i++) {
+            if (isTrimRefused) {
+                // A reader maps every partition, so the facade refuses to shorten any of their files.
+                try (TableReader reader = engine.getReader(token)) {
+                    for (int p = 0; p < 3; p++) {
+                        reader.openPartition(p);
+                    }
+                    execute(String.format(insert, vOffset));
+                    drainWalQueue();
+                }
+            } else {
+                execute(String.format(insert, vOffset));
+                drainWalQueue();
+            }
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            Assert.assertEquals("duplicate commit " + i, before, partitionFileLengths(token, isComposite));
+        }
+        engine.releaseAllWriters();
+        Assert.assertEquals(before, partitionFileLengths(token, isComposite));
+        assertQuery("SELECT count() c, sum(v) v, sum(i) i, count_distinct(vc) vc, count_distinct(sym) sym FROM x")
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected);
+    }
+
+    private static TreeMap<String, Long> partitionFileLengths(TableToken token, boolean isGeometryIgnored) throws IOException {
+        final TreeMap<String, Long> lengths = new TreeMap<>();
+        final java.nio.file.Path tableDir = Paths.get(configuration.getDbRoot(), token.getDirName());
+        try (Stream<java.nio.file.Path> files = java.nio.file.Files.walk(tableDir)) {
+            files.filter(java.nio.file.Files::isRegularFile)
+                    .filter(f -> f.getParent().getFileName().toString().startsWith("2024-"))
+                    .filter(f -> !isGeometryIgnored || !f.getFileName().toString().startsWith("_geometry"))
+                    .forEach(f -> lengths.put(tableDir.relativize(f).toString(), f.toFile().length()));
+        }
+        Assert.assertFalse(lengths.isEmpty());
+        return lengths;
+    }
+
+    private static void setPartitionPath(Path path, TableReader reader, TableToken token) {
+        path.of(configuration.getDbRoot()).concat(token.getDirName());
+        TableUtils.setPathForNativePartition(
+                path,
+                reader.getMetadata().getTimestampType(),
+                reader.getPartitionedBy(),
+                reader.getPartitionTimestampByIndex(0),
+                reader.getTxFile().getPartitionNameTxn(0)
+        );
     }
 
     private void assertTrimmedAfterDedupMerge(boolean mixedIo) throws Exception {
