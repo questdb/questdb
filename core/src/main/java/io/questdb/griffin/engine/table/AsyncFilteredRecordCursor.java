@@ -164,6 +164,11 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
 
                     collectCursor(true);
                     if (frameLimit > -1) {
+                        // The reader may stop ahead of the last frame, as a LIMIT above this cursor or a client that
+                        // stops reading does. Workers then skip the published tasks they have not started instead of
+                        // filtering them for nothing. The frame sequence resets the cancellation when the factory
+                        // reopens it.
+                        frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
                         frameSequence.await();
                     }
                     frameSequence.reset();

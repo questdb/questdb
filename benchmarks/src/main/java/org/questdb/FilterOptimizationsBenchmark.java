@@ -73,6 +73,11 @@ import java.util.concurrent.TimeUnit;
  * limit_half_like_32f), a LIMIT -N whose matches lie in the frame the backward scan reaches
  * last (neg_limit_sparse_16f), and the 16-frame JIT rows at dispatch limit 16 instead of the
  * worker count, 8 (limit_sparse_16f_dl16, limit_half_16f_dl16)
+ * - outer LIMIT over a filter, which stays above the Async Filter, over 16 and 32 frames of
+ * 100k rows: a LIMIT that frame 0 meets (outer_limit_early_32f, outer_limit_early_like_16f),
+ * LIMIT 0 (outer_limit_zero_32f), a LIMIT whose matches lie in the last frame
+ * (outer_limit_sparse_32f), a later page of LIMIT lo, hi (outer_limit_page_32f) and a LIMIT
+ * used as a row cap over a full scan (outer_limit_cap_32f)
  * - #3.1: static filter condition ordering (order_q21_clustered, order_q21_uniform, order_q22)
  * - #25: SWAR LIKE '%const%' rare-byte anchor and overlapping tail (like_dot_google,
  * like_google, like_1b, like_short_str)
@@ -107,6 +112,12 @@ public class FilterOptimizationsBenchmark {
             "neg_limit_sparse_16f",
             "limit_sparse_16f_dl16",
             "limit_half_16f_dl16",
+            "outer_limit_early_32f",
+            "outer_limit_early_like_16f",
+            "outer_limit_zero_32f",
+            "outer_limit_sparse_32f",
+            "outer_limit_page_32f",
+            "outer_limit_cap_32f",
             "order_q21_clustered",
             "order_q21_uniform",
             "order_q22",
@@ -231,7 +242,9 @@ public class FilterOptimizationsBenchmark {
                 }
                 case "limit_sparse_16f", "limit_sparse_32f", "limit_sparse_like_16f", "limit_sparse_like_32f",
                      "limit_half_16f", "limit_half_32f", "limit_half_like_16f", "limit_half_like_32f",
-                     "neg_limit_sparse_16f", "limit_sparse_16f_dl16", "limit_half_16f_dl16" -> {
+                     "neg_limit_sparse_16f", "limit_sparse_16f_dl16", "limit_half_16f_dl16", "outer_limit_early_32f",
+                     "outer_limit_early_like_16f", "outer_limit_zero_32f", "outer_limit_sparse_32f",
+                     "outer_limit_page_32f", "outer_limit_cap_32f" -> {
                     // A single day partition of 16 or 32 frames of 100k rows. The needle columns match in the
                     // last frame only (s_sparse), or in rows 1..5 of frame 0 too (s_half).
                     final long rowCount = (workload.contains("_32f") ? 32 : 16) * 100_000L;
@@ -253,6 +266,15 @@ public class FilterOptimizationsBenchmark {
                         case "limit_half_like_16f", "limit_half_like_32f" ->
                                 "SELECT v FROM t WHERE s_half LIKE '%needle%' LIMIT 10";
                         case "neg_limit_sparse_16f" -> "SELECT v FROM t WHERE v <= 100_000 LIMIT -10";
+                        case "outer_limit_early_32f" -> "SELECT * FROM (SELECT v FROM t WHERE v > 0) LIMIT 10";
+                        case "outer_limit_early_like_16f" ->
+                                "SELECT * FROM (SELECT v FROM t WHERE s_half LIKE '%needle%') LIMIT 5";
+                        case "outer_limit_zero_32f" -> "SELECT * FROM (SELECT v FROM t WHERE v > 0) LIMIT 0";
+                        case "outer_limit_sparse_32f" ->
+                                "SELECT * FROM (SELECT v FROM t WHERE v > " + lastFrameStart + ") LIMIT 10";
+                        case "outer_limit_page_32f" -> "SELECT v FROM t WHERE v % 100_000 = 0 LIMIT 5, 15";
+                        case "outer_limit_cap_32f" ->
+                                "SELECT * FROM (SELECT v FROM t WHERE v > 0) LIMIT 0, 1_000_000_000";
                         default -> throw new IllegalStateException();
                     };
                     factory = compiler.compile(sql, context).getRecordCursorFactory();

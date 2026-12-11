@@ -539,9 +539,6 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             remaining = -1;
             counter.clear();
             resolveBoundsCheap(supportsReverseScan);
-            if (lo >= 0 && hi >= 0 && hi != Long.MAX_VALUE) {
-                base.expectLimitedIteration();
-            }
         }
     }
 

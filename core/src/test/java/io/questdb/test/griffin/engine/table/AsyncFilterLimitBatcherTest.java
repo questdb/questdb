@@ -612,6 +612,55 @@ public class AsyncFilterLimitBatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLimitedSortEstimateSaturates() throws Exception {
+        // A limited light sort reaches the cursor through expectLimitedIteration(): the cursor only knows that its rows
+        // are limited, so the rows it still needs are about Long.MAX_VALUE. The first batch is a single task, and once a
+        // row has matched, the estimate saturates to the dispatch limit. The sort stops at x = 61, where the six
+        // timestamp groups before it hold more rows than the LIMIT, so the owner waits on tasks 0..6.
+        matchRule = x -> x % 10 == 1;
+        runInPoolModes((engine, compiler, context) -> assertScan(
+                compiler,
+                context,
+                "SELECT x, ts FROM x WHERE test_latched_counter() ORDER BY ts, x LIMIT 5",
+                """
+                        x\tts
+                        1\t1970-01-01T00:00:00.000000Z
+                        11\t1970-01-01T00:00:10.000000Z
+                        21\t1970-01-01T00:00:20.000000Z
+                        31\t1970-01-01T00:00:30.000000Z
+                        41\t1970-01-01T00:00:40.000000Z
+                        """,
+                new ExpectedWindows().add(1).range(17, 22)
+        ));
+    }
+
+    @Test
+    public void testLimitedSortZeroMatch() throws Exception {
+        // A limited light sort reaches the cursor through expectLimitedIteration(): the first batch is a single task,
+        // and a task that matches nothing widens the window to the dispatch limit.
+        final String sql = "SELECT x, ts FROM x WHERE test_latched_counter() ORDER BY ts, x LIMIT 5";
+        matchRule = x -> x >= 21;
+        runInPoolModes((engine, compiler, context) -> {
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                assertScan(
+                        factory,
+                        context,
+                        new WindowRecorder(findAsyncFilterBelowLimit(factory, context, sql)),
+                        """
+                                x\tts
+                                21\t1970-01-01T00:00:20.000000Z
+                                22\t1970-01-01T00:00:21.000000Z
+                                23\t1970-01-01T00:00:22.000000Z
+                                24\t1970-01-01T00:00:23.000000Z
+                                25\t1970-01-01T00:00:24.000000Z
+                                """,
+                        new ExpectedWindows().add(1, 17, 18)
+                );
+            }
+        });
+    }
+
+    @Test
     public void testNegativeEarlyLimitDispatchesSingleTask() throws Exception {
         // LIMIT -5 scans backward: task 0 is x = 291..300. After it cancels the scan, the owner waits once more, on
         // task 1, which nothing dispatched.
@@ -683,51 +732,134 @@ public class AsyncFilterLimitBatcherTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testOuterLimitEstimateSaturates() throws Exception {
-        // LIMIT 3, 5 is an outer LIMIT: the cursor only knows that its rows are limited, so the rows it still needs
-        // are about Long.MAX_VALUE, and the estimate saturates to the dispatch limit once a row has matched.
-        matchRule = x -> x % 10 == 1;
-        runInPoolModes((engine, compiler, context) -> assertScan(
-                compiler,
-                context,
-                "SELECT x FROM x WHERE test_latched_counter() LIMIT 3, 5",
-                rowsOf("x", 31, 41),
-                new ExpectedWindows().add(1, 17, 18, 19, 20)
-        ));
-    }
-
-    @Test
-    public void testOuterLimitZeroMatch() throws Exception {
-        // An outer LIMIT reaches the cursor through expectLimitedIteration(): the first batch is a single task, and
-        // a task that matches nothing widens the window to the dispatch limit.
-        final String[][] queries = {
-                {"SELECT * FROM (SELECT x FROM x WHERE test_latched_counter()) LIMIT 5", rangeRows("x", 21, 25, 1)},
-                {"WITH c AS (SELECT x FROM x WHERE test_latched_counter()) SELECT * FROM c LIMIT 5", rangeRows("x", 21, 25, 1)},
+    public void testOuterLimitDispatchesAsScanWithoutLimit() throws Exception {
+        // LIMIT lo, hi and a LIMIT over a subquery or CTE stay in LimitRecordCursorFactory above the Async Filter. The
+        // filter does not know the LIMIT, so it dispatches as a scan without LIMIT: only the 32-slot queue bounds the
+        // window, window[k] = min(30, k + 32) = 30, and the LIMIT stops the scan when it closes the cursor.
+        final String filteredX = "(SELECT x FROM x WHERE test_latched_counter())";
+        final String limitedX = "(SELECT * FROM " + filteredX + " LIMIT 5)";
+        final String threeTasks = new ExpectedWindows().repeat(30, 3).toString();
+        final String[][] contexts = {
+                {"SELECT * FROM " + filteredX + " LIMIT 5", rangeRows("x", 21, 25, 1), threeTasks},
+                {"WITH c AS " + filteredX + " SELECT * FROM c LIMIT 5", rangeRows("x", 21, 25, 1), threeTasks},
+                {"SELECT x FROM x WHERE test_latched_counter() LIMIT 2, 7", rangeRows("x", 23, 27, 1), threeTasks},
+                // A LIMIT used as a row cap reads every task.
                 {
-                        "SELECT x, ts FROM x WHERE test_latched_counter() ORDER BY ts, x LIMIT 5",
+                        "SELECT * FROM " + filteredX + " LIMIT 0, 1_000_000_000",
+                        rangeRows("x", 21, 300, 1),
+                        new ExpectedWindows().repeat(30, 30).toString()
+                },
+                // count() takes calculateSize(), which skips the rows of each task.
+                {"SELECT count() FROM " + limitedX, "count\n5\n", threeTasks},
+                {limitedX + " UNION ALL (SELECT 1L x FROM long_sequence(1))", rowsOf("x", 21, 22, 23, 24, 25, 1), threeTasks},
+                {
+                        "SELECT x % 2 k, count() FROM " + limitedX + " GROUP BY k ORDER BY k",
                         """
-                                x\tts
-                                21\t1970-01-01T00:00:20.000000Z
-                                22\t1970-01-01T00:00:21.000000Z
-                                23\t1970-01-01T00:00:22.000000Z
-                                24\t1970-01-01T00:00:23.000000Z
-                                25\t1970-01-01T00:00:24.000000Z
-                                """
+                                k\tcount
+                                0\t2
+                                1\t3
+                                """,
+                        threeTasks
+                },
+                {
+                        "SELECT x, row_number() OVER () FROM " + limitedX,
+                        """
+                                x\trow_number
+                                21\t1
+                                22\t2
+                                23\t3
+                                24\t4
+                                25\t5
+                                """,
+                        threeTasks
+                },
+                {
+                        "SELECT t.a, u.x FROM (SELECT x a FROM long_sequence(30)) t JOIN " + limitedX + " u ON t.a = u.x",
+                        """
+                                a\tx
+                                21\t21
+                                22\t22
+                                23\t23
+                                24\t24
+                                25\t25
+                                """,
+                        threeTasks
                 }
         };
-        matchRule = x -> x >= 21;
         runInPoolModes((engine, compiler, context) -> {
-            for (String[] query : queries) {
-                try (RecordCursorFactory factory = compiler.compile(query[0], context).getRecordCursorFactory()) {
-                    final RecordCursorFactory asyncFilter = findAsyncFilter(factory, context);
-                    // The LIMIT stays outside the Async Filter.
-                    final TextPlanSink plan = new TextPlanSink();
-                    plan.of(asyncFilter, context);
-                    Assert.assertFalse(query[0] + ": " + plan.getSink(), Chars.contains(plan.getSink(), "limit:"));
-                    assertScan(factory, context, new WindowRecorder(asyncFilter), query[1], new ExpectedWindows().add(1, 17, 18));
+            matchRule = x -> x >= 21;
+            for (String[] limitContext : contexts) {
+                try (RecordCursorFactory factory = compiler.compile(limitContext[0], context).getRecordCursorFactory()) {
+                    final WindowRecorder recorder = new WindowRecorder(findAsyncFilterBelowLimit(factory, context, limitContext[0]));
+                    assertRows(factory, context, recorder, limitContext[1]);
+                    Assert.assertEquals(limitContext[0], limitContext[2], recorder.toString());
+                }
+            }
+
+            // Each execution reads the bind variables anew.
+            final String bindVariableSql = "SELECT x FROM x WHERE test_latched_counter() LIMIT $1, $2";
+            try (RecordCursorFactory factory = compiler.compile(bindVariableSql, context).getRecordCursorFactory()) {
+                final WindowRecorder recorder = new WindowRecorder(findAsyncFilterBelowLimit(factory, context, bindVariableSql));
+                context.getBindVariableService().setLong(0, 2);
+                context.getBindVariableService().setLong(1, 7);
+                assertScan(factory, context, recorder, rangeRows("x", 23, 27, 1), new ExpectedWindows().repeat(30, 3));
+                context.getBindVariableService().setLong(0, 0);
+                context.getBindVariableService().setLong(1, 5);
+                assertScan(factory, context, recorder, rangeRows("x", 21, 25, 1), new ExpectedWindows().repeat(30, 3));
+            }
+
+            // Every task matches a row: LIMIT 3, 5 skips x = 1, 11, 21 and the window stays at the queue bound.
+            matchRule = x -> x % 10 == 1;
+            final String skipSql = "SELECT x FROM x WHERE test_latched_counter() LIMIT 3, 5";
+            try (RecordCursorFactory factory = compiler.compile(skipSql, context).getRecordCursorFactory()) {
+                final WindowRecorder recorder = new WindowRecorder(findAsyncFilterBelowLimit(factory, context, skipSql));
+                assertScan(factory, context, recorder, rowsOf("x", 31, 41), new ExpectedWindows().repeat(30, 5));
+            }
+
+            if (JitUtil.isJitSupported()) {
+                context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                final String jitSql = "SELECT * FROM (SELECT x FROM x WHERE x >= 21) LIMIT 5";
+                try (RecordCursorFactory factory = compiler.compile(jitSql, context).getRecordCursorFactory()) {
+                    final RecordCursorFactory asyncFilter = findAsyncFilterBelowLimit(factory, context, jitSql);
+                    Assert.assertTrue(asyncFilter instanceof AsyncJitFilteredRecordCursorFactory);
+                    assertScan(factory, context, new WindowRecorder(asyncFilter), rangeRows("x", 21, 25, 1), new ExpectedWindows().repeat(30, 3));
                 }
             }
         });
+    }
+
+    @Test
+    public void testOuterLimitOverViewDispatchesAsScanWithoutLimit() throws Exception {
+        // A LIMIT over a view stays above the view's Async Filter, which dispatches as a scan without LIMIT, as in
+        // testOuterLimitDispatchesAsScanWithoutLimit(). Only the engine that holds the table name registry can create a
+        // view, so the workers join the test's engine here, whose reduce queue holds 32 tasks too. Its execution context
+        // read the page frame sizes before setUp() set them.
+        matchRule = x -> x >= 21;
+        final String sql = "SELECT * FROM v LIMIT 5";
+        for (WorkerPoolMode mode : POOL_MODES) {
+            assertMemoryLeak(() -> {
+                final TestWorkerPool pool = new TestWorkerPool(WORKER_COUNT, mode);
+                TestUtils.setupWorkerPool(pool, engine);
+                pool.start();
+                try {
+                    sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                    sqlExecutionContext.changePageFrameSizes(10, 10);
+                    execute("CREATE TABLE x AS (SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(300)) TIMESTAMP(ts)");
+                    execute("CREATE VIEW v AS (SELECT x FROM x WHERE test_latched_counter())");
+                    try (RecordCursorFactory factory = select(sql)) {
+                        final WindowRecorder recorder = new WindowRecorder(findAsyncFilterBelowLimit(factory, sqlExecutionContext, sql));
+                        assertScan(factory, sqlExecutionContext, recorder, rangeRows("x", 21, 25, 1), new ExpectedWindows().repeat(30, 3));
+                    }
+                    execute("DROP VIEW v");
+                    execute("DROP TABLE x");
+                } catch (Throwable th) {
+                    throw new AssertionError(mode + ": " + th.getMessage(), th);
+                } finally {
+                    sqlExecutionContext.restoreToDefaultPageFrameSizes();
+                    pool.halt();
+                }
+            });
+        }
     }
 
     @Test
@@ -1154,6 +1286,15 @@ public class AsyncFilterLimitBatcherTest extends AbstractCairoTest {
         finder.of(factory, context);
         Assert.assertEquals("Async Filter count in: " + finder.getSink(), 1, finder.asyncFilters.size());
         return finder.asyncFilters.getQuick(0);
+    }
+
+    // Finds the only Async Filter in the factory tree, whose plan must show that the LIMIT stays outside it.
+    private static RecordCursorFactory findAsyncFilterBelowLimit(RecordCursorFactory factory, SqlExecutionContext context, String sql) {
+        final RecordCursorFactory asyncFilter = findAsyncFilter(factory, context);
+        final TextPlanSink plan = new TextPlanSink();
+        plan.of(asyncFilter, context);
+        Assert.assertFalse(sql + ": " + plan.getSink(), Chars.contains(plan.getSink(), "limit:"));
+        return asyncFilter;
     }
 
     private static int getDispatchedTaskCount(RecordCursorFactory asyncFilter) {

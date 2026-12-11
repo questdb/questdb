@@ -73,7 +73,7 @@ final class AsyncFilterLimitBatcher {
      * @param frameSequence     the scan's sequence, prepared for dispatch
      * @param matchedRowCount   the rows of the collected tasks that the filter passed
      * @param remainingRowCount the rows the LIMIT still needs, Long.MAX_VALUE when the cursor does not know the
-     *                          LIMIT (an outer LIMIT, see expectLimitedIteration())
+     *                          LIMIT (a limited sort above it, see expectLimitedIteration())
      */
     int nextDispatchLimit(PageFrameSequence<?> frameSequence, long matchedRowCount, long remainingRowCount) {
         if (isAtDispatchLimit) {

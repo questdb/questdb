@@ -236,6 +236,11 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
         }
     }
 
+    @TestOnly
+    public int getDispatchedTaskCount() {
+        return frameSequence.getDispatchedTaskCount();
+    }
+
     @Override
     public int getScanDirection() {
         // Rows follow the master in ascending timestamp order, one row per offset.

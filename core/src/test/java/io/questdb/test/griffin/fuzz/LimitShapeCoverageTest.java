@@ -37,9 +37,9 @@ import java.util.regex.Pattern;
 
 /**
  * Pins the LIMIT shapes of {@link SimpleClause}. A filtered LIMIT N scan sizes its dispatch from the rows it still
- * needs, a LIMIT -N scan does the same over the frames in backward order, and LIMIT lo, hi reaches the filter as an
- * outer LIMIT whose value the filter does not know. QueryFuzzTest compares each of them across its axes only when the
- * generator keeps producing them.
+ * needs, a LIMIT -N scan does the same over the frames in backward order, and LIMIT lo, hi stays above the filter,
+ * which dispatches as a scan without LIMIT and skips its unstarted frames when the LIMIT closes it. QueryFuzzTest
+ * compares each of them across its axes only when the generator keeps producing them.
  */
 public class LimitShapeCoverageTest {
     private static final int CORPUS_SIZE = 20_000;

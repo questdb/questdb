@@ -41,6 +41,7 @@ import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerWrapper;
@@ -52,6 +53,7 @@ import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
@@ -83,6 +85,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.CharSink;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.CustomisableRunnable;
@@ -95,16 +98,20 @@ import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import static io.questdb.PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ANY;
 
 public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
     private static final int QUEUE_CAPACITY = 4;
+    private static final String SELECT_FILTERED_X = "SELECT x FROM x WHERE test_latched_counter()";
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
@@ -282,6 +289,352 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
     @Test
     public void testDeferredSymbolInFilter2TwoPools() throws Exception {
         withDoublePool((_, _, sqlExecutionContext) -> testDeferredSymbolInFilter0(sqlExecutionContext));
+    }
+
+    @Test
+    public void testEarlyCloseEmptyAndUnreadScans() throws Exception {
+        // A scan that dispatched nothing, over an empty table or closed before its first read, has nothing for close()
+        // to cancel or wait for. Each factory then runs again in full.
+        setEarlyCloseProperties(QUEUE_CAPACITY);
+        TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+        });
+        try {
+            assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, context) -> {
+                context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                createEarlyCloseTable(engine, context, "x", 300);
+                createEarlyCloseTable(engine, context, "s", 10);
+                engine.execute("DROP TABLE IF EXISTS e", context);
+                engine.execute("CREATE TABLE e (x LONG, ts TIMESTAMP) TIMESTAMP(ts)", context);
+
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT * FROM (SELECT x FROM e WHERE test_latched_counter()) LIMIT 5",
+                        context
+                ).getRecordCursorFactory()) {
+                    for (int run = 0; run < 2; run++) {
+                        Assert.assertEquals(0, readAndClose(factory, context, -1, "x\n", 0));
+                    }
+                }
+
+                try (RecordCursorFactory factory = compiler.compile(SELECT_FILTERED_X, context).getRecordCursorFactory()) {
+                    // The cursor is closed before its first hasNext().
+                    Assert.assertEquals(0, readAndClose(factory, context, 0, "x\n", 0));
+                    Assert.assertEquals(300, readAndClose(factory, context, -1, rangeRows(1, 300), -1));
+                }
+
+                // A single frame of 10 rows meets the LIMIT.
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT * FROM (SELECT x FROM s WHERE test_latched_counter()) LIMIT 5",
+                        context
+                ).getRecordCursorFactory()) {
+                    for (int run = 0; run < 2; run++) {
+                        Assert.assertEquals(10, readAndClose(factory, context, -1, rangeRows(1, 5), 1));
+                    }
+                }
+            }, configuration, LOG));
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
+    }
+
+    @Test
+    public void testEarlyCloseKeepsOtherQueriesFrames() throws Exception {
+        // Four owners share one shard. Two stop at LIMIT 5 in frame 2 and close their scans, while two read every
+        // frame. A closing owner takes the tasks of the shard's queue in turn, those of the full scans too. Its cancel
+        // stops only its own scan, so it must filter the full scans' frames, not skip them.
+        setEarlyCloseProperties(32);
+        final int threadCount = 4;
+        final int runCount = 50;
+        final String[] queries = {
+                "SELECT * FROM (SELECT x FROM x WHERE x >= 21) LIMIT 5",
+                "SELECT x FROM x WHERE x >= 1"
+        };
+        final String[] expectedRows = {rangeRows(21, 25), rangeRows(1, 300)};
+        for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+            assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4, mode), (engine, compiler, context) -> {
+                context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                createEarlyCloseTable(engine, context, "x", 300);
+                final RecordCursorFactory[] factories = new RecordCursorFactory[threadCount];
+                try {
+                    for (int i = 0; i < threadCount; i++) {
+                        factories[i] = compiler.compile(queries[i % 2], context).getRecordCursorFactory();
+                        TestUtils.assertFactoryInTree(factories[i], AsyncFilteredRecordCursorFactory.class);
+                    }
+                    final CyclicBarrier barrier = new CyclicBarrier(threadCount);
+                    final SOCountDownLatch doneLatch = new SOCountDownLatch(threadCount);
+                    final AtomicReference<Throwable> error = new AtomicReference<>();
+                    for (int i = 0; i < threadCount; i++) {
+                        final int threadIndex = i;
+                        new Thread(() -> {
+                            final RecordCursorFactory factory = factories[threadIndex];
+                            try (SqlExecutionContext threadContext = TestUtils.createSqlExecutionCtx(engine, 4)) {
+                                final StringSink actual = new StringSink();
+                                TestUtils.await(barrier);
+                                for (int run = 0; run < runCount; run++) {
+                                    try (RecordCursor cursor = factory.getCursor(threadContext)) {
+                                        actual.clear();
+                                        CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                                    }
+                                    TestUtils.assertEquals(mode + ", thread " + threadIndex + ", run " + run, expectedRows[threadIndex % 2], actual);
+                                }
+                            } catch (Throwable th) {
+                                error.compareAndSet(null, th);
+                            } finally {
+                                Path.clearThreadLocals();
+                                doneLatch.countDown();
+                            }
+                        }).start();
+                    }
+                    Assert.assertTrue(mode + ": the queries did not finish", doneLatch.await(TimeUnit.MINUTES.toNanos(5)));
+                    if (error.get() != null) {
+                        throw new AssertionError(error.get());
+                    }
+                } finally {
+                    Misc.free(factories);
+                }
+            }, configuration, LOG));
+        }
+    }
+
+    @Test
+    public void testEarlyCloseSkipsUnstartedFrames() throws Exception {
+        // Owner-only: no worker runs, so the owner reduces each task it waits for and takes the queued tasks in order.
+        // Frames hold 10 rows, and the scan dispatches frames 0..3 into the 4-slot queue. A reader that stops in frame
+        // 0 leaves frames 1..3 queued, which close() must skip rather than filter.
+        setEarlyCloseProperties(QUEUE_CAPACITY);
+        // Parquet row groups of 10 rows are the page frames of the converted partition.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10);
+        final AtomicBoolean isFrame2Failing = new AtomicBoolean();
+        TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+            @Override
+            public boolean onGet(Record rec, int count) {
+                if (isFrame2Failing.get() && rec.getLong(0) == 21) {
+                    throw CairoException.nonCritical().put("frame 2 failed");
+                }
+                return true;
+            }
+        });
+        try {
+            assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, context) -> {
+                context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                createEarlyCloseTable(engine, context, "x", 300);
+                try (RecordCursorFactory factory = compiler.compile(SELECT_FILTERED_X, context).getRecordCursorFactory()) {
+                    Assert.assertEquals(10, readAndClose(factory, context, 5, rangeRows(1, 5), QUEUE_CAPACITY));
+                    // Frame 2 fails on its first row, but the reader stops in frame 0: close() skips frame 2 and does
+                    // not throw.
+                    isFrame2Failing.set(true);
+                    try {
+                        Assert.assertEquals(10, readAndClose(factory, context, 5, rangeRows(1, 5), QUEUE_CAPACITY));
+                    } finally {
+                        isFrame2Failing.set(false);
+                    }
+                    // The next cursor reads every row.
+                    Assert.assertEquals(300, readAndClose(factory, context, -1, rangeRows(1, 300), -1));
+                }
+
+                // LIMIT 5 and LIMIT 2, 7 stay above the filter, and frame 0 meets them.
+                final String[][] limitShapes = {
+                        {"SELECT * FROM (" + SELECT_FILTERED_X + ") LIMIT 5", rangeRows(1, 5)},
+                        {SELECT_FILTERED_X + " LIMIT 2, 7", rangeRows(3, 7)},
+                        // count() takes calculateSize(), which skips the rows of frame 0.
+                        {"SELECT count() FROM (SELECT * FROM (" + SELECT_FILTERED_X + ") LIMIT 5)", "count\n5\n"}
+                };
+                for (String[] limitShape : limitShapes) {
+                    try (RecordCursorFactory factory = compiler.compile(limitShape[0], context).getRecordCursorFactory()) {
+                        Assert.assertEquals(limitShape[0], 10, readAndClose(factory, context, -1, limitShape[1], QUEUE_CAPACITY));
+                    }
+                }
+
+                // LIMIT 0 returns no rows, yet it still reads frame 0 before it finds that out.
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT * FROM (" + SELECT_FILTERED_X + ") LIMIT 0",
+                        context
+                ).getRecordCursorFactory()) {
+                    final int filterCallCount = readAndClose(factory, context, -1, "x\n", -1);
+                    Assert.assertTrue("LIMIT 0 filtered " + filterCallCount + " rows", filterCallCount <= 10);
+                }
+
+                // The 2024-01-01 partition of p is Parquet: close() skips its queued row groups the same way.
+                engine.execute("DROP TABLE IF EXISTS p", context);
+                engine.execute(
+                        "CREATE TABLE p AS (SELECT x, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(300)) TIMESTAMP(ts) PARTITION BY DAY",
+                        context
+                );
+                engine.execute("INSERT INTO p VALUES (301, '2024-01-02T00:00:00.000000Z')", context);
+                engine.execute("ALTER TABLE p CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'", context);
+                try (
+                        RecordCursorFactory factory = compiler.compile(
+                                "SELECT name, isParquet FROM table_partitions('p') ORDER BY name",
+                                context
+                        ).getRecordCursorFactory();
+                        RecordCursor cursor = factory.getCursor(context)
+                ) {
+                    final StringSink partitions = new StringSink();
+                    CursorPrinter.println(cursor, factory.getMetadata(), partitions, true, false);
+                    TestUtils.assertEquals(
+                            """
+                                    name\tisParquet
+                                    2024-01-01\ttrue
+                                    2024-01-02\tfalse
+                                    """,
+                            partitions
+                    );
+                }
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT x FROM p WHERE test_latched_counter()",
+                        context
+                ).getRecordCursorFactory()) {
+                    Assert.assertEquals(10, readAndClose(factory, context, 5, rangeRows(1, 5), QUEUE_CAPACITY));
+                }
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT * FROM (SELECT x FROM p WHERE test_latched_counter()) LIMIT 5",
+                        context
+                ).getRecordCursorFactory()) {
+                    Assert.assertEquals(10, readAndClose(factory, context, -1, rangeRows(1, 5), QUEUE_CAPACITY));
+                }
+            }, configuration, LOG));
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
+    }
+
+    @Test
+    public void testEarlyCloseWaitsForRunningFrames() throws Exception {
+        // Forces an early close() while workers run some frames and the queue holds the rest. A worker holds on the
+        // first row of each frame past frame 0 until the owner, inside close(), has ended every other task. The owner,
+        // on its first wait for task 0, holds until 4 workers hold a frame: the workers take tasks 0..3 in order, and
+        // the worker of task 0 then takes task 4. close() must skip the queued frames rather than filter them on the
+        // owner thread, and it must wait for the 4 running frames to end.
+        setEarlyCloseProperties(32);
+        final int workerCount = 4;
+        final AtomicReference<Thread> ownerThread = new AtomicReference<>();
+        final AtomicReference<AsyncFilteredRecordCursorFactory> heldScan = new AtomicReference<>();
+        final AtomicReference<AtomicBooleanCircuitBreaker> circuitBreaker = new AtomicReference<>();
+        final AtomicBoolean isHolding = new AtomicBoolean();
+        final AtomicBoolean isClosing = new AtomicBoolean();
+        final AtomicBoolean isTripping = new AtomicBoolean();
+        final AtomicBoolean isTripClaimed = new AtomicBoolean();
+        final AtomicInteger heldWorkerCount = new AtomicInteger();
+        final AtomicInteger ownerFilterCallCount = new AtomicInteger();
+        final AtomicInteger workerFilterCallCount = new AtomicInteger();
+        final AtomicInteger timeoutCount = new AtomicInteger();
+        TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+            @Override
+            public boolean onGet(Record rec, int count) {
+                if (Thread.currentThread() == ownerThread.get()) {
+                    ownerFilterCallCount.incrementAndGet();
+                    return true;
+                }
+                workerFilterCallCount.incrementAndGet();
+                final long x = rec.getLong(0);
+                if (isHolding.get() && x > 10 && x % 10 == 1) {
+                    heldWorkerCount.incrementAndGet();
+                    final AsyncFilteredRecordCursorFactory scan = heldScan.get();
+                    if (!awaitUntil(() -> isClosing.get() && scan.getReducedTaskCount() + heldWorkerCount.get() >= scan.getDispatchedTaskCount())) {
+                        timeoutCount.incrementAndGet();
+                    }
+                    if (isTripping.get()) {
+                        // The first worker to go trips the breaker while the others still hold their frames. Each held
+                        // frame then fails, as a filter that checks the breaker, such as sleep(), does.
+                        final AtomicBooleanCircuitBreaker breaker = circuitBreaker.get();
+                        if (isTripClaimed.compareAndSet(false, true)) {
+                            breaker.cancel();
+                        }
+                        if (!awaitUntil(breaker::checkIfTripped)) {
+                            timeoutCount.incrementAndGet();
+                        }
+                        throw CairoException.queryCancelled();
+                    }
+                }
+                return true;
+            }
+        });
+        try {
+            for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+                assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(workerCount, mode), (engine, compiler, context) -> {
+                    context.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                    final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+                    circuitBreaker.set(breaker);
+                    ((SqlExecutionContextImpl) context).with(breaker);
+                    createEarlyCloseTable(engine, context, "x", 300);
+                    ownerThread.set(Thread.currentThread());
+                    // The query, the rows to read (-1: all of them), whether a held worker trips the breaker inside
+                    // close(), the rows the reader sees and the rows of a later full run.
+                    final Object[][] scenarios = {
+                            {SELECT_FILTERED_X, 5, false, rangeRows(1, 5), rangeRows(1, 300)},
+                            {"SELECT * FROM (" + SELECT_FILTERED_X + ") LIMIT 5", -1, false, rangeRows(1, 5), rangeRows(1, 5)},
+                            {SELECT_FILTERED_X, 5, true, rangeRows(1, 5), rangeRows(1, 300)}
+                    };
+                    for (Object[] scenario : scenarios) {
+                        final String sql = (String) scenario[0];
+                        final boolean isTrippingInClose = (boolean) scenario[2];
+                        final String message = mode + ", " + sql + (isTrippingInClose ? ", breaker tripped in close()" : "");
+                        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                            heldScan.set(findAsyncFilter(factory));
+                            isClosing.set(false);
+                            isTripClaimed.set(false);
+                            heldWorkerCount.set(0);
+                            ownerFilterCallCount.set(0);
+                            workerFilterCallCount.set(0);
+                            timeoutCount.set(0);
+                            final int filterCallCount = TestLatchedCounterFunctionFactory.getCount();
+                            final AtomicInteger heldWorkersAtTask0 = new AtomicInteger(-1);
+                            PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
+                                if (taskIndex == 0 && heldWorkersAtTask0.get() == -1) {
+                                    if (!awaitUntil(() -> heldWorkerCount.get() >= workerCount)) {
+                                        timeoutCount.incrementAndGet();
+                                    }
+                                    heldWorkersAtTask0.set(heldWorkerCount.get());
+                                }
+                            });
+                            isTripping.set(isTrippingInClose);
+                            isHolding.set(true);
+                            final StringSink actual = new StringSink();
+                            final int ownerFilterCallsBeforeClose;
+                            try {
+                                final RecordCursor cursor = factory.getCursor(context);
+                                try {
+                                    printFirstColumn(cursor, factory.getMetadata(), (int) scenario[1], actual);
+                                } finally {
+                                    ownerFilterCallsBeforeClose = ownerFilterCallCount.get();
+                                    isClosing.set(true);
+                                    cursor.close();
+                                }
+                            } finally {
+                                PageFrameSequence.setReducedCheckHookForTesting(null);
+                                isHolding.set(false);
+                                isTripping.set(false);
+                            }
+                            final int filterCallsAtClose = TestLatchedCounterFunctionFactory.getCount() - filterCallCount;
+                            TestUtils.assertEquals(message, (String) scenario[3], actual);
+                            Assert.assertEquals(message + ": timeouts", 0, timeoutCount.get());
+                            Assert.assertEquals(message + ": workers held at task 0", workerCount, heldWorkersAtTask0.get());
+                            Assert.assertEquals(message + ": workers held", workerCount, heldWorkerCount.get());
+                            Assert.assertEquals(message + ": owner filter calls in close()", 0, ownerFilterCallCount.get() - ownerFilterCallsBeforeClose);
+                            // Frame 0 and the 4 held frames, which run to their end or, with the breaker tripped, fail
+                            // on their first row. The owner may have filtered one queued frame before it returned
+                            // task 0: it reads whether task 0 is reduced before the hook, and steals once more.
+                            final int workerFilterCalls = isTrippingInClose ? 10 + workerCount : 10 + 10 * workerCount;
+                            Assert.assertEquals(message + ": worker filter calls", workerFilterCalls, workerFilterCallCount.get());
+                            Assert.assertTrue(
+                                    message + ": owner filter calls before close(): " + ownerFilterCallsBeforeClose,
+                                    ownerFilterCallsBeforeClose == 0 || ownerFilterCallsBeforeClose == 10
+                            );
+                            Assert.assertEquals(message + ": filter calls", workerFilterCalls + ownerFilterCallsBeforeClose, filterCallsAtClose);
+
+                            breaker.reset();
+                            final StringSink fullRun = new StringSink();
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                CursorPrinter.println(cursor, factory.getMetadata(), fullRun, true, false);
+                            }
+                            TestUtils.assertEquals(message + ": next run", (String) scenario[4], fullRun);
+                        }
+                    }
+                }, configuration, LOG));
+            }
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+            PageFrameSequence.setReducedCheckHookForTesting(null);
+        }
     }
 
     @Test
@@ -857,8 +1210,8 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 16);
-        // Cases 2 and 8 count the dispatched tasks against this queue. Cairo clears setUpStatic()'s properties after
-        // the first test method, so set it again.
+        // Cases 2, 5 and 8 count the dispatched tasks against this queue. Cairo clears setUpStatic()'s properties
+        // after the first test method, so set it again.
         setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, QUEUE_CAPACITY);
 
         final AtomicLong minSeenX = new AtomicLong(Long.MAX_VALUE);
@@ -988,7 +1341,10 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     Assert.assertEquals(25, count);
                 }
 
-                // 5. LIMIT lo, hi (skipRows + limit): stays within frame 0; also check negative and Long.MAX_VALUE bounds.
+                // 5. LIMIT lo, hi stays above the filter (Limit left: 2 right: 7), so the filter dispatches as a scan
+                //    without LIMIT: frames 0..3 take the 4 free queue slots. Frame 0 meets the LIMIT, so the owner never
+                //    asks for another task, and no frame past them is filtered. Also check negative and Long.MAX_VALUE
+                //    bounds.
                 maxSeenX.set(Long.MIN_VALUE);
                 try (RecordCursorFactory factory = compiler.compile(
                         "SELECT x FROM x WHERE test_latched_counter() LIMIT 2, 7",
@@ -998,8 +1354,9 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     actual.clear();
                     CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
                     Assert.assertEquals("x\n3\n4\n5\n6\n7\n", actual.toString());
-                    Assert.assertTrue("LIMIT 2, 7 dispatched past frame 0: maxX=" + maxSeenX.get(), maxSeenX.get() <= 10);
+                    assertDispatchedTaskCount(factory, QUEUE_CAPACITY, QUEUE_CAPACITY);
                 }
+                Assert.assertTrue("LIMIT 2, 7 filtered past frame 3: maxX=" + maxSeenX.get(), maxSeenX.get() <= 40);
 
                 try (RecordCursorFactory factory = compiler.compile(
                         "SELECT x FROM x WHERE test_latched_counter() LIMIT -5, -2",
@@ -1031,7 +1388,8 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     Assert.assertEquals("x\n299\n300\n", actual.toString());
                 }
 
-                // 6. Outer LIMIT calling expectLimitedIteration() (projection over async filter).
+                // 6. A LIMIT under a projection is pushed into the filter (VirtualRecord over Async Filter limit: 5):
+                //    batch 1 dispatches only frame 0.
                 maxSeenX.set(Long.MIN_VALUE);
                 try (RecordCursorFactory factory = compiler.compile(
                         "SELECT x + 1 y FROM x WHERE test_latched_counter() LIMIT 5",
@@ -1041,7 +1399,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     actual.clear();
                     CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
                     Assert.assertEquals("y\n2\n3\n4\n5\n6\n", actual.toString());
-                    Assert.assertTrue("expectLimitedIteration dispatched past frame 0: maxX=" + maxSeenX.get(), maxSeenX.get() <= 10);
+                    Assert.assertTrue("LIMIT 5 under a projection dispatched past frame 0: maxX=" + maxSeenX.get(), maxSeenX.get() <= 10);
                 }
 
                 // 7. Negative LIMIT -5 (AsyncFilteredNegativeLimitRecordCursor): backward scan starts at last frame (291..300)
@@ -1480,6 +1838,19 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         Assert.fail("no Async Filter in the factory tree");
     }
 
+    // Waits until the condition holds, for up to 60 s. Returns false on a timeout, which a reducer or a hook records
+    // for the test to assert rather than throw where it waits.
+    private static boolean awaitUntil(BooleanSupplier condition) {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                return false;
+            }
+            Os.pause();
+        }
+        return true;
+    }
+
     private static boolean containsFactory(RecordCursorFactory factory, Class<?> factoryClass) {
         while (factory != null) {
             if (factoryClass.isInstance(factory)) {
@@ -1490,11 +1861,79 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         return false;
     }
 
+    // Table x = 1..rowCount, one row a second, so that frames of 10 rows hold x = 10k + 1..10k + 10.
+    private static void createEarlyCloseTable(CairoEngine engine, SqlExecutionContext context, String table, int rowCount) throws SqlException {
+        engine.execute("DROP TABLE IF EXISTS " + table, context);
+        engine.execute(
+                "CREATE TABLE " + table + " AS (SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(" + rowCount + ")) TIMESTAMP(ts)",
+                context
+        );
+    }
+
+    private static AsyncFilteredRecordCursorFactory findAsyncFilter(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof AsyncFilteredRecordCursorFactory asyncFilter) {
+                return asyncFilter;
+            }
+        }
+        throw new AssertionError("no Async Filter in the factory tree");
+    }
+
     private static Class<?> getClass(SqlExecutionCircuitBreaker circuitBreaker) {
         if (circuitBreaker instanceof SqlExecutionCircuitBreakerWrapper) {
             return getClass(((SqlExecutionCircuitBreakerWrapper) circuitBreaker).getDelegate());
         }
         return circuitBreaker.getClass();
+    }
+
+    // Prints the column name and up to rowsToRead values of the first column, a LONG, all of them when rowsToRead is
+    // negative.
+    private static void printFirstColumn(RecordCursor cursor, RecordMetadata metadata, int rowsToRead, StringSink sink) {
+        sink.put(metadata.getColumnName(0)).put('\n');
+        final Record record = cursor.getRecord();
+        for (int i = 0; (rowsToRead < 0 || i < rowsToRead) && cursor.hasNext(); i++) {
+            sink.put(record.getLong(0)).put('\n');
+        }
+    }
+
+    private static String rangeRows(long from, long to) {
+        final StringSink rows = new StringSink();
+        rows.put("x\n");
+        for (long x = from; x <= to; x++) {
+            rows.put(x).put('\n');
+        }
+        return rows.toString();
+    }
+
+    // Opens a cursor of the factory, reads up to rowsToRead rows, all of them when rowsToRead is negative, and closes
+    // it. Asserts the rows and, unless expectedDispatchedTaskCount is -1, the tasks that the scan dispatched before
+    // close(). Returns the rows that the filter evaluated by the time close() returned.
+    private static int readAndClose(
+            RecordCursorFactory factory,
+            SqlExecutionContext context,
+            int rowsToRead,
+            String expectedRows,
+            int expectedDispatchedTaskCount
+    ) throws SqlException {
+        final AsyncFilteredRecordCursorFactory asyncFilter = findAsyncFilter(factory);
+        final int filterCallCount = TestLatchedCounterFunctionFactory.getCount();
+        final StringSink actual = new StringSink();
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            printFirstColumn(cursor, factory.getMetadata(), rowsToRead, actual);
+            if (expectedDispatchedTaskCount > -1) {
+                Assert.assertEquals("dispatched tasks", expectedDispatchedTaskCount, asyncFilter.getDispatchedTaskCount());
+            }
+        }
+        TestUtils.assertEquals(expectedRows, actual);
+        return TestLatchedCounterFunctionFactory.getCount() - filterCallCount;
+    }
+
+    // Frames of 10 rows over one shard of the reduce queue.
+    private static void setEarlyCloseProperties(int queueCapacity) {
+        setProperty(CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, queueCapacity);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
     }
 
     private void resetTaskCapacities() {
