@@ -764,6 +764,14 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         return ex;
     }
 
+    // functions that have a STRING overload to take over a SYMBOL, unlike dateadd() and datediff(),
+    // which accept a SYMBOL unit only through the CHAR parameter
+    private static boolean hasStringOverloadForSymbol(ExpressionNode node) {
+        final CharSequence token = node.token;
+        return Chars.equals(token, "<") || Chars.equals(token, "<=") || Chars.equals(token, ">") || Chars.equals(token, ">=")
+                || Chars.equals(token, "nullif");
+    }
+
     // STRING ordering reads NULL <= NULL as true, CHAR ordering never holds for NULL. A NULL CHAR
     // constant ordered against NULL or CHAR keeps the CHAR semantics that a CHAR column gets.
     private static boolean isNullCharOrderedAgainstNullOrChar(ExpressionNode node, ObjList<Function> args, int argIdx) {
@@ -1433,6 +1441,11 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                                 // prefer CHAR -> STRING to STRING -> CHAR conversion
                                 overloadDistance = 2 * overloadDistance;
                             }
+                        } else if (argTypeTag == ColumnType.SYMBOL && sigArgTypeTag == ColumnType.CHAR && !arg.isConstant()
+                                && hasStringOverloadForSymbol(node)) {
+                            // a symbol converts to CHAR by keeping only its first character, so 'a' >= 'ab'
+                            // would be true; leave it to the STRING overload
+                            overloadDistance = ColumnType.OVERLOAD_NONE;
                         } else if (argTypeTag == ColumnType.CHAR && sigArgTypeTag == ColumnType.STRING && !factory.supportImplicitCastCharToStr()) {
                             overloadDistance = ColumnType.OVERLOAD_NONE;
                         }
