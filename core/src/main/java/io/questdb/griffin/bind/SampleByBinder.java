@@ -304,7 +304,7 @@ final class SampleByBinder {
      * quoted token, and any other constant converts as INSERT converts it into a column of that type, failing at the
      * value where INSERT fails. A value the fill reads as it is, a numeric widening, keeps its type; any other pair
      * converts through its implicit cast function, such as INT to DECIMAL, or else folds through
-     * {@link GroupByUtils#foldFillConstant}. STRING, VARCHAR and SYMBOL columns read any text value as it is. An array
+     * {@link #foldFillConstant}. STRING, VARCHAR and SYMBOL columns read any text value as it is. An array
      * value, which no constant holds, binds as the cast to the column's type that its implicit cast function performs,
      * so the generator only instantiates it.
      */

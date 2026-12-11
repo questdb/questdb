@@ -87,7 +87,8 @@ public final class AggregatePlan extends GroupingPlan {
 
     /**
      * The factory the generator builds for the aggregate, which operator planning records with the algorithm; null
-     * before it does, when {@link PlanToFactoryRules#aggregateFactory} derives it from the shape of the aggregate.
+     * before it does, when {@link PlanToFactoryRules#derivedAggregateFactory} derives it from the shape of the
+     * aggregate.
      */
     public PlanToFactoryRules.AggregateFactory getFactory() {
         checkPhysicalRead("AggregatePlan.factory");

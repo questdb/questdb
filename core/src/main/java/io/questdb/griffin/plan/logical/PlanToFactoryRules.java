@@ -89,9 +89,9 @@ public final class PlanToFactoryRules {
 
     /**
      * Whether the factory of the aggregate, which groups by no grouping sets, may serve shared cursors as far as its
-     * shape decides it before operator planning, see {@link #aggregateFactory}: a GROUP BY that is no count, horizon or
-     * timestamp endpoint aggregate. Access path planning may still read it through a posting-index distinct, which
-     * serves none.
+     * shape decides it before operator planning, see {@link #derivedAggregateFactory}: a GROUP BY that is no count,
+     * horizon or timestamp endpoint aggregate. Access path planning may still read it through a posting-index distinct,
+     * which serves none.
      */
     public static boolean mayServeSharedCursors(AggregatePlan aggregate) {
         assert !aggregate.hasGroupingSets();
@@ -1179,7 +1179,7 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The factory the generator builds for an aggregate, see {@link #aggregateFactory}.
+     * The factory the generator builds for an aggregate, see {@link #derivedAggregateFactory}.
      */
     public enum AggregateFactory {
         /**
