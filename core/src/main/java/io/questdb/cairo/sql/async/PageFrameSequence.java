@@ -1235,7 +1235,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
                 // The owner may take its own published frames here, so it lets the strategy hold
                 // it back first. An inactive sequence only drains, which the strategy must not hold.
                 if (isActive()) {
-                    workStealingStrategy.onBeforeDirectSteal();
+                    workStealingStrategy.onBeforeOwnerStep();
                 }
                 if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
                     if (isActive()) {
@@ -1433,7 +1433,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
             // AsyncFilterConcurrencyBenchmark): an idle owner leaves every task to the workers, so a LIMIT waits for the
             // slowest of them, and its own tasks queue behind other queries' tasks. A read that parks in a task the
             // owner stole from its own query still sees the query's timeout, see enterReducerCancellationScope().
-            workStealingStrategy.onBeforeDirectSteal();
+            workStealingStrategy.onBeforeOwnerStep();
             if (stealWork(reduceQueue, reduceSubSeq, localRecord, workStealCircuitBreaker)) {
                 continue;
             }
