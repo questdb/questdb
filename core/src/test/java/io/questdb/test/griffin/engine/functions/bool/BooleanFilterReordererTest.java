@@ -219,7 +219,7 @@ public class BooleanFilterReordererTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testGuardedPredicatesKeepOrder() throws Exception {
+    public void testCheapPredicateWrittenFirstStaysFirst() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (x INT, s VARCHAR)");
             execute(
@@ -231,20 +231,92 @@ public class BooleanFilterReordererTest extends AbstractCairoTest {
                             """
             );
 
-            // Guard `x != 0` (complexity 1) stays before arithmetic `10 / x > 2` (complexity 3).
+            // AND and OR promise no evaluation order: a query that must not evaluate an expression
+            // on some rows guards it with CASE. The stable cost sort moves a predicate only ahead of
+            // costlier ones, so each predicate written first here stays first. Neither predicate
+            // written second can fail (an INT division by zero and a cast of NULL return NULL), so
+            // the rows are the same in either order, and the plans pin the order.
+
+            // `x != 0` (complexity 1) stays ahead of `10 / x > 2` (complexity 3).
             assertQuery("SELECT x FROM t WHERE x != 0 AND 10 / x > 2")
                     .noLeakCheck()
+                    .withPlanContaining("filter: (x!=0 and 2<10/x)")
                     .returns("""
                             x
                             2
                             """);
 
-            // Guard `s IS NOT NULL` (complexity 1) stays before `cast(s AS INT) > 15` (complexity 4).
+            // `s IS NOT NULL` (complexity 1) stays ahead of `s::INT > 15` (complexity 4).
             assertQuery("SELECT x FROM t WHERE s IS NOT NULL AND s::INT > 15")
                     .noLeakCheck()
+                    .withPlanContaining("filter: (s is not null and 15<s::int)")
                     .returns("""
                             x
                             5
+                            """);
+
+            // Below COMPLEXITY_STRING_OP the sort ignores the negation of `!=` and `IS NOT NULL`
+            // (not that of NOT): `x != 0`, `x != 5` and `x < 5` all cost 1, so each pair ties and
+            // keeps its written order. In AND the positive `x < 5` does not move ahead of `x != 0`,
+            // and in OR the negated `x != 5` does not move ahead of `x < 5`.
+            assertQuery("SELECT x FROM t WHERE x != 0 AND x < 5")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: (x!=0 and x<5)")
+                    .returns("""
+                            x
+                            2
+                            """);
+            assertQuery("SELECT x FROM t WHERE x < 5 OR x != 5")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: (x<5 or x!=5)")
+                    .returns("""
+                            x
+                            0
+                            2
+                            """);
+        });
+    }
+
+    @Test
+    public void testNegationTieBreakThreshold() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT)");
+            execute("INSERT INTO t VALUES (0), (2), (5)");
+
+            // At equal cost, AND evaluates a positive predicate before a negated one. The sort counts
+            // `!=` as negated only from COMPLEXITY_STRING_OP (10) up, and NOT at any cost. A column
+            // costs 1, a constant 0, and each INT addition adds COMPLEXITY_ARITHMETIC (2).
+
+            // Both predicates cost 9, one below COMPLEXITY_STRING_OP: the tie keeps its written order.
+            assertQuery("SELECT x FROM t WHERE x + x + x + 1 != 0 AND x + x + x + 1 > 0")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: (x+x+x+1!=0 and 0<x+x+x+1)")
+                    .returns("""
+                            x
+                            0
+                            2
+                            5
+                            """);
+
+            // Both predicates cost 10, COMPLEXITY_STRING_OP itself: the positive one moves first.
+            assertQuery("SELECT x FROM t WHERE x + x + x + x != 0 AND x + x + x + x > 0")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: (0<x+x+x+x and x+x+x+x!=0)")
+                    .returns("""
+                            x
+                            2
+                            5
+                            """);
+
+            // `x NOT IN (1, 3)` and `x < 5` both cost 1, and NOT counts as negated at that cost too:
+            // the positive `x < 5` moves first.
+            assertQuery("SELECT x FROM t WHERE x NOT IN (1, 3) AND x < 5")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: (x<5 and not (x in [1,3]))")
+                    .returns("""
+                            x
+                            0
+                            2
                             """);
         });
     }
