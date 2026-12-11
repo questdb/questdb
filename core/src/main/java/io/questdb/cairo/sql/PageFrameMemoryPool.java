@@ -1462,6 +1462,94 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         }
     }
 
+    private long countRowsTrailingUncached(PageFrameAddressCache cache, int frameIndex, int maxRows) {
+        assert usesCustomDecode(cache, frameIndex);
+        final int rowGroupLo = cache.getParquetRowGroupLo(frameIndex);
+        final int rowGroupHi = cache.getParquetRowGroupHi(frameIndex);
+        final int requestedRows = rowGroupHi - rowGroupLo;
+        assert requestedRows > 0;
+        if (countRowGroupBuffers == null) {
+            countRowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        }
+        countRowGroupBuffers.setMemoryTracker(memoryTracker);
+        countRowGroupBuffers.reopen();
+        try {
+            prepareCountDecode(cache, frameIndex);
+            final boolean isBounded = maxRows < requestedRows;
+            final long frameState = cache.getPartitionFrameState(frameIndex);
+            final int window = cache.getParquetRowGroup(frameIndex);
+            if (isBounded && rowGroupHi == PartitionFrameState.getLogicalRowCount(frameState, window)) {
+                partitionFrameWindowContext.prepareWindowTrailing(
+                        cache, frameIndex, countRowGroupBuffers, rowGroupLo, maxRows
+                );
+            } else {
+                partitionFrameWindowContext.prepareWindow(cache, frameIndex, countRowGroupBuffers);
+            }
+            final PartitionFrameDecoder decoder = partitionFrameWindowContext.decoder();
+            final long resource = isBounded
+                    ? decoder.decodeTrailingSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi, maxRows, false)
+                    : decoder.decodeSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi);
+            try {
+                final long reported = validateInexactRowCount(frameIndex, requestedRows, decoder.decodedRowCount(resource));
+                if (isBounded) {
+                    validateLeadingInputRowCount(frameIndex, requestedRows, maxRows, reported, decoder.decodedInputRowCount(resource));
+                }
+                return Math.min(reported, maxRows);
+            } finally {
+                if (resource != 0) {
+                    decoder.releaseDecodeResource(resource);
+                }
+            }
+        } catch (Throwable th) {
+            releasePartitionFrameWindow();
+            throw th;
+        }
+    }
+
+    private long countRowsUncached(PageFrameAddressCache cache, int frameIndex, int maxRows) {
+        // PageFrameAddressCache rejects inexact frames without a custom decode.
+        assert usesCustomDecode(cache, frameIndex);
+        final int rowGroupLo = cache.getParquetRowGroupLo(frameIndex);
+        final int rowGroupHi = cache.getParquetRowGroupHi(frameIndex);
+        final int requestedRows = rowGroupHi - rowGroupLo;
+        // PageFrameAddressCache requires 0 <= rowCountLo < frameSize for every inexact frame.
+        assert requestedRows > 0;
+        if (countRowGroupBuffers == null) {
+            countRowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+        }
+        countRowGroupBuffers.setMemoryTracker(memoryTracker);
+        countRowGroupBuffers.reopen();
+        try {
+            prepareCountDecode(cache, frameIndex);
+            final boolean isBounded = maxRows < requestedRows;
+            if (isBounded) {
+                partitionFrameWindowContext.prepareWindowForward(
+                        cache, frameIndex, countRowGroupBuffers, (long) rowGroupLo + maxRows
+                );
+            } else {
+                partitionFrameWindowContext.prepareWindow(cache, frameIndex, countRowGroupBuffers);
+            }
+            final PartitionFrameDecoder decoder = partitionFrameWindowContext.decoder();
+            final long resource = isBounded
+                    ? decoder.decodeSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi, maxRows)
+                    : decoder.decodeSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi);
+            try {
+                final long reported = validateInexactRowCount(frameIndex, requestedRows, decoder.decodedRowCount(resource));
+                if (isBounded) {
+                    validateLeadingInputRowCount(frameIndex, requestedRows, maxRows, reported, decoder.decodedInputRowCount(resource));
+                }
+                return Math.min(reported, maxRows);
+            } finally {
+                if (resource != 0) {
+                    decoder.releaseDecodeResource(resource);
+                }
+            }
+        } catch (Throwable th) {
+            releasePartitionFrameWindow();
+            throw th;
+        }
+    }
+
     private void decodeAndAccount(int frameIndex, DecodedFrameBuffers decodedFrameBuffers) {
         final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
         final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
@@ -1966,48 +2054,17 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         frameMemory.columnOffset = 0;
     }
 
-    private long countRowsTrailingUncached(PageFrameAddressCache cache, int frameIndex, int maxRows) {
-        assert usesCustomDecode(cache, frameIndex);
-        final int rowGroupLo = cache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = cache.getParquetRowGroupHi(frameIndex);
-        final int requestedRows = rowGroupHi - rowGroupLo;
-        assert requestedRows > 0;
-        if (countRowGroupBuffers == null) {
-            countRowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
-        }
-        countRowGroupBuffers.setMemoryTracker(memoryTracker);
-        countRowGroupBuffers.reopen();
-        try {
-            prepareCountDecode(cache, frameIndex);
-            final boolean isBounded = maxRows < requestedRows;
-            final long frameState = cache.getPartitionFrameState(frameIndex);
-            final int window = cache.getParquetRowGroup(frameIndex);
-            if (isBounded && rowGroupHi == PartitionFrameState.getLogicalRowCount(frameState, window)) {
-                partitionFrameWindowContext.prepareWindowTrailing(
-                        cache, frameIndex, countRowGroupBuffers, rowGroupLo, maxRows
-                );
-            } else {
-                partitionFrameWindowContext.prepareWindow(cache, frameIndex, countRowGroupBuffers);
-            }
-            final PartitionFrameDecoder decoder = partitionFrameWindowContext.decoder();
-            final long resource = isBounded
-                    ? decoder.decodeTrailingSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi, maxRows, false)
-                    : decoder.decodeSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi);
-            try {
-                final long reported = validateInexactRowCount(frameIndex, requestedRows, decoder.decodedRowCount(resource));
-                if (isBounded) {
-                    validateLeadingInputRowCount(frameIndex, requestedRows, maxRows, reported, decoder.decodedInputRowCount(resource));
-                }
-                return Math.min(reported, maxRows);
-            } finally {
-                if (resource != 0) {
-                    decoder.releaseDecodeResource(resource);
-                }
-            }
-        } catch (Throwable th) {
-            releasePartitionFrameWindow();
-            throw th;
-        }
+    private void prepareCountDecode(PageFrameAddressCache cache, int frameIndex) {
+        activateDecoder(cache, frameIndex);
+        hasFullProjectionMap = false;
+        decodeColumns.reopen();
+        decodeColumns.clear();
+        partitionFrameWindowContext.updateProjection(
+                decodeColumns,
+                null,
+                cache.getColumnMapping(),
+                cache.getColumnTypes()
+        );
     }
 
     private PageFrameAddressCache prepareCountScratchCache(@Transient PageFrame frame) {
@@ -2024,63 +2081,6 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         }
         countScratchCache.add(0, frame);
         return countScratchCache;
-    }
-
-    private long countRowsUncached(PageFrameAddressCache cache, int frameIndex, int maxRows) {
-        // PageFrameAddressCache rejects inexact frames without a custom decode.
-        assert usesCustomDecode(cache, frameIndex);
-        final int rowGroupLo = cache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = cache.getParquetRowGroupHi(frameIndex);
-        final int requestedRows = rowGroupHi - rowGroupLo;
-        // PageFrameAddressCache requires 0 <= rowCountLo < frameSize for every inexact frame.
-        assert requestedRows > 0;
-        if (countRowGroupBuffers == null) {
-            countRowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
-        }
-        countRowGroupBuffers.setMemoryTracker(memoryTracker);
-        countRowGroupBuffers.reopen();
-        try {
-            prepareCountDecode(cache, frameIndex);
-            final boolean isBounded = maxRows < requestedRows;
-            if (isBounded) {
-                partitionFrameWindowContext.prepareWindowForward(
-                        cache, frameIndex, countRowGroupBuffers, (long) rowGroupLo + maxRows
-                );
-            } else {
-                partitionFrameWindowContext.prepareWindow(cache, frameIndex, countRowGroupBuffers);
-            }
-            final PartitionFrameDecoder decoder = partitionFrameWindowContext.decoder();
-            final long resource = isBounded
-                    ? decoder.decodeSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi, maxRows)
-                    : decoder.decodeSubframe(countRowGroupBuffers, rowGroupLo, rowGroupHi);
-            try {
-                final long reported = validateInexactRowCount(frameIndex, requestedRows, decoder.decodedRowCount(resource));
-                if (isBounded) {
-                    validateLeadingInputRowCount(frameIndex, requestedRows, maxRows, reported, decoder.decodedInputRowCount(resource));
-                }
-                return Math.min(reported, maxRows);
-            } finally {
-                if (resource != 0) {
-                    decoder.releaseDecodeResource(resource);
-                }
-            }
-        } catch (Throwable th) {
-            releasePartitionFrameWindow();
-            throw th;
-        }
-    }
-
-    private void prepareCountDecode(PageFrameAddressCache cache, int frameIndex) {
-        activateDecoder(cache, frameIndex);
-        hasFullProjectionMap = false;
-        decodeColumns.reopen();
-        decodeColumns.clear();
-        partitionFrameWindowContext.updateProjection(
-                decodeColumns,
-                null,
-                cache.getColumnMapping(),
-                cache.getColumnTypes()
-        );
     }
 
     private void prepareDecode(int frameIndex) {

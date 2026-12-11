@@ -348,8 +348,8 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         final boolean isCachedWalkRepeated = requestedSkip > 0
                 ? frameCount == 0 && cachedSkipWalkFrameCount == 0 && requestedSkip == cachedSkipWalkTarget
                 : cachedSkipWalkTarget == NO_SKIP_WALK;
-        final boolean countOnlySkip = postSkipMaxRows == 0 && filter == null && !rowCursorFactory.isUsingIndex();
-        final boolean hasFramesOfAnotherWalk = !countOnlySkip && !isCachedWalkRepeated && frameAddressCache.getFrameCount() > frameCount;
+        final boolean isCountOnlySkip = postSkipMaxRows == 0 && filter == null && !rowCursorFactory.isUsingIndex();
+        final boolean hasFramesOfAnotherWalk = !isCountOnlySkip && !isCachedWalkRepeated && frameAddressCache.getFrameCount() > frameCount;
 
         // Use slow path when:
         // - filter is present (need to evaluate each row)

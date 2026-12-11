@@ -693,6 +693,19 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             }
         }
 
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.type("Reverse limit page frame scan");
+        }
+
+        @Override
+        public void toTop() {
+            if (!isFetched) {
+                return;
+            }
+            resetPosition();
+        }
+
         private void advancePosition(long count) {
             long left = count;
             while (left > 0) {
@@ -714,19 +727,6 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                     }
                 }
             }
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.type("Reverse limit page frame scan");
-        }
-
-        @Override
-        public void toTop() {
-            if (!isFetched) {
-                return;
-            }
-            resetPosition();
         }
 
         private void fetchFrames(boolean countOnly) {
