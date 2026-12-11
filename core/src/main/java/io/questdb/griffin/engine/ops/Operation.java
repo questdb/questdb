@@ -53,9 +53,10 @@ public interface Operation extends QuietCloseable {
      * the role-switch read lock, and runs {@link #rollbackBeforeExecute} if execution aborts
      * before {@link #execute} is entered. If {@link #execute} throws
      * {@link RetryBeforeExecuteException} on the first attempt (for example, when a catalog
-     * mutation between an optimistic fast-path {@link #beforeExecute} skip and {@link #execute}
+     * or replication-gate change between {@link #beforeExecute} and {@link #execute}
      * requires pre-fence preparation), {@code executeFenced} releases the role-switch read lock
-     * and retries once with {@code force = true}.
+     * and retries once with {@code force = true}. If the retry also conflicts, it fails with a
+     * non-critical {@link CairoException}.
      */
     static OperationFuture executeFenced(
             Operation op,
@@ -89,7 +90,8 @@ public interface Operation extends QuietCloseable {
                 }
             } catch (RetryBeforeExecuteException e) {
                 if (attempt > 0) {
-                    throw e;
+                    throw CairoException.nonCritical()
+                            .put("operation conflicted with concurrent role or schema change, please retry");
                 }
             } finally {
                 if (!executeEntered) {

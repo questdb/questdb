@@ -73,6 +73,7 @@ import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cutlass.http.HttpServerConfigurationBuilder;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -339,7 +340,8 @@ public class OperationBeforeExecuteFenceTest extends AbstractTest {
                     failMkdirs.set(false);
                 }
 
-                // (b) A second RetryBeforeExecuteException (attempt > 0) propagates without looping forever.
+                // (b) A second RetryBeforeExecuteException (attempt > 0) fails cleanly with a non-critical
+                // CairoException without looping forever or leaking the raw stackless control-flow signal.
                 beforeForces.clear();
                 final AtomicInteger executeCalls = new AtomicInteger();
                 final AtomicInteger rollbackCalls = new AtomicInteger();
@@ -378,9 +380,10 @@ public class OperationBeforeExecuteFenceTest extends AbstractTest {
                 };
                 try {
                     Operation.executeFenced(alwaysRetryOp, CompiledQuery.CREATE_TABLE, engine, ctx, null);
-                    Assert.fail("expected RetryBeforeExecuteException on attempt > 0");
-                } catch (Operation.RetryBeforeExecuteException e) {
-                    Assert.assertSame(Operation.RetryBeforeExecuteException.INSTANCE, e);
+                    Assert.fail("expected non-critical CairoException on attempt > 0");
+                } catch (CairoException e) {
+                    Assert.assertFalse(e.isCritical());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "concurrent role or schema change");
                 }
                 Assert.assertEquals(List.of(false, true), beforeForces);
                 Assert.assertEquals(2, executeCalls.get());
