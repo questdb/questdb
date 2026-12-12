@@ -143,6 +143,7 @@ public final class FunctionInstantiator implements Mutable {
     public static void configureWindowContext(
             SqlExecutionContext executionContext,
             WindowSpec spec,
+            boolean isPartitioned,
             @Nullable VirtualRecord partitionRecord,
             @Nullable RecordSink partitionSink,
             @Transient ColumnTypes keyTypes,
@@ -151,7 +152,7 @@ public final class FunctionInstantiator implements Mutable {
             int timestampType
     ) throws SqlException {
         final boolean isOrdered = spec.getOrderByColumnIds().size() > 0;
-        executionContext.configureWindowContext(partitionRecord, partitionSink, keyTypes, isOrdered, scanDirection,
+        executionContext.configureWindowContext(isPartitioned, partitionRecord, partitionSink, keyTypes, isOrdered, scanDirection,
                 isOrdered ? spec.getOrderByPositions().getQuick(0) : -1, spec.getFramingMode(),
                 spec.getRowsLo(), spec.getRowsLoExprTimeUnit(), spec.getRowsLoExprPos(), spec.getRowsLoKindPos(),
                 spec.getRowsHi(), spec.getRowsHiExprTimeUnit(), spec.getRowsHiExprPos(), spec.getRowsHiKindPos(),

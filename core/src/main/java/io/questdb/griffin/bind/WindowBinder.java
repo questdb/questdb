@@ -27,12 +27,7 @@ package io.questdb.griffin.bind;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
-import io.questdb.cairo.RecordSink;
-import io.questdb.cairo.RecordSinkSPI;
-import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
@@ -71,22 +66,6 @@ import static io.questdb.griffin.bind.BindContext.*;
 final class WindowBinder implements Mutable {
     private static final int MAX_WINDOW_NESTING_DEPTH = 8;
 
-    /**
-     * Binding resolves a window's type and validation only; the generator builds the partition sink.
-     */
-    private static final RecordSink UNUSED_PARTITION_SINK = new RecordSink() {
-        @Override
-        public void copy(Record r, RecordSinkSPI w) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public void setFunctions(ObjList<Function> keyFunctions) {
-            throw new UnsupportedOperationException();
-        }
-    };
-
-    private final VirtualRecord bindPartitionRecord = new VirtualRecord(new ObjList<>());
     private final BindContext ctx;
     private final NonDeterministicCalls nonDeterministicCalls = new NonDeterministicCalls();
     private final StringSink signatureExpressionSink = new StringSink();
@@ -394,8 +373,8 @@ final class WindowBinder implements Mutable {
                     ? spec.getOrderByDirections().getQuick(0) == SortDirection.ASCENDING ? RecordCursorFactory.SCAN_DIRECTION_FORWARD : RecordCursorFactory.SCAN_DIRECTION_BACKWARD
                     : RecordCursorFactory.SCAN_DIRECTION_OTHER;
             final int timestampIndex = input.getTimestampIndex();
-            FunctionInstantiator.configureWindowContext(executionContext, spec, isPartitioned ? bindPartitionRecord : null,
-                    isPartitioned ? UNUSED_PARTITION_SINK : null, keyTypes, direction, timestampIndex,
+            FunctionInstantiator.configureWindowContext(executionContext, spec, isPartitioned, null, null, keyTypes,
+                    direction, timestampIndex,
                     timestampIndex < 0 ? ColumnType.UNDEFINED : input.getColumnType(timestampIndex));
             return ctx.functionBinder.bindWindow(expression, bindingScope, sourceAlias(source), executionContext);
         } finally {

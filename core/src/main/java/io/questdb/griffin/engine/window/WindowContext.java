@@ -94,6 +94,12 @@ public interface WindowContext {
     boolean isOrderedByDesignatedTimestamp();
 
     /**
+     * Whether the window's PARTITION BY has keys, so the function computes one window per key. Binding configures a
+     * partitioned window without the partition record and sink, which only generation builds.
+     */
+    boolean isPartitioned();
+
+    /**
      * Whether a window function factory read {@link #isOrderedByDesignatedTimestamp()} since the context was
      * configured: the function it built requires its input in the order of the window.
      */

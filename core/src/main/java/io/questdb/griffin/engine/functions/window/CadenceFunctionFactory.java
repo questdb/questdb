@@ -141,7 +141,7 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
             throw SqlException.$(position, "cadence() does not support framing; remove ROWS/RANGE clause");
         }
 
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             throw SqlException.$(position, "cadence() does not support PARTITION BY");
         }
 

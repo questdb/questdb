@@ -101,7 +101,7 @@ public class FirstValueWindowFunctionFactoryHelper {
         }
         final int framingMode = windowContext.getFramingMode();
         final boolean ignoreNulls = windowContext.isIgnoreNulls();
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 if (windowContext.isWholePartitionFrame()) {
                     return ignoreNulls ? BoundExpression.MULTI_PASS : 0;

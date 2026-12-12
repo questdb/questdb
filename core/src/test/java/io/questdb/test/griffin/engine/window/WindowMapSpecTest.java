@@ -374,6 +374,7 @@ public class WindowMapSpecTest {
             final WindowContextImpl context = new WindowContextImpl();
             context.clear();
             context.of(
+                    partitionByRecord != null,
                     partitionByRecord,
                     null,
                     keyTypes,

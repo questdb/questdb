@@ -1725,6 +1725,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
 
         @Override
         public void configureWindowContext(
+                boolean isPartitioned,
                 @Nullable VirtualRecord partitionByRecord,
                 @Nullable RecordSink partitionBySink,
                 @Nullable ColumnTypes keyTypes,
@@ -1748,6 +1749,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                 int nullsDescPos
         ) throws SqlException {
             sqlExecutionContext.configureWindowContext(
+                    isPartitioned,
                     partitionByRecord,
                     partitionBySink,
                     keyTypes,

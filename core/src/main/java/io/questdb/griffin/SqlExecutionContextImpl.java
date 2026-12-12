@@ -225,6 +225,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     @Override
     public void configureWindowContext(
+            boolean isPartitioned,
             @Nullable VirtualRecord partitionByRecord,
             @Nullable RecordSink partitionBySink,
             @Transient @Nullable ColumnTypes partitionByKeyTypes,
@@ -248,6 +249,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
             int nullsDescPos
     ) throws SqlException {
         windowContext.of(
+                isPartitioned,
                 partitionByRecord,
                 partitionBySink,
                 partitionByKeyTypes,

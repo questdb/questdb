@@ -116,7 +116,7 @@ public class NthValueWindowFunctionFactoryHelper {
             }
         }
 
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 if (windowContext.isWholePartitionFrame()) {
                     return BoundExpression.MULTI_PASS;

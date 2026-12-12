@@ -120,7 +120,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
         }
         final int framingMode = windowContext.getFramingMode();
         if (windowContext.isIgnoreNulls()) {
-            if (windowContext.getPartitionByRecord() != null) {
+            if (windowContext.isPartitioned()) {
                 if (framingMode == WindowExpression.FRAMING_RANGE) {
                     if (windowContext.isWholePartitionFrame()) {
                         return BoundExpression.MULTI_PASS;

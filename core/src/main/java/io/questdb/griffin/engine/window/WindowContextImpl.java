@@ -49,6 +49,7 @@ public class WindowContextImpl implements WindowContext, Mutable {
     private int orderByDirection;
     private int orderByPos;
     private boolean ordered;
+    private boolean isPartitioned;
     private ColumnTypes partitionByKeyTypes;
     private VirtualRecord partitionByRecord;
     private RecordSink partitionBySink;
@@ -117,6 +118,7 @@ public class WindowContextImpl implements WindowContext, Mutable {
     @Override
     public void clear() {
         this.empty = true;
+        this.isPartitioned = false;
         this.partitionByRecord = null;
         this.partitionBySink = null;
         this.partitionByKeyTypes = null;
@@ -240,6 +242,11 @@ public class WindowContextImpl implements WindowContext, Mutable {
     }
 
     @Override
+    public boolean isPartitioned() {
+        return isPartitioned;
+    }
+
+    @Override
     public boolean isEmpty() {
         return empty;
     }
@@ -271,6 +278,7 @@ public class WindowContextImpl implements WindowContext, Mutable {
     }
 
     public void of(
+            boolean isPartitioned,
             VirtualRecord partitionByRecord,
             @Nullable RecordSink partitionBySink,
             @Transient @Nullable ColumnTypes partitionByKeyTypes,
@@ -308,6 +316,7 @@ public class WindowContextImpl implements WindowContext, Mutable {
                 ? toTimestampUnits(timestampType, rowsHi, rowsHiUint, rowsHiExprPos, "end")
                 : rowsHi;
         this.empty = false;
+        this.isPartitioned = isPartitioned;
         this.partitionByRecord = partitionByRecord;
         this.partitionBySink = partitionBySink;
         this.partitionByKeyTypes = partitionByKeyTypes;

@@ -99,7 +99,44 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     default void close() {
     }
 
+    /**
+     * Configures the window of a window function that generation builds: partitioned when it has a partition record.
+     */
+    default void configureWindowContext(
+            @Nullable VirtualRecord partitionByRecord,
+            @Nullable RecordSink partitionBySink,
+            @Transient @Nullable ColumnTypes keyTypes,
+            boolean isOrdered,
+            int scanDirection,
+            int orderByDirection,
+            int framingMode,
+            long rowsLo,
+            char rowsLoUnit,
+            int rowsLoExprPos,
+            int rowsLoKindPos,
+            long rowsHi,
+            char rowsHiUnit,
+            int rowsHiExprPos,
+            int rowsHiKindPos,
+            int exclusionKind,
+            int exclusionKindPos,
+            int timestampIndex,
+            int timestampType,
+            boolean ignoreNulls,
+            int nullsDescPos
+    ) throws SqlException {
+        configureWindowContext(partitionByRecord != null, partitionByRecord, partitionBySink, keyTypes, isOrdered,
+                scanDirection, orderByDirection, framingMode, rowsLo, rowsLoUnit, rowsLoExprPos, rowsLoKindPos, rowsHi,
+                rowsHiUnit, rowsHiExprPos, rowsHiKindPos, exclusionKind, exclusionKindPos, timestampIndex, timestampType,
+                ignoreNulls, nullsDescPos);
+    }
+
+    /**
+     * Configures the window of a window function, see {@link WindowContext#isPartitioned()}: binding passes no
+     * partition record or sink, generation passes both for a partitioned window.
+     */
     void configureWindowContext(
+            boolean isPartitioned,
             @Nullable VirtualRecord partitionByRecord,
             @Nullable RecordSink partitionBySink,
             @Transient @Nullable ColumnTypes keyTypes,

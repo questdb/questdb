@@ -154,7 +154,7 @@ public class SdtWindowFunctionFactory extends AbstractWindowFunctionFactory {
             throw SqlException.$(argPositions.getQuick(2), "compdev must be a non-negative finite constant");
         }
 
-        return windowContext.getPartitionByRecord() != null
+        return windowContext.isPartitioned()
                 ? BoundExpression.MULTI_PASS
                 : BoundExpression.MULTI_PASS | BoundExpression.ROW_SELECTING;
     }

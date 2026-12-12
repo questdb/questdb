@@ -65,6 +65,7 @@ public record SqlExecutionContextStub(CairoEngine engine) implements SqlExecutio
 
     @Override
     public void configureWindowContext(
+            boolean isPartitioned,
             @Nullable VirtualRecord partitionByRecord,
             @Nullable RecordSink partitionBySink,
             @Nullable ColumnTypes keyTypes,
