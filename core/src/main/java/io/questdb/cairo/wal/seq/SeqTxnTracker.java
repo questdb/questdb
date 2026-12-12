@@ -196,6 +196,10 @@ public class SeqTxnTracker {
     private volatile int suspendedState = 0;
     @SuppressWarnings("FieldMayBeFinal")
     private volatile long waiterRegistrationCount;
+    // Live-view skip signal: the highest seqTxn a RESUME WAL FROM TXN skipped in this process, or
+    // LONG_NULL. The table never applies a skipped commit, so a live view that drained one from the
+    // raw WAL holds rows the table does not. In memory only, like the dedup signal.
+    private volatile long walSkippedUpToSeqTxn = Numbers.LONG_NULL;
     private volatile long writerTxn = UNINITIALIZED_TXN;
 
     public SeqTxnTracker(CairoConfiguration configuration) {
@@ -379,6 +383,10 @@ public class SeqTxnTracker {
         return waiterRegistrationCount;
     }
 
+    public long getWalSkippedUpToSeqTxn() {
+        return walSkippedUpToSeqTxn;
+    }
+
     public long getWriterTxn() {
         return writerTxn;
     }
@@ -537,6 +545,18 @@ public class SeqTxnTracker {
         // The table writer is the only caller and a table's truncate version only grows, so each
         // call raises the value or, retrying an attach whose commit failed, repeats it.
         partitionAttachTruncateVersion = truncateVersion;
+    }
+
+    /**
+     * Records that a RESUME WAL FROM TXN is about to skip every commit the table has not applied up
+     * to {@code skippedUpToSeqTxn}. The caller holds the table writer, so the apply worker, the other
+     * writer of the dedup-base signal, cannot run, and raises this before the skip commits, so a
+     * reader that sees the skip sees the signal too. The skipped range diverges from the raw WAL, so
+     * the dedup-base signal records it as a divergence.
+     */
+    public void recordWalSkip(long skippedUpToSeqTxn) {
+        walSkippedUpToSeqTxn = Math.max(walSkippedUpToSeqTxn, skippedUpToSeqTxn);
+        dedupSignalDivergenceSeqTxn = Math.max(dedupSignalDivergenceSeqTxn, skippedUpToSeqTxn);
     }
 
     public SourceRegistrationResult registerWaiter(FiberWalWaitRegistration waiter) {

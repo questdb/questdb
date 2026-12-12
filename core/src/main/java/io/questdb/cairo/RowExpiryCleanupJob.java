@@ -39,7 +39,6 @@ import io.questdb.griffin.ExpiryValidationResult;
 import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlCompiler;
-import io.questdb.griffin.ExpiryReadPolicy;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
@@ -198,10 +197,9 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                 new BindVariableServiceImpl(configuration),
                 null
         );
-        // The cleanup computes survivors from its own authoritative keep-filter; disable the read-time
-        // row-expiry filter on this context so the survivor query is not ALSO wrapped by it (which would
-        // be redundant, and would couple physical deletion to any read-filter change).
-        this.sqlExecutionContext.setExpiryReadPolicy(ExpiryReadPolicy.RAW, null);
+        // The survivor queries read the view through its policy, as every read of the view does, so the
+        // sweep keeps exactly the rows a read shows: one rule decides both, a row value the policy cannot
+        // convert included, which reads as NULL in both.
     }
 
     /**
@@ -407,7 +405,7 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     // One classification pass yields both the monotonicity gate and the row-only flag.
                     final ExpiryValidationResult classification =
-                            compiler.validateExpiryPredicateOnMetadata(sqlExecutionContext, metadata, predicate, 0);
+                            compiler.validateExpiryPolicy(sqlExecutionContext, null, metadata, predicate, 0);
                     isCleanupMonotonic = classification.isMonotonic();
                     isPredicateDeterministic = classification.isDeterministic();
                     timestampThreshold = compiler.expiryTimestampThreshold(
@@ -498,12 +496,11 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
         // to its survivors. DROP PARTITION via SQL is NOT used — it is rejected for materialized views ("cannot
         // modify materialized view") and every policied object is a WAL mat view. The survivor count() and
         // SELECT * are compiled ONCE per sweep with $1/$2 bind variables for the partition range and rebound
-        // per partition; both compile lazily, so a pure bounds-wipe sweep compiles neither.
-        final String keepFilter = RowExpiryUtil.buildRowExpiryKeepFilter(predicate);
+        // per partition; both compile lazily, so a pure bounds-wipe sweep compiles neither. They read the
+        // survivors through the policy, which a read of the view applies as its keep-filter.
         final String quotedTable = RowExpiryUtil.quoteIdentifier(tableName);
         final String quotedTimestamp = RowExpiryUtil.quoteIdentifier(timestampColumnName);
-        final String tail = " WHERE (" + keepFilter + ") AND " + quotedTimestamp
-                + " >= $1 AND " + quotedTimestamp + " < $2";
+        final String tail = " WHERE " + quotedTimestamp + " >= $1 AND " + quotedTimestamp + " < $2";
         final String countSql = "SELECT count() FROM " + quotedTable + tail;
         final String selectSql = "SELECT * FROM " + quotedTable + tail;
 

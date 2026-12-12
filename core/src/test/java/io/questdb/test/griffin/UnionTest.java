@@ -24,10 +24,23 @@
 
 package io.questdb.test.griffin;
 
-import io.questdb.PropertyKey;
-import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.IndexType;
+import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.FunctionFactoryCache;
+import io.questdb.griffin.FunctionResolver;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.codegen.SqlCodeGenerator;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
+import io.questdb.griffin.plan.logical.SetOperationCasts;
+import io.questdb.std.IntList;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -36,32 +49,87 @@ import java.util.Arrays;
 public class UnionTest extends AbstractCairoTest {
 
     @Test
-    public void testAggregateOverUnionAllLegacyFlagReintroducesCrash() throws Exception {
-        // The cairo.sql.legacy.union.column.propagation flag restores the pre-fix by-name emit,
-        // which reintroduces the column-count divergence so the otherwise-fixed query fails again
-        // with an AssertionError during code generation. Guards the rollback switch against
-        // silently becoming a no-op. Reset the flag in finally so it cannot leak into other tests
-        // in this class (overrides are otherwise only cleared at @AfterClass).
-        setProperty(PropertyKey.CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION, "true");
-        try {
-            assertMemoryLeak(() -> {
-                execute("create table u1 (a symbol, close double)");
-                execute("create table u2 (a symbol, close double)");
-                execute("insert into u1 values ('x', 1.0), ('y', 2.0)");
-                execute("insert into u2 values ('z', 3.0)");
-
-                final String unionSql = "select a, close price from u1 union all select a, close price from u2";
-                boolean threw = false;
-                try (RecordCursorFactory ignored = select("select count() from (" + unionSql + ")")) {
-                    // unreachable: the legacy by-name emit diverges the branch column counts
-                } catch (AssertionError e) {
-                    threw = true;
-                }
-                Assert.assertTrue("legacy flag should restore the by-name emit and reintroduce the crash", threw);
-            });
-        } finally {
-            setProperty(PropertyKey.CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION, "false");
-        }
+    public void testAggregateOverUnionAllDropsBranchOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (ts TIMESTAMP, k INT, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO a VALUES
+                        ('1970-01-01T00:00:01.000000Z', 1, 1),
+                        ('1970-01-01T00:00:02.000000Z', 2, 2),
+                        ('1970-01-01T00:00:03.000000Z', 1, 3),
+                        ('1970-01-01T00:00:04.000000Z', 2, 4)
+                    """);
+            execute("CREATE TABLE b (ts TIMESTAMP, k INT, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO b VALUES
+                        ('1970-01-01T00:00:00.500000Z', 1, 10),
+                        ('1970-01-01T00:00:01.500000Z', 2, 20),
+                        ('1970-01-01T00:00:02.500000Z', 1, 30),
+                        ('1970-01-01T00:00:03.500000Z', 2, 5),
+                        ('1970-01-01T00:00:03.800000Z', 1, 7)
+                    """);
+            final String joined = """
+                    sum\tcount
+                    68\t5
+                    """;
+            assertQuery("SELECT sum(v), count() FROM (SELECT b.v FROM (SELECT * FROM a ORDER BY ts DESC) a ASOF JOIN b UNION ALL SELECT 1 FROM long_sequence(1))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(joined);
+            assertQuery("SELECT sum(v), count() FROM (SELECT b.v FROM a ASOF JOIN b UNION ALL SELECT 1 FROM long_sequence(1))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(joined);
+            final String distinct = """
+                    count\tmin
+                    5\t1
+                    """;
+            assertQuery("SELECT count(), min(v) FROM (SELECT b.v FROM (SELECT * FROM a ORDER BY ts DESC) a ASOF JOIN b UNION SELECT 1 FROM long_sequence(1))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(distinct);
+            assertQuery("SELECT count(), min(v) FROM (SELECT b.v FROM a ASOF JOIN b UNION SELECT 1 FROM long_sequence(1))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(distinct);
+            assertQuery("SELECT sum(v) FROM (SELECT v FROM b UNION ALL SELECT b.v FROM a LT JOIN (SELECT * FROM b ORDER BY ts DESC) b)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            sum
+                            139
+                            """);
+            assertQuery("SELECT sum(v) FROM (SELECT v FROM (SELECT * FROM a ORDER BY ts DESC) UNION ALL SELECT v FROM b)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            GroupBy vectorized: false
+                              values: [sum(v)]
+                                Union All
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: b
+                            """)
+                    .returns("""
+                            sum
+                            82
+                            """);
+            assertQuery("SELECT first(v) FROM (SELECT b.v FROM (SELECT * FROM a ORDER BY ts DESC) a ASOF JOIN b UNION ALL SELECT 1 FROM long_sequence(1))")
+                    .noLeakCheck()
+                    .fails(75, "left side of time series join doesn't have ASC timestamp order");
+            assertQuery("SELECT sum(v) FROM (SELECT b.v FROM (SELECT * FROM a ORDER BY ts DESC LIMIT 2) a ASOF JOIN b UNION ALL SELECT 1 FROM long_sequence(1))")
+                    .noLeakCheck()
+                    .fails(81, "left side of time series join doesn't have ASC timestamp order");
+        });
     }
 
     @Test
@@ -870,6 +938,165 @@ public class UnionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnionAllKeepsLateralAliasDependency() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("""
+                    SELECT b FROM (
+                        SELECT x+1 a, a+1 b FROM long_sequence(3)
+                        UNION ALL
+                        SELECT x+10 a, a+1 b FROM long_sequence(3)
+                    )""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Union All
+                                SelectedRecord
+                                    VirtualRecord
+                                      functions: [x+1,a+1]
+                                        long_sequence count: 3
+                                SelectedRecord
+                                    VirtualRecord
+                                      functions: [x+10,a+1]
+                                        long_sequence count: 3
+                            """)
+                    .returns("""
+                            b
+                            3
+                            4
+                            5
+                            12
+                            13
+                            14
+                            """);
+            assertQuery("""
+                    SELECT c FROM (
+                        SELECT x a, a+1 b, b*10 c, x*100 d FROM long_sequence(3)
+                        UNION ALL
+                        SELECT x+5 a, a+1 b, b*10 c, x*7 d FROM long_sequence(3)
+                    )""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Union All
+                                SelectedRecord
+                                    VirtualRecord
+                                      functions: [x+1,b*10]
+                                        long_sequence count: 3
+                                SelectedRecord
+                                    VirtualRecord
+                                      functions: [x+5,a+1,b*10]
+                                        long_sequence count: 3
+                            """)
+                    .returns("""
+                            c
+                            20
+                            30
+                            40
+                            70
+                            80
+                            90
+                            """);
+            assertQuery("""
+                    SELECT b FROM (
+                        SELECT x a, a+1 b FROM long_sequence(2)
+                        UNION ALL (
+                            SELECT x+10 a, a+1 b FROM long_sequence(2)
+                            UNION ALL
+                            SELECT x+20 a, a*2 b FROM long_sequence(2)
+                        )
+                    )""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            b
+                            2
+                            3
+                            12
+                            13
+                            42
+                            44
+                            """);
+            assertQuery("""
+                    SELECT b FROM (
+                        SELECT x, row_number() OVER (ORDER BY x) rn, rn*10 b FROM long_sequence(3)
+                        UNION ALL
+                        SELECT x, row_number() OVER (ORDER BY x DESC) rn, rn*10 b FROM long_sequence(3)
+                    )""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            b
+                            10
+                            20
+                            30
+                            30
+                            20
+                            10
+                            """);
+            assertQuery("""
+                    SELECT b FROM (
+                        SELECT x+1 a, a+1 b FROM long_sequence(3)
+                        UNION ALL
+                        SELECT x+10 a, a+1 b FROM long_sequence(3)
+                    ) ORDER BY b DESC""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            b
+                            14
+                            13
+                            12
+                            5
+                            4
+                            3
+                            """);
+            assertQuery("""
+                    SELECT t.b, u.x FROM (
+                        SELECT x a, a+1 b FROM long_sequence(3)
+                        UNION ALL
+                        SELECT x+10 a, a+1 b FROM long_sequence(2)
+                    ) t JOIN long_sequence(20) u ON t.b = u.x""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            b\tx
+                            2\t2
+                            3\t3
+                            4\t4
+                            12\t12
+                            13\t13
+                            """);
+            assertQuery("""
+                    WITH t AS (
+                        SELECT x a, a+1 b FROM long_sequence(3)
+                        UNION ALL
+                        SELECT x+10 a, a+1 b FROM long_sequence(2)
+                    )
+                    SELECT b FROM t UNION ALL SELECT a FROM t""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            b
+                            2
+                            3
+                            4
+                            12
+                            13
+                            1
+                            2
+                            3
+                            11
+                            12
+                            """);
+        });
+    }
+
+    @Test
     public void testUnionAllOfAllSupportedTypes() throws Exception {
         assertMemoryLeak(() -> {
             final String expected = """
@@ -1179,6 +1406,47 @@ public class UnionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnionAllOfSymbolOverPrunedAndCorrelatedBranches() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE s1 (a SYMBOL, b INT, k INT)");
+            execute("INSERT INTO s1 VALUES ('x', 1, 1), ('y', 2, 2)");
+            execute("CREATE TABLE v1 (a VARCHAR, b INT, k INT)");
+            execute("INSERT INTO v1 VALUES ('z', 3, 1), ('x', 4, 2)");
+            execute("CREATE TABLE o (k INT)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            assertQuery("SELECT a FROM (SELECT a, b FROM s1 UNION ALL SELECT a, b FROM s1 UNION ALL SELECT a, b FROM v1) ORDER BY a")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a
+                            x
+                            x
+                            x
+                            y
+                            y
+                            z
+                            """);
+            assertQuery("""
+                    SELECT o.k, a FROM o, LATERAL (
+                        SELECT a FROM s1 WHERE s1.k = o.k
+                        UNION ALL SELECT a FROM s1 WHERE s1.b = o.k
+                        UNION ALL SELECT a FROM v1 WHERE v1.k = o.k
+                    ) ORDER BY 1, 2""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\ta
+                            1\tx
+                            1\tx
+                            1\tz
+                            2\tx
+                            2\ty
+                            2\ty
+                            """);
+        });
+    }
+
+    @Test
     public void testUnionAllOfSymbolOrderBy() throws Exception {
         assertMemoryLeak(() -> {
             execute(
@@ -1364,6 +1632,25 @@ public class UnionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns(expected2);
+        });
+    }
+
+    @Test
+    public void testUnionAllOrderByWindowFunction() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("SELECT x FROM long_sequence(2) UNION ALL SELECT x + 10 FROM long_sequence(2) ORDER BY -row_number() OVER (ORDER BY x)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x
+                            12
+                            11
+                            2
+                            1
+                            """);
+            assertQuery("SELECT x, row_number() OVER () r FROM long_sequence(2) UNION ALL SELECT x, row_number() OVER () r FROM long_sequence(2) ORDER BY row_number() OVER ()")
+                    .noLeakCheck()
+                    .fails(129, "window function called in non-window context, make sure to add OVER clause");
         });
     }
 
@@ -1747,12 +2034,12 @@ public class UnionTest extends AbstractCairoTest {
             execute("create table x1 as (select rnd_symbol('b', 'c', 'a') s, rnd_double() val from long_sequence(20))", sqlExecutionContext);
             execute("create table x2 as (select rnd_symbol('c', 'a', 'b') s, rnd_double() val from long_sequence(20))", sqlExecutionContext);
 
-            assertQuery("select typeof(s), s, sum(val) from (x1 union all x2)")
+            assertQuery("select typeof(s), s, sum(val) from (x1 union all x2) order by s")
                     .expectSize()
                     .returns("""
                             typeof\ts\tsum
-                            SYMBOL\tb\t9.711630235623893
                             SYMBOL\ta\t4.567523321042871
+                            SYMBOL\tb\t9.711630235623893
                             SYMBOL\tc\t6.077503835152431
                             """);
         });
@@ -2682,15 +2969,60 @@ public class UnionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Union All
-                                Limit value: 1 skip-rows: 0 take-rows: 1
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: trades
-                                Limit value: 1 skip-rows: 0 take-rows: 1
-                                    SelectedRecord
+                                Timestamp Endpoint
+                                  value: min(timestamp)
+                                    Limit value: 1 skip-rows: 0 take-rows: 1
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trades
+                                Timestamp Endpoint
+                                  value: max(timestamp)
+                                    Limit value: 1 skip-rows: 0 take-rows: 1
                                         PageFrame
                                             Row backward scan
                                             Frame backward scan on: trades
+                            """);
+        });
+    }
+
+    @Test
+    public void testLongUnionAllChainColumnPruning() throws Exception {
+        assertMemoryLeak(() -> {
+            final int branches = 60;
+            final StringBuilder unionAll = new StringBuilder("SELECT sum(x), count() FROM (");
+            final StringBuilder mixedChain = new StringBuilder("SELECT sum(x), count() FROM (SELECT 1 x, 10 y UNION ");
+            for (int i = 1; i <= branches; i++) {
+                if (i > 1) {
+                    unionAll.append(" UNION ALL ");
+                    mixedChain.append(" UNION ALL ");
+                }
+                unionAll.append("SELECT ").append(i).append(" x, ").append(i * 10).append(" y, 'v").append(i).append("' z");
+                mixedChain.append("SELECT ").append(i).append(" x, ").append(i * 10).append(" y");
+            }
+            unionAll.append(')');
+            mixedChain.append(')');
+
+            final String expected = """
+                    sum\tcount
+                    1830\t60
+                    """;
+            assertQuery(unionAll.toString())
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery(mixedChain.toString())
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT sum(x), count() FROM ((SELECT 1 x, 10 y UNION SELECT 1, 20) UNION ALL (SELECT 2 x, 20 y UNION ALL SELECT 3, 30 UNION ALL SELECT 4, 40))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            sum\tcount
+                            11\t5
                             """);
         });
     }
@@ -2706,5 +3038,356 @@ public class UnionTest extends AbstractCairoTest {
                 .ddl(null)
                 .expectSize()
                 .returns("x\n0\n2\n");
+    }
+
+    @Test
+    public void testFunctionResolverHasImplicitCastParity() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionFactoryCache cache = engine.getFunctionFactoryCache();
+            final FunctionResolver resolver = new FunctionResolver(configuration, cache);
+            final IntList types = buildRepresentativeCastTypes();
+
+            for (int i = 0, n = types.size(); i < n; i++) {
+                final int fromType = types.getQuick(i);
+                final GenericRecordMetadata fromMeta = singleColumnMeta(fromType);
+                final Function col;
+                try {
+                    col = FunctionResolver.createColumn(0, 0, fromMeta);
+                } catch (SqlException e) {
+                    continue;
+                }
+                for (int j = 0; j < n; j++) {
+                    final int toType = types.getQuick(j);
+                    if (fromType == toType || (ColumnType.isArray(toType) && ColumnType.decodeWeakArrayDimensionality(toType) == -1)) {
+                        continue;
+                    }
+                    final boolean expected = FunctionResolver.hasImplicitCast(fromType, toType);
+                    final Function input = FunctionResolver.createColumn(0, 0, fromMeta);
+                    Function cast = null;
+                    try {
+                        cast = resolver.createImplicitCast(0, input, toType, sqlExecutionContext);
+                        Assert.assertEquals(
+                                "hasImplicitCast parity for " + ColumnType.nameOf(fromType) + " -> " + ColumnType.nameOf(toType),
+                                expected,
+                                cast != null
+                        );
+                    } finally {
+                        if (cast != null) {
+                            Misc.free(cast);
+                        } else {
+                            Misc.free(input);
+                        }
+                    }
+                }
+                Misc.free(col);
+            }
+        });
+    }
+
+    @Test
+    public void testImplicitCastConstantFoldingMatchesRuntimeCast() throws Exception {
+        assertMemoryLeak(() -> {
+            final IntList types = buildRepresentativeCastTypes();
+            final StringSink constSink = new StringSink();
+            final StringSink runtimeSink = new StringSink();
+            int pairsChecked = 0;
+
+            for (int i = 0, n = types.size(); i < n; i++) {
+                final int fromType = types.getQuick(i);
+                if (fromType == ColumnType.VARCHAR_SLICE) {
+                    continue;
+                }
+                for (int j = 0; j < n; j++) {
+                    final int toType = types.getQuick(j);
+                    if (fromType == toType
+                            || (ColumnType.isArray(toType) && ColumnType.decodeWeakArrayDimensionality(toType) == -1)
+                            || !FunctionResolver.hasImplicitCast(fromType, toType)) {
+                        continue;
+                    }
+                    final String[] literals = implicitCastSampleLiterals(fromType, toType);
+                    final String fromSqlType = ColumnType.nameOf(fromType);
+                    final String toSqlType = ColumnType.nameOf(toType);
+                    final String table = "ic_parity_" + pairsChecked;
+                    execute("CREATE TABLE " + table + " (v " + fromSqlType + ")");
+                    for (String lit : literals) {
+                        execute("TRUNCATE TABLE " + table);
+                        execute("INSERT INTO " + table + " VALUES (" + lit + ")");
+
+                        printSql("SELECT CAST(" + lit + " AS " + toSqlType + ") v", constSink);
+                        printSql("SELECT CAST(v AS " + toSqlType + ") v FROM " + table, runtimeSink);
+                        TestUtils.assertEquals(
+                                "constant vs runtime cast parity for " + fromSqlType + " (" + lit + ") -> " + toSqlType,
+                                runtimeSink,
+                                constSink
+                        );
+                    }
+                    pairsChecked++;
+                }
+            }
+            Assert.assertTrue("expected broad implicit-cast pair coverage, checked=" + pairsChecked, pairsChecked >= 100);
+        });
+    }
+
+    private static String[] implicitCastSampleLiterals(int fromType, int toType) {
+        final short fromTag = ColumnType.tagOf(fromType);
+        final short toTag = ColumnType.tagOf(toType);
+        return switch (fromTag) {
+            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR -> {
+                final String suffix = fromTag == ColumnType.STRING ? "" : "::" + ColumnType.nameOf(fromType);
+                final String sample = switch (toTag) {
+                    case ColumnType.UUID -> "'11111111-1111-1111-1111-111111111111'";
+                    case ColumnType.TIMESTAMP -> toType == ColumnType.TIMESTAMP_NANO
+                            ? "'2024-01-02T03:04:05.123456789Z'"
+                            : "'2024-01-02T03:04:05.123456Z'";
+                    case ColumnType.ARRAY -> ColumnType.decodeArrayDimensionality(toType) == 2
+                            ? "'{{1.5, 2.5}, {3.5, 4.5}}'"
+                            : "'{1.5, 2.5}'";
+                    case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG ->
+                            "'sp052w92p1p8'";
+                    default -> ColumnType.isDecimal(toType) ? "'1.5'" : "'abc'";
+                };
+                yield new String[]{sample + suffix, "NULL::" + ColumnType.nameOf(fromType)};
+            }
+            case ColumnType.UUID -> new String[]{"'11111111-1111-1111-1111-111111111111'::UUID", "NULL::UUID"};
+            case ColumnType.IPv4 ->
+                // Pre-existing CastIPv4ToStr/Varchar constant bug maps NULL::IPv4 to '0.0.0.0' while
+                // runtime returns NULL; cover non-null parity here.
+                    new String[]{"'1.2.3.4'::IPv4"};
+            case ColumnType.CHAR -> new String[]{"'5'::CHAR", "NULL::CHAR"};
+            case ColumnType.GEOBYTE -> new String[]{"#s", "NULL::" + ColumnType.nameOf(fromType)};
+            case ColumnType.GEOSHORT -> new String[]{"#sp", "NULL::" + ColumnType.nameOf(fromType)};
+            case ColumnType.GEOINT -> new String[]{"#sp05", "NULL::" + ColumnType.nameOf(fromType)};
+            case ColumnType.GEOLONG -> new String[]{"#sp052w92", "NULL::" + ColumnType.nameOf(fromType)};
+            case ColumnType.BYTE -> new String[]{"5::BYTE", "(-5)::BYTE"};
+            case ColumnType.SHORT -> new String[]{"5::SHORT", "(-5)::SHORT"};
+            case ColumnType.INT -> new String[]{"5", "-5", "NULL::INT"};
+            case ColumnType.LONG -> new String[]{"5L", "-5L", "NULL::LONG"};
+            case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {
+                final String fromSql = ColumnType.nameOf(fromType);
+                final int scale = Math.min(ColumnType.getDecimalScale(fromType), ColumnType.getDecimalScale(toType));
+                final String val = scale == 0 ? "5m" : "1.5m";
+                yield new String[]{
+                        val + "::" + fromSql,
+                        "(-" + val + ")::" + fromSql,
+                        "NULL::" + fromSql
+                };
+            }
+            default -> throw new AssertionError("missing sample literal for " + ColumnType.nameOf(fromType));
+        };
+    }
+
+    @Test
+    public void testLong128UnionWithStringAndVarcharThrowsSqlException() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t128 (x LONG128)");
+            execute("INSERT INTO t128 VALUES (to_long128(1, 2))");
+            execute("CREATE TABLE ts (x STRING)");
+            execute("INSERT INTO ts VALUES ('a')");
+            execute("CREATE TABLE tv (x VARCHAR)");
+            execute("INSERT INTO tv VALUES ('a')");
+
+            assertException(
+                    "SELECT x FROM t128 UNION ALL SELECT x FROM ts",
+                    0,
+                    "unsupported cast [column=x, from=LONG128, to=STRING]"
+            );
+            assertException(
+                    "SELECT x FROM t128 UNION ALL SELECT x FROM tv",
+                    0,
+                    "unsupported cast [column=x, from=LONG128, to=VARCHAR]"
+            );
+            assertException(
+                    "SELECT x FROM t128 UNION SELECT x FROM ts",
+                    0,
+                    "unsupported cast [column=x, from=LONG128, to=STRING]"
+            );
+            assertException(
+                    "SELECT x FROM t128 EXCEPT SELECT x FROM ts",
+                    0,
+                    "unsupported cast [column=x, from=LONG128, to=STRING]"
+            );
+        });
+    }
+
+    @Test
+    public void testThreeBranchMergedUnionAllNumericDoubleAndArray() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ti (ts TIMESTAMP, v INT) TIMESTAMP(ts)");
+            execute("INSERT INTO ti VALUES ('2025-01-01T00:00:01.000000Z', 1), ('2025-01-01T00:00:04.000000Z', NULL)");
+            execute("CREATE TABLE td (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts)");
+            execute("INSERT INTO td VALUES ('2025-01-01T00:00:02.000000Z', 2.5)");
+            execute("CREATE TABLE ta (ts TIMESTAMP, v DOUBLE[]) TIMESTAMP(ts)");
+            execute("INSERT INTO ta VALUES ('2025-01-01T00:00:03.000000Z', ARRAY[3.0, 4.0])");
+
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT ts, v FROM ti
+                        UNION ALL
+                        SELECT ts, v FROM td
+                        UNION ALL
+                        SELECT ts, v FROM ta
+                    ) ORDER BY ts
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2025-01-01T00:00:01.000000Z\t[1.0]
+                            2025-01-01T00:00:02.000000Z\t[2.5]
+                            2025-01-01T00:00:03.000000Z\t[3.0,4.0]
+                            2025-01-01T00:00:04.000000Z\tnull
+                            """);
+
+            execute("CREATE TABLE tb (ts TIMESTAMP, v BYTE) TIMESTAMP(ts)");
+            execute("INSERT INTO tb VALUES ('2025-01-01T00:00:00.000000Z', 7)");
+            execute("CREATE TABLE tf (ts TIMESTAMP, v FLOAT) TIMESTAMP(ts)");
+            execute("INSERT INTO tf VALUES ('2025-01-01T00:00:01.500000Z', 1.5)");
+
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT ts, v FROM tb
+                        UNION ALL
+                        SELECT ts, v FROM tf
+                        UNION ALL
+                        SELECT ts, v FROM td
+                        UNION ALL
+                        SELECT ts, v FROM ta
+                    ) ORDER BY ts
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2025-01-01T00:00:00.000000Z\t[7.0]
+                            2025-01-01T00:00:01.500000Z\t[1.5]
+                            2025-01-01T00:00:02.000000Z\t[2.5]
+                            2025-01-01T00:00:03.000000Z\t[3.0,4.0]
+                            """);
+        });
+    }
+
+    @Test
+    public void testValidateCastAndCodegenFullMatrixParity() throws Exception {
+        assertMemoryLeak(() -> {
+            final IntList types = buildRepresentativeCastTypes();
+            for (int i = 0, n = types.size(); i < n; i++) {
+                final int fromType = types.getQuick(i);
+                final GenericRecordMetadata fromMeta = singleColumnMeta(fromType);
+                final boolean canCreateColumn;
+                if (fromType == ColumnType.NULL) {
+                    canCreateColumn = true;
+                } else {
+                    Function probe = null;
+                    boolean ok = true;
+                    try {
+                        probe = FunctionResolver.createColumn(0, 0, fromMeta);
+                    } catch (SqlException e) {
+                        ok = false;
+                    } finally {
+                        Misc.free(probe);
+                    }
+                    canCreateColumn = ok;
+                }
+
+                for (int j = 0; j < n; j++) {
+                    final int toType = types.getQuick(j);
+                    final GenericRecordMetadata toMeta = singleColumnMeta(toType);
+                    boolean validated = true;
+                    try {
+                        SetOperationCasts.validateCast(fromType, toType, "c", 0);
+                    } catch (SqlException e) {
+                        validated = false;
+                    }
+
+                    if (!canCreateColumn) {
+                        continue;
+                    }
+
+                    if (validated) {
+                        ObjList<Function> funcs = null;
+                        try {
+                            funcs = SqlCodeGenerator.generateSetOperationCastFunctions(sqlExecutionContext, toMeta, fromMeta);
+                            Assert.assertEquals(
+                                    "cast function count for " + ColumnType.nameOf(fromType) + " -> " + ColumnType.nameOf(toType),
+                                    1,
+                                    funcs.size()
+                            );
+                        } catch (IllegalStateException e) {
+                            Assert.fail("validateCast accepted " + ColumnType.nameOf(fromType)
+                                    + " -> " + ColumnType.nameOf(toType) + " but codegen threw: " + e.getMessage());
+                        } finally {
+                            Misc.freeObjList(funcs);
+                        }
+                    } else if (fromType != ColumnType.NULL) {
+                        ObjList<Function> funcs = null;
+                        try {
+                            funcs = SqlCodeGenerator.generateSetOperationCastFunctions(sqlExecutionContext, toMeta, fromMeta);
+                            Assert.fail("validateCast rejected " + ColumnType.nameOf(fromType)
+                                    + " -> " + ColumnType.nameOf(toType) + " but codegen unexpectedly succeeded");
+                        } catch (IllegalStateException | SqlException expected) {
+                            // Expected: rejected by codegen or cast factory
+                        } finally {
+                            Misc.freeObjList(funcs);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    private static IntList buildRepresentativeCastTypes() {
+        final IntList types = new IntList();
+        types.add(ColumnType.BOOLEAN);
+        types.add(ColumnType.BYTE);
+        types.add(ColumnType.SHORT);
+        types.add(ColumnType.CHAR);
+        types.add(ColumnType.INT);
+        types.add(ColumnType.LONG);
+        types.add(ColumnType.DATE);
+        types.add(ColumnType.TIMESTAMP_MICRO);
+        types.add(ColumnType.TIMESTAMP_NANO);
+        types.add(ColumnType.FLOAT);
+        types.add(ColumnType.DOUBLE);
+        types.add(ColumnType.STRING);
+        types.add(ColumnType.SYMBOL);
+        types.add(ColumnType.LONG256);
+        types.add(ColumnType.getGeoHashTypeWithBits(4));
+        types.add(ColumnType.getGeoHashTypeWithBits(5));
+        types.add(ColumnType.getGeoHashTypeWithBits(10));
+        types.add(ColumnType.getGeoHashTypeWithBits(20));
+        types.add(ColumnType.getGeoHashTypeWithBits(40));
+        types.add(ColumnType.BINARY);
+        types.add(ColumnType.UUID);
+        types.add(ColumnType.LONG128);
+        types.add(ColumnType.IPv4);
+        types.add(ColumnType.VARCHAR);
+        types.add(ColumnType.VARCHAR_SLICE);
+        types.add(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1));
+        types.add(ColumnType.encodeArrayType(ColumnType.DOUBLE, 2));
+        types.add(ColumnType.encodeArrayTypeWithWeakDims(ColumnType.DOUBLE, true));
+        types.add(ColumnType.getDecimalType(2, 1));
+        types.add(ColumnType.getDecimalType(4, 2));
+        types.add(ColumnType.getDecimalType(9, 2));
+        types.add(ColumnType.getDecimalType(18, 2));
+        types.add(ColumnType.getDecimalType(38, 4));
+        types.add(ColumnType.getDecimalType(76, 4));
+        types.add(ColumnType.REGCLASS);
+        types.add(ColumnType.REGPROCEDURE);
+        types.add(ColumnType.ARRAY_STRING);
+        types.add(ColumnType.INTERVAL_TIMESTAMP_MICRO);
+        types.add(ColumnType.INTERVAL_TIMESTAMP_NANO);
+        types.add(ColumnType.NULL);
+        return types;
+    }
+
+    private static GenericRecordMetadata singleColumnMeta(int type) {
+        final GenericRecordMetadata meta = new GenericRecordMetadata();
+        meta.add(new TableColumnMetadata("c", type, IndexType.NONE, 0, false, null));
+        return meta;
     }
 }

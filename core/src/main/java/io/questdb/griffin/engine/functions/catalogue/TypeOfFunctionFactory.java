@@ -26,21 +26,68 @@ package io.questdb.griffin.engine.functions.catalogue;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.IntObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import io.questdb.std.str.Utf8String;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.ColumnType.*;
 
 public class TypeOfFunctionFactory implements FunctionFactory {
     private static final Function NULL = new StrConstant("NULL");
     private static final IntObjHashMap<Function> TYPE_NAMES = new IntObjHashMap<>();
+    private static final Utf8String UTF8_VARCHAR = new Utf8String(nameOf(VARCHAR));
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() != 1) {
+            throw SqlException.$(position, "exactly one argument expected");
+        }
+        final int argType = args.getQuick(0).getDataType();
+        if (argType == UNDEFINED) {
+            throw SqlException.$(position, "bind variables are not supported");
+        }
+        if (isNull(argType)) {
+            return bindContext.nextConstant().ofString("NULL", position);
+        }
+        if (argType == VARCHAR) {
+            return bindContext.nextConstant().ofVarchar(UTF8_VARCHAR, position);
+        }
+        if (isDecimal(argType) || isArray(argType)) {
+            return bindContext.nextConstant().ofString(nameOf(argType), position);
+        }
+        final Function result = TYPE_NAMES.get(argType);
+        if (result != null) {
+            return bindContext.nextConstant().ofString((String) result.getStrA(null), position);
+        }
+        return null;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return argTypes.size() == 1 && argTypes.getQuick(0) == VARCHAR ? VARCHAR : STRING;
+    }
 
     @Override
     public String getSignature() {
@@ -64,8 +111,9 @@ public class TypeOfFunctionFactory implements FunctionFactory {
             final Function result;
             if (isNull(argType)) {
                 result = NULL;
-            } else if (isDecimal(argType)) {
-                // there are thousands of DECIMAL(p,s) types, resolve the name on demand
+            } else if (isDecimal(argType) || isArray(argType)) {
+                // there are thousands of DECIMAL(p,s) types and an array type for each dimensionality, resolve the
+                // name on demand
                 result = new StrConstant(nameOf(argType));
             } else {
                 result = TYPE_NAMES.get(argType);
@@ -82,6 +130,29 @@ public class TypeOfFunctionFactory implements FunctionFactory {
     @Override
     public int resolvePreferredVariadicType(int sqlPos, int argPos, ObjList<Function> args) throws SqlException {
         throw SqlException.$(sqlPos, "bind variables are not supported");
+    }
+
+    @Override
+    public int resolvePreferredVariadicTypeBound(int sqlPos, int argPos, @Transient ObjList<BoundExpression> args) throws SqlException {
+        throw SqlException.$(sqlPos, "bind variables are not supported");
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() != 1) {
+            throw SqlException.$(position, "exactly one argument expected");
+        }
+        final int argType = args.getQuick(0).getDataType();
+        if (argType == UNDEFINED) {
+            throw SqlException.$(position, "bind variables are not supported");
+        }
+        return argType == VARCHAR ? VARCHAR : STRING;
     }
 
     static {

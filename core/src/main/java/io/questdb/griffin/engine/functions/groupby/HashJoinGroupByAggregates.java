@@ -25,9 +25,14 @@
 package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -38,8 +43,14 @@ import org.jetbrains.annotations.TestOnly;
  * <p>
  * Lookups match exact classes, so a subclass or an aggregate added later keeps the ordinary plan
  * until it is reviewed and registered here. The registry lives in this package because most of the
- * classes it names are package-private. HashJoinGroupByCandidate.isSupportedAggregate() checks the
+ * classes it names are package-private. {@link #isSupportedAggregate(Function)} checks the
  * parallelism and stability of the aggregate and its arguments before it asks the registry.
+ * <p>
+ * The planner decides without building the aggregate: the factory of each registered class declares
+ * {@link BoundExpression#HASH_JOIN_FUSIBLE} among its group by flags for the argument types its entry
+ * names, see {@link io.questdb.griffin.FunctionFactory#getGroupByFlags}, through {@link #fusibleOver} or
+ * {@link #fusibleOverDecimal}. Plan paranoia checks the declaration against every aggregate built for a
+ * call, see {@link #isFusible(Function)}.
  */
 public final class HashJoinGroupByAggregates {
     // Every entry reads both arguments through getDouble(), so the argument functions convert
@@ -56,9 +67,57 @@ public final class HashJoinGroupByAggregates {
     private HashJoinGroupByAggregates() {
     }
 
+    /**
+     * {@link BoundExpression#HASH_JOIN_FUSIBLE} when the first argument of the call has the type tag the registry
+     * entry of the class the factory builds names, 0 otherwise.
+     */
+    public static int fusibleOver(@Transient ObjList<BoundExpression> args, short argTag) {
+        return ColumnType.tagOf(args.getQuick(0).getDataType()) == argTag ? BoundExpression.HASH_JOIN_FUSIBLE : 0;
+    }
+
+    /**
+     * {@link BoundExpression#HASH_JOIN_FUSIBLE} when the first argument of the call is a DECIMAL, of any width: the
+     * factory builds the class for that width, and the registry names a class for each, 0 otherwise.
+     */
+    public static int fusibleOverDecimal(@Transient ObjList<BoundExpression> args) {
+        return ColumnType.isDecimal(args.getQuick(0).getDataType()) ? BoundExpression.HASH_JOIN_FUSIBLE : 0;
+    }
+
     @TestOnly
     public static ObjList<Class<?>> getSupportedClasses() {
         return new ObjList<>(CLASSES);
+    }
+
+    /**
+     * Whether the registry names the class of the aggregate for the arity and argument type it has. The factory of
+     * the aggregate declares {@link BoundExpression#HASH_JOIN_FUSIBLE} exactly then.
+     */
+    public static boolean isFusible(Function function) {
+        final Class<?> type = function.getClass();
+        if (function instanceof UnaryFunction unary) {
+            return isSupportedUnary(type, unary.getArg().getType());
+        }
+        if (function instanceof BinaryFunction) {
+            return isSupportedBinary(type);
+        }
+        return isSupportedNullary(type);
+    }
+
+    /**
+     * Whether the fused operator computes the aggregate: the aggregate and its arguments evaluate in parallel within
+     * one execution, and the registry names its class for the arity and argument type it has.
+     */
+    public static boolean isSupportedAggregate(Function function) {
+        if (!isParallelSafe(function)) {
+            return false;
+        }
+        if (function instanceof UnaryFunction unary && !isParallelSafe(unary.getArg())) {
+            return false;
+        }
+        if (function instanceof BinaryFunction binary && !(isParallelSafe(binary.getLeft()) && isParallelSafe(binary.getRight()))) {
+            return false;
+        }
+        return isFusible(function);
     }
 
     public static boolean isSupportedBinary(Class<?> type) {
@@ -72,6 +131,10 @@ public final class HashJoinGroupByAggregates {
     public static boolean isSupportedUnary(Class<?> type, int argType) {
         final int tag = UNARY.get(type);
         return tag != NO_TYPE && tag == ColumnType.tagOf(argType);
+    }
+
+    private static boolean isParallelSafe(Function function) {
+        return function.supportsParallelism() && function.isStableWithinExecution();
     }
 
     private static void binary(Class<?> type) {

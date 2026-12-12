@@ -26,15 +26,19 @@ package io.questdb.griffin.engine.functions.str;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -43,6 +47,39 @@ import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
 public class SubStringFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression strArg = args.getQuick(0);
+        final BoundExpression startArg = args.getQuick(1);
+        final BoundExpression lenArg = args.getQuick(2);
+        if (strArg instanceof ConstantExpression s && s.isNull()
+                || startArg instanceof ConstantExpression st && st.getInt() == Numbers.INT_NULL
+                || lenArg instanceof ConstantExpression l && l.getInt() == Numbers.INT_NULL) {
+            return bindContext.nullConstant(ColumnType.STRING, position);
+        }
+        if (lenArg instanceof ConstantExpression l) {
+            final int len = l.getInt();
+            if (len < 0) {
+                throw SqlException.$(position, "negative substring length is not allowed");
+            }
+            if (len == 0) {
+                return bindContext.nextConstant().ofString("", position);
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
+
     @Override
     public String getSignature() {
         return "substring(SII)";
@@ -56,13 +93,24 @@ public class SubStringFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        final Function strFunc = args.getQuick(0);
+        final StrConstant folded = foldedConstant(args, position);
+        if (folded != null) {
+            CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
+            return folded;
+        }
+        return new SubStringFunc(args.getQuick(0), args.getQuick(1), args.getQuick(2));
+    }
+
+    /**
+     * The constant the call folds to for its constant arguments, null when it builds a substring function; raises
+     * the error for a negative constant length. {@link #newInstance} frees the arguments when the call folds.
+     */
+    private static StrConstant foldedConstant(ObjList<Function> args, int position) throws SqlException {
         final Function startFunc = args.getQuick(1);
         final Function lenFunc = args.getQuick(2);
-        if (strFunc.isNullConstant()
+        if (args.getQuick(0).isNullConstant()
                 || startFunc.isConstant() && startFunc.getInt(null) == Numbers.INT_NULL
                 || lenFunc.isConstant() && lenFunc.getInt(null) == Numbers.INT_NULL) {
-            Misc.freeObjList(args);
             return StrConstant.NULL;
         }
         if (lenFunc.isConstant()) {
@@ -70,11 +118,10 @@ public class SubStringFunctionFactory implements FunctionFactory {
             if (len < 0) {
                 throw SqlException.$(position, "negative substring length is not allowed");
             } else if (len == 0) {
-                Misc.freeObjList(args);
                 return StrConstant.EMPTY;
             }
         }
-        return new SubStringFunc(strFunc, startFunc, lenFunc);
+        return null;
     }
 
     private static class SubStringFunc extends StrFunction implements TernaryFunction {

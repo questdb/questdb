@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -37,6 +38,9 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.LongLongHashSet;
 import io.questdb.std.Misc;
@@ -47,12 +51,104 @@ import io.questdb.std.Transient;
 import io.questdb.std.Uuid;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public final class InUuidFunctionFactory implements FunctionFactory {
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int n = args.size();
+        int constCount = 0;
+        for (int i = 1; i < n; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            final int type = arg.getDataType();
+            switch (type) {
+                case ColumnType.NULL:
+                case ColumnType.VARCHAR:
+                case ColumnType.STRING:
+                case ColumnType.SYMBOL:
+                case ColumnType.UUID:
+                case ColumnType.UNDEFINED:
+                    break;
+                default:
+                    throw SqlException.position(argPositions.getQuick(i)).put("cannot compare UUID with type ").put(ColumnType.nameOf(type));
+            }
+            if (arg instanceof ConstantExpression) {
+                constCount++;
+            }
+            if (!arg.isConstantOrRuntimeConstant()) {
+                throw SqlException.$(argPositions.getQuick(i), "constant or bind variable expected");
+            }
+        }
+        if (constCount == n - 1) {
+            for (int i = 1; i < n; i++) {
+                final ConstantExpression constant = (ConstantExpression) args.getQuick(i);
+                final int argPosition = argPositions.getQuick(i);
+                switch (ColumnType.tagOf(constant.getDataType())) {
+                    case ColumnType.VARCHAR -> {
+                        final Utf8Sequence value = constant.getVarcharValue();
+                        if (value != null) {
+                            try {
+                                Uuid.checkDashesAndLength(value);
+                                Uuid.parseLo(value, 0);
+                                Uuid.parseHi(value, 0);
+                            } catch (NumericException e) {
+                                throw SqlException.$(argPosition, "invalid UUID value [").put(value).put(']');
+                            }
+                        }
+                    }
+                    case ColumnType.STRING, ColumnType.SYMBOL -> {
+                        final CharSequence value = constant.getText();
+                        if (value != null) {
+                            try {
+                                Uuid.checkDashesAndLength(value);
+                                Uuid.parseLo(value);
+                                Uuid.parseHi(value);
+                            } catch (NumericException e) {
+                                throw SqlException.$(argPosition, "invalid UUID value [").put(value).put(']');
+                            }
+                        }
+                    }
+                    case ColumnType.UUID -> {
+                        if (constant.getLong128Hi() == Numbers.LONG_NULL && constant.getLong128Lo() == Numbers.LONG_NULL) {
+                            throw SqlException.$(argPosition, "NULL is not allowed in IN list");
+                        }
+                    }
+                    default -> {
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    /**
+     * A NULL value is in a list that holds a NULL, and in no list of values that are not NULL.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.membership(argValues);
+    }
+
+    @Override
     public String getSignature() {
         return "in(Zv)";
+    }
+
+    @Override
+    public boolean isMembershipTest() {
+        return true;
     }
 
     @Override

@@ -29,15 +29,19 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.DenyAllSecurityContext;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Chars;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.GenerationStepContext;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -192,6 +196,105 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRenameBetweenBindAndGenerationRecompiles() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t1 AS (
+                        SELECT x, timestamp_sequence('2022-02-24T04', 100_000_000) ts FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL""");
+            execute("""
+                    CREATE TABLE t2 AS (
+                        SELECT x + 10 x, timestamp_sequence('2022-02-24T04', 100_000_000) ts FROM long_sequence(2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL""");
+            drainWalQueue();
+            final int[] steps = {0};
+            try (
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    GenerationStepContext context = new GenerationStepContext(engine)
+            ) {
+                // The compiler consults the context several times after binding; the step renames at the
+                // first of them only, since a second swap would move the names back to the ones binding saw.
+                // Generation finds that other tables took the names the plan was bound on, so the statement
+                // compiles again, on the tables the names name now.
+                context.setStep(() -> {
+                    if (steps[0]++ == 0) {
+                        try {
+                            swapTableNames();
+                        } catch (SqlException e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                });
+                try (RecordCursorFactory factory = compiler.compile(
+                        "SELECT t1.x, t2.x FROM t1 JOIN t2 ON t1.ts = t2.ts",
+                        context
+                ).getRecordCursorFactory()) {
+                    context.setStep(null);
+                    Assert.assertTrue(steps[0] > 0);
+                    assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("""
+                            x\tx1
+                            11\t1
+                            12\t2
+                            """);
+                    // a plan keeps the tables it was generated on, so its cursor rejects names that moved later
+                    swapTableNames();
+                    try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("cursor must reject names that moved to other tables");
+                    } catch (TableReferenceOutOfDateException expected) {
+                    }
+                    swapTableNames();
+                    assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("""
+                            x\tx1
+                            11\t1
+                            12\t2
+                            """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRenameAwayBetweenBindAndGenerationReportsMissingTable() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            for (boolean isView : new boolean[]{false, true}) {
+                final String sql = isView ? "CREATE VIEW v AS (" + QUERY + ')' : QUERY;
+                final int[] steps = {0};
+                try (
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        GenerationStepContext context = new GenerationStepContext(engine)
+                ) {
+                    context.setStep(() -> {
+                        if (steps[0]++ == 0) {
+                            try {
+                                execute("RENAME TABLE t1 TO t1_moved");
+                            } catch (SqlException e) {
+                                throw new RuntimeException(e);
+                            }
+                        }
+                    });
+                    try {
+                        if (isView) {
+                            execute(sql, context);
+                        } else {
+                            Misc.free(compiler.compile(sql, context).getRecordCursorFactory());
+                        }
+                        Assert.fail("expected the statement to find no table t1: " + sql);
+                    } catch (SqlException e) {
+                        Assert.assertEquals(sql, sql.indexOf("FROM t1") + "FROM ".length(), e.getPosition());
+                        TestUtils.assertEquals("table does not exist [table=t1]", e.getFlyweightMessage());
+                    }
+                    Assert.assertTrue(steps[0] > 0);
+                }
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+                Assert.assertNull(engine.getTableTokenIfExists("v"));
+                execute("RENAME TABLE t1_moved TO t1");
+                assertSelect(QUERY, sqlExecutionContext);
+            }
+        });
+    }
+
+    @Test
     public void testSelectRecoversAfterSingleRename() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -205,6 +308,12 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
                 Assert.assertEquals(3, context.tableResolutionCount);
             }
         });
+    }
+
+    private static void swapTableNames() throws SqlException {
+        execute("RENAME TABLE t1 TO temp");
+        execute("RENAME TABLE t2 TO t1");
+        execute("RENAME TABLE temp TO t2");
     }
 
     @Test
@@ -223,9 +332,9 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
     }
 
     private void assertSelect(String query, SqlExecutionContext executionContext) throws Exception {
+        // the new planner claims no designated timestamp for the rows of the hash join
         assertQuery(query)
                 .withContext(executionContext)
-                .timestamp("ts")
                 .noRandomAccess()
                 .noLeakCheck()
                 // Other readers allocate concurrently; the outer leak check covers all threads.
@@ -305,6 +414,7 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
     }
 
     private static final class RenamingExecutionContext extends SqlExecutionContextImpl {
+        private boolean isBindingResolved;
         private int remainingRenames;
         private int renameCount;
         private int tableResolutionCount;
@@ -316,10 +426,14 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
         }
 
         @Override
-        public TableToken getTableToken(CharSequence tableName) {
-            // Optimisation uses getTableTokenIfExists; generation resolves getTableToken.
-            // Swap real tables at that boundary rather than depending on thread scheduling.
+        public TableToken getTableTokenIfExists(CharSequence tableName) {
+            // Binding, then generation, resolve t1 once each per compile. Swap real tables at generation's
+            // resolution rather than depending on thread scheduling, and count generation's resolutions.
             if (Chars.equals("t1", tableName)) {
+                isBindingResolved = !isBindingResolved;
+                if (isBindingResolved) {
+                    return super.getTableTokenIfExists(tableName);
+                }
                 tableResolutionCount++;
                 if (remainingRenames > 0) {
                     remainingRenames--;
@@ -333,7 +447,7 @@ public class ConcurrentWalTableRenameTest extends AbstractCairoTest {
                     renameCount++;
                 }
             }
-            return super.getTableToken(tableName);
+            return super.getTableTokenIfExists(tableName);
         }
     }
 }

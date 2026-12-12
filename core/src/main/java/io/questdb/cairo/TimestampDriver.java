@@ -24,9 +24,11 @@
 
 package io.questdb.cairo;
 
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.IntervalConstant;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
@@ -48,7 +50,6 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 
 import static io.questdb.cairo.PartitionBy.*;
-import static io.questdb.griffin.SqlUtil.castPGDates;
 
 public interface TimestampDriver {
     static CairoException expectedPartitionDirNameFormatCairoException(CharSequence partitionName, int lo, int hi, int partitionBy) {
@@ -79,6 +80,32 @@ public interface TimestampDriver {
         }
         ee.put("' expected, found [ts=").put(partitionName.subSequence(lo, hi)).put(']');
         return ee;
+    }
+
+    /**
+     * The interval of a sampler that counts it in INT, as the week, month and year samplers do; an interval beyond
+     * INT fails at {@code position}.
+     */
+    static int intSamplerInterval(long interval, int position) throws SqlException {
+        if (interval != (int) interval) {
+            throw invalidSampleValue(interval, position);
+        }
+        return (int) interval;
+    }
+
+    /**
+     * The bucket of a sampler whose unit spans a fixed {@code unitSize}: the interval times that size. An interval
+     * whose bucket exceeds LONG fails at {@code position}, as one beyond {@link #intSamplerInterval INT} does.
+     */
+    static long samplerBucket(long interval, long unitSize, int position) throws SqlException {
+        if (interval > Long.MAX_VALUE / unitSize || interval < Long.MIN_VALUE / unitSize) {
+            throw invalidSampleValue(interval, position);
+        }
+        return interval * unitSize;
+    }
+
+    private static SqlException invalidSampleValue(long interval, int position) {
+        return SqlException.$(position, "invalid sample value [value=").put(interval).put(']');
     }
 
     /**
@@ -125,18 +152,56 @@ public interface TimestampDriver {
     // returns approximate partition duration in driver unit (nanos/micros)
     long approxPartitionDuration(int partitionBy);
 
+    /**
+     * The last value at the driver's precision that a BETWEEN of two bounds, each of its own type, admits.
+     */
+    default long betweenHi(long from, int fromType, long to, int toType) {
+        return Math.max(floorFrom(from, fromType), floorFrom(to, toType));
+    }
+
+    /**
+     * The first value at the driver's precision that a BETWEEN of two bounds, each of its own type, admits.
+     */
+    default long betweenLo(long from, int fromType, long to, int toType) {
+        return Math.min(ceilFrom(from, fromType), ceilFrom(to, toType));
+    }
+
+    /**
+     * Converts a timestamp of another type, or a DATE, to the smallest value of the driver's precision
+     * that is not before it; exact when the source is not finer. NULL stays NULL.
+     */
+    long ceilFrom(long timestamp, int timestampType);
+
+    /**
+     * The first value at the driver's precision not before the instant a TIMESTAMP or DATE function spells, given
+     * {@code value}, which its {@link Function#getTimestamp} read at {@code valueType}, the timestamp type of the
+     * function's type: the ceiling the function reads, see {@link Function#getTimestampCeil}, at the driver's precision.
+     * The last value not before the instant is {@link #floorFrom} the value. NULL stays NULL.
+     */
+    default long ceilOf(Function function, long value, int valueType) {
+        return ceilFrom(function.getTimestampCeil(value), valueType);
+    }
+
     long ceilYYYY(long timestamp);
 
     long endOfDay(long start);
 
     /**
-     * Adjusts an interval to be consistency with the driver's timestampType.
+     * Converts an interval of {@code intervalType} to the driver's precision, keeping exactly the timestamps of the
+     * driver's precision that the interval holds: narrowing rounds the start up and the end down, and widening fails
+     * with {@link ImplicitCastException} on a bound the driver's precision cannot hold, as converting the bound fails.
      *
      * @param interval     the interval to fix/adjust
      * @param intervalType the type of interval being processed
      * @return the adjusted interval
      */
     Interval fixInterval(Interval interval, int intervalType);
+
+    /**
+     * Converts a timestamp of another type, or a DATE, to the largest value of the driver's precision
+     * that is not after it; exact when the source is not finer. NULL stays NULL.
+     */
+    long floorFrom(long timestamp, int timestampType);
 
     long floorYYYY(long timestamp);
 
@@ -209,6 +274,14 @@ public interface TimestampDriver {
     }
 
     long fromDate(long timestamp);
+
+    /**
+     * Converts a DATE as {@link #fromDate} does, and throws the flyweight {@link NumericException} for a DATE that
+     * {@link #fromDate} rejects, as one outside the range of TIMESTAMP_NS, rather than an {@link ImplicitCastException}.
+     */
+    default long fromDateChecked(long date) throws NumericException {
+        return fromDate(date);
+    }
 
     long fromDays(int days);
 
@@ -335,6 +408,14 @@ public interface TimestampDriver {
      * @return the inclusive maximum storable designated timestamp
      */
     long getMaxDesignatedTimestamp();
+
+    /**
+     * The largest timestamp that {@link #validateBounds(long)} accepts today. Earlier writers could
+     * store larger nanosecond values, so interval pruning uses {@link #getMaxDesignatedTimestamp()}.
+     */
+    default long getMaxValidDesignatedTimestamp() {
+        return getMaxDesignatedTimestamp();
+    }
 
     /**
      * Returns the largest magnitude, counted in {@code unit}s, that {@link #from(long, char)}
@@ -476,6 +557,29 @@ public interface TimestampDriver {
 
     TimestampDiffMethod getTimestampDiffMethod(char type);
 
+    /**
+     * The floor of {@code unit} on the grid of an origin, where {@link Numbers#LONG_NULL} stands for no origin and
+     * floors on the calendar grid. Unlike {@link #getTimestampFloorWithOffsetMethod(char)}, it reads the epoch as an
+     * origin as well: a timestamp below an origin floors to the origin, and weeks start on the origin's weekday.
+     */
+    default TimestampFloorWithOffsetMethod getTimestampFloorFromOriginMethod(char unit) {
+        final TimestampFloorWithOffsetMethod floor = getTimestampFloorWithOffsetMethod(unit);
+        if (floor == null) {
+            return null;
+        }
+        final long weekWidth = unit == 'w' ? fromWeeks(1) : 0;
+        return (timestamp, stride, origin) -> {
+            if (origin != 0) {
+                return floor.floor(timestamp, stride, origin == Numbers.LONG_NULL ? 0 : origin);
+            }
+            if (timestamp < 0) {
+                return 0;
+            }
+            // every other unit floors the calendar grid from the epoch
+            return weekWidth == 0 ? floor.floor(timestamp, stride, 0) : timestamp - timestamp % (stride * weekWidth);
+        };
+    }
+
     TimestampFloorMethod getTimestampFloorMethod(String unit);
 
     TimestampFloorWithOffsetMethod getTimestampFloorWithOffsetMethod(char unit);
@@ -492,6 +596,12 @@ public interface TimestampDriver {
     TimestampSampler getTimestampSampler(long interval, char timeUnit, int position) throws SqlException;
 
     /**
+     * Raises the error {@link #getTimestampSampler} raises for {@code interval} units of {@code timeUnit} at
+     * {@code position}, without building the sampler.
+     */
+    void validateTimestampSampler(long interval, char timeUnit, int position) throws SqlException;
+
+    /**
      * Gets the timestamp column type identifier for this driver.
      *
      * @return the timestamp type constant (e.g., {@link ColumnType#TIMESTAMP_MICRO} or {@link ColumnType#TIMESTAMP_NANO} )
@@ -499,7 +609,7 @@ public interface TimestampDriver {
     int getTimestampType();
 
     /**
-     * Creates converted from a given type to the type supported by the driver implementation.
+     * Creates a converter for designated timestamp writes from a given type to this driver's type.
      *
      * @param srcTimestampType type of the timestamp to convert from.
      * @return either converter or null. When the value is null, the long should be taken verbatim. The driver decided
@@ -526,30 +636,20 @@ public interface TimestampDriver {
     int getYear(long timestamp);
 
     /**
-     * Performs implicit casting from a character sequence to timestamp.
-     * Attempts multiple parsing strategies in order: numeric parsing, ISO format parsing, and PostgreSQL date formats.
+     * Performs implicit casting from a character sequence to timestamp, see {@link #parseImplicitCast(CharSequence)}.
      *
      * @param value    the character sequence to cast
      * @param fromType the source column type (must be STRING or SYMBOL)
-     * @return the parsed timestamp value, or Numbers.LONG_NULL if parsing fails or value is null
+     * @return the parsed timestamp value, or Numbers.LONG_NULL if value is null
+     * @throws ImplicitCastException for text that spells no timestamp of the driver's type
      */
     default long implicitCast(CharSequence value, int fromType) {
         assert fromType == ColumnType.STRING || fromType == ColumnType.SYMBOL;
-        if (value != null) {
-            try {
-                return Numbers.parseLong(value);
-            } catch (NumericException ignore) {
-            }
-
-            // Parse as ISO with variable length.
-            try {
-                return parseFloorLiteral(value);
-            } catch (NumericException ignore) {
-            }
-
-            return castPGDates(value, fromType, this);
+        try {
+            return parseImplicitCast(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, fromType, getTimestampType());
         }
-        return Numbers.LONG_NULL;
     }
 
     default long implicitCast(CharSequence value) {
@@ -557,24 +657,22 @@ public interface TimestampDriver {
     }
 
     default long implicitCastVarchar(Utf8Sequence value) {
-        if (value != null) {
-            try {
-                return Numbers.parseLong(value);
-            } catch (NumericException ignore) {
-            }
-
-            // Parse as ISO with variable length.
-            try {
-                return parseFloorLiteral(value);
-            } catch (NumericException ignore) {
-            }
-
-            return castPGDates(value, ColumnType.VARCHAR, this);
+        try {
+            return parseImplicitCast(value);
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, getTimestampType());
         }
-        return Numbers.LONG_NULL;
     }
 
     boolean inInterval(long value, int intervalType, Interval interval);
+
+    /**
+     * Whether a timestamp of another type, or a DATE, equals a value of the driver's precision, which
+     * {@link #ceilFrom} then returns.
+     */
+    default boolean isExactFrom(long timestamp, int timestampType) {
+        return ceilFrom(timestamp, timestampType) == floorFrom(timestamp, timestampType);
+    }
 
     long monthsBetween(long hi, long lo);
 
@@ -590,6 +688,48 @@ public interface TimestampDriver {
 
     default long parseFloorLiteral(@Nullable Utf8Sequence timestampLiteral) throws NumericException {
         return timestampLiteral != null ? parseFloor(timestampLiteral, 0, timestampLiteral.size()) : Numbers.LONG_NULL;
+    }
+
+    /**
+     * Reads text as an implicit conversion to the driver's type reads it, trying in order an epoch number in the
+     * driver's unit, a timestamp literal ({@link #parseFloorLiteral(CharSequence)}) and a PostgreSQL date form
+     * ({@link SqlUtil#parsePGDate(CharSequence, TimestampDriver)}). {@link #implicitCast(CharSequence, int)} and the
+     * conversions that read text that spells no timestamp as NULL share it.
+     *
+     * @return the timestamp, or Numbers.LONG_NULL for null text
+     * @throws NumericException the flyweight, for text that spells no timestamp of the driver's type
+     */
+    default long parseImplicitCast(@Nullable CharSequence value) throws NumericException {
+        if (value == null) {
+            return Numbers.LONG_NULL;
+        }
+        try {
+            return Numbers.parseLong(value);
+        } catch (NumericException ignore) {
+        }
+        try {
+            return parseFloorLiteral(value);
+        } catch (NumericException ignore) {
+        }
+        return SqlUtil.parsePGDate(value, this);
+    }
+
+    /**
+     * {@link #parseImplicitCast(CharSequence)} for VARCHAR text.
+     */
+    default long parseImplicitCast(@Nullable Utf8Sequence value) throws NumericException {
+        if (value == null) {
+            return Numbers.LONG_NULL;
+        }
+        try {
+            return Numbers.parseLong(value);
+        } catch (NumericException ignore) {
+        }
+        try {
+            return parseFloorLiteral(value);
+        } catch (NumericException ignore) {
+        }
+        return SqlUtil.parsePGDate(value, this);
     }
 
     void parseInterval(CharSequence input, int pos, int lim, short operation, LongList out) throws NumericException;

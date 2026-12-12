@@ -26,15 +26,36 @@ package io.questdb.griffin.engine.functions.math;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 import java.math.RoundingMode;
 
 public class CeilingDecimalZeroScaleFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return RoundDecimalFunctionFactory.bindZeroScaleCall(args);
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.decimalRounded(argTypes.getQuick(0), 0, RoundingMode.CEILING);
+    }
+
     @Override
     public String getSignature() {
         return "ceiling(Ξ)";
@@ -42,6 +63,6 @@ public class CeilingDecimalZeroScaleFunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
-        return RoundDecimalFunctionFactory.newInstance(args.getQuick(0), IntConstant.ZERO, RoundingMode.CEILING);
+        return RoundDecimalFunctionFactory.newInstance(position, args.getQuick(0), IntConstant.ZERO, RoundingMode.CEILING);
     }
 }

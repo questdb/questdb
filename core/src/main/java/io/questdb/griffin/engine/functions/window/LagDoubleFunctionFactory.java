@@ -34,8 +34,11 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.vm.api.MemoryARW;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -44,6 +47,27 @@ import io.questdb.std.Unsafe;
 public class LagDoubleFunctionFactory extends AbstractWindowFunctionFactory {
 
     private static final String SIGNATURE = LeadLagWindowFunctionFactoryHelper.LAG_NAME + "(DV)";
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        LeadLagWindowFunctionFactoryHelper.validateBindWindow(position, args, argPositions, windowContext);
+        if (args.size() == 3 && !ColumnType.isSameOrBuiltInWideningCast(args.getQuick(2).getDataType(), ColumnType.DOUBLE)) {
+            throw SqlException.$(argPositions.getQuick(2), "default value must be can cast to double");
+        }
+        return 0;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
 
     @Override
     public String getSignature() {

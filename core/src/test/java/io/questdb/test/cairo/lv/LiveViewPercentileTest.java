@@ -238,19 +238,19 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
             createBaseTable();
             assertRejectedAtStatementToken(
                     "SELECT ts, sym, percentile_cont(v, 0.99) p99 FROM base SAMPLE BY 1m",
-                    "lv",
+                    "SELECT",
                     "live view select must contain at least one window function"
             );
             assertRejectedAtStatementToken(
                     "SELECT sym, percentile_disc(v, ARRAY[0.5, 0.99]) pda, percentile_disc(l, 0.5) pl, "
                             + "approx_percentile(v, ARRAY[0.5, 0.99], 3) apa FROM base",
-                    "lv",
+                    "SELECT",
                     "live view select must contain at least one window function"
             );
             assertRejectedAtStatementToken(
                     "SELECT ts, sym, p99, max(p99) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) m "
                             + "FROM (SELECT ts, sym, percentile_cont(v, 0.99) p99 FROM base SAMPLE BY 1m)",
-                    "SELECT",
+                    "(SELECT ts, sym, percentile_cont",
                     "live view requires a single base table in FROM clause"
             );
         });

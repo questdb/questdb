@@ -48,6 +48,7 @@ import io.questdb.cairo.lv.LiveViewCompiledPlan;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.lv.LiveViewRefreshSqlExecutionContext;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.sql.RecordCursor;
@@ -57,6 +58,7 @@ import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
@@ -1777,6 +1779,10 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
      * The position is the effective one, so it carries the suffix corrections later repairs
      * published into {@code LiveViewCheckpointRowPositionDelta} rather than only what the
      * entry itself stores.
+     * <p>
+     * A timeline that never published a generation - its first seal failed after the file was
+     * created - holds no root, as the view's own restore and compaction read it, so its ladder
+     * is empty.
      */
     protected LongList snapshotCheckpointLadder(LiveViewInstance instance) {
         final LongList ladder = new LongList();
@@ -1791,6 +1797,9 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
                         new LiveViewCheckpointRowPositionDeltaReader(engine.getConfiguration())
         ) {
             store.of(checkpointsDir);
+            if (!store.isValid()) {
+                return ladder;
+            }
             reader.of(checkpointsDir);
             deltaReader.of(checkpointsDir);
             try (LiveViewCheckpointGenerationPin pin = store.pin()) {
@@ -1899,5 +1908,22 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     @FunctionalInterface
     protected interface ZeroRowDeparture {
         void run() throws Exception;
+    }
+
+    /**
+     * A live view compile that applies none of the rules CREATE applies to the SELECT: it
+     * reports a refresh, which compiles what CREATE accepted, with the determinism guard off.
+     * A case compiles through it to read what the compiler builds for a shape CREATE rejects.
+     */
+    protected static final class UncheckedLiveViewCompileContext extends LiveViewRefreshSqlExecutionContext {
+        public UncheckedLiveViewCompileContext() {
+            super(engine, 0);
+            setLiveViewCompileMode(LiveViewCompileMode.REFRESH);
+        }
+
+        @Override
+        public boolean allowNonDeterministicFunctions() {
+            return true;
+        }
     }
 }

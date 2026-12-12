@@ -28,6 +28,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.QueryProgress;
@@ -52,7 +53,8 @@ import org.jetbrains.annotations.Nullable;
  *
  * <h2>The accepted shape</h2>
  * <pre>
- * [VirtualRecordCursorFactory]           output projection
+ * [VirtualRecordCursorFactory]           output projection, or
+ * [SelectedRecordCursorFactory]          output mapping
  * WindowRecordCursorFactory
  *   [VirtualRecordCursorFactory]         input projection
  *     [SelectedRecordCursorFactory]      input mapping
@@ -60,10 +62,11 @@ import org.jetbrains.annotations.Nullable;
  *         PageFrameRecordCursorFactory   base scan
  * </pre>
  * Every bracketed node is optional; the planner emits them in exactly this order, and
- * the walk rejects any other node outright rather than guessing. Each optional node is
- * a pure per-row transform - a scalar projection or a column re-mapping - so it neither
- * drops nor reorders rows, which is what lets the refresh path rebuild the same chain
- * over WAL segment rows and get the same answer as a full scan.
+ * the walk rejects any other node outright rather than guessing. An output mapping
+ * repeats a window column for equal window calls, which the planner computes once. Each
+ * optional node is a pure per-row transform - a scalar projection or a column re-mapping -
+ * so it neither drops nor reorders rows, which is what lets the refresh path rebuild the
+ * same chain over WAL segment rows and get the same answer as a full scan.
  *
  * <h2>Two metadata shapes, not one</h2>
  * Before the projections existed, the window factory's output was the view's schema and
@@ -93,22 +96,26 @@ public final class LiveViewCompiledPlan {
     // never reads the base.
     private final @Nullable LiveViewBaseMetadataSnapshot baseMetadataSnapshot;
     private final RecordCursorFactory filterFactory;
-    // The three optional nodes are kept for traceOutputColumnToBaseScan, which walks their
-    // functions and cross index. Driving the refresh chain goes through the cursors below
+    // The optional nodes are kept for traceOutputColumnToBaseScan, which walks their
+    // functions and cross indexes. Driving the refresh chain goes through the cursors below
     // instead, so nothing outside this class needs the factories themselves.
     private final SelectedRecordCursorFactory inputMapping;
     private final MappingRecordCursor inputMappingCursor;
     private final VirtualRecordCursorFactory inputProjection;
     private final ProjectingRecordCursor inputProjectionCursor;
+    private final SelectedRecordCursorFactory outputMapping;
+    private final MappingRecordCursor outputMappingCursor;
     private final VirtualRecordCursorFactory outputProjection;
     private final ProjectingRecordCursor outputProjectionCursor;
     private final PageFrameRecordCursorFactory pageFrameFactory;
     private final RecordCursorFactory root;
     private final WindowRecordCursorFactory windowFactory;
+    private RecordToRowCopier copier;
 
     private LiveViewCompiledPlan(
             RecordCursorFactory root,
             VirtualRecordCursorFactory outputProjection,
+            SelectedRecordCursorFactory outputMapping,
             WindowRecordCursorFactory windowFactory,
             VirtualRecordCursorFactory inputProjection,
             SelectedRecordCursorFactory inputMapping,
@@ -118,6 +125,7 @@ public final class LiveViewCompiledPlan {
     ) {
         this.root = root;
         this.outputProjection = outputProjection;
+        this.outputMapping = outputMapping;
         this.windowFactory = windowFactory;
         this.inputProjection = inputProjection;
         this.inputMapping = inputMapping;
@@ -129,10 +137,9 @@ public final class LiveViewCompiledPlan {
         // with no projection allocates none of them, which is every view that existed
         // before the projections were admitted.
         this.outputProjectionCursor = projectingCursor(outputProjection);
+        this.outputMappingCursor = mappingCursor(outputMapping);
         this.inputProjectionCursor = projectingCursor(inputProjection);
-        this.inputMappingCursor = inputMapping != null
-                ? new MappingRecordCursor(inputMapping.getColumnCrossIndex())
-                : null;
+        this.inputMappingCursor = mappingCursor(inputMapping);
     }
 
     /**
@@ -165,13 +172,18 @@ public final class LiveViewCompiledPlan {
 
         RecordCursorFactory node = root;
         VirtualRecordCursorFactory outputProjection = null;
+        SelectedRecordCursorFactory outputMapping = null;
+        // A projection over the window's output, `px - avg(px) OVER (...)`, or a mapping
+        // that repeats a window column. Admitted only when a window factory really is
+        // underneath - a projection over a window-free scan is a view with no window
+        // function at all, and the reject below has to say so rather than blame the
+        // projection.
         if (node instanceof VirtualRecordCursorFactory v && containsWindowFactory(v.getBaseFactory())) {
-            // A projection over the window's output: `px - avg(px) OVER (...)`. Admitted
-            // only when a window factory really is underneath - a projection over a
-            // window-free scan is a view with no window function at all, and the reject
-            // below has to say so rather than blame the projection.
             outputProjection = v;
             node = v.getBaseFactory();
+        } else if (node instanceof SelectedRecordCursorFactory s && containsWindowFactory(s.getBaseFactory())) {
+            outputMapping = s;
+            node = s.getBaseFactory();
         }
 
         rejectCachedWindow(node, position);
@@ -212,6 +224,7 @@ public final class LiveViewCompiledPlan {
         return new LiveViewCompiledPlan(
                 root,
                 outputProjection,
+                outputMapping,
                 windowFactory,
                 inputProjection,
                 inputMapping,
@@ -259,6 +272,13 @@ public final class LiveViewCompiledPlan {
     }
 
     /**
+     * The copier {@link #setCopier} stored, or {@code null} before it.
+     */
+    public @Nullable RecordToRowCopier getCopier() {
+        return copier;
+    }
+
+    /**
      * The residual WHERE the refresh path applies row by row, or {@code null} when the
      * view has no filter.
      */
@@ -291,6 +311,14 @@ public final class LiveViewCompiledPlan {
     }
 
     /**
+     * Keeps, for the plan's lifetime, the copier that writes the rows of {@link #getOutputMetadata()} into the
+     * view's table.
+     */
+    public void setCopier(RecordToRowCopier copier) {
+        this.copier = copier;
+    }
+
+    /**
      * Resolves an output column back to the base-scan column it passes through, or
      * {@code -1} when it is computed rather than passed through. Every node between the
      * two renames or re-indexes columns without renaming the data, so the trace is exact
@@ -307,6 +335,8 @@ public final class LiveViewCompiledPlan {
             if (index < 0) {
                 return -1;
             }
+        } else if (outputMapping != null) {
+            index = traceThroughMapping(outputMapping, index);
         }
         // The window factory is a projection in its own right: output column i is
         // functions[i], a window function for a computed column and a plain column
@@ -322,11 +352,7 @@ public final class LiveViewCompiledPlan {
             }
         }
         if (inputMapping != null) {
-            final IntList crossIndex = inputMapping.getColumnCrossIndex();
-            if (index >= crossIndex.size()) {
-                return -1;
-            }
-            index = crossIndex.getQuick(index);
+            index = traceThroughMapping(inputMapping, index);
         }
         return index >= 0 && index < getBaseScanMetadata().getColumnCount() ? index : -1;
     }
@@ -357,11 +383,7 @@ public final class LiveViewCompiledPlan {
             }
         }
         if (inputMapping != null) {
-            final IntList crossIndex = inputMapping.getColumnCrossIndex();
-            if (index >= crossIndex.size()) {
-                return -1;
-            }
-            index = crossIndex.getQuick(index);
+            index = traceThroughMapping(inputMapping, index);
         }
         return index >= 0 && index < getBaseScanMetadata().getColumnCount() ? index : -1;
     }
@@ -398,11 +420,15 @@ public final class LiveViewCompiledPlan {
      * across cycles and closes on its own terms.
      */
     public RecordCursor wrapWindowOutput(RecordCursor windowCursor, SqlExecutionContext executionContext) throws SqlException {
-        if (outputProjectionCursor == null) {
-            return windowCursor;
+        if (outputProjectionCursor != null) {
+            outputProjectionCursor.of(windowCursor, executionContext);
+            return outputProjectionCursor;
         }
-        outputProjectionCursor.of(windowCursor, executionContext);
-        return outputProjectionCursor;
+        if (outputMappingCursor != null) {
+            outputMappingCursor.of(windowCursor);
+            return outputMappingCursor;
+        }
+        return windowCursor;
     }
 
     /**
@@ -455,6 +481,10 @@ public final class LiveViewCompiledPlan {
         return "this query shape";
     }
 
+    private static MappingRecordCursor mappingCursor(SelectedRecordCursorFactory mapping) {
+        return mapping != null ? new MappingRecordCursor(mapping.getColumnCrossIndex()) : null;
+    }
+
     private static ProjectingRecordCursor projectingCursor(VirtualRecordCursorFactory projection) {
         if (projection == null) {
             return null;
@@ -480,6 +510,13 @@ public final class LiveViewCompiledPlan {
             throw SqlException.$(position, "live view select may only use window functions that support incremental refresh; " +
                     "this query requires caching or multi-pass evaluation");
         }
+    }
+
+    private static int traceThroughMapping(SelectedRecordCursorFactory mapping, int index) {
+        final IntList crossIndex = mapping.getColumnCrossIndex();
+        // the index is a column of the mapping's output, which has a cross index entry per column
+        assert index < crossIndex.size() : "index past the mapping's output";
+        return crossIndex.getQuick(index);
     }
 
     /**

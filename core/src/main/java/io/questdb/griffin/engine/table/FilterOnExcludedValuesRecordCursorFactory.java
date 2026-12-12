@@ -34,11 +34,11 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
-import io.questdb.griffin.OrderByMnemonic;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.plan.logical.IndexOrder;
+import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -59,14 +59,11 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
     private final int[] cursorFactoriesIdx; // used to disable unneeded factories if there are duplicate excluded keys
     private final IntHashSet excludedKeys = new IntHashSet();
     private final boolean followedOrderByAdvice;
-    private final boolean heapCursorUsed;
     private final int indexDirection;
+    private final boolean isKeyFiltered;
+    private final boolean isTableOrder;
     private final int maxSymbolNotEqualsCount;
-    // Drives the cursorFactories sort and the plan's symbolOrder attribute. It keeps reading the
-    // withdrawn key-column claim on purpose: recalculateIncludedValues() sorts so that
-    // upsertRowCursorFactory() groups equal symbols, and the sort direction is plan-visible, so it
-    // must not follow followedOrderByAdvice() into "false".
-    private final boolean symbolOrderAsc;
+    private final SortDirection orderDirection;
     private PageFrameRecordCursorImpl cursor;
     private Function filter;
     private ObjList<Function> keyExcludedValueFunctions = new ObjList<>();
@@ -79,52 +76,46 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
             @NotNull @Transient ObjList<Function> keyValues,
             int columnIndex,
             @Nullable Function filter,
-            int orderByMnemonic,
-            boolean orderByKeyColumn,
-            boolean orderByTimestamp,
-            int orderDirection,
+            @NotNull IndexOrder indexOrder,
+            SortDirection orderDirection,
             int indexDirection,
             @NotNull IntList columnIndexes,
             @NotNull IntList columnSizeShifts,
             int maxSymbolNotEqualsCount
     ) {
         super(metadata, partitionFrameCursorFactory, columnIndexes, columnSizeShifts);
-        this.symbolOrderAsc = (orderByKeyColumn || orderByTimestamp) && orderDirection == IQueryModel.ORDER_DIRECTION_ASCENDING;
+        this.orderDirection = orderDirection;
         this.indexDirection = indexDirection;
         this.maxSymbolNotEqualsCount = maxSymbolNotEqualsCount;
-        keyExcludedValueFunctions.addAll(keyValues);
         this.columnIndex = columnIndex;
         this.filter = filter;
-        cursorFactoriesIdx = new int[]{0};
-        cursorFactories = new ObjList<>(keyValues.size());
-        if (orderByMnemonic == OrderByMnemonic.ORDER_BY_INVARIANT && !orderByTimestamp) {
-            heapCursorUsed = false;
-            cursor = new PageFrameRecordCursorImpl(
+        try {
+            keyExcludedValueFunctions.addAll(keyValues);
+            cursorFactoriesIdx = new int[]{0};
+            cursorFactories = new ObjList<>(keyValues.size());
+            // the bit set applies the filter to the merged rows
+            isKeyFiltered = filter != null && indexOrder != IndexOrder.TABLE_PER_FRAME;
+            cursor = PageFrameRecordCursorImpl.newIndexScanCursor(
                     configuration,
                     metadata,
-                    new SequentialRowCursorFactory(cursorFactories, cursorFactoriesIdx),
-                    false,
+                    indexOrder,
+                    cursorFactories,
+                    cursorFactoriesIdx,
+                    indexDirection,
                     filter
             );
-        } else {
-            heapCursorUsed = true;
-            cursor = new PageFrameRecordCursorImpl(
-                    configuration,
-                    metadata,
-                    new HeapRowCursorFactory(cursorFactories, cursorFactoriesIdx),
-                    false,
-                    filter
-            );
-        }
-        // SequentialRowCursorFactory rebuilds one cursor per key for the page frame it is handed and
-        // restarts at key 0 on the next frame, so an "ORDER BY key" claim would hold only while the
-        // scan produced a single frame. Only the timestamp claim survives frame concatenation: it
-        // forces HeapRowCursorFactory, which emits rows in row-id order within a frame, and the
-        // frames themselves arrive in timestamp order.
-        this.followedOrderByAdvice = orderByTimestamp;
+            followedOrderByAdvice = indexOrder.isRequested();
+            isTableOrder = indexOrder.isTableOrder();
 
-        comparator = this::compareStrFunctions;
-        comparatorDesc = this::compareStrFunctionsDesc;
+            comparator = this::compareStrFunctions;
+            comparatorDesc = this::compareStrFunctionsDesc;
+        } catch (Throwable th) {
+            for (int i = keyExcludedValueFunctions.size(), n = keyValues.size(); i < n; i++) {
+                Misc.free(keyValues.getQuick(i), th);
+            }
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override
@@ -134,7 +125,7 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
 
     @Override
     public int getScanDirection() {
-        if (partitionFrameCursorFactory.getOrder() == PartitionFrameCursorFactory.ORDER_ASC && heapCursorUsed) {
+        if (partitionFrameCursorFactory.getOrder() == PartitionFrameCursorFactory.ORDER_ASC && isTableOrder) {
             return SCAN_DIRECTION_FORWARD;
         }
         return SCAN_DIRECTION_OTHER;
@@ -172,10 +163,10 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
                 upsertRowCursorFactory(SymbolTable.VALUE_IS_NULL);
             }
 
-            // sorting values makes no sense for heap row cursor
-            if (!heapCursorUsed) {
+            // sorting values makes no sense for a table-order scan
+            if (!isTableOrder) {
                 // sorting here can produce order of cursorFactories different from one shown by explain command
-                if (symbolOrderAsc) {
+                if (followedOrderByAdvice && orderDirection == SortDirection.ASCENDING) {
                     cursorFactories.sort(0, cursorFactoriesIdx[0], comparator);
                 } else {
                     cursorFactories.sort(0, cursorFactoriesIdx[0], comparatorDesc);
@@ -194,11 +185,13 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
     @Override
     public void toPlan(PlanSink sink) {
         sink.type("FilterOnExcludedValues");
-        if (!heapCursorUsed) { // sorting symbols makes no sense for heap factory
-            sink.meta("symbolOrder").val(symbolOrderAsc ? "asc" : "desc");
+        if (!isTableOrder) { // sorting symbols makes no sense for a table-order scan
+            sink.meta("symbolOrder").val(followedOrderByAdvice && orderDirection == SortDirection.ASCENDING ? "asc" : "desc");
         }
         sink.attr("symbolFilter").putBaseColumnName(columnIndex).val(" not in ").val(keyExcludedValueFunctions);
-        sink.optAttr("filter", filter);
+        if (isKeyFiltered) {
+            sink.attr("filter").val(filter);
+        }
         sink.child(cursor.getRowCursorFactory());
         sink.child(partitionFrameCursorFactory);
     }
@@ -235,7 +228,7 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
         }
 
         final SymbolFunctionRowCursorFactory rowCursorFactory;
-        if (filter == null) {
+        if (!isKeyFiltered) {
             rowCursorFactory = new SymbolIndexRowCursorFactory(
                     columnIndex,
                     symbolKey,
@@ -287,12 +280,20 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
             throw TableReferenceOutOfDateException.of(partitionFrameCursorFactory.getTableToken());
         }
 
-        Function.init(keyExcludedValueFunctions, pageFrameCursor, executionContext, null);
-        recalculateIncludedValues(pageFrameCursor);
-        cursor.of(pageFrameCursor, executionContext);
-        if (filter != null) {
-            filter.init(cursor, executionContext);
+        Throwable primary = null;
+        try {
+            Function.init(keyExcludedValueFunctions, pageFrameCursor, executionContext, null);
+            recalculateIncludedValues(pageFrameCursor);
+        } catch (Throwable th) {
+            primary = th;
+            throw th;
+        } finally {
+            final Throwable cleanup = Function.cursorClosedBestEffort(primary, keyExcludedValueFunctions);
+            if (primary == null) {
+                CairoException.rethrowCleanupFailure(cleanup);
+            }
         }
+        cursor.of(pageFrameCursor, executionContext);
         return cursor;
     }
 }

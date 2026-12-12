@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -38,7 +39,13 @@ import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.*;
+import io.questdb.griffin.plan.logical.NullValue;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
@@ -47,6 +54,28 @@ import org.jetbrains.annotations.Nullable;
  * compared to the symbol.
  */
 public class EqSymLongFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (ColumnType.isNull(args.getQuick(0).getDataType()) && args.getQuick(1) instanceof ConstantExpression longExpr) {
+            return bindContext.nextConstant().ofBoolean(longExpr.isNull(), position);
+        }
+        return null;
+    }
+
+    /**
+     * Both arguments read as LONG, text that parses to NULL included: NULL equals NULL and no other value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.equalityAs(args, argValues, ColumnType.LONG);
+    }
+
     @Override
     public String getSignature() {
         return "=(KL)";

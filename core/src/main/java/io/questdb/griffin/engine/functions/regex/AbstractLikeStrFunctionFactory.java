@@ -24,11 +24,13 @@
 
 package io.questdb.griffin.engine.functions.regex;
 
-
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -39,12 +41,15 @@ import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.eq.EqStrFunctionFactory;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -88,6 +93,27 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
     }
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindLikeCall(position, args, argPositions, bindContext);
+    }
+
+    @Override
+    public PatternMatch getPatternMatch() {
+        return PatternMatch.LIKE;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,
@@ -98,81 +124,101 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
         final Function value = args.getQuick(0);
         final Function pattern = args.getQuick(1);
 
-        if (pattern.isConstant()) {
-            final CharSequence likeSeq = pattern.getStrA(null);
-            int len;
-            if (likeSeq != null && (len = likeSeq.length()) > 0) {
-                if (countChar(likeSeq, '_') == 0 && countChar(likeSeq, '\\') == 0) {
-                    final int anyCount = countChar(likeSeq, '%');
-                    if (anyCount == 1) {
-                        if (len == 1) {
-                            // LIKE '%' case
-                            final NegatableBooleanFunction notNullFunc = new EqStrFunctionFactory.NullCheckFunc(value);
-                            notNullFunc.setNegated();
-                            Misc.free(pattern);
-                            return notNullFunc;
-                        } else if (likeSeq.charAt(0) == '%') {
-                            // LIKE/ILIKE '%abc' case
-                            final String patternStr = likeSeq.subSequence(1, len).toString();
-                            Misc.free(pattern);
-                            if (isCaseInsensitive()) {
-                                return new ConstIEndsWithStrFunction(value, patternStr);
-                            } else {
-                                return new ConstEndsWithStrFunction(value, patternStr);
-                            }
-                        } else if (likeSeq.charAt(len - 1) == '%') {
-                            // LIKE/ILIKE 'abc%' case
-                            final String patternStr = likeSeq.subSequence(0, len - 1).toString();
-                            Misc.free(pattern);
-                            if (isCaseInsensitive()) {
-                                return new ConstIStartsWithStrFunction(value, patternStr);
-                            } else {
-                                return new ConstStartsWithStrFunction(value, patternStr);
-                            }
-                        }
-                    } else if (anyCount == 2) {
-                        if (len == 2) {
-                            // LIKE '%%' case
-                            final NegatableBooleanFunction notNullFunc = new EqStrFunctionFactory.NullCheckFunc(value);
-                            notNullFunc.setNegated();
-                            Misc.free(pattern);
-                            return notNullFunc;
-                        } else if (likeSeq.charAt(0) == '%' && likeSeq.charAt(len - 1) == '%') {
-                            // LIKE/ILIKE '%abc%' case
-                            final String patternStr = likeSeq.subSequence(1, len - 1).toString();
-                            Misc.free(pattern);
-                            if (isCaseInsensitive()) {
-                                return new ConstIContainsStrFunction(value, patternStr);
-                            } else {
-                                return new ConstContainsStrFunction(value, patternStr);
-                            }
-                        }
-                    }
-                }
-
-                String p = escapeSpecialChars(likeSeq, null);
-                assert p != null;
-                int flags = Pattern.DOTALL;
-                if (isCaseInsensitive()) {
-                    flags |= Pattern.CASE_INSENSITIVE;
-                    p = p.toLowerCase();
-                }
-                final Function result = new ConstLikeStrFunction(
-                        value,
-                        Pattern.compile(p, flags).matcher("")
-                );
-                Misc.free(pattern);
-                return result;
-            }
-            Misc.freeObjList(args);
+        if (!isMatchingPattern(pattern, argPositions)) {
+            CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
             return BooleanConstant.FALSE;
         }
 
-        if (pattern.isRuntimeConstant()) {
-            // bind variable
-            return new BindLikeStrFunction(value, pattern, isCaseInsensitive());
+        if (pattern.isConstant()) {
+            final CharSequence likeSeq = pattern.getStrA(null);
+            final int len = likeSeq.length();
+            if (countChar(likeSeq, '_') == 0 && countChar(likeSeq, '\\') == 0) {
+                final int anyCount = countChar(likeSeq, '%');
+                if (anyCount == 1) {
+                    if (len == 1) {
+                        // LIKE '%' case
+                        final NegatableBooleanFunction notNullFunc = new EqStrFunctionFactory.NullCheckFunc(value);
+                        notNullFunc.setNegated();
+                        Misc.free(pattern);
+                        return notNullFunc;
+                    } else if (likeSeq.charAt(0) == '%') {
+                        // LIKE/ILIKE '%abc' case
+                        final String patternStr = likeSeq.subSequence(1, len).toString();
+                        Misc.free(pattern);
+                        if (isCaseInsensitive()) {
+                            return new ConstIEndsWithStrFunction(value, patternStr);
+                        } else {
+                            return new ConstEndsWithStrFunction(value, patternStr);
+                        }
+                    } else if (likeSeq.charAt(len - 1) == '%') {
+                        // LIKE/ILIKE 'abc%' case
+                        final String patternStr = likeSeq.subSequence(0, len - 1).toString();
+                        Misc.free(pattern);
+                        if (isCaseInsensitive()) {
+                            return new ConstIStartsWithStrFunction(value, patternStr);
+                        } else {
+                            return new ConstStartsWithStrFunction(value, patternStr);
+                        }
+                    }
+                } else if (anyCount == 2) {
+                    if (len == 2) {
+                        // LIKE '%%' case
+                        final NegatableBooleanFunction notNullFunc = new EqStrFunctionFactory.NullCheckFunc(value);
+                        notNullFunc.setNegated();
+                        Misc.free(pattern);
+                        return notNullFunc;
+                    } else if (likeSeq.charAt(0) == '%' && likeSeq.charAt(len - 1) == '%') {
+                        // LIKE/ILIKE '%abc%' case
+                        final String patternStr = likeSeq.subSequence(1, len - 1).toString();
+                        Misc.free(pattern);
+                        if (isCaseInsensitive()) {
+                            return new ConstIContainsStrFunction(value, patternStr);
+                        } else {
+                            return new ConstContainsStrFunction(value, patternStr);
+                        }
+                    }
+                }
+            }
+
+            String p = escapeSpecialChars(likeSeq, null);
+            assert p != null;
+            int flags = Pattern.DOTALL;
+            if (isCaseInsensitive()) {
+                flags |= Pattern.CASE_INSENSITIVE;
+                p = p.toLowerCase();
+            }
+            final Function result = new ConstLikeStrFunction(
+                    value,
+                    Pattern.compile(p, flags).matcher("")
+            );
+            Misc.free(pattern);
+            return result;
         }
 
+        // bind variable
+        return new BindLikeStrFunction(value, pattern, isCaseInsensitive());
+    }
+
+    static @Nullable BoundExpression bindLikeCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression pattern = args.getQuick(1);
+        if (pattern instanceof ConstantExpression constant) {
+            final CharSequence likeSeq = constant.getStr();
+            if (likeSeq == null || likeSeq.isEmpty()) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            if (countChar(likeSeq, '\\') > 0) {
+                escapeSpecialChars(likeSeq, null);
+            }
+            return null;
+        }
+        if (pattern.isRuntimeConstant()) {
+            return null;
+        }
         throw SqlException.$(argPositions.getQuick(1), "use constant or bind variable");
     }
 
@@ -184,6 +230,21 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
             }
         }
         return count;
+    }
+
+    /**
+     * Whether a LIKE over this pattern needs a matcher: false for a constant NULL or empty pattern, which matches
+     * nothing. Raises the error for a pattern that is neither constant nor a bind variable.
+     */
+    static boolean isMatchingPattern(Function pattern, IntList argPositions) throws SqlException {
+        if (pattern.isConstant()) {
+            final CharSequence likeSeq = pattern.getStrA(null);
+            return likeSeq != null && !likeSeq.isEmpty();
+        }
+        if (pattern.isRuntimeConstant()) {
+            return true;
+        }
+        throw SqlException.$(argPositions.getQuick(1), "use constant or bind variable");
     }
 
     protected abstract boolean isCaseInsensitive();

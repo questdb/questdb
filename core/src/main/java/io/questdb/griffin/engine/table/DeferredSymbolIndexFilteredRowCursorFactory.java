@@ -36,6 +36,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
+import org.jetbrains.annotations.Nullable;
 
 public class DeferredSymbolIndexFilteredRowCursorFactory implements FunctionBasedRowCursorFactory {
     private final int columnIndex;
@@ -60,6 +61,16 @@ public class DeferredSymbolIndexFilteredRowCursorFactory implements FunctionBase
     }
 
     @Override
+    public @Nullable Throwable cursorClosed(@Nullable Throwable failure) {
+        return Function.cursorClosedBestEffort(failure, symbolFunction);
+    }
+
+    @Override
+    public int getColumnIndex() {
+        return columnIndex;
+    }
+
+    @Override
     public RowCursor getCursor(PageFrame pageFrame, PageFrameMemory pageFrameMemory) {
         if (symbolKey == SymbolTable.VALUE_NOT_FOUND) {
             return EmptyRowCursor.INSTANCE;
@@ -68,8 +79,28 @@ public class DeferredSymbolIndexFilteredRowCursorFactory implements FunctionBase
     }
 
     @Override
+    public RowCursor getCursor(PageFrame pageFrame, PageFrameMemory pageFrameMemory, long firstRow) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public Function getFunction() {
         return symbolFunction;
+    }
+
+    @Override
+    public long getRow(PageFrame pageFrame, long rowLo, long rowHi, long rowIndex) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long getRowCount(PageFrame pageFrame, long rowLo, long rowHi, long maxCount) {
+        return -1;
+    }
+
+    @Override
+    public int getSymbolKey() {
+        return symbolKey;
     }
 
     @Override
@@ -87,9 +118,8 @@ public class DeferredSymbolIndexFilteredRowCursorFactory implements FunctionBase
         return cursor.getIndexDirection() == IndexReader.DIR_FORWARD;
     }
 
-    // Both selecting values must be stable: the deferred symbol key AND the residual index filter.
     @Override
-    public boolean isStableWithinExecution() {
+    public boolean isLegacyStableWithinExecution() {
         final Function filter = cursor.getFilter();
         return (symbolFunction == null || symbolFunction.isStableWithinExecution())
                 && (filter == null || filter.isStableWithinExecution());

@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -36,6 +37,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -52,6 +55,28 @@ public class ToStrTimestampFunctionFactory implements FunctionFactory {
     private static final FiberLocal<StringSink> tlSink = new FiberLocal<>(StringSink::new);
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final CharSequence format = ((ConstantExpression) args.getQuick(1)).getStr();
+        if (format == null) {
+            throw SqlException.$(argPositions.getQuick(1), "format must not be null");
+        }
+        final TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.getImplicitTimestampType(args.getQuick(0).getDataType()));
+        driver.getTimestampDateFormatFactory().get(format);
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
+
+    @Override
     public String getSignature() {
         return "to_str(Ns)";
     }
@@ -64,14 +89,9 @@ public class ToStrTimestampFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        Function fmt = args.getQuick(1);
-        CharSequence format = fmt.getStrA(null);
-        if (format == null) {
-            throw SqlException.$(argPositions.getQuick(1), "format must not be null");
-        }
         Function var = args.getQuick(0);
-        TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.getHigherPrecisionTimestampType(ColumnType.getTimestampType(var.getType()), ColumnType.TIMESTAMP_MICRO));
-        DateFormat timestampFormat = driver.getTimestampDateFormatFactory().get(fmt.getStrA(null));
+        TimestampDriver driver = ColumnType.getTimestampDriver(ColumnType.getImplicitTimestampType(var.getType()));
+        DateFormat timestampFormat = timestampFormat(args.getQuick(1), argPositions, driver);
         if (var.isConstant()) {
             long value = var.getTimestamp(null);
             if (value == Numbers.LONG_NULL) {
@@ -83,11 +103,22 @@ public class ToStrTimestampFunctionFactory implements FunctionFactory {
             sink.clear();
             timestampFormat.format(value, configuration.getDefaultDateLocale(), "Z", sink);
             Misc.freeObjList(args);
-            return new StrConstant(sink);
+            return StrConstant.fromValue(sink);
         }
 
-        Misc.free(fmt);
+        Misc.free(args.getQuick(1));
         return new ToCharDateFFunc(args.getQuick(0), timestampFormat, configuration.getDefaultDateLocale());
+    }
+
+    /**
+     * The format a constant format argument spells for the driver; raises the error for a NULL format.
+     */
+    private static DateFormat timestampFormat(Function fmt, IntList argPositions, TimestampDriver driver) throws SqlException {
+        final CharSequence format = fmt.getStrA(null);
+        if (format == null) {
+            throw SqlException.$(argPositions.getQuick(1), "format must not be null");
+        }
+        return driver.getTimestampDateFormatFactory().get(format);
     }
 
     private static class ToCharDateFFunc extends StrFunction implements UnaryFunction {

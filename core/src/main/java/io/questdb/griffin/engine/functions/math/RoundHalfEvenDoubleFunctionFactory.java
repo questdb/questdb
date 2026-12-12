@@ -25,23 +25,51 @@
 package io.questdb.griffin.engine.functions.math;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.constants.DoubleConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class RoundHalfEvenDoubleFunctionFactory implements FunctionFactory {
 
     private static final String SYMBOL = "round_half_even";
     private static final String SIGNATURE = SYMBOL + "(DI)";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(1) instanceof ConstantExpression scale) {
+            final int scaleValue = scale.getInt();
+            if (isNullScale(scaleValue)) {
+                return bindContext.nullConstant(ColumnType.DOUBLE, position);
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
 
     @Override
     public String getSignature() {
@@ -51,21 +79,28 @@ public class RoundHalfEvenDoubleFunctionFactory implements FunctionFactory {
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Function scale = args.getQuick(1);
+        if (isNullScale(scale)) {
+            Misc.free(args.getQuick(0));
+            Misc.free(scale);
+            return DoubleConstant.NULL;
+        }
         if (scale.isConstant()) {
             final int scaleValue = scale.getInt(null);
             Misc.free(scale);
-            if (scaleValue != Numbers.INT_NULL) {
-                if (scaleValue > -1 && scaleValue + 2 < Numbers.pow10max) {
-                    return new FuncPosConst(args.getQuick(0), scaleValue);
-                }
-                if (scaleValue < 0 && scaleValue > -Numbers.pow10max) {
-                    return new FuncNegConst(args.getQuick(0), -scaleValue);
-                }
-            }
-            Misc.free(args.getQuick(0));
-            return DoubleConstant.NULL;
+            return scaleValue > -1 ? new FuncPosConst(args.getQuick(0), scaleValue) : new FuncNegConst(args.getQuick(0), -scaleValue);
         }
         return new Func(args.getQuick(0), args.getQuick(1));
+    }
+
+    private static boolean isNullScale(int scaleValue) {
+        return scaleValue == Numbers.INT_NULL || (scaleValue > -1 ? scaleValue + 2 >= Numbers.pow10max : scaleValue <= -Numbers.pow10max);
+    }
+
+    /**
+     * Whether the scale is a constant NULL or out of the supported range, which makes the call a NULL constant.
+     */
+    private static boolean isNullScale(Function scale) {
+        return scale.isConstant() && isNullScale(scale.getInt(null));
     }
 
     private static class Func extends DoubleFunction implements ArithmeticBinaryFunction {
@@ -171,6 +206,5 @@ public class RoundHalfEvenDoubleFunctionFactory implements FunctionFactory {
             sink.val(SYMBOL).val('(').val(arg).val(',').val(scale).val(')');
         }
     }
-
 
 }

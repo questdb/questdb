@@ -29,6 +29,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -42,6 +43,39 @@ import io.questdb.std.Numbers;
 final class TimestampFloorFunctions {
 
     private TimestampFloorFunctions() {
+    }
+
+    /**
+     * Rejects a stride whose buckets, the stride times the width of the unit, exceed the long range of the
+     * timestamp type, so that no floor multiplies them into a wrapped width. Calendar units have no fixed width and
+     * take any stride.
+     */
+    static void validateStride(int timestampType, int stride, char unit, int position) throws SqlException {
+        final long maxStride = ColumnType.getTimestampDriver(timestampType).getMaxUnitValue(unit);
+        if (maxStride > 0 && stride > maxStride) {
+            throw SqlException.position(position).put("stride is out of range for the timestamp type [stride=").put(stride)
+                    .put(", max=").put(maxStride).put(']');
+        }
+    }
+
+    static int invertFloor(Interval io, TimestampDriver timestampDriver, String unit) {
+        return TimestampFloorFunction.invert(io, timestampDriver.getTimestampFloorMethod(unit), TimestampFloorFunction.ceilMethod(timestampDriver, unit));
+    }
+
+    static int invertFloorWithStride(Interval io, TimestampDriver timestampDriver, String unit, int stride) {
+        final TimestampDriver.TimestampFloorWithStrideMethod floor = timestampDriver.getTimestampFloorWithStrideMethod(unit);
+        final char addUnit = TimestampFloorWithStrideFunction.fixedStrideUnitChar(unit);
+        return TimestampFloorWithStrideFunction.invert(io, timestampDriver, floor, addUnit, stride,
+                TimestampFloorWithStrideFunction.isExactlyInvertible(timestampDriver, floor, addUnit, stride));
+    }
+
+    /**
+     * The {@code preservesTimestampOrder()} of {@link TimestampFloorFunction} over an argument of
+     * {@code argumentType}, returning {@code type}.
+     */
+    static boolean preservesFloorOrder(int argumentType, int type, CharSequence unit) {
+        return argumentType == type
+                && (!ColumnType.isTimestampNano(type) || (!Chars.equals(unit, "millennium") && !Chars.equals(unit, "week")));
     }
 
     static boolean preservesOrder(char unit, int stride, int timestampType, long shift) {
@@ -70,6 +104,15 @@ final class TimestampFloorFunctions {
                 : stride > 0 && (unit == 'M' || unit == 'y');
     }
 
+    /**
+     * The {@code preservesTimestampOrder()} of {@link TimestampFloorWithStrideFunction} over an argument of
+     * {@code argumentType}, returning {@code type}.
+     */
+    static boolean preservesStrideFloorOrder(int argumentType, int type, CharSequence unit, int stride) {
+        return argumentType == type
+                && preservesOrder(Chars.equals(unit, "week") ? 'w' : TimestampFloorFunction.ceilUnitChar(unit), stride, type);
+    }
+
     static class TimestampFloorFunction extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
         private final Function arg;
         private final TimestampDriver.TimestampCeilMethod ceil;
@@ -81,8 +124,7 @@ final class TimestampFloorFunctions {
             this.arg = arg;
             this.unit = unit;
             this.floor = timestampDriver.getTimestampFloorMethod(unit);
-            final char ceilUnit = ceilUnitChar(unit);
-            this.ceil = ceilUnit == 0 ? null : timestampDriver.getTimestampCeilMethod(ceilUnit);
+            this.ceil = ceilMethod(timestampDriver, unit);
         }
 
         @Override
@@ -103,12 +145,25 @@ final class TimestampFloorFunctions {
 
         @Override
         public boolean preservesTimestampOrder() {
-            return arg.getType() == getType()
-                    && (!ColumnType.isTimestampNano(getType()) || (!Chars.equals(unit, "millennium") && !Chars.equals(unit, "week")));
+            return preservesFloorOrder(arg.getType(), getType(), unit);
         }
 
         @Override
         public int invertTimestampInterval(Interval io) {
+            return invert(io, floor, ceil);
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val(TimestampFloorFunctionFactory.NAME).val("('").val(unit).val("',").val(getArg()).val(')');
+        }
+
+        static TimestampDriver.TimestampCeilMethod ceilMethod(TimestampDriver timestampDriver, CharSequence unit) {
+            final char ceilUnit = ceilUnitChar(unit);
+            return ceilUnit == 0 ? null : timestampDriver.getTimestampCeilMethod(ceilUnit);
+        }
+
+        static int invert(Interval io, TimestampDriver.TimestampFloorMethod floor, TimestampDriver.TimestampCeilMethod ceil) {
             if (ceil == null) {
                 return NONE;
             }
@@ -116,26 +171,21 @@ final class TimestampFloorFunctions {
             long hi = io.getHi();
             if (lo != Numbers.LONG_NULL && floor.floor(lo) != lo) {
                 final long c = ceil.ceil(lo);
-                if (c < lo) {
-                    return NONE;
+                if (c == Long.MAX_VALUE) {
+                    // the ceiling saturates: no bucket starts at or after lo
+                    io.of(Long.MAX_VALUE, Numbers.LONG_NULL);
+                    return EXACT;
                 }
                 lo = c;
             }
             if (hi != Long.MAX_VALUE) {
-                // ceil is the identity for the smallest unit (us/ns), where the bucket is one tick
+                // ceil is the identity for the smallest unit (us/ns), where the bucket is one tick, and
+                // saturates when hi lies in the bucket that reaches past the largest value
                 final long c = ceil.ceil(hi);
-                if (c < hi) {
-                    return NONE;
-                }
-                hi = c == hi ? hi : c - 1;
+                hi = c == hi || c == Long.MAX_VALUE ? c : c - 1;
             }
             io.of(lo, hi);
             return EXACT;
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(TimestampFloorFunctionFactory.NAME).val("('").val(unit).val("',").val(getArg()).val(')');
         }
 
         private static char ceilUnitChar(CharSequence unit) {
@@ -185,7 +235,7 @@ final class TimestampFloorFunctions {
             this.stride = stride;
             this.floor = timestampDriver.getTimestampFloorWithStrideMethod(unit);
             this.addUnit = fixedStrideUnitChar(unit);
-            this.isExactlyInvertible = isExactlyInvertible();
+            this.isExactlyInvertible = isExactlyInvertible(timestampDriver, floor, addUnit, stride);
         }
 
         @Override
@@ -206,12 +256,27 @@ final class TimestampFloorFunctions {
 
         @Override
         public boolean preservesTimestampOrder() {
-            return arg.getType() == getType()
-                    && preservesOrder(Chars.equals(unit, "week") ? 'w' : TimestampFloorFunction.ceilUnitChar(unit), stride, getType());
+            return preservesStrideFloorOrder(arg.getType(), getType(), unit, stride);
         }
 
         @Override
         public int invertTimestampInterval(Interval io) {
+            return invert(io, timestampDriver, floor, addUnit, stride, isExactlyInvertible);
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val(TimestampFloorFunctionFactory.NAME).val("('").val(unit).val("',").val(getArg()).val(')');
+        }
+
+        static int invert(
+                Interval io,
+                TimestampDriver timestampDriver,
+                TimestampDriver.TimestampFloorWithStrideMethod floor,
+                char addUnit,
+                int stride,
+                boolean isExactlyInvertible
+        ) {
             if (!isExactlyInvertible) {
                 return NONE;
             }
@@ -236,11 +301,6 @@ final class TimestampFloorFunctions {
             }
             io.of(lo, hi);
             return EXACT;
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(TimestampFloorFunctionFactory.NAME).val("('").val(unit).val("',").val(getArg()).val(')');
         }
 
         private static char fixedStrideUnitChar(CharSequence unit) {
@@ -271,7 +331,7 @@ final class TimestampFloorFunctions {
 
         // EXACT only when add() reproduces the floor's bucket boundaries; a sub-resolution
         // stride (e.g. nanoseconds on a micro column) does not, and must stay a row filter.
-        private boolean isExactlyInvertible() {
+        static boolean isExactlyInvertible(TimestampDriver timestampDriver, TimestampDriver.TimestampFloorWithStrideMethod floor, char addUnit, int stride) {
             if (addUnit == 0) {
                 return false;
             }

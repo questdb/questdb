@@ -160,12 +160,12 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
     private static final String DST_GAP_VIEW_ROWS = """
             ts\tsym\tc\ts
             2023-03-25T01:30:00.000000Z\ta\t1\t1
-            2023-03-26T01:30:00.000000Z\ta\t2\t102
+            2023-03-26T01:00:00.000000Z\ta\t2\t102
             """;
     // Europe/Berlin moves its clocks forward at 2023-03-26T01:00:00Z, local 02:00 CET (+1h) to 03:00 CEST (+2h), so
-    // under this SQL the bucket of 2023-03-26 starts at local 02:30, inside the gap. Its rows start at the transition,
-    // and its key is 01:30Z. The rows before the transition, local 01:30-02:00 CET, belong to the bucket of
-    // 2023-03-25, keyed 2023-03-25T01:30Z.
+    // under this SQL the bucket of 2023-03-26 starts at local 02:30, inside the gap. The bucket starts at the first
+    // instant the wall clock reaches 02:30, the transition, so its rows and its key start at 01:00Z. The rows before
+    // the transition, local 01:30-02:00 CET, belong to the bucket of 2023-03-25, keyed 2023-03-25T01:30Z.
     private static final String DST_GAP_VIEW_SQL = dstGapViewSql("base", "Europe/Berlin", "1d", "02:30");
     // The rows of a DAY base with the gaps 2024-01-02 and 2024-01-04.
     private static final String GAPPY_BASE_ROWS = """
@@ -536,11 +536,12 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             execute("INSERT INTO fold_base VALUES ('a', 32, '2023-10-29T00:40:00.000000Z'), ('a', 64, '2023-10-29T01:20:00.000000Z')");
             drainWalAndMatViewQueues();
             assertDstGapViewMatchesSql("fold_v", foldSql);
+            // A row of the repeated hour reads the latest wall clock the zone has shown, past 02:30 from 00:30Z on, so
+            // every row from 00:30Z on falls into the bucket of 2023-10-29, which starts at the first 02:30.
             assertQuery("fold_v ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
                     ts\tsym\tc\ts
-                    2023-10-28T00:30:00.000000Z\ta\t3\t69
-                    2023-10-29T00:30:00.000000Z\ta\t2\t34
-                    2023-10-29T01:30:00.000000Z\ta\t2\t24
+                    2023-10-28T00:30:00.000000Z\ta\t1\t1
+                    2023-10-29T00:30:00.000000Z\ta\t6\t126
                     """));
 
             for (String offset : new String[]{"02:00", "03:00"}) {
@@ -631,7 +632,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             assertQuery("v ORDER BY ts").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
                     ts\tsym\tc\ts
                     2023-03-25T01:30:00.000000Z\ta\t1\t1
-                    2023-03-26T01:30:00.000000Z\ta\t3\t32
+                    2023-03-26T01:00:00.000000Z\ta\t3\t32
                     """));
         });
     }
@@ -894,7 +895,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                     ts\tsym\tc\ts
                     2022-02-18T01:30:00.000000Z\ta\t1\t50
                     2023-03-25T01:30:00.000000Z\ta\t1\t1
-                    2023-03-26T01:30:00.000000Z\ta\t2\t102
+                    2023-03-26T01:00:00.000000Z\ta\t2\t102
                     """);
             assertViewCaughtUp("v");
         });
@@ -1554,7 +1555,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             assertDstGapView("v", """
                     ts\tsym\tc\ts
                     2023-03-25T01:30:00.000000Z\ta\t2\t3
-                    2023-03-26T01:30:00.000000Z\ta\t2\t12
+                    2023-03-26T01:00:00.000000Z\ta\t2\t12
                     """);
             assertViewCaughtUp("v");
         });
@@ -1600,7 +1601,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                     ts\tsym\tc\ts
                     2023-03-24T01:30:00.000000Z\ta\t7\t70
                     2023-03-25T01:30:00.000000Z\ta\t2\t3
-                    2023-03-26T01:30:00.000000Z\ta\t1\t4
+                    2023-03-26T01:00:00.000000Z\ta\t1\t4
                     """);
 
             execute("""
@@ -1613,7 +1614,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
                     ts\tsym\tc\ts
                     2023-03-24T01:30:00.000000Z\ta\t7\t70
                     2023-03-25T01:30:00.000000Z\ta\t2\t3
-                    2023-03-26T01:30:00.000000Z\ta\t2\t20
+                    2023-03-26T01:00:00.000000Z\ta\t2\t20
                     """);
             assertViewCaughtUp("v");
         });
@@ -1911,7 +1912,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             assertDstGapView("v", """
                     ts\tsym\tc\ts
                     2023-03-25T01:30:00.000000Z\ta\t6\t21
-                    2023-03-26T01:30:00.000000Z\ta\t7\t70
+                    2023-03-26T01:00:00.000000Z\ta\t7\t70
                     """);
             assertViewCaughtUp("v");
         });
@@ -2396,7 +2397,7 @@ public class MatViewPartitionClipTest extends AbstractCairoTest {
             assertDstGapView("v", """
                     ts\tsym\tc\ts
                     2023-03-25T01:30:00.000000Z\ta\t1\t1
-                    2023-03-26T01:30:00.000000Z\ta\t1\t2
+                    2023-03-26T01:00:00.000000Z\ta\t1\t2
                     """);
 
             execute("REFRESH MATERIALIZED VIEW v RANGE FROM '2023-03-26T12:00:00.000000Z' TO '2023-03-26T14:00:00.000000Z'");

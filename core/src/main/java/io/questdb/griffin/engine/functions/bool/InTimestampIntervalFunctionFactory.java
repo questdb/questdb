@@ -37,16 +37,37 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.model.IntervalUtils;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class InTimestampIntervalFunctionFactory implements FunctionFactory {
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    /**
+     * No NULL argument satisfies it.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.falseOnNull(argValues);
+    }
+
+    @Override
     public String getSignature() {
         return "in(NΔ)";
+    }
+
+    @Override
+    public boolean isMembershipTest() {
+        return true;
     }
 
     @Override
@@ -69,7 +90,7 @@ public class InTimestampIntervalFunctionFactory implements FunctionFactory {
         public Func(Function left, Function right) {
             this.left = left;
             this.right = right;
-            leftTimestampType = ColumnType.getHigherPrecisionTimestampType(ColumnType.getTimestampType(left.getType()), ColumnType.TIMESTAMP_MICRO);
+            leftTimestampType = ColumnType.getImplicitTimestampType(left.getType());
             timestampDriver = ColumnType.getTimestampDriver(leftTimestampType);
         }
 

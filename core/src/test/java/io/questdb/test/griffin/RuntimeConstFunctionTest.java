@@ -576,7 +576,7 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         //
         // A lazy getter that derived a value outside init() would mutate state after init() and
         // force isThreadSafe()=false. BinaryFunction.isThreadSafe() ANDs its children, so a single
-        // false anywhere in a predicate makes SqlCodeGenerator.compileWorkerFiltersConditionally
+        // false anywhere in a predicate makes FunctionInstantiator.instantiateWorkers
         // re-parse and re-compile the *whole* filter once per shared query worker - an ordinary
         // prepared statement like "WHERE i = :x + 1" wraps ":x + 1" as an INT runtime constant and
         // would pay N compiles on an N-worker box.
@@ -1252,6 +1252,11 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         // Zero-arg, per-row (neither constant nor runtime constant) leaf.
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.ROW;
+            }
+
+            @Override
             public String getSignature() {
                 return "per_row()";
             }
@@ -1268,6 +1273,11 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         });
         // Zero-arg runtime-constant leaf that counts how many times it is evaluated.
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.RUNTIME_CONSTANT;
+            }
+
             @Override
             public String getSignature() {
                 return "rc_count()";
@@ -1297,6 +1307,11 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         // Runtime-constant unary (composite) pass-through.
         functions.add(new FunctionFactory() {
             @Override
+            public Constness getConstness() {
+                return Constness.RUNTIME_CONSTANT;
+            }
+
+            @Override
             public String getSignature() {
                 return "rc_unary(I)";
             }
@@ -1309,6 +1324,11 @@ public class RuntimeConstFunctionTest extends BaseFunctionFactoryTest {
         });
         // non-runtime-constant boundary; returns only its right arg, so left needs no record
         functions.add(new FunctionFactory() {
+            @Override
+            public Constness getConstness() {
+                return Constness.ARGUMENTS;
+            }
+
             @Override
             public String getSignature() {
                 return "boundary(II)";

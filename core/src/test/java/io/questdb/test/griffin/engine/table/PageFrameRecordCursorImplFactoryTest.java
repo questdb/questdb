@@ -28,9 +28,11 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.IndexType;
 import io.questdb.cairo.IntervalPartitionFrameCursorFactory;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableColumnMetadata;
@@ -40,6 +42,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -52,11 +55,13 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.table.BwdTableReaderPageFrameCursor;
 import io.questdb.griffin.engine.table.ExtraNullColumnCursorFactory;
@@ -64,7 +69,10 @@ import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
 import io.questdb.griffin.engine.table.PageFrameRowCursorFactory;
 import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
+import io.questdb.griffin.engine.table.SortedSymbolIndexRecordCursorFactory;
+import io.questdb.griffin.engine.table.SortedSymbolIndexRowCursorFactory;
 import io.questdb.griffin.engine.table.SymbolIndexRowCursorFactory;
+import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.griffin.model.RuntimeIntervalModel;
 import io.questdb.std.DirectIntList;
@@ -85,6 +93,11 @@ import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.io.InputStream;
+import java.lang.classfile.Attributes;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.MethodModel;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
@@ -132,6 +145,85 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE, TestUtils.randomSymbolIndexTypeName(rnd));
         super.setUp();
+    }
+
+    @Test
+    public void testCalculateSizeAfterPartialRead() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, x::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            sqlExecutionContext.changePageFrameSizes(100, 100);
+            for (String query : new String[]{"SELECT * FROM t", "SELECT * FROM t WHERE ts >= 1 AND ts < 2_000", "SELECT * FROM t ORDER BY ts DESC"}) {
+                try (RecordCursorFactory factory = select(query)) {
+                    // the read leaves the page frame cursor inside its first partition frame
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                    }
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final RecordCursor.Counter counter = new RecordCursor.Counter();
+                        cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                        Assert.assertEquals(query, 1_000, counter.get());
+                    }
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        cursor.toTop();
+                        final RecordCursor.Counter counter = new RecordCursor.Counter();
+                        cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                        Assert.assertEquals(query, 1_000, counter.get());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFailedOpenReleasesFilterState() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x id, ('k' || (x % 4))::SYMBOL s, ('k' || (x % 4))::SYMBOL s2, timestamp_sequence(0, 1_000) ts
+                        FROM long_sequence(100)
+                    ), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """);
+            final String[][] shapes = {
+                    {"s IN ('k1', 'k2')", "FilterOnValues", "id\n1\n"},
+                    {"s NOT IN ('k1', 'k2')", "FilterOnExcludedValues", "id\n3\n"},
+                    {"s IN (SELECT s FROM t WHERE id = 1)", "FilterOnSubQuery", "id\n1\n"}
+            };
+            for (String[] shape : shapes) {
+                final String sql = "SELECT id FROM t WHERE " + shape[0] + " AND s = s2 AND id > 0 AND id::STRING ~ $1";
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "[");
+                try (RecordCursorFactory factory = select(sql)) {
+                    assertMalformedRegexFailsOpen(factory, sql);
+                }
+                try (RecordCursorFactory factory = select(sql)) {
+                    assertMalformedRegexFailsOpen(factory, sql);
+                    bindVariableService.setStr(0, "^[13]$");
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        TestUtils.assertCursor(shape[2], cursor, factory.getMetadata(), true, new StringSink());
+                    }
+                }
+                bindVariableService.setStr(0, "^[13]$");
+                assertQuery(sql).noLeakCheck().withPlanContaining(shape[1]).sizeMayVary().returns(shape[2]);
+                try (RecordCursorFactory factory = select(sql)) {
+                    final SqlExecutionCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine) {
+                        @Override
+                        public void statefulThrowExceptionIfTrippedTimeThrottledOrYield() {
+                            throw CairoException.queryCancelled();
+                        }
+                    };
+                    final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                    try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail(sql);
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                    } finally {
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+                    }
+                }
+            }
+        });
     }
 
     @Test
@@ -189,7 +281,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                         IndexReader.DIR_FORWARD,
                         null
                 );
-                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, metadata, ORDER_ASC, null, 0, false, false)) {
+                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, false)) {
                     // entity index
                     final IntList columnIndexes = new IntList();
                     final IntList columnSizes = new IntList();
@@ -205,6 +297,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                             columnIndexes,
                             columnSizes,
                             true,
+                            false,
                             false
                     );
                     try (
@@ -832,6 +925,48 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHasNextFitsHotInlineSize() throws Exception {
+        // C2 does not inline a hot callee whose bytecode exceeds FreqInlineSize, 325 bytes by default, so a larger
+        // hasNext() costs every row loop that drives the scan, such as a hash join's build and probe loops, a call.
+        final byte[] classBytes;
+        try (InputStream in = PageFrameRecordCursorImpl.class.getResourceAsStream("PageFrameRecordCursorImpl.class")) {
+            Assert.assertNotNull(in);
+            classBytes = in.readAllBytes();
+        }
+        int codeLength = -1;
+        for (MethodModel method : ClassFile.of().parse(classBytes).methods()) {
+            if (method.methodName().equalsString("hasNext") && method.methodType().equalsString("()Z")) {
+                codeLength = method.findAttribute(Attributes.code()).orElseThrow().codeLength();
+            }
+        }
+        Assert.assertTrue("hasNext() bytecode exceeds the C2 hot inline size", codeLength > 0 && codeLength <= 325);
+    }
+
+    @Test
+    public void testIndexReaderOfLightweightFrame() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT timestamp_sequence(0, 1_000_000) ts FROM long_sequence(5)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("ALTER TABLE t ADD COLUMN sym SYMBOL INDEX");
+            execute("INSERT INTO t SELECT timestamp_sequence(10_000_000, 1_000_000), 'a' FROM long_sequence(5)");
+            execute("INSERT INTO t SELECT timestamp_sequence(86_400_000_000, 1_000_000), 'b' FROM long_sequence(5)");
+            for (int order : new int[]{ORDER_ASC, ORDER_DESC}) {
+                try (
+                        RecordCursorFactory factory = select("SELECT ts, sym FROM t");
+                        PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, order)
+                ) {
+                    // a lightweight frame describes a partition frame that no page frame has opened yet
+                    PageFrame frame;
+                    while ((frame = frameCursor.next(Long.MAX_VALUE)) != null) {
+                        final long columnTop = frame.getPartitionIndex() == 0 ? 5 : 0;
+                        Assert.assertEquals(columnTop, frame.getIndexReader(1, IndexReader.DIR_FORWARD).getColumnTop());
+                        Assert.assertEquals(columnTop, frame.getIndexReader(1, IndexReader.DIR_BACKWARD).getColumnTop());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testPageFrameBwdCursorNoColTops() throws Exception {
         // pageFrameMaxSize < rowCount
         testBwdPageFrameCursor(64, 4, 8, -1);
@@ -1370,6 +1505,15 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertMalformedRegexFailsOpen(RecordCursorFactory factory, String sql) throws Exception {
+        try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+            Assert.fail(sql);
+        } catch (SqlException e) {
+            Assert.assertEquals(sql, sql.indexOf("$1") + 1, e.getPosition());
+            TestUtils.assertContains(e.getFlyweightMessage(), "Unclosed character class");
+        }
+    }
+
     private static void assertRemainingRows(RecordCursor cursor, String expected) {
         final StringSink actual = new StringSink();
         walk(cursor, actual);
@@ -1463,7 +1607,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 final IntList columnSizes = new IntList();
                 populateColumnTypes(metadata, columnIndexes, columnSizes);
 
-                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, metadata, ORDER_ASC, null, 0, false, false)) {
+                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, false)) {
                     PageFrameRowCursorFactory rowCursorFactory = new PageFrameRowCursorFactory(ORDER_ASC); // stub RowCursorFactory
                     try (PageFrameRecordCursorFactory factory = new PageFrameRecordCursorFactory(
                             configuration,
@@ -1476,6 +1620,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                             columnIndexes,
                             columnSizes,
                             true,
+                            metadata.getTimestampIndex() != -1,
                             false
                     )) {
 
@@ -1533,7 +1678,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 tableToken = reader.getTableToken();
             }
             final RowCursorFactory rowFactory = new PageFrameRowCursorFactory(order);
-            try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, metadata, order, null, 0, false, false)) {
+            try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), order, null, false)) {
                 // entity index
                 final IntList columnIndexes = new IntList();
                 final IntList columnSizes = new IntList();
@@ -1549,6 +1694,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                         columnIndexes,
                         columnSizes,
                         true,
+                        false,
                         false
                 );
                 try (
@@ -1667,7 +1813,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                         IndexReader.DIR_FORWARD,
                         null
                 );
-                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, metadata, ORDER_ASC, null, 0, false, false)) {
+                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tableToken, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, false)) {
                     // entity index
                     final IntList columnIndexes = new IntList();
                     final IntList columnSizes = new IntList();
@@ -1683,6 +1829,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                             columnIndexes,
                             columnSizes,
                             true,
+                            false,
                             false
                     );
                     try (
@@ -1747,18 +1894,16 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
             try (CairoEngine engine = new CairoEngine(configuration)) {
                 GenericRecordMetadata metadata;
                 int timestampType;
-                int timestampIndex;
                 try (TableReader reader = engine.getReader("x")) {
                     metadata = GenericRecordMetadata.copyOf(reader.getMetadata());
                     timestampType = reader.getMetadata().getTimestampType();
-                    timestampIndex = reader.getMetadata().getTimestampIndex();
                 }
 
                 // Exercise both scan directions. calculateSize() must agree with the
                 // materialized row count regardless of order; the backward interval
                 // cursor in particular once stopped after the first partition.
-                assertIntervalCalculateSize(engine, tableToken, metadata, timestampType, timestampIndex, intervals, increment, skip, expectedNumOfRows, ORDER_ASC);
-                assertIntervalCalculateSize(engine, tableToken, metadata, timestampType, timestampIndex, intervals, increment, skip, expectedNumOfRows, ORDER_DESC);
+                assertIntervalCalculateSize(engine, tableToken, metadata, timestampType, intervals, increment, skip, expectedNumOfRows, ORDER_ASC);
+                assertIntervalCalculateSize(engine, tableToken, metadata, timestampType, intervals, increment, skip, expectedNumOfRows, ORDER_DESC);
             }
         });
     }
@@ -1768,7 +1913,6 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
             TableToken tableToken,
             GenericRecordMetadata metadata,
             int timestampType,
-            int timestampIndex,
             LongList intervals,
             long increment,
             int skip,
@@ -1783,7 +1927,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         );
         final RowCursorFactory rowFactory = new PageFrameRowCursorFactory(order);
         try (IntervalPartitionFrameCursorFactory frameFactory = new IntervalPartitionFrameCursorFactory(
-                tableToken, TableUtils.ANY_TABLE_VERSION, intervalModel, timestampIndex, metadata, order, null, 0, false, false
+                tableToken, TableUtils.ANY_TABLE_VERSION, intervalModel, TestUtils.tableDescriptor(metadata), order, null, false
         )) {
             final IntList columnIndexes = new IntList();
             final IntList columnSizes = new IntList();
@@ -1799,6 +1943,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                     columnIndexes,
                     columnSizes,
                     true,
+                    false,
                     false
             );
             try (
@@ -1874,7 +2019,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 final IntList columnSizes = new IntList();
                 populateColumnTypes(metadata, columnIndexes, columnSizes);
 
-                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tt, TableUtils.ANY_TABLE_VERSION, metadata, ORDER_ASC, null, 0, false, false)) {
+                try (FullPartitionFrameCursorFactory frameFactory = new FullPartitionFrameCursorFactory(tt, TableUtils.ANY_TABLE_VERSION, TestUtils.tableDescriptor(metadata), ORDER_ASC, null, false)) {
                     PageFrameRowCursorFactory rowCursorFactory = new PageFrameRowCursorFactory(ORDER_ASC); // stub RowCursorFactory
                     try (PageFrameRecordCursorFactory factory = new PageFrameRecordCursorFactory(
                             configuration,
@@ -1887,6 +2032,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                             columnIndexes,
                             columnSizes,
                             true,
+                            metadata.getTimestampIndex() != -1,
                             false
                     )) {
 
@@ -2898,6 +3044,186 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testKeyOrderedCursorOnInexactCustomDecodeFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('b', 1, '2024-01-01T00:00:00.000000Z'),
+                    ('a', 2, '2024-01-01T00:00:01.000000Z'),
+                    ('c', 3, '2024-01-01T00:00:02.000000Z')
+                    """);
+            try (TableWriter writer = getWriter("t")) {
+                writer.getTxWriter().setPartitionDeltaActiveByTimestamp(writer.getPartitionTimestamp(0));
+                writer.getTxWriter().setPartitionHasDelta(0, true);
+                writer.bumpPartitionTableVersion();
+            }
+
+            // Six frames of declared span 8 (48 total) exceed MONOTONIC's 4-frame cache so gather runs in a single
+            // window and 3 symbol keys exceed getDenseScanCost(8) = 2.67, driving dense gatherFrame() on all 6 frames
+            // while custom decode yields 4 rows per frame (24 total).
+            final int declaredRows = 8;
+            final long inexactState = allocInexactFrameState(declaredRows);
+            final long baseBuf = Unsafe.malloc((long) declaredRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            try (
+                    TableReader reader = getReader("t");
+                    SymbolLongInexactDecoder decoder = new SymbolLongInexactDecoder(
+                            // Even frames (window 0) survivors: ('c', 10), ('a', 20), ('b', 30), ('a', 40)
+                            // Odd frames (window 1) survivors: ('b', 50), ('c', 60), ('a', 70), ('c', 80)
+                            // Symbol ids in table t: 'b'=0, 'a'=1, 'c'=2
+                            new int[][]{{2, 1, 0, 1}, {0, 2, 1, 2}},
+                            new long[][]{{10L, 20L, 30L, 40L}, {50L, 60L, 70L, 80L}}
+                    )
+            ) {
+                final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return decoder;
+                    }
+                };
+                final GenericRecordMetadata meta = new GenericRecordMetadata();
+                meta.add(new TableColumnMetadata("s", ColumnType.SYMBOL, IndexType.BITMAP, 16, true, null));
+                meta.add(new TableColumnMetadata("v", ColumnType.LONG));
+
+                final int[][] symRows = {{2, 1, 0, 1}, {0, 2, 1, 2}};
+                final PageFrame[] frames = new PageFrame[6];
+                for (int i = 0; i < frames.length; i++) {
+                    final int w = i & 1;
+                    frames[i] = new SyntheticIndexedInexactFrame(
+                            inexactState,
+                            (long) i * declaredRows,
+                            (long) (i + 1) * declaredRows,
+                            0,
+                            -1,
+                            baseBuf,
+                            (long) declaredRows * Long.BYTES,
+                            w,
+                            symRows[w]
+                    );
+                }
+
+                // Verify KeyOrdered row cursor factories return -1 for inexact frames (even with state == 0)
+                // and for exact-count frames carrying custom decode state (state != 0).
+                final SortedSymbolIndexRowCursorFactory rowCursorFactory = new SortedSymbolIndexRowCursorFactory(0, true, IndexReader.DIR_FORWARD);
+                final SyntheticInexactFrame exactStateInexactFrame = new SyntheticInexactFrame(0, 0, declaredRows, 0, -1, baseBuf, (long) declaredRows * Long.BYTES, -1);
+                final SyntheticInexactFrame stateExactFrame = new SyntheticInexactFrame(inexactState, 0, declaredRows, 0, declaredRows, baseBuf, (long) declaredRows * Long.BYTES, 0);
+                Assert.assertEquals(-1, rowCursorFactory.getRowCount(exactStateInexactFrame, 0, 1, 0, declaredRows - 1, Long.MAX_VALUE));
+                Assert.assertEquals(-1, rowCursorFactory.getIndexRowCount(exactStateInexactFrame, 0, 1, 0, declaredRows - 1, Long.MAX_VALUE));
+                Assert.assertEquals(-1, rowCursorFactory.getRowCount(stateExactFrame, 0, 1, 0, declaredRows - 1, Long.MAX_VALUE));
+                Assert.assertEquals(-1, rowCursorFactory.getIndexRowCount(stateExactFrame, 0, 1, 0, declaredRows - 1, Long.MAX_VALUE));
+
+                final IntList colIndexes = new IntList();
+                colIndexes.add(0);
+                colIndexes.add(1);
+                final IntList colShifts = new IntList();
+                colShifts.add(2);
+                colShifts.add(3);
+                final FullPartitionFrameCursorFactory dummyPfc = new FullPartitionFrameCursorFactory(
+                        reader.getTableToken(),
+                        reader.getMetadataVersion(),
+                        new io.questdb.cairo.sql.TableDescriptor(
+                                new ObjList<>(new String[]{"s", "v", "ts"}),
+                                2,
+                                ColumnType.TIMESTAMP,
+                                false
+                        ),
+                        ORDER_ASC,
+                        null,
+                        false
+                );
+
+                final SyntheticTableInexactFrameCursor tableFrameCursor = new SyntheticTableInexactFrameCursor(reader, frames);
+                try (SortedSymbolIndexRecordCursorFactory factory = new SortedSymbolIndexRecordCursorFactory(
+                        cfg, meta, dummyPfc, 0, true, IndexReader.DIR_FORWARD, colIndexes, colShifts
+                ) {
+                    @Override
+                    protected TablePageFrameCursor initPageFrameCursor(SqlExecutionContext executionContext) {
+                        tableFrameCursor.toTop();
+                        return tableFrameCursor;
+                    }
+                }) {
+                    PageFrameRecordCursorImpl.isWalkCounterEnabled = true;
+                    PageFrameRecordCursorImpl.testDenseScanFrames.set(0);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        // calculateSize() on unfiltered full-table key-ordered scan with inexact frames must count exact survivors (24), not declared span (48).
+                        final RecordCursor.Counter counter = new RecordCursor.Counter();
+                        cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                        Assert.assertEquals(24, counter.get());
+
+                        // Full iteration must run dense gatherFrame() on all 6 inexact frames and read only the 4 decoded rows per frame.
+                        cursor.toTop();
+                        final StringSink actual = new StringSink();
+                        final Record rec = cursor.getRecord();
+                        while (cursor.hasNext()) {
+                            actual.put(rec.getSymA(0)).put(':').put(rec.getLong(1)).put('\n');
+                        }
+                        Assert.assertEquals("inexact delta frames must use dense gatherFrame()", 6, PageFrameRecordCursorImpl.testDenseScanFrames.get());
+                        TestUtils.assertEquals("""
+                                a:20
+                                a:40
+                                a:70
+                                a:20
+                                a:40
+                                a:70
+                                a:20
+                                a:40
+                                a:70
+                                b:30
+                                b:50
+                                b:30
+                                b:50
+                                b:30
+                                b:50
+                                c:10
+                                c:60
+                                c:80
+                                c:10
+                                c:60
+                                c:80
+                                c:10
+                                c:60
+                                c:80
+                                """, actual);
+
+                        // skipRows() must land cleanly without tripping isReadRowCountExact assertions.
+                        cursor.toTop();
+                        final RecordCursor.Counter skip = new RecordCursor.Counter();
+                        skip.set(9);
+                        cursor.skipRows(skip, RecordCursor.UNBOUNDED_ROW_COUNT);
+                        Assert.assertEquals(0, skip.get());
+                        actual.clear();
+                        while (cursor.hasNext()) {
+                            actual.put(rec.getSymA(0)).put(':').put(rec.getLong(1)).put('\n');
+                        }
+                        TestUtils.assertEquals("""
+                                b:30
+                                b:50
+                                b:30
+                                b:50
+                                b:30
+                                b:50
+                                c:10
+                                c:60
+                                c:80
+                                c:10
+                                c:60
+                                c:80
+                                c:10
+                                c:60
+                                c:80
+                                """, actual);
+                    } finally {
+                        PageFrameRecordCursorImpl.isWalkCounterEnabled = false;
+                    }
+                }
+            } finally {
+                Unsafe.free(baseBuf, (long) declaredRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(inexactState, inexactFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
     private static final int INEXACT_HEADER_LONGS = 13;
 
     private static long allocInexactFrameState(long rows) {
@@ -3284,6 +3610,264 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 buffers.installExternalColumnViews(0, viewBuf.getAddress(), cols);
             }
             return nextResource++;
+        }
+    }
+
+    private static final class SymbolLongInexactDecoder implements PartitionFrameDecoder {
+        private final long[] longAddrs;
+        private final int[] rowCounts;
+        private final long[] symAddrs;
+        private final DirectLongList viewBuf = new DirectLongList(8, MemoryTag.NATIVE_DEFAULT);
+        private int activeWindow;
+        private int lastDecodedRows;
+        private int lastProjectionPairCount = -1;
+        private long nextResource = 1;
+
+        SymbolLongInexactDecoder(int[][] symRows, long[][] longRows) {
+            this.rowCounts = new int[symRows.length];
+            this.symAddrs = new long[symRows.length];
+            this.longAddrs = new long[symRows.length];
+            for (int w = 0; w < symRows.length; w++) {
+                final int n = symRows[w].length;
+                rowCounts[w] = n;
+                symAddrs[w] = Unsafe.malloc((long) Math.max(1, n) * Integer.BYTES, MemoryTag.NATIVE_DEFAULT);
+                longAddrs[w] = Unsafe.malloc((long) Math.max(1, n) * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                for (int i = 0; i < n; i++) {
+                    Unsafe.getUnsafe().putInt(symAddrs[w] + (long) i * Integer.BYTES, symRows[w][i]);
+                    Unsafe.getUnsafe().putLong(longAddrs[w] + (long) i * Long.BYTES, longRows[w][i]);
+                }
+            }
+        }
+
+        @Override
+        public void bind(long state) {
+        }
+
+        @Override
+        public void close() {
+            viewBuf.close();
+            for (int w = 0; w < rowCounts.length; w++) {
+                if (symAddrs[w] != 0) {
+                    Unsafe.free(symAddrs[w], (long) Math.max(1, rowCounts[w]) * Integer.BYTES, MemoryTag.NATIVE_DEFAULT);
+                    symAddrs[w] = 0;
+                }
+                if (longAddrs[w] != 0) {
+                    Unsafe.free(longAddrs[w], (long) Math.max(1, rowCounts[w]) * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                    longAddrs[w] = 0;
+                }
+            }
+        }
+
+        @Override
+        public long decodeFilteredSubframe(RowGroupBuffers buffers, int columnOffset, int rowLo, int rowHi, long survivorRowsAddress, long survivorRowCount, boolean fillNulls) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi) {
+            lastDecodedRows = rowCounts[activeWindow];
+            return install(buffers, lastDecodedRows);
+        }
+
+        @Override
+        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows) {
+            lastDecodedRows = Math.min(rowCounts[activeWindow], maxRows);
+            return install(buffers, lastDecodedRows);
+        }
+
+        @Override
+        public long decodedInputRowCount(long resource) {
+            return -1;
+        }
+
+        @Override
+        public long decodedRowCount(long resource) {
+            return lastDecodedRows;
+        }
+
+        @Override
+        public long materializeRemaining(RowGroupBuffers buffers, int columnOffset, DirectIntList columns, int rowLo, int rowHi, long survivorRowsAddress, long survivorRowCount, boolean fillNulls) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void prepareWindow(int windowIndex, DirectIntList projectionPairs, int primaryColumnCount, long baseViewsAddress, int baseViewCount, long baseDedupSortVersion, long memoryTrackerAddress) {
+            activeWindow = windowIndex;
+            lastProjectionPairCount = (int) (projectionPairs.size() / 2);
+        }
+
+        @Override
+        public void releaseDecodeResource(long resource) {
+        }
+
+        @Override
+        public void releaseWindow() {
+        }
+
+        private long install(RowGroupBuffers buffers, int rows) {
+            if (lastProjectionPairCount != 0) {
+                viewBuf.clear();
+                viewBuf.add(rows > 0 ? symAddrs[activeWindow] : 0);
+                viewBuf.add((long) rows * Integer.BYTES);
+                viewBuf.add(0);
+                viewBuf.add(0);
+                viewBuf.add(rows > 0 ? longAddrs[activeWindow] : 0);
+                viewBuf.add((long) rows * Long.BYTES);
+                viewBuf.add(0);
+                viewBuf.add(0);
+                buffers.installExternalColumnViews(0, viewBuf.getAddress(), 2);
+            }
+            return nextResource++;
+        }
+    }
+
+    private static final class SyntheticIndexedInexactFrame extends SyntheticInexactFrame {
+        private final IndexReader indexReader;
+
+        SyntheticIndexedInexactFrame(
+                long state,
+                long partitionLo,
+                long partitionHi,
+                long rowCountLo,
+                long resolvedRowCount,
+                long baseAddr,
+                long baseSize,
+                int windowIndex,
+                int[] symRows
+        ) {
+            super(state, partitionLo, partitionHi, rowCountLo, resolvedRowCount, baseAddr, baseSize, windowIndex);
+            this.indexReader = new IndexReader() {
+                @Override
+                public long getColumnTop() {
+                    return 0;
+                }
+
+                @Override
+                public long getColumnTxn() {
+                    return 0;
+                }
+
+                @Override
+                public io.questdb.cairo.sql.RowCursor getCursor(int key, long minValue, long maxValue) {
+                    final int targetSymKey = key - 1;
+                    final IntList matching = new IntList();
+                    for (int i = 0; i < symRows.length; i++) {
+                        if (symRows[i] == targetSymKey) {
+                            matching.add(i);
+                        }
+                    }
+                    return new io.questdb.cairo.sql.RowCursor() {
+                        private int pos;
+
+                        @Override
+                        public boolean hasNext() {
+                            return pos < matching.size();
+                        }
+
+                        @Override
+                        public long next() {
+                            return matching.getQuick(pos++);
+                        }
+                    };
+                }
+
+                @Override
+                public long getKeyBaseAddress() {
+                    return 0;
+                }
+
+                @Override
+                public int getKeyCount() {
+                    return 4;
+                }
+
+                @Override
+                public long getKeyMemorySize() {
+                    return 0;
+                }
+
+                @Override
+                public long getPartitionTxn() {
+                    return 0;
+                }
+
+                @Override
+                public long getValueBaseAddress() {
+                    return 0;
+                }
+
+                @Override
+                public int getValueBlockCapacity() {
+                    return 16;
+                }
+
+                @Override
+                public long getValueMemorySize() {
+                    return 0;
+                }
+
+                @Override
+                public boolean isOpen() {
+                    return true;
+                }
+
+                @Override
+                public void of(
+                        CairoConfiguration configuration,
+                        io.questdb.std.str.Path path,
+                        CharSequence columnName,
+                        long columnNameTxn,
+                        long partitionTxn,
+                        long columnTop,
+                        RecordMetadata metadata,
+                        io.questdb.cairo.ColumnVersionReader columnVersionReader,
+                        long partitionTimestamp
+                ) {
+                }
+
+                @Override
+                public void reloadConditionally() {
+                }
+            };
+        }
+
+        @Override
+        public int getColumnCount() {
+            return 2;
+        }
+
+        @Override
+        public IndexReader getIndexReader(int columnIndex, int direction) {
+            return indexReader;
+        }
+    }
+
+    private static final class SyntheticTableInexactFrameCursor extends SyntheticInexactFrameCursor implements TablePageFrameCursor {
+        private final TableReader reader;
+
+        SyntheticTableInexactFrameCursor(TableReader reader, PageFrame... frames) {
+            super(false, true, 2, frames);
+            this.reader = reader;
+        }
+
+        @Override
+        public StaticSymbolTable getSymbolTable(int columnIndex) {
+            return reader.getSymbolMapReader(columnIndex);
+        }
+
+        @Override
+        public TableReader getTableReader() {
+            return reader;
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return reader.newSymbolTable(columnIndex);
+        }
+
+        @Override
+        public TablePageFrameCursor of(SqlExecutionContext executionContext, io.questdb.cairo.sql.PartitionFrameCursor partitionFrameCursor) {
+            throw new UnsupportedOperationException();
         }
     }
 }

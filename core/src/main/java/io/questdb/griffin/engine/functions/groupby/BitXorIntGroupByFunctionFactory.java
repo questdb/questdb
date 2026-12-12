@@ -25,16 +25,36 @@
 package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class BitXorIntGroupByFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
+        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.INT);
+    }
+
+    @Override
+    public int getSampleByFlags() {
+        return GroupByFunction.SAMPLE_BY_FILL_VALUE
+                | GroupByFunction.SAMPLE_BY_FILL_NONE
+                | GroupByFunction.SAMPLE_BY_FILL_NULL
+                | GroupByFunction.SAMPLE_BY_FILL_PREVIOUS;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.INT;
+    }
 
     @Override
     public String getSignature() {
@@ -54,16 +74,6 @@ public class BitXorIntGroupByFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        Function arg = args.getQuick(0);
-        if (arg.isConstant()) {
-            int val = arg.getInt(null);
-            if (val == Numbers.INT_NULL) {
-                Misc.freeObjList(args);
-                return IntConstant.NULL;
-            }
-            Misc.freeObjList(args);
-            return new IntConstant(val);
-        }
-        return new BitXorIntGroupByFunction(arg);
+        return new BitXorIntGroupByFunction(args.getQuick(0));
     }
 }

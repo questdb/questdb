@@ -25,21 +25,59 @@
 package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class EqIntStrCFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(1) instanceof ConstantExpression strExpr) {
+            final CharSequence value = ColumnType.tagOf(strExpr.getDataType()) == ColumnType.CHAR
+                    ? (strExpr.getCharValue() != 0 ? strExpr.getChars() : null)
+                    : strExpr.getStr();
+            if (value != null) {
+                try {
+                    Numbers.parseInt(value);
+                } catch (NumericException e) {
+                    return bindContext.nextConstant().ofBoolean(false, position);
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Both arguments read as INT, text that parses to NULL included: NULL equals NULL and no other value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.equalityAs(args, argValues, ColumnType.INT);
+    }
+
     @Override
     public String getSignature() {
         return "=(Is)";

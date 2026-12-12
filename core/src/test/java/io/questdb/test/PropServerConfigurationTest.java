@@ -299,6 +299,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(Integer.MAX_VALUE, configuration.getCairoConfiguration().getSqlJoinMetadataMaxResizes());
         Assert.assertEquals(64, configuration.getCairoConfiguration().getWindowColumnPoolCapacity());
         Assert.assertEquals(128, configuration.getCairoConfiguration().getSqlWindowMaxRecursion());
+        Assert.assertEquals(1000, configuration.getCairoConfiguration().getSqlExpressionMaxDepth());
         Assert.assertEquals(512 * 1024, configuration.getCairoConfiguration().getSqlWindowTreeKeyPageSize());
         Assert.assertEquals(Long.MAX_VALUE, configuration.getCairoConfiguration().getSqlWindowTreeKeyMaxBytes());
         Assert.assertEquals(1024 * 1024, configuration.getCairoConfiguration().getSqlWindowStorePageSize());
@@ -932,6 +933,25 @@ public class PropServerConfigurationTest {
         Assert.assertNotEquals(-1, result.message().indexOf("Deprecated settings"));
         Assert.assertNotEquals(-1, result.message().indexOf(
                 "Replaced by `http.min.net.connection.rcvbuf` and `http.net.connection.rcvbuf`"));
+    }
+
+    @Test
+    public void testDeprecatedLegacyUnionColumnPropagationKey() throws Exception {
+        // cairo.sql.legacy.union.column.propagation shipped in 9.4.2 - 10.2.0, so a server.conf that carries it still
+        // starts under strict validation, whatever its value, and only gets a warning
+        for (String value : new String[]{"true", "false"}) {
+            Properties properties = new Properties();
+            properties.setProperty(PropertyKey.CONFIG_VALIDATION_STRICT.getPropertyPath(), "true");
+            properties.setProperty("cairo.sql.legacy.union.column.propagation", value);
+            Assert.assertNotNull(newPropServerConfiguration(properties));
+
+            PropServerConfiguration.ValidationResult result = validate(properties);
+            Assert.assertNotNull(result);
+            Assert.assertFalse(result.isError());
+            TestUtils.assertContains(result.message(), "Deprecated settings");
+            TestUtils.assertContains(result.message(), "cairo.sql.legacy.union.column.propagation: No longer used");
+            Assert.assertEquals(-1, result.message().indexOf("Obsolete settings"));
+        }
     }
 
     @Test
@@ -1885,6 +1905,23 @@ public class PropServerConfigurationTest {
         Properties properties = new Properties();
         properties.setProperty("http.text.max.required.delimiter.stddev", "abc");
         newPropServerConfiguration(properties);
+    }
+
+    @Test
+    public void testInvalidExpressionMaxDepth() throws Exception {
+        for (String value : new String[]{"0", "-1"}) {
+            final Properties properties = new Properties();
+            properties.setProperty("cairo.sql.expression.max.depth", value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail(value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "cairo.sql.expression.max.depth must be between 1 and 2147483647");
+            }
+        }
+        final Properties properties = new Properties();
+        properties.setProperty("cairo.sql.expression.max.depth", "1");
+        Assert.assertEquals(1, newPropServerConfiguration(properties).getCairoConfiguration().getSqlExpressionMaxDepth());
     }
 
     @Test

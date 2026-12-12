@@ -30,15 +30,34 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
+import io.questdb.griffin.engine.functions.ComparisonFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 
 public class LtStrVarcharFunctionFactory implements FunctionFactory {
+
+    /**
+     * NULL is greater or less than, or equal to, NULL alone.
+     */
+    @Override
+    public int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.negatedOrdering(argValues);
+    }
+
+    /**
+     * No NULL is less or greater than another value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.ordering(argValues);
+    }
 
     @Override
     public String getSignature() {
@@ -85,7 +104,7 @@ public class LtStrVarcharFunctionFactory implements FunctionFactory {
         return new LtStrFunctionFactory.Func(a, b);
     }
 
-    static class ConstOnLeftFunc extends NegatableBooleanFunction implements UnaryFunction {
+    static class ConstOnLeftFunc extends ComparisonFunction implements UnaryFunction {
         private final Utf8Sequence constant;
         private final Function right;
 
@@ -101,11 +120,7 @@ public class LtStrVarcharFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return Utf8s.lessThan(
-                    constant,
-                    right.getVarcharB(rec),
-                    negated
-            );
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
@@ -118,10 +133,18 @@ public class LtStrVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             sink.val('\'').val(constant).val('\'');
             sink.val(getName());
             sink.val(right);
+        }
+
+        private boolean isMatch(Record rec) {
+            return Utf8s.lessThan(
+                    constant,
+                    right.getVarcharB(rec),
+                    negated
+            );
         }
     }
 }

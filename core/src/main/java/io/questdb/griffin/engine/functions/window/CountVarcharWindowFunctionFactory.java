@@ -25,9 +25,13 @@
 package io.questdb.griffin.engine.functions.window;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
@@ -35,8 +39,35 @@ public class CountVarcharWindowFunctionFactory extends AbstractWindowFunctionFac
     private static final CountFunctionFactoryHelper.IsRecordNotNull isRecordNotNull = ((arg, record) -> arg.getVarcharA(record) != null);
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindStandardFrameWindow(position, windowContext, supportNullsDesc());
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.LONG;
+    }
+
+    @Override
     public String getSignature() {
         return "count(Ø)";
+    }
+
+    @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
+    @Override
+    public boolean isNonNullRowCount() {
+        return true;
     }
 
     @Override

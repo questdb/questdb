@@ -49,8 +49,10 @@ public class InSymbolTest extends AbstractCairoTest {
                     .returns("s\n");
             bindVariableService.clear();
             bindVariableService.setStr("b0", "A");
+            // the IN of a constant key over a bind variable is runtime constant, so the filter it keeps knows its size
             assertQuery("SELECT s FROM t WHERE 'A'::SYMBOL IN ((:b0)::VARCHAR) ORDER BY 1")
                     .noLeakCheck()
+                    .expectSize()
                     .returns("s\nA\nB\nC\n");
         });
     }
@@ -247,6 +249,29 @@ public class InSymbolTest extends AbstractCairoTest {
             assertQuery("SELECT s FROM t WHERE s IN ('A', :b1::CHAR) ORDER BY 1")
                     .noLeakCheck()
                     .returns("s\nA\nC\n");
+        });
+    }
+
+    @Test
+    public void testScalarSubQueryInListElementReachesWorkerFilters() throws Exception {
+        // The worker clones of a parallel filter take the value of a scalar sub-query among the deferred
+        // IN elements from the owner filter; they never open the sub-query themselves.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k INT, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2024-01-01T00:00:00', 1, 'A'),
+                    ('2024-01-01T00:00:01', 2, 'B'),
+                    ('2024-01-01T00:00:03', 3, 'C')
+                    """);
+            assertQuery("SELECT k FROM t WHERE s IN ('A', CASE WHEN NOT (SELECT max(k) > 2 FROM t) THEN 'B' ELSE 'C' END)")
+                    .noLeakCheck()
+                    .withPlanContaining("Async Filter")
+                    .returns("k\n1\n3\n");
+            assertQuery("SELECT s, count() FROM t WHERE s IN (CASE WHEN NOT (SELECT max(k) > 2 FROM t) THEN 'B' ELSE 'C' END) GROUP BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("s\tcount\nC\t1\n");
         });
     }
 }

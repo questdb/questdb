@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -36,6 +37,11 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 
 public class CastCharToStrFunctionFactory implements FunctionFactory {
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
+
     @Override
     public String getSignature() {
         return "cast(As)";
@@ -50,7 +56,7 @@ public class CastCharToStrFunctionFactory implements FunctionFactory {
                 Misc.freeObjList(args);
                 return StrConstant.NULL;
             }
-            final Function result = new StrConstant(String.valueOf(value));
+            final Function result = StrConstant.fromValue(String.valueOf(value));
             Misc.freeObjList(args);
             return result;
         }

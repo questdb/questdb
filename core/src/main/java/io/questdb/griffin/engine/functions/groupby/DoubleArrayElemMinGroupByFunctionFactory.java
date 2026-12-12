@@ -26,17 +26,52 @@ package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class DoubleArrayElemMinGroupByFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        SqlUtil.checkArrayDimensionsKnown(args.getQuick(0).getDataType(), argPositions.getQuick(0));
+        return null;
+    }
+
+    @Override
+    public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
+        return 0;
+    }
+
+    @Override
+    public int getSampleByFlags() {
+        return GroupByFunction.SAMPLE_BY_FILL_VALUE
+                | GroupByFunction.SAMPLE_BY_FILL_NONE
+                | GroupByFunction.SAMPLE_BY_FILL_NULL
+                | GroupByFunction.SAMPLE_BY_FILL_PREVIOUS;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return argTypes.getQuick(0);
+    }
 
     @Override
     public String getSignature() {
@@ -56,6 +91,7 @@ public class DoubleArrayElemMinGroupByFunctionFactory implements FunctionFactory
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
+        SqlUtil.checkArrayDimensionsKnown(args.getQuick(0).getType(), argPositions.getQuick(0));
         return new DoubleArrayElemMinGroupByFunction(args.getQuick(0), configuration);
     }
 

@@ -113,6 +113,29 @@ public class EqTimestampFunctionFactoryTest extends AbstractFunctionFactoryTest 
     }
 
     @Test
+    public void testConvertedConstantAndRuntimeConstCachesBoth() throws Exception {
+        // a constant on the lower-precision side (MICRO), a runtime constant on the higher-precision side (NANO): the
+        // factory converts the constant at construction and compares it with the runtime constant once per cursor
+        for (long nanos : new long[]{1_000, 1_001}) {
+            final CountingTimestampFunction constant = new CountingTimestampFunction(ColumnType.TIMESTAMP, 1, true, false);
+            final CountingTimestampFunction runtimeConst = new CountingTimestampFunction(ColumnType.TIMESTAMP_NANO, nanos, false, true);
+            final ObjList<Function> args = new ObjList<>();
+            args.add(constant);
+            args.add(runtimeConst);
+            try (Function function = getFunctionFactory().newInstance(0, args, null, configuration, sqlExecutionContext)) {
+                Assert.assertEquals(1, constant.getTimestampCalls);
+                Assert.assertEquals(0, runtimeConst.getTimestampCalls);
+                function.init(null, sqlExecutionContext);
+                for (int i = 0; i < 1_000; i++) {
+                    Assert.assertEquals(nanos == 1_000, function.getBool(null));
+                }
+                Assert.assertEquals(1, constant.getTimestampCalls);
+                Assert.assertEquals(1, runtimeConst.getTimestampCalls);
+            }
+        }
+    }
+
+    @Test
     public void testConvertedRuntimeConstAndConstantCachesBoth() throws Exception {
         // Runtime-const on the lower-precision side (MICRO), constant on the
         // higher-precision side (NANO): factory captures the constant right value at
@@ -147,6 +170,38 @@ public class EqTimestampFunctionFactoryTest extends AbstractFunctionFactoryTest 
             }
             Assert.assertEquals(1, constant.getTimestampCalls);
             Assert.assertEquals(1, runtimeConst.getTimestampCalls);
+        }
+    }
+
+    @Test
+    public void testCeilingReadOnlyOfOperandThatHasOne() throws Exception {
+        // an operand is a column, a constant, a runtime constant, or text a column holds that spells its value or an
+        // instant between its value and the next one, which equals no value; the right one is no constant, and of the
+        // left one's precision or a finer one
+        final long value = MicrosTimestampDriver.floor("2020-01-01T00:00:00.000001Z");
+        final String[] kinds = {"column", "constant", "runtime constant", "text", "text between values"};
+        for (int rightType : new int[]{ColumnType.TIMESTAMP, ColumnType.TIMESTAMP_NANO}) {
+            final boolean isNano = rightType == ColumnType.TIMESTAMP_NANO;
+            for (int leftKind = 0; leftKind < kinds.length; leftKind++) {
+                for (int rightKind : new int[]{0, 3, 4}) {
+                    final CountingTimestampFunction left = operand(ColumnType.TIMESTAMP, leftKind, value);
+                    final CountingTimestampFunction right = operand(rightType, rightKind, isNano ? value * 1_000 : value);
+                    final ObjList<Function> args = new ObjList<>();
+                    args.add(left);
+                    args.add(right);
+                    final String operands = kinds[leftKind] + " = " + kinds[rightKind] + (isNano ? " ns" : "");
+                    try (Function function = getFunctionFactory().newInstance(0, args, null, configuration, sqlExecutionContext)) {
+                        function.init(null, sqlExecutionContext);
+                        final int leftCeilCalls = left.getTimestampCeilCalls;
+                        Assert.assertTrue(operands, leftCeilCalls <= (leftKind == 1 || leftKind == 2 ? 1 : 0));
+                        for (int i = 0; i < 1_000; i++) {
+                            Assert.assertEquals(operands, leftKind != 4 && rightKind != 4, function.getBool(null));
+                        }
+                        Assert.assertEquals(operands, leftKind >= 3 ? 1_000 : leftCeilCalls, left.getTimestampCeilCalls);
+                        Assert.assertEquals(operands, rightKind >= 3 ? 1_000 : 0, right.getTimestampCeilCalls);
+                    }
+                }
+            }
         }
     }
 
@@ -644,15 +699,25 @@ public class EqTimestampFunctionFactoryTest extends AbstractFunctionFactoryTest 
         return new EqTimestampFunctionFactory();
     }
 
+    // an operand of the kind testCeilingReadOnlyOfOperandThatHasOne() names
+    private static CountingTimestampFunction operand(int type, int kind, long value) {
+        final CountingTimestampFunction operand = new CountingTimestampFunction(type, value, kind == 1, kind == 2);
+        return kind < 3 ? operand : operand.withCeil(kind == 3 ? value : value + 1);
+    }
+
     private static class CountingTimestampFunction extends TimestampFunction {
         private final boolean constant;
         private final boolean runtimeConstant;
         private final long value;
+        private long ceil;
         private int getTimestampCalls;
+        private int getTimestampCeilCalls;
+        private boolean hasCeil;
 
         private CountingTimestampFunction(int timestampType, long value, boolean constant, boolean runtimeConstant) {
             super(timestampType);
             this.value = value;
+            this.ceil = value;
             this.constant = constant;
             this.runtimeConstant = runtimeConstant;
         }
@@ -661,6 +726,24 @@ public class EqTimestampFunctionFactoryTest extends AbstractFunctionFactoryTest 
         public long getTimestamp(Record rec) {
             getTimestampCalls++;
             return value;
+        }
+
+        @Override
+        public long getTimestampCeil(long timestamp) {
+            getTimestampCeilCalls++;
+            return ceil;
+        }
+
+        @Override
+        public boolean hasCeil() {
+            return hasCeil;
+        }
+
+        // text a comparison reads exactly, which spells an instant from its ceiling to its value
+        private CountingTimestampFunction withCeil(long ceil) {
+            this.ceil = ceil;
+            this.hasCeil = true;
+            return this;
         }
 
         @Override

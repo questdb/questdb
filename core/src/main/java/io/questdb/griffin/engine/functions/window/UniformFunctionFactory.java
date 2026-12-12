@@ -29,6 +29,7 @@ import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -36,13 +37,16 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.WindowSPI;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -68,8 +72,59 @@ public class UniformFunctionFactory extends AbstractWindowFunctionFactory {
     private static final String SIGNATURE = NAME + "(L)";
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        windowContext.validate(position, supportNullsDesc());
+
+        if (!windowContext.isOrdered()) {
+            throw SqlException.$(position, "uniform() requires ORDER BY");
+        }
+
+        if (!windowContext.isDefaultFrame()) {
+            throw SqlException.$(position, "uniform() does not support framing; remove ROWS/RANGE clause");
+        }
+
+        if (windowContext.isPartitioned()) {
+            throw SqlException.$(position, "uniform() does not support PARTITION BY");
+        }
+
+        final BoundExpression targetArg = args.getQuick(0);
+        final int targetPosition = argPositions.getQuick(0);
+        if (!targetArg.isConstantOrRuntimeConstant()) {
+            throw SqlException.$(targetPosition, "target must be a constant or bind variable");
+        }
+        final int targetType = validateRuntimeConstantType(targetArg, ColumnType.LONG, "target point count must be an integer", targetPosition);
+        final short targetTypeTag = ColumnType.tagOf(targetType);
+        if (targetTypeTag != ColumnType.INT && targetTypeTag != ColumnType.LONG
+                && targetTypeTag != ColumnType.SHORT && targetTypeTag != ColumnType.BYTE) {
+            throw SqlException.$(targetPosition, "integer expected for target point count");
+        }
+        if (targetArg.isConstant()) {
+            validateTarget(((ConstantExpression) targetArg).getLong(), targetPosition);
+        }
+
+        return BoundExpression.MULTI_PASS | BoundExpression.ROW_SELECTING;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isRowSelecting() {
+        return true;
     }
 
     @Override
@@ -147,7 +202,7 @@ public class UniformFunctionFactory extends AbstractWindowFunctionFactory {
         private long count;          // running row counter during pass1; becomes totalRows
         private boolean keepAll;
         private boolean lastKeep;    // last keep-flag computed in pass2; see getBool() below
-        private ObjList<ExpressionNode> orderBy;
+        private ObjList<CharSequence> orderBy;
         private long target;         // resolved in init() from targetArg for the current execution
         // pass1 (count) and pass2 (pass2Ordinal/selIdx) are two separate traversals of the same
         // partition. CachedWindowRecordCursorFactory must replay the SAME WindowSortBuffer order
@@ -264,11 +319,14 @@ public class UniformFunctionFactory extends AbstractWindowFunctionFactory {
 
         @Override
         public void initRecordComparator(
-                SqlCodeGenerator sqlGenerator,
+                BytecodeAssembler asm,
+                RecordComparatorCompiler comparatorCompiler,
+                ListColumnFilter columnFilter,
                 RecordMetadata metadata,
                 ArrayColumnTypes chainTypes,
                 IntList orderIndices,
-                ObjList<ExpressionNode> orderBy,
+                IntList orderPositions,
+                ObjList<CharSequence> orderBy,
                 IntList orderByDirection
         ) throws SqlException {
             this.orderBy = orderBy;

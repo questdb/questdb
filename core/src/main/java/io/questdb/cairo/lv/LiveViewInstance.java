@@ -729,11 +729,8 @@ public class LiveViewInstance implements QuietCloseable {
     // only - a restart clamps the watermark over the applied block instead (see
     // pendingReplacementLvSeqTxn). Mutated and read under the refresh latch.
     private long deferredRepairPinnedSeqTxn = Numbers.LONG_NULL;
-    // Cached RecordToRowCopier (compiled bytecode bridging the SELECT cursor's record
-    // shape to the LV's WalWriter row). Invalidated when the WalWriter's metadata version
-    // moves past recordRowCopierMetadataVersion. Accessed only while the refresh latch is held.
-    private RecordToRowCopier recordToRowCopier;
-    private long recordRowCopierMetadataVersion = -1;
+    // What the refreshes keep beside the un-flushed lead to protect rows readers have seen.
+    private final LiveViewLeadState leadState = new LiveViewLeadState(this);
     // Lifetime count of refresh cycles that threw, incremented once per entry into
     // LiveViewRefreshJob.handleRefreshFailure. Unlike flushRetryCount this is never reset, because
     // most refresh faults are invisible after the fact: the job self-heals a mid-drain fault by
@@ -1850,6 +1847,10 @@ public class LiveViewInstance implements QuietCloseable {
         return leadRowCount;
     }
 
+    public LiveViewLeadState getLeadState() {
+        return leadState;
+    }
+
     /**
      * @return the highest base-row timestamp the refresh worker has fed
      * through the window pipeline since startup, or {@link Numbers#LONG_NULL}
@@ -1957,14 +1958,6 @@ public class LiveViewInstance implements QuietCloseable {
      */
     public long getPendingReplacementLvSeqTxn() {
         return pendingReplacementLvSeqTxn;
-    }
-
-    public long getRecordRowCopierMetadataVersion() {
-        return recordRowCopierMetadataVersion;
-    }
-
-    public RecordToRowCopier getRecordToRowCopier() {
-        return recordToRowCopier;
     }
 
     /**
@@ -2642,12 +2635,6 @@ public class LiveViewInstance implements QuietCloseable {
         // rebuilt factory recharges the same tracker (so the refresh memory limit still accounts
         // the surviving tier). Freeing the tracker here would strand the still-charged tier.
         freeCompiledArtifacts();
-        // Drop the cached row copier with the factory it was built for. Its cache key is
-        // the LV's own WAL metadata version, which a base-side schema change never moves,
-        // so it would otherwise survive the recompile and copy the new factory's records
-        // through the old factory's column layout.
-        recordToRowCopier = null;
-        recordRowCopierMetadataVersion = -1;
         storedRowCopier = null;
         storedRowCopierMetadataVersion = -1;
     }
@@ -3580,11 +3567,6 @@ public class LiveViewInstance implements QuietCloseable {
      */
     public void setPendingReplacementLvSeqTxn(long lvSeqTxn) {
         this.pendingReplacementLvSeqTxn = lvSeqTxn;
-    }
-
-    public void setRecordToRowCopier(RecordToRowCopier copier, long metadataVersion) {
-        this.recordToRowCopier = copier;
-        this.recordRowCopierMetadataVersion = metadataVersion;
     }
 
     /**

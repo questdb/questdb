@@ -148,7 +148,7 @@ public class MaxMinWindowFunctionFactoryHelper {
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 // moving max over whole partition (no order by, default frame) or (order by, unbounded preceding to unbounded following)
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = null;
                     try {
                         map = MapFactory.createUnorderedMap(
@@ -290,6 +290,7 @@ public class MaxMinWindowFunctionFactoryHelper {
                     }
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return currentRowConstructor.newFunction(args.get(0), name);
                 } // whole partition
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
@@ -368,8 +369,8 @@ public class MaxMinWindowFunctionFactoryHelper {
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // if there's no order by then all elements are equal in range mode, thus calculation is done on whole result set
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                // the frame holds every row (no order by, default frame) or (order by, unbounded preceding to unbounded following)
+                if (windowContext.isWholePartitionFrame()) {
                     return overWholeResultSetConstructor.newFunction(args.get(0), comparator, name);
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -729,12 +730,12 @@ public class MaxMinWindowFunctionFactoryHelper {
             // one needs none: CREATE refuses every route to it, so that arm keeps the
             // plain layout and reports no checkpoint support.
             //
-            // Three of those routes SqlParser refuses. An unanchored unbounded frame
-            // start trips the finite-influence rules (rejectUnboundedFrameStart /
-            // rejectBareUnboundedWindows), and an anchored window spelling the frame out
+            // Three of those routes CREATE refuses before any factory. An unanchored unbounded
+            // frame start trips the finite-influence and bare-unbounded rules
+            // (LiveViewWindowRules.validateCall), and an anchored window spelling the frame out
             // - ROWS BETWEEN UNBOUNDED PRECEDING AND anything, or RANGE ... AND k
-            // PRECEDING - trips validateLiveViewAnchors, which refuses an ANCHOR on a
-            // non-default frame.
+            // PRECEDING - trips LiveViewWindowRules.validateAnchor, which refuses an ANCHOR
+            // on a non-default frame.
             //
             // The fourth is the one to keep in mind, because it is what makes every OTHER
             // ring-shaped family anchorable: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT

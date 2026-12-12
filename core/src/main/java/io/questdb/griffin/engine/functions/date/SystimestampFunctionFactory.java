@@ -39,8 +39,23 @@ public class SystimestampFunctionFactory implements FunctionFactory {
     private static final String SIGNATURE = "systimestamp()";
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.TIMESTAMP_MICRO;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isNonDeterministic() {
+        return true;
     }
 
     @Override

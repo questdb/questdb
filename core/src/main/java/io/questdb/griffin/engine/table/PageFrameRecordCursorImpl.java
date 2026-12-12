@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -37,16 +38,56 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Reads the rows of the page frames in frame order. {@link KeyOrderedPageFrameRecordCursor} reads them key by key, so
+ * that the per-row path of this scan stays small enough for the JIT to inline it into the loops that drive it.
+ */
 public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
+    // @TestOnly observability for the page frames that the gather of a read ordered by keys scans row by row rather
+    // than probing the index once per key.
+    @TestOnly
+    public static final AtomicLong testDenseScanFrames = new AtomicLong();
+    // @TestOnly observability for the models of a direct read and of a gather that a read ordered by keys runs to choose
+    // between them.
+    @TestOnly
+    public static final AtomicLong testDirectModelRuns = new AtomicLong();
+    // @TestOnly observability for the page frames whose rows of the keys of a window the gather of a read ordered by
+    // keys counts by the index, key by key, before it scans them.
+    @TestOnly
+    public static final AtomicLong testFrameKeyCounts = new AtomicLong();
+    // @TestOnly observability for the page frames the cursor opens a row cursor over, which shows whether a read ordered
+    // by keys walks the page frames of a key that has no row there.
+    @TestOnly
+    public static final AtomicLong testReadFrames = new AtomicLong();
+    // @TestOnly observability for the choices between the windows of a read ordered by keys and the passes of its keys
+    // that the read makes without the model of those passes, see KeyOrderedPageFrameRecordCursor.isKeyPassCheaper().
+    @TestOnly
+    public static final AtomicLong testUnmodelledKeyPassChoices = new AtomicLong();
+    // @TestOnly observability for the rows the cursor walks one at a time when it sizes itself or skips rows without
+    // page frame arithmetic, which no row it returns reflects. A plain static boolean guards both counters, as in
+    // BitmapIndexFwdReader.
+    @TestOnly
+    public static final AtomicLong testWalkedRows = new AtomicLong();
+    @TestOnly
+    public static boolean isWalkCounterEnabled = false;
     private static final long NO_SKIP_WALK = -1;
+    protected final Function filter;
     private final boolean entityCursor;
-    private final Function filter;
     private final RowCursorFactory rowCursorFactory;
+    protected SqlExecutionCircuitBreaker circuitBreaker;
+    protected boolean isExhausted;
+    protected long maxRowsAfterSkip = RecordCursor.UNBOUNDED_ROW_COUNT;
+    protected RowCursor rowCursor;
+    protected long rowsProducedSinceSkip;
     private boolean areCursorsPrepared;
     // The frame ordinal the LAST skip walk started at and the target it skipped, for the skip walk that
     // shaped the frames now in the address cache. NO_SKIP_WALK when an ordinary walk shaped them. A walk
@@ -54,11 +95,6 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
     // resetFrameCache().
     private int cachedSkipWalkFrameCount = -1;
     private long cachedSkipWalkTarget = NO_SKIP_WALK;
-    private SqlExecutionCircuitBreaker circuitBreaker;
-    private boolean isExhausted;
-    private long maxRowsAfterSkip = RecordCursor.UNBOUNDED_ROW_COUNT;
-    private RowCursor rowCursor;
-    private long rowsProducedSinceSkip;
     // The rows the last skipRows() call passed one at a time through hasNext(), in its row-by-row branch; 0 when it
     // passed them by page-frame row counts.
     private long rowsSkippedRowByRow;
@@ -68,11 +104,12 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
             @Transient RecordMetadata metadata,
             RowCursorFactory rowCursorFactory,
             boolean entityCursor,
-            // this cursor owns the toTop() and cursorClosed() lifecycle of filter; the factory
-            // initializes the filter after of()
+            // this cursor owns the "init()", "toTop()" and "cursorClosed()" lifecycle of filter
             @Nullable Function filter
     ) {
         super(configuration, metadata);
+        assert !(rowCursorFactory instanceof KeyOrderedRowCursorFactory) || this instanceof KeyOrderedPageFrameRecordCursor
+                : "a key ordered row cursor factory needs KeyOrderedPageFrameRecordCursor";
         this.rowCursorFactory = rowCursorFactory;
         this.entityCursor = entityCursor;
         this.filter = filter;
@@ -89,11 +126,13 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
             return;
         }
 
-        // Filters and indexes can select individual rows, so they must walk row by row.
-        if (filter != null || rowCursorFactory.isUsingIndex()) {
+        if (isSizeWalked()) {
+            long walkedRows = 0;
             while (hasNext()) {
                 counter.inc();
+                walkedRows++;
             }
+            countWalkedRows(walkedRows);
             return;
         }
 
@@ -141,10 +180,13 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
 
     @Override
     public void close() {
+        final boolean isOpen = frameCursor != null;
         rowCursor = Misc.free(rowCursor);
         super.close();
-        if (filter != null) {
-            filter.cursorClosed();
+        if (isOpen) {
+            Throwable failure = Function.cursorClosedBestEffort(null, filter);
+            failure = rowCursorFactory.cursorClosed(failure);
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 
@@ -192,30 +234,13 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
                 return true;
             }
 
-            if (frameCount == 0 && cachedSkipWalkTarget != NO_SKIP_WALK) {
-                // This walk cuts frames where an ordinary walk cuts them, the cached ones are a skip
-                // walk's. Drop them at the first frame, before this walk reads any of them.
+            if (hasSkipWalkFramesAtTop()) {
                 dropSkipWalkFrames();
             }
             PageFrame frame;
             while ((frame = frameCursor.next()) != null) {
-                // Consult the breaker once per page frame, so a long multi-frame scan stays cancellable.
-                // Use the time-throttled variant rather than the count-throttled statefulThrowExceptionIfTripped()
-                // (whose 2M-consultation window would skip ~2M frames between real checks, disabling mid-scan
-                // cancellation for any realistic table) and rather than the un-throttled variant (which would
-                // perform a recv() connection probe on every frame). A nested-loop/cross join re-scans this
-                // cursor once per master row, so an un-throttled per-frame probe becomes ~one syscall per
-                // master row. The time-throttled variant still checks cancellation/timeout every frame (cheap)
-                // while bounding the connection probe to once per wall-clock window for the whole query.
-                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-                frameAddressCache.add(frameCount, frame);
-                final long remaining = maxRowsAfterSkip - rowsProducedSinceSkip;
-                final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
-                final long clampedHi = Math.min(frameSize, remaining);
-                final int inFrameHi = (int) Math.min(clampedHi, Integer.MAX_VALUE);
-                final PageFrameMemory frameMemory = frame.isExactRowCount()
-                        ? frameMemoryPool.navigateTo(frameCount++, inFrameHi)
-                        : frameMemoryPool.navigateToLeadingRows(frameCount++, inFrameHi);
+                final int frameIndex = addFrame(frame);
+                final PageFrameMemory frameMemory = navigateToFrame(frame, frameIndex);
                 rowCursor = Misc.free(rowCursor);
                 rowCursor = rowCursorFactory.getCursor(frame, frameMemory);
                 if (rowCursor.hasNext()) {
@@ -250,26 +275,34 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
             close();
             this.frameCursor = frameCursor;
         }
-        recordA.of(frameCursor);
-        recordB.of(frameCursor);
-        rowCursorFactory.init(frameCursor, sqlExecutionContext);
-        circuitBreaker = sqlExecutionContext.getCircuitBreaker();
-        frameMemoryPool.setCircuitBreaker(circuitBreaker);
-        // Consult the breaker at open (time-throttled), so a scan over an empty table (zero frames, so the
-        // per-frame check in hasNext never runs) still observes cancellation/timeout even when this cursor is
-        // not the query's first breaker consultation. The time-throttled variant checks cancellation/timeout
-        // unconditionally (so the count-throttle window can't skip it, unlike statefulThrowExceptionIfTripped())
-        // while bounding the connection probe to once per wall-clock window, matching the per-frame check above.
-        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-        areCursorsPrepared = false;
-        isExhausted = false;
-        rowCursor = Misc.free(rowCursor);
-        maxRowsAfterSkip = RecordCursor.UNBOUNDED_ROW_COUNT;
-        rowsProducedSinceSkip = 0;
-        cachedSkipWalkFrameCount = -1;
-        cachedSkipWalkTarget = NO_SKIP_WALK;
-        // prepare for page frame iteration
-        super.init(sqlExecutionContext.getMemoryTracker());
+        try {
+            recordA.of(frameCursor);
+            recordB.of(frameCursor);
+            rowCursorFactory.init(frameCursor, sqlExecutionContext);
+            circuitBreaker = sqlExecutionContext.getCircuitBreaker();
+            frameMemoryPool.setCircuitBreaker(circuitBreaker);
+            // Consult the breaker at open (time-throttled), so a scan over an empty table (zero frames, so the
+            // per-frame check in hasNext never runs) still observes cancellation/timeout even when this cursor is
+            // not the query's first breaker consultation. The time-throttled variant checks cancellation/timeout
+            // unconditionally (so the count-throttle window can't skip it, unlike statefulThrowExceptionIfTripped())
+            // while bounding the connection probe to once per wall-clock window, matching the per-frame check above.
+            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            areCursorsPrepared = false;
+            isExhausted = false;
+            rowCursor = Misc.free(rowCursor);
+            maxRowsAfterSkip = RecordCursor.UNBOUNDED_ROW_COUNT;
+            rowsProducedSinceSkip = 0;
+            cachedSkipWalkFrameCount = -1;
+            cachedSkipWalkTarget = NO_SKIP_WALK;
+            // prepare for page frame iteration
+            super.init(sqlExecutionContext.getMemoryTracker());
+            if (filter != null) {
+                filter.init(this, sqlExecutionContext);
+            }
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override
@@ -368,9 +401,11 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
             // report exhaustion, which skips nothing whenever postSkipMaxRows is 0 -- the
             // value LimitRecordCursor.calculateSize() passes to size a cursor it will not read.
             maxRowsAfterSkip = RecordCursor.UNBOUNDED_ROW_COUNT;
+            final long skipCount = rowCount.get();
             while (rowCount.get() > 0 && hasNext()) {
                 rowCount.dec();
             }
+            countWalkedRows(skipCount - rowCount.get());
             maxRowsAfterSkip = postSkipMaxRows;
             rowsSkippedRowByRow = rowsProducedSinceSkip;
             rowsProducedSinceSkip = 0;
@@ -526,10 +561,121 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         super.toTop();
     }
 
-    private void dropSkipWalkFrames() {
+    protected static void countWalkedRows(long rows) {
+        if (isWalkCounterEnabled) {
+            testWalkedRows.addAndGet(rows);
+        }
+    }
+
+    /**
+     * Returns the cursor over the rows the per-key row cursor factories find, in the index order the planner chose:
+     * key by key for {@link IndexOrder#KEY}, otherwise in page frame order, merged by the row cursor factory
+     * that the order names.
+     */
+    static PageFrameRecordCursorImpl newIndexScanCursor(
+            CairoConfiguration configuration,
+            @Transient RecordMetadata metadata,
+            IndexOrder indexOrder,
+            ObjList<? extends FunctionBasedRowCursorFactory> cursorFactories,
+            int[] cursorFactoriesIdx,
+            int indexDirection,
+            @Nullable Function filter
+    ) {
+        return switch (indexOrder) {
+            case KEY -> new KeyOrderedPageFrameRecordCursor(
+                    configuration,
+                    metadata,
+                    new KeyOrderedSequentialRowCursorFactory(cursorFactories, cursorFactoriesIdx, indexDirection),
+                    false,
+                    filter
+            );
+            case TIMESTAMP, TABLE -> new PageFrameRecordCursorImpl(
+                    configuration,
+                    metadata,
+                    new HeapRowCursorFactory(cursorFactories, cursorFactoriesIdx),
+                    false,
+                    filter
+            );
+            case TABLE_PER_FRAME -> new PageFrameRecordCursorImpl(
+                    configuration,
+                    metadata,
+                    new BitSetRowCursorFactory(cursorFactories, cursorFactoriesIdx, filter),
+                    false,
+                    filter
+            );
+            case KEY_PER_FRAME -> new PageFrameRecordCursorImpl(
+                    configuration,
+                    metadata,
+                    new SequentialRowCursorFactory(cursorFactories, cursorFactoriesIdx),
+                    false,
+                    filter
+            );
+            case NONE -> throw new UnsupportedOperationException();
+        };
+    }
+
+    /**
+     * Caches the addresses of the page frame under the next frame index of the walk and returns that index, once the
+     * circuit breaker lets the walk go on. The breaker is consulted once per page frame, so that a walk of many page
+     * frames stays cancellable, through its time-throttled check: the count-throttled one would skip about two million
+     * page frames between real checks, and the un-throttled one would probe the connection with a recv() per page
+     * frame, which a nested-loop or cross join that walks this cursor once per master row turns into a syscall per
+     * master row. The time-throttled check reads the cancellation and the timeout every page frame and probes the
+     * connection once per wall-clock window of the query.
+     */
+    protected final int addFrame(PageFrame frame) {
+        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+        frameAddressCache.add(frameCount, frame);
+        return frameCount++;
+    }
+
+    protected final void dropSkipWalkFrames() {
         resetFrameCache();
         cachedSkipWalkFrameCount = -1;
         cachedSkipWalkTarget = NO_SKIP_WALK;
+    }
+
+    /**
+     * True at the first page frame of a walk while the cached frames are a skip walk's, which cuts frames where an
+     * ordinary walk does not, so the walk drops them with {@link #dropSkipWalkFrames()} before it reads any of them.
+     * The walk tests this in its own row loop, where the JIT profiles the branch as never taken and leaves the drop
+     * out of the compiled loop.
+     */
+    protected final boolean hasSkipWalkFramesAtTop() {
+        return frameCount == 0 && cachedSkipWalkTarget != NO_SKIP_WALK;
+    }
+
+    /**
+     * True when the cursor counts its size by walking its rows rather than by page frame arithmetic.
+     */
+    protected boolean isSizeWalked() {
+        // Filters and indexes can select individual rows, so they must walk row by row.
+        return filter != null || rowCursorFactory.isUsingIndex();
+    }
+
+    /**
+     * True when the clamp of a skip may decode only the leading rows of a parquet frame, which is sound only for a
+     * scan that yields the frame's rows 1:1 in ascending order. isEntity() is that guarantee; a scattered/index row
+     * cursor reports false. Pushdown pruning does not forfeit the clamp: a page frame never spans more than one row
+     * group, so pruning drops whole frames rather than rows inside a frame, and every frame the scan does yield stays
+     * 1:1.
+     */
+    protected final boolean isSkipClampable() {
+        return filter == null && rowCursorFactory.isEntity() && rowCursorFactory.isForwardScan();
+    }
+
+    /**
+     * Prepares the row cursor factory over the page frames once per {@link #of(PageFrameCursor, SqlExecutionContext)}.
+     *
+     * @return true when this call prepared it
+     */
+    protected final boolean prepareRowCursorFactory() {
+        if (!areCursorsPrepared) {
+            rowCursorFactory.prepareCursor(frameCursor);
+            areCursorsPrepared = true;
+            return true;
+        }
+        return false;
     }
 
     // The rows {@code frame} yields (capped at {@code maxRows} when counting an
@@ -559,10 +705,13 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         return frameMemoryPool.countRows(frame);
     }
 
-    private void prepareRowCursorFactory() {
-        if (!areCursorsPrepared) {
-            rowCursorFactory.prepareCursor(frameCursor);
-            areCursorsPrepared = true;
-        }
+    protected final PageFrameMemory navigateToFrame(PageFrame frame, int frameIndex) {
+        final long remaining = maxRowsAfterSkip - rowsProducedSinceSkip;
+        final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
+        final long clampedHi = Math.min(frameSize, remaining);
+        final int inFrameHi = (int) Math.min(clampedHi, Integer.MAX_VALUE);
+        return frame.isExactRowCount()
+                ? frameMemoryPool.navigateTo(frameIndex, inFrameHi)
+                : frameMemoryPool.navigateToLeadingRows(frameIndex, inFrameHi);
     }
 }

@@ -25,10 +25,12 @@
 package io.questdb.griffin.engine.functions.bool;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -38,18 +40,72 @@ import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.conditional.CaseCommon;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class InStrFunctionFactory implements FunctionFactory {
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int n = args.size();
+        if (n == 1) {
+            return bindContext.nextConstant().ofBoolean(false, position);
+        }
+        for (int i = 1; i < n; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            final int type = arg.getDataType();
+            switch (ColumnType.tagOf(type)) {
+                case ColumnType.NULL:
+                case ColumnType.STRING:
+                case ColumnType.VARCHAR:
+                case ColumnType.SYMBOL:
+                case ColumnType.CHAR:
+                case ColumnType.UNDEFINED:
+                    break;
+                default:
+                    throw SqlException.position(argPositions.getQuick(i)).put("cannot compare STRING with type ").put(ColumnType.nameOf(type));
+            }
+            if (!arg.isConstantOrRuntimeConstant()) {
+                throw SqlException.position(argPositions.getQuick(i)).put("unsupported expression");
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    /**
+     * NULL is in a list that holds NULL, and in no other list.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.membership(argValues);
+    }
+
+    @Override
     public String getSignature() {
         return "in(Sv)";
+    }
+
+    @Override
+    public boolean isMembershipTest() {
+        return true;
     }
 
     @Override
@@ -62,12 +118,55 @@ public class InStrFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         final int n = args.size();
         if (n == 1) {
-            Misc.freeObjList(args);
+            CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
             return BooleanConstant.FALSE;
         }
 
+        final boolean isAllConstant = isConstantList(args, argPositions);
+        // try to append cast to STR for first argument, after the checks above: the cast can replace
+        // the argument with a constant and close it
+        args.setQuick(
+                0,
+                CaseCommon.getCastFunction(
+                        args.getQuick(0),
+                        argPositions.getQuick(0),
+                        ColumnType.STRING,
+                        configuration,
+                        sqlExecutionContext
+                )
+        );
+        if (isAllConstant) {
+            final CharSequenceHashSet set = new CharSequenceHashSet();
+            parseToString(args, argPositions, set);
+
+            final Function arg = args.getQuick(0);
+            if (arg.isConstant()) {
+                final boolean isContained = set.contains(arg.getStrA(null));
+                Misc.freeObjList(args);
+                return BooleanConstant.of(isContained);
+            }
+            for (int i = 1; i < n; i++) {
+                Misc.free(args.getQuick(i));
+            }
+            return new ConstFunc(arg, set);
+        }
+        final IntList positions = new IntList();
+        positions.addAll(argPositions);
+        return new RuntimeConstFunc(new ObjList<>(args), positions);
+    }
+
+    @Override
+    public boolean variadicTypeSupportUndefinedBindVariables(int argCount) {
+        return argCount > 2;
+    }
+
+    /**
+     * Whether every IN-list element is a constant rather than a runtime constant; raises the error for an element
+     * that does not compare with STRING or is neither.
+     */
+    private static boolean isConstantList(ObjList<Function> args, IntList argPositions) throws SqlException {
         boolean allConst = true;
-        for (int i = 1; i < n; i++) {
+        for (int i = 1, n = args.size(); i < n; i++) {
             Function func = args.getQuick(i);
             switch (ColumnType.tagOf(func.getType())) {
                 case ColumnType.NULL:
@@ -91,43 +190,7 @@ public class InStrFunctionFactory implements FunctionFactory {
                 }
             }
         }
-
-        // try to append cast to STR for first argument, after the checks above: the cast can replace
-        // the argument with a constant and close it
-        args.setQuick(
-                0,
-                CaseCommon.getCastFunction(
-                        args.getQuick(0),
-                        argPositions.getQuick(0),
-                        ColumnType.STRING,
-                        configuration,
-                        sqlExecutionContext
-                )
-        );
-
-        if (allConst) {
-            final CharSequenceHashSet set = new CharSequenceHashSet();
-            parseToString(args, argPositions, set);
-
-            final Function arg = args.getQuick(0);
-            if (arg.isConstant()) {
-                final boolean isContained = set.contains(arg.getStrA(null));
-                Misc.freeObjList(args);
-                return BooleanConstant.of(isContained);
-            }
-            for (int i = 1; i < n; i++) {
-                Misc.free(args.getQuick(i));
-            }
-            return new ConstFunc(arg, set);
-        }
-        final IntList positions = new IntList();
-        positions.addAll(argPositions);
-        return new RuntimeConstFunc(new ObjList<>(args), positions);
-    }
-
-    @Override
-    public boolean variadicTypeSupportUndefinedBindVariables(ObjList<Function> args) {
-        return args.size() > 2;
+        return allConst;
     }
 
     private static void parseToString(ObjList<Function> args, IntList argPositions, CharSequenceHashSet set) throws SqlException {

@@ -50,6 +50,64 @@ import java.util.function.UnaryOperator;
 public class CursorConstructorFailureTest extends AbstractCairoTest {
 
     @Test
+    public void testAsyncStreamGroupByAtomConstructorFailure() throws Exception {
+        assertConstructorFailure(
+                "io.questdb.griffin.engine.table.AsyncStreamGroupByAtom",
+                "SELECT ts, sym, sum(price) s FROM trades WHERE price > 0 SAMPLE BY 1s",
+                """
+                        ts\tsym\ts
+                        2000-01-01T00:00:00.000000Z\tA\t10.0
+                        2000-01-01T00:00:01.000000Z\tB\t20.0
+                        2000-01-01T00:00:02.000000Z\tA\t30.0
+                        2000-01-01T00:00:03.000000Z\tC\t40.0
+                        """,
+                q -> q.timestamp("ts").noRandomAccess().withPlanContaining("Stream Group By")
+        );
+    }
+
+    @Test
+    public void testAsyncStreamGroupByFactoryConstructorFailure() throws Exception {
+        assertConstructorFailure(
+                "io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory",
+                "SELECT ts, sym, sum(price) s FROM trades WHERE price > 0 SAMPLE BY 1s",
+                """
+                        ts\tsym\ts
+                        2000-01-01T00:00:00.000000Z\tA\t10.0
+                        2000-01-01T00:00:01.000000Z\tB\t20.0
+                        2000-01-01T00:00:02.000000Z\tA\t30.0
+                        2000-01-01T00:00:03.000000Z\tC\t40.0
+                        """,
+                q -> q.timestamp("ts").noRandomAccess().withPlanContaining("Stream Group By")
+        );
+    }
+
+    @Test
+    public void testFilterOnExcludedValuesFactoryConstructorFailure() throws Exception {
+        assertConstructorFailure(
+                "io.questdb.griffin.engine.table.FilterOnExcludedValuesRecordCursorFactory",
+                "SELECT si, v, ts FROM ti WHERE si NOT IN ('xyz') AND v = 'def'",
+                """
+                        si\tv\tts
+                        abc\tdef\t2024-01-02T00:30:00.000000Z
+                        """,
+                q -> q.timestamp("ts").withPlanContaining("FilterOnExcludedValues")
+        );
+    }
+
+    @Test
+    public void testFilterOnSubQueryFactoryConstructorFailure() throws Exception {
+        assertConstructorFailure(
+                "io.questdb.griffin.engine.table.FilterOnSubQueryRecordCursorFactory",
+                "SELECT si, v, ts FROM ti WHERE si IN (SELECT si FROM ti WHERE v = 'abc') AND v = 'def'",
+                """
+                        si\tv\tts
+                        abc\tdef\t2024-01-02T00:30:00.000000Z
+                        """,
+                q -> q.timestamp("ts").withPlanContaining("FilterOnSubQuery")
+        );
+    }
+
+    @Test
     public void testHorizonJoinCursorConstructorFailure() throws Exception {
         // PostAggregationCircuitBreaker reads the nanosecond clock while the cursor constructor
         // runs, before it assigns the projection functions that close() releases
@@ -106,6 +164,20 @@ public class CursorConstructorFailureTest extends AbstractCairoTest {
                         C\t40.0\t41.0
                         """,
                 q -> q.expectSize().withPlanContaining("Async Multi Horizon Join")
+        );
+    }
+
+    @Test
+    public void testSortedSymbolIndexFactoryConstructorFailure() throws Exception {
+        assertConstructorFailure(
+                "io.questdb.griffin.engine.table.SortedSymbolIndexRecordCursorFactory",
+                "SELECT si, v, ts FROM ti WHERE ts IN '2024-01-01' ORDER BY si, ts",
+                """
+                        si\tv\tts
+                        abc\tabc\t2024-01-01T00:00:00.000000Z
+                        xyz\txyz\t2024-01-01T01:00:00.000000Z
+                        """,
+                q -> q.withPlanContaining("SortedSymbolIndex")
         );
     }
 
@@ -214,6 +286,12 @@ public class CursorConstructorFailureTest extends AbstractCairoTest {
         public @NotNull NanosecondClock getNanosecondClock() {
             failInsideCursorConstructor();
             return super.getNanosecondClock();
+        }
+
+        @Override
+        public int getSqlParallelFilterDispatchLimit() {
+            failInsideCursorConstructor();
+            return super.getSqlParallelFilterDispatchLimit();
         }
 
         @Override

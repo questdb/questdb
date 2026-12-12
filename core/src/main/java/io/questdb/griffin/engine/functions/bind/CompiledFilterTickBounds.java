@@ -25,11 +25,10 @@
 package io.questdb.griffin.engine.functions.bind;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.std.LongList;
-import io.questdb.std.Numbers;
-import io.questdb.std.datetime.microtime.Micros;
 
 /**
  * The interval bounds of a tick expression with a date variable, such as {@code '$today'}, that a
@@ -110,13 +109,11 @@ public class CompiledFilterTickBounds {
         }
         if (isDate) {
             // The Java filter matches a DATE d when d * 1000 lies in [lo, hi]. In milliseconds, that
-            // is d in [ceil(lo / 1000), floor(hi / 1000)], which is empty when the interval holds no
-            // whole millisecond. NULL stays NULL: DATE and TIMESTAMP share the sentinel.
+            // is d from the first millisecond not before lo to the last not after hi, which is empty
+            // when the interval holds no whole millisecond. NULL stays NULL.
             for (int i = 0, n = bounds.size(); i < n; i += 2) {
-                final long lo = bounds.getQuick(i);
-                final long hi = bounds.getQuick(i + 1);
-                bounds.setQuick(i, lo == Numbers.LONG_NULL ? Numbers.LONG_NULL : Math.ceilDiv(lo, Micros.MILLI_MICROS));
-                bounds.setQuick(i + 1, hi == Numbers.LONG_NULL ? Numbers.LONG_NULL : Math.floorDiv(hi, Micros.MILLI_MICROS));
+                bounds.setQuick(i, MillisTimestampDriver.INSTANCE.ceilFrom(bounds.getQuick(i), timestampType));
+                bounds.setQuick(i + 1, MillisTimestampDriver.INSTANCE.floorFrom(bounds.getQuick(i + 1), timestampType));
             }
         }
         // After the DATE conversion, which must not touch the padding.

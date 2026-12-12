@@ -25,53 +25,56 @@
 package io.questdb.cairo;
 
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
-import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
-import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.cairo.sql.TableRowCountProbe;
+import io.questdb.cairo.view.ViewRead;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
-import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
-import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCursorFactory {
-    private final ObjList<CharSequence> columnNames = new ObjList<>();
-    // whether the statement sets an OVERRIDABLE variable of the view the scan reads through, see authorizeSelect()
-    private final boolean isViewReadOverridden;
-    private final RecordMetadata metadata;
+    private static final IntList NO_COLUMNS = new IntList(0);
+    private final IntList authorizedColumnIndexes = new IntList();
+    private final IntHashSet authorizedColumns = new IntHashSet();
+    private final IntList checkedColumnIndexes = new IntList();
     private final long metadataVersion;
-    // a column name with ViewDefinition.OTHER_READ_COLUMN_PREFIX, to look it up in the dependencies of the view
-    private final StringSink otherReadColumnName = new StringSink();
+    private final TableDescriptor table;
     private final TableToken tableToken;
     private final boolean updateQuery;
-    private final String viewName;
-    private final int viewPosition;
+    // the view the scan reads its table through, or null for a read of the table itself
+    private final @Nullable ViewRead viewRead;
+    private long maxRowCount = Long.MAX_VALUE;
+    private long minRowCount;
     private @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions;
     private long pushdownPartitionTableVersion = -1;
+    private @Nullable TableRowCountProbe rowCountProbe;
 
     AbstractPartitionFrameCursorFactory(
             TableToken tableToken,
             long metadataVersion,
-            RecordMetadata metadata,
-            @Nullable String viewName,
-            int viewPosition,
-            boolean isViewReadOverridden,
+            TableDescriptor table,
+            @Nullable ViewRead viewRead,
             boolean updateQuery
     ) {
         this.tableToken = tableToken;
         this.metadataVersion = metadataVersion;
-        this.metadata = metadata;
-        this.viewName = viewName;
-        this.viewPosition = viewPosition;
-        this.isViewReadOverridden = isViewReadOverridden;
+        this.table = table;
+        this.viewRead = viewRead;
         this.updateQuery = updateQuery;
+    }
+
+    @Override
+    public void authorizeSelect(SqlExecutionContext executionContext) throws SqlException {
+        authorizeSelect(executionContext, NO_COLUMNS);
     }
 
     @Override
@@ -80,18 +83,28 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     }
 
     @Override
-    public RecordMetadata getMetadata() {
-        return metadata;
-    }
-
-    @Override
     public @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> getPushdownFilterConditions() {
         return pushdownFilterConditions;
     }
 
     @Override
+    public TableDescriptor getTableDescriptor() {
+        return table;
+    }
+
+    @Override
     public TableToken getTableToken() {
         return tableToken;
+    }
+
+    @Override
+    public void setAuthorizedColumnIndexes(IntList columnIndexes) {
+        authorizedColumnIndexes.clear();
+        authorizedColumnIndexes.addAll(columnIndexes);
+        authorizedColumns.clear();
+        for (int i = 0, n = columnIndexes.size(); i < n; i++) {
+            authorizedColumns.add(columnIndexes.getQuick(i));
+        }
     }
 
     @Override
@@ -101,6 +114,17 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     ) {
         this.pushdownPartitionTableVersion = partitionTableVersion;
         this.pushdownFilterConditions = pushdownFilterConditions;
+    }
+
+    @Override
+    public void setRowCountProbe(@Nullable TableRowCountProbe rowCountProbe) {
+        this.rowCountProbe = rowCountProbe;
+    }
+
+    @Override
+    public void setRowCountRange(long minRowCount, long maxRowCount) {
+        this.minRowCount = minRowCount;
+        this.maxRowCount = maxRowCount;
     }
 
     @Override
@@ -122,52 +146,17 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
                 .putAscii("\"}");
     }
 
-    void authorizeSelect(SqlExecutionContext executionContext, @NotNull IntList columnIndexes) throws SqlException {
-        final SecurityContext securityContext = executionContext.getSecurityContext();
-        if (viewName != null) {
-            // reading table via view, check access to view
-            final CairoEngine engine = executionContext.getCairoEngine();
-            final TableToken viewToken = engine.verifyTableName(viewName);
-            final ViewDefinition viewDefinition = engine.getViewGraph().getViewDefinition(viewToken);
-            if (viewDefinition == null) {
-                throw SqlException.viewDoesNotExist(viewPosition, viewName);
-            }
-            securityContext.authorizeSelect(viewDefinition);
-
-            // columns not referenced by the view require explicit permission
-            final LowerCaseCharSequenceHashSet depCols = viewDefinition.getDependencies().get(tableToken.getTableName());
-            // A null depCols means the view's persisted dependency map has no entry for this base
-            // table - either a dependency-collector gap missed the reference, or the base table was
-            // renamed after the view was created. Fail safe: treat the table as not covered by the
-            // view, so every column read here requires explicit per-column SELECT on the base table.
-            // A statement that sets an OVERRIDABLE variable of the view can make it read any column
-            // the variable sees, so it reads the columns the view lends only to other reads as the
-            // reader, see ViewDefinition.OTHER_READ_COLUMN_PREFIX.
-            final boolean isOtherReadLent = depCols != null && !isViewReadOverridden;
-            if (depCols == null || !(depCols.contains("*") || (isOtherReadLent && depCols.contains(ViewDefinition.OTHER_READ_WILDCARD)))) {
-                columnNames.clear();
-                for (int i = 0, n = columnIndexes.size(); i < n; i++) {
-                    final String columnName = metadata.getColumnName(columnIndexes.getQuick(i));
-                    if (depCols == null || !(depCols.contains(columnName) || (isOtherReadLent && isOtherReadColumn(depCols, columnName)))) {
-                        columnNames.add(columnName);
-                    }
-                }
-                if (columnNames.size() > 0) {
-                    securityContext.authorizeSelect(tableToken, columnNames);
-                }
-            }
-        } else if (columnIndexes.size() > 0) {
-            columnNames.clear();
-            for (int i = 0, n = columnIndexes.size(); i < n; i++) {
-                final String columnName = metadata.getColumnName(columnIndexes.getQuick(i));
-                columnNames.add(columnName);
-            }
-            securityContext.authorizeSelect(tableToken, columnNames);
-        } else {
-            if (!updateQuery) {
-                securityContext.authorizeSelectOnAnyColumn(tableToken);
+    void authorizeSelect(SqlExecutionContext executionContext, @NotNull IntList readColumnIndexes) throws SqlException {
+        final IntList columnIndexes = checkedColumnIndexes;
+        columnIndexes.clear();
+        columnIndexes.addAll(authorizedColumnIndexes);
+        for (int i = 0, n = readColumnIndexes.size(); i < n; i++) {
+            final int columnIndex = readColumnIndexes.getQuick(i);
+            if (authorizedColumns.excludes(columnIndex)) {
+                columnIndexes.add(columnIndex);
             }
         }
+        TableReadAuthorizer.authorizeSelect(executionContext, tableToken, viewRead, columnIndexes, table, updateQuery);
     }
 
     TableReader getReader(SqlExecutionContext executionContext) {
@@ -187,12 +176,16 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
                 pushdownPartitionTableVersion = currentPartitionTableVersion;
             }
         }
+        final boolean hasDelta = reader.hasAnyDelta();
+        final long rowCount = hasDelta ? -1 : reader.size();
+        if (rowCountProbe != null) {
+            rowCountProbe.setRowCount(rowCount);
+        }
+        if ((hasDelta ? minRowCount > 0 || maxRowCount < Long.MAX_VALUE : rowCount < minRowCount || rowCount > maxRowCount)
+                && !executionContext.isTableRowCountChangeTolerated()) {
+            Misc.free(reader);
+            throw TableReferenceOutOfDateException.ofRowCountChange(tableToken);
+        }
         return reader;
-    }
-
-    private boolean isOtherReadColumn(LowerCaseCharSequenceHashSet depCols, CharSequence columnName) {
-        otherReadColumnName.clear();
-        otherReadColumnName.put(ViewDefinition.OTHER_READ_COLUMN_PREFIX).put(columnName);
-        return depCols.contains(otherReadColumnName);
     }
 }

@@ -90,8 +90,8 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
     // to collide with the sentinel, so the two must answer alike.
     private static final String WIDEST_LAGGING_END_NEIGHBOUR =
             " RANGE BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_806 PRECEDING)";
-    // The same width on a ROWS frame, which counts rows instead of measuring time and so lands on
-    // a different, older defect. The test that uses it pins that defect rather than fixing it.
+    // The same width on a ROWS frame, which counts rows instead of measuring time and sizes its row
+    // buffers in int, so this width fails compilation.
     private static final String WIDEST_LAGGING_END_ROWS =
             " ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING)";
 
@@ -445,36 +445,75 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testTheWidestFrameEndOnARowsFrameFailsExactlyAsItAlwaysHas() throws Exception {
+    public void testTheWidestFrameEndFollowingFailsAsTheNarrowerOneDoes() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab (ts TIMESTAMP, j LONG) TIMESTAMP(ts) PARTITION BY YEAR");
             execute(THREE_ROWS);
 
-            // A ROWS frame counts rows rather than measuring time, so the widest width reaches a
-            // different and older defect: every bounded ROWS family sizes its ring buffer with
-            // (int) Math.abs(rowsHi), which carries no width above Integer.MAX_VALUE, and
-            // 3000000000 PRECEDING already reads past that buffer. normalizeWindowFrame() folds
-            // this one width onto Long.MIN_VALUE, whose (int) cast is 0, and the modulus that
-            // indexes the ring then divides by zero - loud, deterministic, and thrown before any
-            // memory is touched. That is what master does and this test keeps it that way: the
-            // frame-end fix these other tests cover is scoped to RANGE frames precisely so this
-            // stays put. Discriminating on the bound expression here too would leave rowsHi at
-            // Long.MIN_VALUE + 1, whose (int) cast is -1, and 0 % -1 is 0 - which hands the
-            // ring's first read an offset into memory it never allocated, an AssertionError under
-            // -ea and an unchecked read of native address 0 without it. Correcting the ROWS path
-            // means rejecting an over-int width outright, which also rejects finite widths that
-            // compile today, so it belongs to a change of its own - tracked as questdb#7522, which
-            // this test will have to be changed rather than merely satisfied by.
-            try {
-                printSql("SELECT ts, avg(j) OVER (ORDER BY ts" + WIDEST_LAGGING_END_ROWS + " FROM tab");
-                Assert.fail("expected ArithmeticException");
-            } catch (ArithmeticException e) {
-                Assert.assertEquals("/ by zero", e.getMessage());
+            // Long.MAX_VALUE FOLLOWING is the UNBOUNDED FOLLOWING sentinel's width, so it used to
+            // compile as UNBOUNDED FOLLOWING. A frame end takes no number FOLLOWING, and this one
+            // fails exactly as the next width down does, at its FOLLOWING.
+            for (String frame : new String[]{
+                    "ROWS BETWEEN UNBOUNDED PRECEDING AND ",
+                    "ROWS BETWEEN 1 PRECEDING AND ",
+                    "RANGE BETWEEN UNBOUNDED PRECEDING AND ",
+                    "RANGE BETWEEN 1 PRECEDING AND "
+            }) {
+                for (String width : new String[]{"9_223_372_036_854_775_807", "9_223_372_036_854_775_806"}) {
+                    for (String exclusion : new String[]{"", " EXCLUDE CURRENT ROW"}) {
+                        final String sql = "SELECT ts, sum(j) OVER (ORDER BY ts " + frame + width + " FOLLOWING" + exclusion + ") FROM tab";
+                        assertQuery(sql)
+                                .noLeakCheck()
+                                .fails(sql.indexOf("FOLLOWING"), "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                    }
+                }
             }
 
-            // count(*) reaches the same bound without a ring buffer at all, so it answers the
-            // empty frame the way SQL requires - and must keep doing so.
-            assertQuery("SELECT ts, count(*) OVER (ORDER BY ts" + WIDEST_LAGGING_END_ROWS + " FROM tab")
+            assertQuery("SELECT ts, sum(j) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM tab")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tsum
+                            1970-01-01T00:00:00.000000Z\t6.0
+                            1970-01-01T00:00:01.000000Z\t6.0
+                            1970-01-01T00:00:02.000000Z\t6.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testTheWidestFrameEndOnARowsFrameFailsCompilation() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (ts TIMESTAMP, j LONG) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute(THREE_ROWS);
+
+            // Every bounded ROWS family sizes its row buffer in int, so a width above
+            // Integer.MAX_VALUE fails compilation at the frame end's PRECEDING, whichever
+            // function reads the frame and whether or not it keeps a buffer at all.
+            for (String function : new String[]{"avg(j)", "count(*)", "first_value(j)", "max(j)", "sum(j)"}) {
+                final String prefix = "SELECT ts, " + function + " OVER (ORDER BY ts ";
+                assertQuery(prefix + WIDEST_LAGGING_END_ROWS + " FROM tab")
+                        .noLeakCheck()
+                        .fails(prefix.length() + 64, "frame end exceeds maximum supported size");
+                assertQuery(prefix + "ROWS BETWEEN 10 PRECEDING AND 9_223_372_036_854_775_807 PRECEDING) FROM tab")
+                        .noLeakCheck()
+                        .fails(prefix.length() + 56, "frame end exceeds maximum supported size");
+                assertQuery(prefix + "ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING) FROM tab")
+                        .noLeakCheck()
+                        .fails(prefix.length() + 51, "frame end exceeds maximum supported size");
+                assertQuery(prefix + "ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW) FROM tab")
+                        .noLeakCheck()
+                        .fails(prefix.length() + 27, "frame start exceeds maximum supported size");
+                assertQuery(prefix + "ROWS BETWEEN 9_223_372_036_854_775_806 PRECEDING AND CURRENT ROW) FROM tab")
+                        .noLeakCheck()
+                        .fails(prefix.length() + 39, "frame start exceeds maximum supported size");
+            }
+
+            // Integer.MAX_VALUE itself is the widest width a ROWS frame takes, and with three rows
+            // it reaches no row at the end and every row at the start.
+            assertQuery("SELECT ts, count(*) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING" +
+                    " AND 2_147_483_647 PRECEDING) FROM tab")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -485,21 +524,17 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
                             1970-01-01T00:00:01.000000Z\t0
                             1970-01-01T00:00:02.000000Z\t0
                             """);
-
-            // A finite frame start sorts above the folded end, which trips the empty-frame
-            // shortcut before any buffer is sized. This is the shape a live view can carry, and
-            // it answers correctly today.
-            assertQuery("SELECT ts, avg(j) OVER (ORDER BY ts ROWS BETWEEN 10 PRECEDING" +
-                    " AND 9_223_372_036_854_775_807 PRECEDING) FROM tab")
+            assertQuery("SELECT ts, count(*) OVER (ORDER BY ts ROWS BETWEEN 2_147_483_647 PRECEDING" +
+                    " AND CURRENT ROW) FROM tab")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
-                            ts\tavg
-                            1970-01-01T00:00:00.000000Z\tnull
-                            1970-01-01T00:00:01.000000Z\tnull
-                            1970-01-01T00:00:02.000000Z\tnull
+                            ts\tcount
+                            1970-01-01T00:00:00.000000Z\t1
+                            1970-01-01T00:00:01.000000Z\t2
+                            1970-01-01T00:00:02.000000Z\t3
                             """);
 
             // The same width at the frame's START folds onto UNBOUNDED PRECEDING, which is what

@@ -24,8 +24,10 @@
 
 package io.questdb.griffin.engine.functions.window;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.lv.LiveViewSnapshotKeyCodec;
@@ -41,12 +43,14 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -57,8 +61,35 @@ public class CountConstWindowFunctionFactory extends AbstractWindowFunctionFacto
     public static final CountFunctionFactoryHelper.IsRecordNotNull isRecordNotNull = ((_, _) -> true);
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindStandardFrameWindow(position, windowContext, supportNullsDesc());
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.LONG;
+    }
+
+    @Override
     public String getSignature() {
         return "count()";
+    }
+
+    @Override
+    public boolean isFrameAggregate() {
+        return true;
+    }
+
+    @Override
+    public boolean isNonNullRowCount() {
+        return true;
     }
 
     @Override
@@ -83,7 +114,7 @@ public class CountConstWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -187,6 +218,7 @@ public class CountConstWindowFunctionFactory extends AbstractWindowFunctionFacto
                     );
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new CountFunctionFactoryHelper.CountOverCurrentRowFunction(null, isRecordNotNull);
                 } // whole partition
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
@@ -234,8 +266,8 @@ public class CountConstWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // if there's no order by then all elements are equal in range mode, thus calculation is done on whole result set
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                // the frame holds every row (no order by, default frame) or (order by, unbounded preceding to unbounded following)
+                if (windowContext.isWholePartitionFrame()) {
                     return new CountFunctionFactoryHelper.CountOverWholeResultSetFunction(null, isRecordNotNull);
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {

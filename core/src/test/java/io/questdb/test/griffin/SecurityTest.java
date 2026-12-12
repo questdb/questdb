@@ -24,9 +24,11 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
@@ -37,6 +39,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.Chars;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -384,13 +387,255 @@ public class SecurityTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateLiveViewAuthorizesEveryColumnItsSelectReads() throws Exception {
+        // CREATE LIVE VIEW opens no cursor of its SELECT, so it checks the reads of the plan of the SELECT as a plain
+        // SELECT checks them as its cursor opens: every column the SELECT names, including one only its filter names,
+        // whether or not the plan keeps that filter, and every column the plan scans. A column the SELECT never names
+        // needs no permission. The check does not depend on a JIT filter, whose compile opens a page frame cursor.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x INT, y INT, secret INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String window = "count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) rn";
+            final String[] selects = {
+                    "SELECT ts, x, " + window + " FROM base WHERE y > 0",
+                    "SELECT ts, x, " + window + " FROM base WHERE x > 0 OR y > 0 AND 1 = 0"
+            };
+            // the plan of the second SELECT keeps no filter on y
+            assertQuery(selects[1]).noLeakCheck().assertsPlanContaining("filter: 0<x\n");
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                for (String select : selects) {
+                    final String sql = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " + select;
+                    for (String column : new String[]{"ts", "x", "y"}) {
+                        try (SqlExecutionContext context = denyColumnContext(column, jitMode)) {
+                            engine.execute(sql, context);
+                            Assert.fail(sql + " must need SELECT on " + column);
+                        } catch (Exception e) {
+                            TestUtils.assertContains(e.getMessage(), "permission denied [table=base, column=" + column + ']');
+                        }
+                        Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                    }
+                    try (SqlExecutionContext context = denyColumnContext("secret", jitMode)) {
+                        engine.execute(sql, context);
+                    }
+                    Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                    execute("DROP LIVE VIEW lv");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testExplainCreateLiveViewAuthorizesEveryColumnItsSelectReads() throws Exception {
+        // EXPLAIN CREATE LIVE VIEW opens the cursor of the plan of the SELECT, which checks its reads as a plain SELECT
+        // does, and creates nothing
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x INT, y INT, secret INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String window = "count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) rn";
+            final String[] selects = {
+                    "SELECT ts, x, " + window + " FROM base WHERE y > 0",
+                    "SELECT ts, x, " + window + " FROM base WHERE x > 0 OR y > 0 AND 1 = 0"
+            };
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                for (String select : selects) {
+                    final String sql = "EXPLAIN CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " + select;
+                    for (String column : new String[]{"ts", "x", "y"}) {
+                        try (SqlExecutionContext context = denyColumnContext(column, jitMode)) {
+                            TestUtils.printSql(engine, context, sql, sink);
+                            Assert.fail(sql + " must need SELECT on " + column);
+                        } catch (Exception e) {
+                            TestUtils.assertContains(e.getMessage(), "permission denied [table=base, column=" + column + ']');
+                        }
+                    }
+                    try (SqlExecutionContext context = denyColumnContext("secret", jitMode)) {
+                        TestUtils.printSql(engine, context, sql, sink);
+                    }
+                    TestUtils.assertContains(sink, "Create live view");
+                    Assert.assertNull(engine.getTableTokenIfExists("lv"));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFoldedWhereConjunctionsAndTemporalPredicatesAuthorizeColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE base (
+                        ts TIMESTAMP,
+                        sym SYMBOL,
+                        a INT,
+                        secret INT,
+                        secret_ts TIMESTAMP,
+                        secret_date DATE
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("INSERT INTO base VALUES ('2024-01-01T00:00:00.000000Z', 's1', 1, 99, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000Z')");
+            drainWalQueue();
+
+            final String[][] cases = {
+                    {"secret", "SELECT a FROM base WHERE secret > 0 AND 1 = 0", "a\n"},
+                    {"secret", "SELECT a FROM base WHERE 1 = 0 AND secret > 0", "a\n"},
+                    {"secret", "SELECT a FROM base WHERE secret > 0 AND false", "a\n"},
+                    {"secret", "SELECT a FROM base WHERE false AND secret > 0", "a\n"},
+                    {"secret", "SELECT a FROM base WHERE secret > 0 AND NULL", "a\n"},
+                    {"secret", "SELECT a FROM base WHERE NULL AND secret > 0", "a\n"},
+                    {"secret", "DECLARE @f := false SELECT a FROM base WHERE secret > 0 AND @f", "a\n"},
+                    {"secret", "DECLARE @f := false SELECT a FROM base WHERE @f AND secret > 0", "a\n"},
+                    {"secret_ts", "SELECT a FROM base WHERE secret_ts != '2024-01-01T00:00:00.0000001Z'", "a\n1\n"},
+                    {"secret_ts", "SELECT a FROM base WHERE secret_ts = '2024-01-01T00:00:00.0000001Z'", "a\n"},
+                    {"secret_ts", "SELECT a FROM base WHERE secret_ts IN '2024-01-06#workday'", "a\n"},
+                    {"secret_ts", "SELECT a FROM base WHERE secret_ts IN ('2024-01-01T00:00:00.0000001Z', '2024-01-01T00:00:00.0000002Z')", "a\n"},
+                    {"secret_ts", "SELECT a FROM base WHERE secret_ts BETWEEN '2024-01-01T00:00:00.0000002Z' AND '2024-01-01T00:00:00.0000005Z'", "a\n"},
+                    {"secret_date", "SELECT a FROM base WHERE secret_date != '2024-01-01T00:00:00.000001Z'", "a\n1\n"},
+            };
+
+            for (String[] testCase : cases) {
+                final String deniedColumn = testCase[0];
+                final String selectSql = testCase[1];
+                final String expectedRows = testCase[2];
+                final String expectedError = "permission denied [table=base, column=" + deniedColumn + ']';
+
+                // Authorized principal gets exact expected rows.
+                assertQuery(selectSql).noLeakCheck().expectSize().returns(expectedRows);
+
+                try (SqlExecutionContext denyCtx = denyColumnContext(deniedColumn, SqlJitMode.JIT_MODE_DISABLED)) {
+                    // Direct SELECT must deny the folded column.
+                    assertQuery(selectSql).withContext(denyCtx).noLeakCheck().failsWith(expectedError);
+
+                    // CREATE VIEW must deny the folded column.
+                    try {
+                        engine.execute("CREATE VIEW v_folded AS (" + selectSql + ")", denyCtx);
+                        Assert.fail("CREATE VIEW must deny " + deniedColumn + " for: " + selectSql);
+                    } catch (Exception e) {
+                        TestUtils.assertContains(e.getMessage(), expectedError);
+                    }
+                    Assert.assertNull(engine.getTableTokenIfExists("v_folded"));
+                }
+            }
+
+            // CREATE LIVE VIEW and EXPLAIN CREATE LIVE VIEW must also deny folded conjunction and temporal predicates.
+            final String window = "count(*) OVER (PARTITION BY a ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) rn";
+            final String foldedTrueExplain = """
+                    QUERY PLAN
+                    Create live view
+                        Window
+                          functions: [count(*) over (partition by [a] rows between 1 preceding and current row)]
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: base
+                    """;
+            final String filteredAExplain = JitUtil.isJitSupported()
+                    ? """
+                    QUERY PLAN
+                    Create live view
+                        Window
+                          functions: [count(*) over (partition by [a] rows between 1 preceding and current row)]
+                            Async JIT Filter workers: 1
+                              filter: 0<a
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: base
+                    """
+                    : """
+                    QUERY PLAN
+                    Create live view
+                        Window
+                          functions: [count(*) over (partition by [a] rows between 1 preceding and current row)]
+                            Async Filter workers: 1
+                              filter: a>0
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: base
+                    """;
+            final String emptySubqueryExplain = """
+                    QUERY PLAN
+                    Create live view
+                        Window
+                          functions: [count(*) over (partition by [a] rows between 1 preceding and current row)]
+                            Async Filter workers: 1
+                              filter: sym in cursor\s
+                                Empty table [state-shared]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: base
+                    """;
+            final String[][] liveViewCases = {
+                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE secret_ts != '2024-01-01T00:00:00.0000001Z'", foldedTrueExplain},
+                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE a > 0 AND secret_ts != '2024-01-01T00:00:00.0000001Z'", filteredAExplain},
+                    {"secret_date", "SELECT ts, a, " + window + " FROM base WHERE secret_date != '2024-01-01T00:00:00.000001Z'", foldedTrueExplain},
+                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND 1 = 0)", emptySubqueryExplain},
+                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND false)", emptySubqueryExplain},
+                    {"secret", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret > 0 AND NULL)", emptySubqueryExplain},
+                    {"secret_ts", "SELECT ts, a, " + window + " FROM base WHERE sym IN (SELECT sym FROM base WHERE secret_ts IN '2024-01-06#workday')", emptySubqueryExplain},
+            };
+            for (String[] testCase : liveViewCases) {
+                final String deniedColumn = testCase[0];
+                final String selectSql = testCase[1];
+                final String expectedExplain = testCase[2];
+                final String expectedError = "permission denied [table=base, column=" + deniedColumn + ']';
+                final String createLiveViewSql = "CREATE LIVE VIEW lv_folded FLUSH EVERY 1s START FROM NOW AS " + selectSql;
+                final String explainLiveViewSql = "EXPLAIN " + createLiveViewSql;
+
+                try (SqlExecutionContext denyCtx = denyColumnContext(deniedColumn, SqlJitMode.JIT_MODE_DISABLED)) {
+                    assertQuery(createLiveViewSql)
+                            .noLeakCheck()
+                            .withContext(denyCtx)
+                            .failsWith(expectedError);
+                    Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv_folded"));
+
+                    assertQuery(explainLiveViewSql)
+                            .noLeakCheck()
+                            .withContext(denyCtx)
+                            .failsWith(expectedError);
+                    Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv_folded"));
+                }
+
+                // Authorized principal can create and explain the live view.
+                assertQuery(explainLiveViewSql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expectedExplain);
+                execute(createLiveViewSql);
+                Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv_folded"));
+                execute("DROP LIVE VIEW lv_folded");
+            }
+        });
+    }
+
+    @Test
+    public void testCreateLiveViewAuthorizesColumnsItsSubQueryReads() throws Exception {
+        // a sub-query of the SELECT of a live view reads its table as the principal that creates the view
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE other (k SYMBOL, secret INT)");
+            final String sql = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS SELECT ts, x, "
+                    + "count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) rn "
+                    + "FROM base WHERE sym IN (SELECT k FROM other)";
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                try (SqlExecutionContext context = denyColumnContext("k", jitMode)) {
+                    engine.execute(sql, context);
+                    Assert.fail(sql + " must need SELECT on k");
+                } catch (Exception e) {
+                    TestUtils.assertContains(e.getMessage(), "permission denied [table=other, column=k]");
+                }
+                Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                try (SqlExecutionContext context = denyColumnContext("secret", jitMode)) {
+                    engine.execute(sql, context);
+                }
+                Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                execute("DROP LIVE VIEW lv");
+            }
+        });
+    }
+
+    @Test
     public void testCreateLiveViewAuthorizesOnlyReferencedBaseColumns() throws Exception {
         // The base read CREATE authorizes must be exactly the columns the view reads, and
         // nothing else: a coarser check (SELECT on any column) would let a principal with
         // access to one harmless column read every other column through a view it creates.
         //
         // The view deliberately carries no WHERE clause. A residual filter makes
-        // SqlCodeGenerator.generateFilter0 open a page-frame cursor at code-generation time,
+        // FilterFactoryGenerator open a page-frame cursor at code-generation time,
         // which authorizes the base read as a side effect - so a filtered view was already
         // covered by accident, and asserting on one would pass with or without the explicit
         // check. Unfiltered is the shape that reached CREATE with no base-read authorization
@@ -418,12 +663,119 @@ public class SecurityTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateLiveViewAuthorizesOnlyReferencedBaseColumnsLegacyPlanner() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            try {
+                execute("create table base (ts timestamp, x int, y int, secret int) timestamp(ts) partition by day wal");
+                final String window = "count(*) over (partition by x order by ts rows between 1 preceding and current row) as rn";
+                final String unfilteredSql = "create live view lv flush every 1s start from now as select ts, x, " + window + " from base";
+                final String filteredSql = "create live view lv flush every 1s start from now as select ts, x, " + window + " from base where y > 0";
+
+                // Unfiltered: authorizes only [ts, x], never demanding y or secret.
+                final RecordingSelectSecurityContext unfilteredRecorder = new RecordingSelectSecurityContext();
+                try (SqlExecutionContext recordingContext = new SqlExecutionContextImpl(engine, 1)
+                        .with(unfilteredRecorder, null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER)) {
+                    engine.execute(unfilteredSql, recordingContext);
+                }
+                Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                Assert.assertEquals("base", unfilteredRecorder.selectTable);
+                unfilteredRecorder.selectColumns.sort(Chars::compare);
+                Assert.assertEquals("[ts,x]", unfilteredRecorder.selectColumns.toString());
+                Assert.assertFalse(unfilteredRecorder.anyColumnAuthorized);
+                execute("drop live view lv");
+
+                for (String column : new String[]{"ts", "x"}) {
+                    try (SqlExecutionContext context = denyColumnContext(column, SqlJitMode.JIT_MODE_DISABLED)) {
+                        engine.execute(unfilteredSql, context);
+                        Assert.fail(unfilteredSql + " must need SELECT on " + column);
+                    } catch (Exception e) {
+                        TestUtils.assertContains(e.getMessage(), "permission denied [table=base, column=" + column + ']');
+                    }
+                    Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                }
+                try (SqlExecutionContext context = denyColumnContext("secret", SqlJitMode.JIT_MODE_DISABLED)) {
+                    engine.execute(unfilteredSql, context);
+                }
+                Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                execute("drop live view lv");
+
+                // Filtered: authorizes [ts, x, y] under both JIT modes, never demanding secret.
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    final RecordingSelectSecurityContext filteredRecorder = new RecordingSelectSecurityContext();
+                    try (SqlExecutionContext recordingContext = new SqlExecutionContextImpl(engine, 1)
+                            .with(filteredRecorder, null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER)) {
+                        recordingContext.setJitMode(jitMode);
+                        engine.execute(filteredSql, recordingContext);
+                    }
+                    Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                    Assert.assertEquals("base", filteredRecorder.selectTable);
+                    filteredRecorder.selectColumns.sort(Chars::compare);
+                    Assert.assertEquals("[ts,x,y]", filteredRecorder.selectColumns.toString());
+                    Assert.assertFalse(filteredRecorder.anyColumnAuthorized);
+                    execute("drop live view lv");
+
+                    for (String column : new String[]{"ts", "x", "y"}) {
+                        try (SqlExecutionContext context = denyColumnContext(column, jitMode)) {
+                            engine.execute(filteredSql, context);
+                            Assert.fail(filteredSql + " must need SELECT on " + column);
+                        } catch (Exception e) {
+                            TestUtils.assertContains(e.getMessage(), "permission denied [table=base, column=" + column + ']');
+                        }
+                        Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                    }
+                    try (SqlExecutionContext context = denyColumnContext("secret", jitMode)) {
+                        engine.execute(filteredSql, context);
+                    }
+                    Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                    execute("drop live view lv");
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+            }
+        });
+    }
+
+    @Test
+    public void testCreateLiveViewDeniedOnNoBaseTableSelectLegacyPlanner() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            try {
+                execute("create table base (ts timestamp, x int, y int) timestamp(ts) partition by day wal");
+                final String window = "count(*) over (partition by x order by ts rows between 1 preceding and current row) as rn";
+                final String[] sqls = {
+                        "create live view lv flush every 1s start from now as select ts, x, " + window + " from base",
+                        "create live view lv flush every 1s start from now as select ts, x, " + window + " from base where y > 0"
+                };
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    for (String sql : sqls) {
+                        try (SqlExecutionContext denyContext = new SqlExecutionContextImpl(engine, 1)
+                                .with(new DenyBaseTableSelectSecurityContext(), null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER)) {
+                            denyContext.setJitMode(jitMode);
+                            engine.execute(sql, denyContext);
+                            Assert.fail("expected permission denied for: " + sql);
+                        } catch (Exception ex) {
+                            TestUtils.assertContains(ex.getMessage(), "permission denied");
+                        }
+                        Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                        assertQuery("select count() from lv")
+                                .noLeakCheck()
+                                .failsWith("table does not exist");
+                    }
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+            }
+        });
+    }
+
+    @Test
     public void testCreateLiveViewDeniedOnNoBaseTableSelect() throws Exception {
         // A principal allowed to create live views but holding no SELECT on the base
         // must not be able to read the base's columns through a view it creates.
         // CREATE LIVE VIEW compiles the SELECT but never opens a cursor over it, so the
         // cursor-open authorizeSelect that guards a plain SELECT never fires here;
-        // createLiveView authorizes the base read set explicitly instead.
+        // the compile of the SELECT checks the reads of its plan instead.
         assertMemoryLeak(() -> {
             execute("create table base (ts timestamp, x int) timestamp(ts) partition by day wal");
             try (SqlExecutionContext denyContext = new SqlExecutionContextImpl(engine, 1)
@@ -769,19 +1121,25 @@ public class SecurityTest extends AbstractCairoTest {
     public void testMemoryRestrictionsWithInnerJoin() throws Exception {
         assertMemoryLeak(() -> {
             sqlExecutionContext.getRandom().reset();
+            // the restricted join map overflows on either input, whichever one the plan hashes
             execute("create table tb1 as (select" +
                     " rnd_symbol(4,4,4,20000) sym1," +
                     " rnd_double(2) d1," +
                     " timestamp_sequence(0, 1000000000) ts1" +
-                    " from long_sequence(10)) timestamp(ts1)");
+                    " from long_sequence(10_000)) timestamp(ts1)");
             execute("create table tb2 as (select" +
                     " rnd_symbol(3,3,3,20000) sym2," +
                     " rnd_double(2) d2," +
-                    " timestamp_sequence(0, 1000000000) ts2" +
+                    " timestamp_sequence(9_990_000_000_000, 1000000000) ts2" +
                     " from long_sequence(1000)) timestamp(ts2)");
             assertQuery("select sym1, sym2 from tb1 inner join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3")
                     .noRandomAccess()
-                    .returns("sym1\tsym2\nVTJW\tFJG\nVTJW\tULO\n");
+                    .returns("""
+                            sym1\tsym2
+                            PEHN\tVKU
+                            HYRX\tGTH
+                            PEHN\tVKU
+                            """);
 
             assertQuery("select sym1, sym2 from tb1 inner join tb2 on tb2.ts2=tb1.ts1 where d1 < 0.3")
                     .noLeakCheck()
@@ -1112,6 +1470,18 @@ public class SecurityTest extends AbstractCairoTest {
         });
     }
 
+    private static SqlExecutionContext denyColumnContext(String deniedColumn, int jitMode) {
+        final SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(
+                new DenyColumnSecurityContext(deniedColumn),
+                null,
+                null,
+                -1,
+                SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+        );
+        context.setJitMode(jitMode);
+        return context;
+    }
+
     private static void setMaxCircuitBreakerChecks(long max) {
         nCheckInterruptedCalls.set(0);
         circuitBreakerCallLimit = max;
@@ -1188,6 +1558,25 @@ public class SecurityTest extends AbstractCairoTest {
         @Override
         public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
             throw CairoException.nonCritical().put("permission denied [table=").put(tableToken.getTableName()).put(']');
+        }
+    }
+
+    // Allows everything but a read of one column of any table.
+    private static final class DenyColumnSecurityContext extends AllowAllSecurityContext {
+        private final String deniedColumn;
+
+        private DenyColumnSecurityContext(String deniedColumn) {
+            this.deniedColumn = deniedColumn;
+        }
+
+        @Override
+        public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+            for (int i = 0, n = columnNames.size(); i < n; i++) {
+                if (Chars.equalsIgnoreCase(columnNames.getQuick(i), deniedColumn)) {
+                    throw CairoException.nonCritical().put("permission denied [table=").put(tableToken.getTableName())
+                            .put(", column=").put(deniedColumn).put(']');
+                }
+            }
         }
     }
 

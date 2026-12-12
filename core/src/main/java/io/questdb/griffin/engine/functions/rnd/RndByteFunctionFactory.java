@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.rnd;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -41,8 +42,23 @@ public class RndByteFunctionFactory implements FunctionFactory {
     private static final String SIGNATURE = "rnd_byte()";
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BYTE;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isRandom() {
+        return true;
     }
 
     @Override

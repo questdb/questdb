@@ -44,23 +44,22 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameReduceTaskFactory;
 import io.questdb.cairo.sql.async.PageFrameSequence;
-import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.StreamGroupByMap;
-import io.questdb.jit.CompiledFilter;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
@@ -93,12 +92,7 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
             ObjList<Function> keyFunctions,
             ObjList<ObjList<Function>> perWorkerKeys,
             ObjList<Function> recordFunctions,
-            CompiledFilter compiledFilter,
-            MemoryCARW bindVarMemory,
-            ObjList<Function> bindVarFunctions,
-            Function filter,
-            IntHashSet filterUsedColumnIndexes,
-            ObjList<Function> perWorkerFilters,
+            @NotNull AsyncFilterResources filterResources,
             PageFrameReduceTaskFactory reduceTaskFactory,
             int workerCount,
             boolean isDescending
@@ -110,18 +104,22 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
         order = isDescending ? ORDER_DESC : ORDER_ASC;
         // The first window holds a frame for each worker, which the parallel filter limit counts, and one for the
         // owner. The limit may be Integer.MAX_VALUE.
-        final int dispatchLimit = Math.max(1, configuration.getSqlParallelFilterDispatchLimit());
-        final int initialDispatchLimit = dispatchLimit < Integer.MAX_VALUE ? dispatchLimit + 1 : dispatchLimit;
+        boolean isAtomEntered = false;
         try {
+            final int dispatchLimit = Math.max(1, configuration.getSqlParallelFilterDispatchLimit());
+            final int initialDispatchLimit = dispatchLimit < Integer.MAX_VALUE ? dispatchLimit + 1 : dispatchLimit;
+            final int maxDispatchLimit = messageBus.getPageFrameReduceQueue(0).getCycle();
+            final RecordMetadata baseMetadata = base.getMetadata();
+            isAtomEntered = true;
             frameSequence = new PageFrameSequence<>(
                     engine,
                     configuration,
                     messageBus,
-                    new AsyncStreamGroupByAtom(configuration, asm, base.getMetadata(), columnFilter, keyTypes, valueTypes, streamKeyIndex,
+                    new AsyncStreamGroupByAtom(configuration, asm, baseMetadata, columnFilter, keyTypes, valueTypes, streamKeyIndex,
                             keyFunction, keyFunctions, perWorkerKeys, groupByFunctions, perWorkerFunctions,
-                            compiledFilter, bindVarMemory, bindVarFunctions, filter, filterUsedColumnIndexes, perWorkerFilters, workerCount,
+                            filterResources, workerCount,
                             isDescending, initialDispatchLimit,
-                            messageBus.getPageFrameReduceQueue(0).getCycle()),
+                            maxDispatchLimit),
                     AsyncStreamGroupByRecordCursorFactory::aggregate,
                     reduceTaskFactory,
                     workerCount,
@@ -132,7 +130,13 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
                     frameSequence.getAtom().getCollectorMap(),
                     configuration.getFactoryProvider().getWorkStealingStrategy(configuration, workerCount, frameSequence.getAtom()));
         } catch (Throwable th) {
+            if (!isAtomEntered) {
+                Misc.freeObjList(keyFunctions, th);
+                PerWorkerFunctionList.closePerWorker(th, perWorkerKeys);
+                PerWorkerFunctionList.closePerWorker(th, perWorkerFunctions);
+            }
             Misc.free(this, th);
+            Misc.free(filterResources, th);
             throw th;
         }
     }

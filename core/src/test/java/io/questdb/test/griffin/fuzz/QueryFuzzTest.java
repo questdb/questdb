@@ -49,6 +49,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestListener;
 import io.questdb.test.cairo.fuzz.FailureFileFacade;
+import io.questdb.test.griffin.fuzz.clauses.SetOperationClause;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -68,7 +69,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  * scalar types plus DECIMAL and DOUBLE arrays, inserts rows that span
  * multiple DAY partitions, then runs a budget of randomly generated
  * SELECT / GROUP BY / SAMPLE BY / LATEST ON / ASOF-LT-SPLICE / HORIZON /
- * WINDOW JOIN / equi-join GROUP BY
+ * WINDOW JOIN / equi-join GROUP BY / set operation
  * queries and
  * materializes every result row, additionally re-iterating each cursor
  * after {@code toTop()} and cross-checking {@code size()} /
@@ -153,6 +154,12 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  *         the shape the fused hash join GROUP BY replaces (default true). Their band is carved from
  *         the GROUP BY range, so the other shapes' frequencies are unchanged;
  *         pass {@code false} to give the band back to GROUP BY.</li>
+ *     <li>{@code -Dquestdb.fuzz.setop=true|false} &mdash; generate set
+ *         operations whose branches give one column different types, under a
+ *         WHERE or JOIN ON over that column (default true). Their band is
+ *         carved from the SAMPLE BY range, so the other shapes' frequencies
+ *         are unchanged; pass {@code false} to give the band back to SAMPLE
+ *         BY.</li>
  *     <li>{@code -Dquestdb.fuzz.diff.fused=true|false} &mdash; run every
  *         equi-join GROUP BY query a second time with the fused hash join
  *         GROUP BY disabled and compare the two materializations (default
@@ -473,12 +480,23 @@ public class QueryFuzzTest extends AbstractCairoTest {
             execute("INSERT INTO l SELECT (x % 5)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20)");
             execute("INSERT INTO r SELECT (x % 5)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(5)");
 
-            final String[] queries = {
+            // Queries where the ordinary plan builds r (the smaller table, which throws on its filter)
+            // while the fused plan's BuildChoice switches to empty l and skips probing r.
+            final String[] divergentQueries = {
                     // Empty l via interval (BuildChoice picks alternate)
                     """
                     SELECT count(), count(r.k)
                     FROM l JOIN r ON l.k = r.k
                     WHERE abs(r.lk)::DECIMAL(2,2) <= 1 AND l.ts IN '2099-01-01'""",
+                    // Keyed INNER JOIN with empty build via interval
+                    """
+                    SELECT l.k, count(), count(r.k)
+                    FROM l JOIN r ON l.k = r.k
+                    WHERE abs(r.lk)::DECIMAL(2,2) <= 1 AND l.ts IN '2099-01-01'
+                    GROUP BY l.k"""
+            };
+            // Queries where both the fused plan and HashJoinLight build empty r and skip probing l.
+            final String[] bothShortCircuitQueries = {
                     // Empty r via interval (BuildChoice picks primary)
                     """
                     SELECT count(), count(r.k)
@@ -488,20 +506,14 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     """
                     SELECT count(), count(r.k)
                     FROM l JOIN r ON l.k = r.k
-                    WHERE r.k = -999 AND abs(l.lk)::DECIMAL(2,2) <= 1""",
-                    // Keyed INNER JOIN with empty build via interval
-                    """
-                    SELECT l.k, count(), count(r.k)
-                    FROM l JOIN r ON l.k = r.k
-                    WHERE abs(r.lk)::DECIMAL(2,2) <= 1 AND l.ts IN '2099-01-01'
-                    GROUP BY l.k"""
+                    WHERE r.k = -999 AND abs(l.lk)::DECIMAL(2,2) <= 1"""
             };
 
             final QueryRunner runner = new QueryRunner(
                     engine, sqlExecutionContext,
                     true, false, true, false, null, true, new ObjList<>(), null
             );
-            for (String sql : queries) {
+            for (String sql : divergentQueries) {
                 // Confirm the ordinary plan actually throws ImplicitCastException on this query.
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
                 try {
@@ -525,8 +537,31 @@ public class QueryFuzzTest extends AbstractCairoTest {
                                 + (result.getFailure() != null ? result.getFailure().getMessage() : ""),
                         result.isFailed());
             }
-            Assert.assertEquals(queries.length, runner.getFusedAxisRuns());
-            Assert.assertEquals(queries.length, runner.getFusedAxisSelected());
+            for (String sql : bothShortCircuitQueries) {
+                // Both ordinary HashJoinLight and fused short-circuit on empty build r without probing l.
+                sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+                try {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    count\tcount1
+                                    0\t0
+                                    """);
+                } finally {
+                    sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);
+                }
+
+                final QueryRunner.Result result = runner.run(
+                        new GeneratedQuery(sql, true).withShape(QueryShape.HASH_JOIN_GROUP_BY));
+                Assert.assertFalse(
+                        "empty INNER build short-circuit must not fail: "
+                                + (result.getFailure() != null ? result.getFailure().getMessage() : ""),
+                        result.isFailed());
+            }
+            Assert.assertEquals(divergentQueries.length + bothShortCircuitQueries.length, runner.getFusedAxisRuns());
+            Assert.assertEquals(divergentQueries.length + bothShortCircuitQueries.length, runner.getFusedAxisSelected());
 
             // LEFT JOIN with an empty build (ON-clause filter empties r) must still probe, so both
             // fused and ordinary throw ImplicitCastException on the probe-side filter.
@@ -770,6 +805,32 @@ public class QueryFuzzTest extends AbstractCairoTest {
         // One side types the column FLOAT, the other DOUBLE.
         Assert.assertTrue(RowSetDigest.rowsetEquals(a, asDouble));
         Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(b, asDouble, fpMask));
+    }
+
+    // Found by testConcurrentFiberQueryFuzz: GROUPING SETS printed three FLOAT keys of one group, the
+    // UNION ALL reference printed them widened to DOUBLE in another order. The outer two differ by more
+    // than the FLOAT tolerance and each lies within it of the middle one, so pairing each row with the
+    // first row it matches took the middle one for an outer one and left the other outer one unpaired.
+    @Test
+    public void testFpTolerantRowSetComparisonOfChainedNeighbours() {
+        final boolean[] fpMask = {false, true};
+        final RowSetDigest floats = rows(fpMask, row("1", "0.9636272"), row("1", "0.9636304"), row("1", "0.96362144"));
+        final RowSetDigest doubles = rows(fpMask, row("1", "0.9636214375495911"), row("1", "0.9636272192001343"), row("1", "0.9636303782463074"));
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(floats, doubles, fpMask));
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(doubles, floats, fpMask));
+        // Two rows near the low end cannot both pair with the one low row of the other side.
+        Assert.assertFalse(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(fpMask, row("1", "0.96362144"), row("1", "0.96362144"), row("1", "0.9636304")),
+                rows(fpMask, row("1", "0.9636304"), row("1", "0.9636304"), row("1", "0.96362144")),
+                fpMask
+        ));
+        // With two FP cells the order of the first pairs rows the second tells apart; they pair up all the same.
+        final boolean[] twoFpMask = {false, true, true};
+        Assert.assertTrue(RowSetDigest.rowsetEqualsWithFpTolerance(
+                rows(twoFpMask, row("1", "1.0", "5.0"), row("1", "1.000001", "3.0")),
+                rows(twoFpMask, row("1", "1.0000005", "3.0"), row("1", "1.0000015", "5.0")),
+                twoFpMask
+        ));
     }
 
     // Comparing every row with every other row took over a minute at 125k rows and stalled
@@ -1132,7 +1193,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
         // Bug from fault-injection fuzzing: SELECT max(ts) FROM t WHERE test_fault()
         // swallowed the injected fault under parallel execution and was reported as a
         // swallowed-error failure. The optimiser
-        // (SqlOptimiser.rewriteSingleFirstLastGroupBy) rewrites a lone
+        // (TimestampEndpointLimit.limitEndpointInputs) rewrites a lone
         // min/max/first/last over the designated timestamp into an
         // ORDER BY ts [DESC] LIMIT 1 scan, so a fault that fires on a frame past the
         // single-row cutoff is legitimately discarded -- the same early termination
@@ -1179,6 +1240,124 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 Assert.assertFalse("unexpected pushed-down limit in plan: " + sql,
                         QueryRunner.planHasPushedLimit(planOf(sql)));
             }
+        });
+    }
+
+    @Test
+    public void testSetOperationFenceKeepsFiltersAboveTheSet() throws Exception {
+        // QueryRunner compares a set operation with its fenced form, which proves something
+        // only if the planner pushes the filters of the one into the set's branches and keeps
+        // those of the other above the set. The optimiser pushes a filter into branches that
+        // read the column at the set's type, and rewrites it at the precision of a branch that
+        // reads the column at a coarser temporal type.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a SELECT x::INT % 4, timestamp_sequence('2024-01-01', 1_800_000_000L) FROM long_sequence(150)");
+            execute("INSERT INTO b SELECT x::INT % 4, timestamp_sequence('2024-01-01', 1_800_000_000L) FROM long_sequence(150)");
+            final String sameType = "(SELECT ts v, k id FROM a UNION ALL SELECT ts v1, k id1 FROM b)";
+            final String mixedPrecision = "(SELECT ts v, k id FROM a UNION ALL SELECT ts::TIMESTAMP_NS v1, k id1 FROM b)";
+            final String where = " u WHERE v > '2024-01-02T05:00:00.000000Z'";
+            final String on = " u JOIN b x ON u.id = x.k AND u.v > '2024-01-02T05:00:00.000000Z'";
+
+            assertQuery("SELECT v, id FROM " + sameType + where)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Union All
+                                SelectedRecord
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: a
+                                          intervals: [("2024-01-02T05:00:00.000001Z","MAX")]
+                                SelectedRecord
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: b
+                                          intervals: [("2024-01-02T05:00:00.000001Z","MAX")]
+                            """);
+            assertQuery("SELECT v, id FROM " + SetOperationClause.fence(sameType) + where)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter filter: 2024-01-02T05:00:00.000000Z<v
+                                Limit value: 1000000 skip-rows: 0 take-rows: 300
+                                    Union All
+                                        SelectedRecord
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                        SelectedRecord
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                            """);
+            assertQuery("SELECT v, id FROM " + mixedPrecision + where)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Union All
+                                SelectedRecord
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: a
+                                          intervals: [("2024-01-02T05:00:00.000001Z","MAX")]
+                                Filter filter: 2024-01-02T05:00:00.000000000Z<v1
+                                    VirtualRecord
+                                      functions: [ts::timestamp_ns,k]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: b
+                            """);
+            assertQuery("SELECT v, id FROM " + SetOperationClause.fence(mixedPrecision) + where)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter filter: 2024-01-02T05:00:00.000000000Z<v
+                                Limit value: 1000000 skip-rows: 0 take-rows: 300
+                                    Union All
+                                        SelectedRecord
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                        VirtualRecord
+                                          functions: [ts::timestamp_ns,k]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                            """);
+            assertQuery("SELECT u.v, u.id, x.ts FROM " + mixedPrecision + on)
+                    .noLeakCheck()
+                    .assertsPlanContaining(
+                            "Interval forward scan on: a",
+                            "Filter filter: 2024-01-02T05:00:00.000000000Z<v1"
+                    );
+            assertQuery("SELECT u.v, u.id, x.ts FROM " + SetOperationClause.fence(mixedPrecision) + on)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: x.k=u.id
+                                    Filter filter: 2024-01-02T05:00:00.000000000Z<v
+                                        Limit value: 1000000 skip-rows: 0 take-rows: 300
+                                            Union All
+                                                SelectedRecord
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                VirtualRecord
+                                                  functions: [ts::timestamp_ns,k]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: b
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: b
+                            """);
+
+            assertSqlCursors("SELECT v, id FROM " + sameType + where + " ORDER BY v, id",
+                    "SELECT v, id FROM " + SetOperationClause.fence(sameType) + where + " ORDER BY v, id");
+            assertSqlCursors("SELECT v, id FROM " + mixedPrecision + where + " ORDER BY v, id",
+                    "SELECT v, id FROM " + SetOperationClause.fence(mixedPrecision) + where + " ORDER BY v, id");
+            assertSqlCursors("SELECT u.v, u.id, x.ts FROM " + mixedPrecision + on + " ORDER BY u.v, x.ts",
+                    "SELECT u.v, u.id, x.ts FROM " + SetOperationClause.fence(mixedPrecision) + on + " ORDER BY u.v, x.ts");
         });
     }
 
@@ -1604,10 +1783,6 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     QueryFuzzTest::drainWalQueue
             );
             tables.add(t);
-            QueryFuzzDriver.logSchema(t);
-            if (t.getShadow() != null) {
-                QueryFuzzDriver.logSchema(t.getShadow());
-            }
         }
         return tables;
     }
@@ -1644,6 +1819,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 config.isHorizonJoinEnabled(),
                 config.isWindowJoinEnabled(),
                 config.isHashJoinEnabled(),
+                config.isSetOperationEnabled(),
                 config.isGroupingSetsEnabled(),
                 config
         );
@@ -1775,6 +1951,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 .$(", horizonJoin=").$(config.isHorizonJoinEnabled())
                 .$(", windowJoin=").$(config.isWindowJoinEnabled())
                 .$(", hashJoin=").$(config.isHashJoinEnabled())
+                .$(", setOperation=").$(config.isSetOperationEnabled())
                 .$(", diffFused=").$(config.isDiffFusedEnabled())
                 .$(", diffStream=").$(config.isDiffStreamEnabled())
                 .$(", diffMapPage=").$(config.isDiffMapPageEnabled())

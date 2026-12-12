@@ -3200,7 +3200,7 @@ public class LiveViewCheckpointIncrementalSealTest extends AbstractLiveViewTest 
 
     /**
      * The oracle: the anchored view's semantics restated for the plain window engine.
-     * {@code ANCHOR DAILY 'HH:MM'} desugars (SqlParser.desugarDailyAnchor) into
+     * {@code ANCHOR DAILY 'HH:MM'} desugars (ExpressionParser.dailyAnchor) into
      * exactly this {@code timestamp_floor}, so folding that bucket into the PARTITION
      * BY and running an unbounded frame computes what the anchor computes. Unlike a
      * bare unbounded frame it stays correct across a bucket crossing, which is what

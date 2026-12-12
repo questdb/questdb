@@ -29,12 +29,18 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Resolves equality between an untyped NULL literal and a scalar sub-query. The exact NULL/cursor
@@ -46,6 +52,27 @@ public class EqNullCursorFunctionFactory implements FunctionFactory {
     private static final FunctionFactory INT_FACTORY = new EqIntCursorFunctionFactory();
     private static final FunctionFactory LONG_FACTORY = new EqLongCursorFunctionFactory();
     private static final FunctionFactory TIMESTAMP_FACTORY = new EqTimestampCursorFunctionFactory();
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final OutputSchema output = ((CursorExpression) args.getQuick(1)).getPlan().getOutput();
+        if (output.getColumnCount() != 1) {
+            throw SqlException.$(argPositions.getQuick(1), "select must provide exactly one column");
+        }
+        final FunctionFactory factory = switch (ColumnType.tagOf(output.getColumnType(0))) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.NULL -> INT_FACTORY;
+            case ColumnType.LONG -> LONG_FACTORY;
+            case ColumnType.FLOAT, ColumnType.DOUBLE -> DOUBLE_FACTORY;
+            default -> TIMESTAMP_FACTORY;
+        };
+        return factory.bindCall(position, args, argPositions, configuration, bindContext);
+    }
 
     @Override
     public String getSignature() {

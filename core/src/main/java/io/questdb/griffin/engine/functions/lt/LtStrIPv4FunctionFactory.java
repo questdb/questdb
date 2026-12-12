@@ -25,22 +25,70 @@
 package io.questdb.griffin.engine.functions.lt;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.BinaryFunction;
-import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
+import io.questdb.griffin.engine.functions.ComparisonFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class LtStrIPv4FunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression strExpr = args.getQuick(0);
+        if (strExpr instanceof ConstantExpression constant) {
+            switch (ColumnType.tagOf(constant.getDataType())) {
+                case ColumnType.NULL -> {
+                }
+                case ColumnType.VARCHAR -> SqlUtil.implicitCastStrAsIPv4(constant.getVarcharValue());
+                default -> SqlUtil.implicitCastStrAsIPv4(constant.getStr());
+            }
+            return null;
+        }
+        if (strExpr.isRuntimeConstant()) {
+            return null;
+        }
+        throw SqlException.$(argPositions.getQuick(0), "STRING constant expected");
+    }
+
+    /**
+     * Both arguments read as IPv4, text that parses to NULL included: no NULL is less or greater than another value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.orderingAs(args, argValues, ColumnType.IPv4);
+    }
+
+    /**
+     * NULL is not less nor greater than NULL, and neither than any other value.
+     */
+    @Override
+    public int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.negatedOrderingAs(args, argValues, ColumnType.IPv4);
+    }
+
     @Override
     public String getSignature() {
         return "<(SX)";
@@ -72,7 +120,12 @@ public class LtStrIPv4FunctionFactory implements FunctionFactory {
         throw SqlException.$(strFuncPosition, "STRING constant expected");
     }
 
-    private static class ConstStrFunc extends NegatableBooleanFunction implements UnaryFunction {
+    @Override
+    public boolean supportImplicitCastCharToStr() {
+        return false;
+    }
+
+    private static class ConstStrFunc extends ComparisonFunction implements UnaryFunction {
         private final Function arg;
         private final int constIPv4;
 
@@ -88,11 +141,11 @@ public class LtStrIPv4FunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return Numbers.lessThanIPv4(constIPv4, arg.getIPv4(rec), negated);
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             sink.valIPv4(constIPv4);
             if (negated) {
                 sink.val(">=");
@@ -101,9 +154,13 @@ public class LtStrIPv4FunctionFactory implements FunctionFactory {
             }
             sink.val(arg);
         }
+
+        private boolean isMatch(Record rec) {
+            return Numbers.lessThanIPv4(constIPv4, arg.getIPv4(rec), negated);
+        }
     }
 
-    private static class RuntimeConstStrFunc extends NegatableBooleanFunction implements BinaryFunction {
+    private static class RuntimeConstStrFunc extends ComparisonFunction implements BinaryFunction {
         private final Function ipv4Func;
         private final Function strFunc;
         private int constIPv4;
@@ -115,7 +172,7 @@ public class LtStrIPv4FunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return Numbers.lessThanIPv4(constIPv4, ipv4Func.getIPv4(rec), negated);
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
@@ -135,7 +192,7 @@ public class LtStrIPv4FunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             sink.val(strFunc);
             if (negated) {
                 sink.val(">=");
@@ -143,6 +200,10 @@ public class LtStrIPv4FunctionFactory implements FunctionFactory {
                 sink.val('<');
             }
             sink.val(ipv4Func);
+        }
+
+        private boolean isMatch(Record rec) {
+            return Numbers.lessThanIPv4(constIPv4, ipv4Func.getIPv4(rec), negated);
         }
     }
 }

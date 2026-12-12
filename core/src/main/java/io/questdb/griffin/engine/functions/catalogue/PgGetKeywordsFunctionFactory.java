@@ -49,6 +49,11 @@ public class PgGetKeywordsFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
         return true;
     }

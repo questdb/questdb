@@ -65,6 +65,7 @@ import org.junit.Test;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static io.questdb.griffin.engine.ops.CreateMatViewOperationImpl.AGGREGATING_TIMESTAMP_ERROR;
 import static org.junit.Assert.*;
 
 public class CreateMatViewTest extends AbstractCairoTest {
@@ -462,7 +463,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCreateMatViewCursorFunctionClosedOnPostOptimiseRejection() throws Exception {
+    public void testCreateMatViewCursorFunctionClosedOnPostBindRejection() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
@@ -483,19 +484,17 @@ public class CreateMatViewTest extends AbstractCairoTest {
                                 sql.indexOf(functionName + "()"),
                                 "administrative function cannot be used in materialized view: " + functionName
                         );
-                // The optimiser instantiates a FROM/JOIN cursor function while compileMatViewQuery still
-                // allows non-deterministic functions, so FunctionParser's pre-check - which rejects before
-                // newInstance() - cannot fire here. A constructed factory therefore pins the rejection on the
-                // post-optimise backstop in SqlCompilerImpl.compileMatViewQuery, and the function name in the
-                // message can only come from SqlExecutionRequirements.getFunctionName(). That backstop throws
-                // after optimise() returned and before generation takes ownership of the factory, so the
-                // compile path itself has to close it - exactly once, since a second close would be a
-                // use-after-free.
+                // Binding instantiates a FROM/JOIN cursor function while CREATE MATERIALIZED VIEW defers the
+                // checks of the functions the view may not store, so FunctionResolver's check - which rejects
+                // before newInstance() - cannot fire here. A constructed factory therefore pins the rejection on
+                // SqlCompilerImpl.compileCreateSelect, which decides the deferred functions after binding
+                // returned and before generation takes ownership of the factory, so the compile path itself has
+                // to close it - exactly once, since a second close would be a use-after-free.
                 assertEquals(1, factories.size());
                 assertEquals(1, factories.getQuick(0).getCloseCount());
                 assertNull(getMatViewDefinition("test"));
 
-                // The next compile borrows the same pooled compiler and clears its optimiser state. A
+                // The next compile borrows the same pooled compiler and clears its planning state. A
                 // reference left behind in that state must not close the factory a second time.
                 execute("create table t2 (ts timestamp, v long) timestamp(ts) partition by day wal");
                 assertEquals(1, factories.getQuick(0).getCloseCount());
@@ -525,7 +524,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     assertEquals(1, factories.getQuick(i).getCloseCount());
                 }
 
-                // Clearing the pooled compiler's optimiser state on the next compile must not close the
+                // Clearing the pooled compiler's planning state on the next compile must not close the
                 // factories the compiled tree already owned and released.
                 execute("create table t2 (ts timestamp, v long) timestamp(ts) partition by day wal");
                 for (int i = 0, n = factories.size(); i < n; i++) {
@@ -538,7 +537,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCreateMatViewCursorFunctionFromViewClosedOnPostOptimiseRejection() throws Exception {
+    public void testCreateMatViewCursorFunctionFromViewClosedOnPostBindRejection() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
@@ -551,8 +550,8 @@ public class CreateMatViewTest extends AbstractCairoTest {
                 final int viewFactoryCount = factories.size();
 
                 // A materialized view may use a function that discloses objects only where a SYSTEM ADMIN writes
-                // it, never through a regular view. The optimiser instantiates the function in the view's FROM
-                // clause, so the post-optimise backstop rejects it, and has to close it exactly once.
+                // it, never through a regular view. Binding instantiates the function in the view's FROM clause,
+                // so the check that runs after binding rejects it, and has to close it exactly once.
                 final String sql = "create materialized view test as (select t1.ts, count() as count from " + TABLE1 +
                         " t1 cross join v sample by 30s) partition by day";
                 assertQuery(sql)
@@ -627,14 +626,45 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewFailPeriodIntervalCombinedWithNestedOffset() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+
+            final String query = "select * from (select ts, avg(v) avg from " + TABLE1 + " sample by 30m align to calendar with offset '00:10')";
+            final String sql = "create materialized view test refresh period(sample by interval) as (" + query + ") partition by day";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .fails(sql.indexOf("30m"), "PERIOD (SAMPLE BY INTERVAL) can't be used with WITH OFFSET");
+            assertNull(getMatViewDefinition("test"));
+        });
+    }
+
+    @Test
     public void testCreateMatViewFailPeriodIntervalCombinedWithOffset() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
             final String query = "select ts, avg(v) as avg from " + TABLE1 + " sample by 30m align to calendar with offset '00:10'";
-            assertQuery("create materialized view test refresh period(sample by interval) as (" + query + ") partition by day")
+            // the error points at the SAMPLE BY interval in the statement, not in the query text alone
+            final String sql = "create materialized view test refresh period(sample by interval) as (" + query + ") partition by day";
+            assertQuery(sql)
                     .noLeakCheck()
-                    .fails(47, "PERIOD (SAMPLE BY INTERVAL) can't be used with WITH OFFSET");
+                    .fails(sql.indexOf("30m"), "PERIOD (SAMPLE BY INTERVAL) can't be used with WITH OFFSET");
+        });
+    }
+
+    @Test
+    public void testCreateMatViewFailPeriodIntervalTooLong() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            for (String interval : new String[]{"25h", "1000000h", "35791395m", "24856d"}) {
+                final String sql = "create materialized view test refresh period(sample by interval) as (select ts, avg(v) avg from " + TABLE1
+                        + " sample by " + interval + ") partition by day";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fails(sql.indexOf(interval + ")"), "maximum supported length interval is 24 hours: " + interval);
+                assertNull(getMatViewDefinition("test"));
+            }
         });
     }
 
@@ -748,6 +778,31 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewGroupByTimestampFloorDefinition() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            createTable(TABLE2, true, "timestamp_ns");
+            final String[] queries = {
+                    "select timestamp_floor_utc('1d', ts, null, '02:00', 'Europe/Berlin') bucket, avg(v) avg from " + TABLE1 + " group by 1",
+                    "select timestamp_floor('1h', ts, null, '00:30', null) bucket, avg(v) avg from " + TABLE1,
+                    "select timestamp_floor('1d', ts, null, null, 'UTC') bucket, avg(v) avg from " + TABLE1,
+                    "select timestamp_floor('1d', ts::timestamp) bucket, avg(v) avg from " + TABLE1,
+                    "select timestamp_floor('1d', ts::date) bucket, avg(v) avg from " + TABLE1 + " group by 1",
+                    "select timestamp_floor('1d', ts::timestamp_ns) bucket, avg(v) avg from " + TABLE2
+            };
+            final String[] timeZones = {"Europe/Berlin", null, "UTC", null, null, null};
+            final String[] offsets = {"02:00", "00:30", null, null, null, null};
+            for (int i = 0; i < queries.length; i++) {
+                final String baseTableName = i < queries.length - 1 ? TABLE1 : TABLE2;
+                final char unit = i == 1 ? 'h' : 'd';
+                execute("create materialized view test" + i + " as (" + queries[i] + ") partition by day");
+                assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test" + i, queries[i], baseTableName, 1, unit, timeZones[i], offsets[i]);
+                assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test" + i, queries[i], baseTableName, 1, unit, timeZones[i], offsets[i]);
+            }
+        });
+    }
+
+    @Test
     public void testCreateMatViewGroupingSetsRejected() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
@@ -772,6 +827,282 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         .fails(position, message);
                 assertNull(getMatViewDefinition("test"));
             }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorFromOrigin() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1d', ts, '2024-01-01T06:00:00Z') bucket, avg(v) avg from " + TABLE1,
+                    "'2024-01-01T06:00:00Z'",
+                    "timestamp_floor() in a materialized view does not support a from origin, use the offset argument"
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor_utc('1d', ts, 1000::timestamp, null, 'Europe/Berlin') bucket, avg(v) avg from " + TABLE1 + " group by 1",
+                    "::timestamp",
+                    "timestamp_floor_utc() in a materialized view does not support a from origin, use the offset argument"
+            );
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorLocalTimeZone() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1d', ts, null, null, 'Europe/Berlin') bucket, avg(v) avg from " + TABLE1 + " group by 1",
+                    "'Europe/Berlin'",
+                    "timestamp_floor() with a time zone floors to local time, use timestamp_floor_utc() in a materialized view"
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1h', ts, null, '00:30', '+01:00') bucket, avg(v) avg from " + TABLE1,
+                    "'+01:00'",
+                    "timestamp_floor() with a time zone floors to local time, use timestamp_floor_utc() in a materialized view"
+            );
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorNotDesignatedTimestamp() throws Exception {
+        // A timestamp_floor() that floors anything but the base table's designated timestamp, read as itself or, at a
+        // grid no finer than a millisecond, as a DATE, or through nested bucketings, does not bucket the base
+        // timestamp: CREATE refuses it as it refuses such a SAMPLE BY, at the view's timestamp column. So does a floor
+        // whose argument is another floor call rather than a column.
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            execute("create table t (ts timestamp, ts2 timestamp, v long) timestamp(ts) partition by day wal");
+            execute("create table tn (ts timestamp_ns, v long) timestamp(ts) partition by day wal");
+            final String[][] refused = {
+                    {"t", "select timestamp_floor('1d', ts2) bucket, avg(v) avg from t"},
+                    {"t", "select timestamp_floor_utc('1d', ts2, null, null, 'Europe/Berlin') bucket, avg(v) avg from t group by 1"},
+                    {"t", "select timestamp_floor('500U', ts::date) bucket, avg(v) avg from t"},
+                    {"t", "select timestamp_floor('1d', ts::timestamp_ns) bucket, avg(v) avg from t"},
+                    {"tn", "select timestamp_floor('1d', ts::timestamp) bucket, avg(v) avg from tn"},
+                    {"tn", "select timestamp_floor('1d', ts::date) bucket, avg(v) avg from tn"},
+                    {"t", "select timestamp_floor('1d', to_timezone(ts, 'Europe/Berlin')) bucket, avg(v) avg from t"},
+                    {"t", "select timestamp_floor('1d', ts) bucket, avg(v) avg from (select ts2 ts, v from t)"},
+                    {"t", "select timestamp_floor('1h', p.ts) bucket, avg(t.v) avg from t join " + TABLE1 + " p on t.v = p.v"},
+                    {"t", "select timestamp_floor('1d', timestamp_floor('1h', ts)) bucket, avg(v) avg from t"}
+            };
+            for (String[] shape : refused) {
+                assertTimestampFloorRejected(shape[0], shape[1], "timestamp_floor", AGGREGATING_TIMESTAMP_ERROR);
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorOverNestedSampleBy() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String hourly = "(select ts, sum(v) s from " + TABLE1 + " sample by 1h)";
+            final String daily = "(select ts, sum(v) s from " + TABLE1 + " sample by 1d)";
+            final String dailyByKey = "(select ts, k, sum(v) s from " + TABLE1 + " sample by 1d)";
+            final String[] queries = {
+                    "select timestamp_floor('1d', ts) ts, sum(s) s from " + hourly + " order by ts",
+                    "select timestamp_floor('1d', ts) ts, sum(s) s from " + hourly,
+                    "select timestamp_floor('1d', ts) ts, s from " + hourly + " order by ts",
+                    "select timestamp_floor('1d', ts) ts, sum(s) s from (select ts, sum(v) s from (select * from " + TABLE1 + " where v > 0) sample by 1h) order by ts",
+                    "select timestamp_floor('1M', ts) ts, sum(s) s from " + daily + " order by ts",
+                    "select timestamp_floor('1w', ts) ts, sum(s) s from " + daily + " order by ts",
+                    "select timestamp_floor('1y', ts) ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 3M) order by ts",
+                    "select timestamp_floor_utc('1h', ts, null, '00:30', null) ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 30m) order by ts",
+                    "select timestamp_floor_utc('1d', ts, null, null, 'Europe/Berlin') ts, sum(s) s from (select ts, sum(v) s from " + TABLE1
+                            + " sample by 1h align to calendar time zone 'Europe/Berlin') order by ts",
+                    "select ts, sum(s) s from " + hourly,
+                    "select timestamp_floor('1h', ts) ts, k, sum(s) s from " + dailyByKey + " order by ts",
+                    "select timestamp_floor('1h', ts) ts, k, sum(s) s from " + dailyByKey + " group by 1, k",
+                    "select timestamp_floor('1h', ts) ts, s from " + daily + " order by ts",
+                    "select timestamp_floor('1h', ts) ts, sum(s) s from (select ts, sum(v) s from (select * from " + TABLE1 + " where v > 0) sample by 1d) order by ts",
+                    "select timestamp_floor('1d', ts) ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 1h align to calendar time zone 'Europe/Berlin') order by ts",
+                    "select timestamp_floor('1h', ts) ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 1d align to calendar time zone 'Europe/Berlin') order by ts",
+                    "select timestamp_floor('1d', ts) ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 30m align to calendar time zone 'Asia/Kolkata') order by ts"
+            };
+            final char[] units = {'d', 'd', 'd', 'd', 'M', 'w', 'y', 'h', 'd', 'h', 'd', 'd', 'd', 'd', 'd', 'd', 'd'};
+            final String[] timeZones = {null, null, null, null, null, null, null, null, "Europe/Berlin", null, null, null, null, null, null, "Europe/Berlin", null};
+            final String[] offsets = {null, null, null, null, null, null, null, "00:30", null, null, null, null, null, null, null, null, null};
+            for (int i = 0; i < queries.length; i++) {
+                execute("create materialized view test" + i + " as (" + queries[i] + ") partition by day");
+                assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test" + i, queries[i], TABLE1, 1, units[i], timeZones[i], offsets[i]);
+                assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test" + i, queries[i], TABLE1, 1, units[i], timeZones[i], offsets[i]);
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorOfDeclaredTimestamp() throws Exception {
+        // A TIMESTAMP clause names the view's timestamp, whose bucketing is the grid, whichever bucketing comes first.
+        assertMemoryLeak(() -> {
+            execute("create table t (x int, ts2 timestamp, ts timestamp) timestamp(ts) partition by day wal");
+            final String hourOfOtherColumn = "select timestamp_floor('1h', ts2) a, timestamp_floor('1d', ts) ts, sum(x) s from t group by 1, 2";
+            execute("create materialized view hv as (" + hourOfOtherColumn + ") timestamp(ts) partition by day");
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "hv", hourOfOtherColumn, "t", 1, 'd', null, null);
+            final String monthOverDays = "select ts, timestamp_floor('1M', ts) m, sum(x) s from t sample by 1d";
+            execute("create materialized view mv as (" + monthOverDays + ") timestamp(m) partition by month");
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "mv", monthOverDays, "t", 1, 'M', null, null);
+
+            final String unbucketed = "select timestamp_floor('1h', ts2) a, ts, sum(x) s from t group by 1, 2";
+            final String sql = "create materialized view uv as (" + unbucketed + ") timestamp(ts) partition by day";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("timestamp(ts)") + "timestamp(".length(), AGGREGATING_TIMESTAMP_ERROR);
+            // the timestamp takes its days from below an explicit GROUP BY, out of the grid's reach
+            final String daysBelowGroupBy = "select timestamp_floor('1h', ts2) a, ts, sum(s) s from "
+                    + "(select timestamp_floor('1d', ts) ts, ts2, sum(x) s from t group by 1, 2) group by a, ts";
+            final String daysSql = "create materialized view dv as (" + daysBelowGroupBy + ") timestamp(ts) partition by day";
+            assertExceptionNoLeakCheck(daysSql, daysSql.indexOf("timestamp(ts)") + "timestamp(".length(), AGGREGATING_TIMESTAMP_ERROR);
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorOverNestedTimestampFloor() throws Exception {
+        // A timestamp_floor() of a column that a nested timestamp_floor() spells, as a grouping key or a projection,
+        // buckets the base timestamp as a timestamp_floor() over a nested SAMPLE BY does: the grid fits the nested
+        // buckets, or takes them when each of them holds whole grid buckets.
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String hourly = "(select timestamp_floor('1h', ts) t, sum(v) s from " + TABLE1 + " group by 1)";
+            final String[] queries = {
+                    "select timestamp_floor('1d', t) ts, sum(s) s from " + hourly + " order by ts",
+                    "select timestamp_floor('1h', t) ts, sum(s) s from (select timestamp_floor('1d', ts) t, sum(v) s from " + TABLE1 + " group by 1) order by ts",
+                    "select timestamp_floor('1h', x) ts, avg(v) avg from (select timestamp_floor('1d', ts) x, v from " + TABLE1 + ") order by ts",
+                    "select timestamp_floor_utc('1d', t, null, null, 'Europe/Berlin') ts, sum(s) s from " + hourly + " order by ts",
+                    "select timestamp_floor_utc('2h', t, null, '00:30', null) ts, sum(s) s from (select timestamp_floor_utc('1h', ts, null, '00:30', null) t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "select timestamp_floor('15m', t) ts, sum(s) s from (select timestamp_floor_utc('1d', ts, null, '+01:00', null) t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "select ts, sum(s) s from (select timestamp_floor('1h', ts) ts, sum(v) s from " + TABLE1 + " group by 1 order by 1) sample by 1d"
+            };
+            final int[] intervals = {1, 1, 1, 1, 2, 1, 1};
+            final char[] units = {'d', 'd', 'd', 'd', 'h', 'd', 'd'};
+            final String[] timeZones = {null, null, null, "Europe/Berlin", null, null, null};
+            final String[] offsets = {null, null, null, null, "00:30", "+01:00", null};
+            for (int i = 0; i < queries.length; i++) {
+                execute("create materialized view test" + i + " as (" + queries[i] + ") partition by day");
+                assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test" + i, queries[i], TABLE1, intervals[i], units[i], timeZones[i], offsets[i]);
+                assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test" + i, queries[i], TABLE1, intervals[i], units[i], timeZones[i], offsets[i]);
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorOverNestedTimestampFloorRejected() throws Exception {
+        // A nested timestamp_floor() carries its grid under the rules of the grid's own: aligned buckets, no from
+        // origin, and no local time zone.
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1d', t) ts, sum(s) s from (select timestamp_floor_utc('1h', ts, null, '00:30', null) t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "'1h'",
+                    "the materialized view's sampling interval and a nested timestamp_floor_utc() interval must have aligned buckets, one evenly dividing the other"
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor_utc('1d', t, null, null, 'Asia/Kolkata') ts, sum(s) s from (select timestamp_floor('1h', ts) t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "'1h'",
+                    "the materialized view's sampling interval and a nested timestamp_floor() interval must have aligned buckets, one evenly dividing the other"
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1d', t) ts, sum(s) s from (select timestamp_floor('1h', ts, '2024-01-01T00:20:00.000000Z', null, null) t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "'2024-01-01T00:20:00.000000Z'",
+                    "timestamp_floor() in a materialized view does not support a from origin, use the offset argument"
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1d', t) ts, sum(s) s from (select timestamp_floor('1h', ts, null, null, 'Europe/Berlin') t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "'Europe/Berlin'",
+                    "timestamp_floor() with a time zone floors to local time, use timestamp_floor_utc() in a materialized view"
+            );
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorOverNestedSampleByRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String message = "the materialized view's sampling interval and a nested SAMPLE BY interval must have aligned buckets, one evenly dividing the other";
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1d', ts) ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 5h) order by ts",
+                    "5h)",
+                    message
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('2h', ts) ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 1h align to calendar with offset '00:30') order by ts",
+                    "1h align",
+                    message
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1y', ts) ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 5M) order by ts",
+                    "5M)",
+                    message
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1M', ts) ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 1w) order by ts",
+                    "1w)",
+                    message
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1d', ts) ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 1h align to calendar time zone 'Asia/Kolkata') order by ts",
+                    "1h align",
+                    message
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1h', ts) ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 1d align to calendar time zone 'Asia/Kolkata') order by ts",
+                    "1d align",
+                    message
+            );
+            for (String zone : new String[]{"Europe/Berlin", "Europe/Helsinki"}) {
+                assertTimestampFloorRejected(
+                        TABLE1,
+                        "select ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 2h align to calendar time zone '" + zone + "') "
+                                + "sample by 1d align to calendar time zone '" + zone + "'",
+                        "2h align",
+                        message
+                );
+            }
+            // Berlin skips 02:30 on the spring-forward day, so that day starts at the shift instant, 01:00Z, inside an hour from :30.
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor_utc('1d', ts, null, '02:30', 'Europe/Berlin') ts, sum(s) s from (select ts, sum(v) s from " + TABLE1
+                            + " sample by 1h align to calendar with offset '00:30') order by ts",
+                    "1h align",
+                    message
+            );
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorRuntimeConstantArguments() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String message = "timestamp_floor_utc() in a materialized view requires a constant offset and time zone";
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor_utc('1d', ts, null, null, current_user()) bucket, avg(v) avg from " + TABLE1 + " group by 1",
+                    "current_user",
+                    message
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor_utc('1d', ts, null, current_user(), 'Europe/Berlin') bucket, avg(v) avg from " + TABLE1,
+                    "current_user",
+                    message
+            );
         });
     }
 
@@ -960,25 +1291,23 @@ public class CreateMatViewTest extends AbstractCairoTest {
     @Test
     public void testCreateMatViewNoDesignatedTimestamp() throws Exception {
         assertMemoryLeak(() -> {
-            execute("create table stocks_d1_ohlcv (" +
-                    "ts timestamp, ticker symbol, close double" +
-                    ") timestamp(ts) partition by day WAL");
-
-            final String query =
-                    """
-                              WITH t1 AS (
-                                SELECT ts, ticker, greatest(close, close + 1) as close
-                                FROM stocks_d1_ohlcv
-                              )
-                              SELECT ts, ticker, avg(close) as avg
-                              FROM t1
-                              SAMPLE BY 1d
-                              ORDER BY ticker, ts
-                            """;
-            assertQuery("create materialized view test_view as (" + query + ") partition by month")
+            execute("CREATE TABLE stocks_d1_ohlcv (ts TIMESTAMP, ticker SYMBOL, close DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String create = """
+                    CREATE MATERIALIZED VIEW test_view AS (
+                        WITH t1 AS (
+                            SELECT ts, ticker, greatest(close, close + 1) AS close
+                            FROM stocks_d1_ohlcv
+                        )
+                        SELECT ticker, avg(close) AS avg
+                        FROM t1
+                        SAMPLE BY 1d
+                        ORDER BY ticker
+                    ) PARTITION BY MONTH
+                    """;
+            assertQuery(create)
                     .noLeakCheck()
-                    .fails(39, "materialized view query is required to have designated timestamp");
-            assertNull(getMatViewDefinition("testView"));
+                    .fails(create.indexOf('(') + 1, "materialized view query is required to have designated timestamp");
+            assertNull(getMatViewDefinition("test_view"));
         });
     }
 
@@ -1358,6 +1687,27 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewRejectsSampleByTimestampNotSelected() throws Exception {
+        // SAMPLE BY buckets the column TIMESTAMP(...) names after the table, which the select list has to carry, not the
+        // table's designated timestamp: selecting ts1 does not stand in for ts2. The error names ts2 and points at the
+        // SELECT that leaves it out.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE y (x1 INT, s SYMBOL, ts1 TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts1) PARTITION BY DAY WAL");
+            final String[] refused = {
+                    "CREATE MATERIALIZED VIEW y_view AS (SELECT ts1, sum(x1) AS sum_x1 FROM y TIMESTAMP(ts2) SAMPLE BY 1h) PARTITION BY DAY",
+                    "CREATE MATERIALIZED VIEW y_view AS (SELECT s, sum(x1) AS sum_x1 FROM y TIMESTAMP(ts2) SAMPLE BY 1h) PARTITION BY DAY"
+            };
+            for (String sql : refused) {
+                assertQuery(sql).noLeakCheck().fails(
+                        sql.indexOf("SELECT"),
+                        "TIMESTAMP column does not exist or not present in select list [name=ts2]"
+                );
+                assertNull(engine.getTableTokenIfExists("y_view"));
+            }
+        });
+    }
+
+    @Test
     public void testCreateMatViewRewrittenSampleBy() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
@@ -1393,6 +1743,99 @@ public class CreateMatViewTest extends AbstractCairoTest {
             assertQuery("create materialized view test as (" + query + ") partition by day")
                     .noLeakCheck()
                     .fails(84, "ALIGN TO FIRST OBSERVATION on base table is not supported for materialized views: " + TABLE1);
+        });
+    }
+
+    @Test
+    public void testCreateMatViewSampleByBindVariableTimeZone() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "Europe/Berlin");
+            final String query = "select ts, avg(v) avg from (select ts, v from " + TABLE1 + " where v > 0) sample by 1h align to calendar time zone $1";
+            assertQuery("create materialized view test as (" + query + ")")
+                    .noLeakCheck()
+                    .fails(141, "SAMPLE BY in a materialized view requires a constant offset and time zone");
+            assertNull(getMatViewDefinition("test"));
+        });
+    }
+
+    @Test
+    public void testCreateMatViewSampleByConstantTimeZoneAndOffset() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+
+            final String folded = "select ts, avg(v) avg from " + TABLE1 + " where ts in '2024' sample by 1d align to calendar " +
+                    "time zone concat('Europe/', 'Berlin') with offset concat('00:', '45')";
+            execute("create materialized view test1 as (" + folded + ") partition by day");
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test1", folded, TABLE1, 1, 'd', "Europe/Berlin", "00:45");
+            assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test1", folded, TABLE1, 1, 'd', "Europe/Berlin", "00:45");
+
+            final String nulls = "select ts, avg(v) avg from (select ts, v from " + TABLE1 + " where v > 0) sample by 1d align to calendar " +
+                    "time zone null with offset null";
+            execute("create materialized view test2 as (" + nulls + ") partition by day");
+            final MatViewDefinition definition = getMatViewDefinition("test2");
+            assertNotNull(definition);
+            assertNull(definition.getTimeZone());
+            assertEquals("00:00", definition.getTimeZoneOffset());
+        });
+    }
+
+    @Test
+    public void testCreateMatViewSampleByCteOrderedByKey() throws Exception {
+        // The view takes its timestamp from the SAMPLE BY bucket it selects, over a CTE as over the table, in any
+        // output order.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE stocks_d1_ohlcv (ts TIMESTAMP, ticker SYMBOL, close DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO stocks_d1_ohlcv VALUES
+                        ('2024-01-01T10:00:00.000000Z', 'A', 1.0),
+                        ('2024-01-01T11:00:00.000000Z', 'B', 5.0),
+                        ('2024-01-01T12:00:00.000000Z', 'A', 3.0),
+                        ('2024-01-02T09:00:00.000000Z', 'A', 7.0)
+                    """);
+            execute("""
+                    CREATE MATERIALIZED VIEW test_view AS (
+                        WITH t1 AS (
+                            SELECT ts, ticker, greatest(close, close + 1) AS close
+                            FROM stocks_d1_ohlcv
+                        )
+                        SELECT ts, ticker, avg(close) AS avg
+                        FROM t1
+                        SAMPLE BY 1d
+                        ORDER BY ticker, ts
+                    ) PARTITION BY MONTH
+                    """);
+            drainQueues();
+            assertQuery("SELECT * FROM test_view ORDER BY ts, ticker")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tticker\tavg
+                            2024-01-01T00:00:00.000000Z\tA\t3.0
+                            2024-01-01T00:00:00.000000Z\tB\t6.0
+                            2024-01-02T00:00:00.000000Z\tA\t8.0
+                            """);
+            // B's close of 9.0 reads 10.0, which moves its 2024-01-01 average to 8.0, and C opens 2024-01-03
+            execute("""
+                    INSERT INTO stocks_d1_ohlcv VALUES
+                        ('2024-01-01T13:00:00.000000Z', 'B', 9.0),
+                        ('2024-01-03T08:00:00.000000Z', 'C', 2.0)
+                    """);
+            drainQueues();
+            assertQuery("SELECT * FROM test_view ORDER BY ts, ticker")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tticker\tavg
+                            2024-01-01T00:00:00.000000Z\tA\t3.0
+                            2024-01-01T00:00:00.000000Z\tB\t8.0
+                            2024-01-02T00:00:00.000000Z\tA\t8.0
+                            2024-01-03T00:00:00.000000Z\tC\t3.0
+                            """);
         });
     }
 
@@ -1475,6 +1918,178 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewSampleByNestedNonConstantAlignment() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String message = "SAMPLE BY in a materialized view requires a constant offset and time zone";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "Europe/Berlin");
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select ts, sum(s) s from (select ts, sum(v) s from (select * from " + TABLE1 + " where v > 0) "
+                            + "sample by 1h align to calendar time zone $1) sample by 1d",
+                    "$1",
+                    message
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 1h align to calendar time zone 'Asia/Kolkata') "
+                            + "sample by 1d align to calendar time zone $1",
+                    "$1",
+                    message
+            );
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "00:30");
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select ts, sum(s) s from (select ts, sum(v) s from (select * from " + TABLE1 + " where v > 0) "
+                            + "sample by 1h align to calendar with offset $1) sample by 1d",
+                    "$1",
+                    "non-deterministic function cannot be used in materialized view: coalesce"
+            );
+        });
+    }
+
+    @Test
+    public void testCreateMatViewSampleByNestedSampleBy() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String[] queries = {
+                    "select ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 1h) sample by 1d",
+                    "select ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 1d) sample by 1h",
+                    "select ts, sum(s) s from (select ts, sum(v) s from (select * from " + TABLE1 + " where v > 0) sample by 1d) sample by 1h"
+            };
+            for (int i = 0; i < queries.length; i++) {
+                execute("create materialized view test" + i + " as (" + queries[i] + ") partition by day");
+                assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test" + i, queries[i], TABLE1, 1, 'd', null, null);
+            }
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select ts, sum(s) s from (select ts, sum(v) s from " + TABLE1 + " sample by 5h) sample by 1d",
+                    "5h)",
+                    "the materialized view's sampling interval and a nested SAMPLE BY interval must have aligned buckets, one evenly dividing the other"
+            );
+        });
+    }
+
+    @Test
+    public void testCreateMatViewSampleByNestedTimeZoneWithOffset() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+
+            final String bucket = "select * from (select ts, avg(v) avg from " + TABLE1 + " where ts in '2024' " +
+                    "sample by 1h align to calendar time zone 'Europe/Berlin' with offset '00:15')";
+            execute("create materialized view test1 as (" + bucket + ") partition by day");
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test1", bucket, TABLE1, 1, 'h', "Europe/Berlin", "00:15");
+            assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test1", bucket, TABLE1, 1, 'h', "Europe/Berlin", "00:15");
+
+            final String cursor = "select * from (select ts, avg(v) avg from (select ts, v from " + TABLE1 + " where v > 0) " +
+                    "sample by 1h align to calendar time zone 'Europe/Berlin' with offset '00:30')";
+            execute("create materialized view test2 as (" + cursor + ") partition by day");
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test2", cursor, TABLE1, 1, 'h', "Europe/Berlin", "00:30");
+            assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test2", cursor, TABLE1, 1, 'h', "Europe/Berlin", "00:30");
+
+            final String period = "select * from (select ts, avg(v) avg from " + TABLE1 + " sample by 1h align to calendar time zone 'Europe/Berlin')";
+            execute("create materialized view test3 refresh period(sample by interval) as (" + period + ") partition by day");
+            final MatViewDefinition definition = getMatViewDefinition("test3");
+            assertNotNull(definition);
+            assertEquals("Europe/Berlin", definition.getTimeZone());
+            assertEquals("Europe/Berlin", definition.getTimerTimeZone());
+            assertEquals(1, definition.getPeriodLength());
+            assertEquals('h', definition.getPeriodLengthUnit());
+        });
+    }
+
+    @Test
+    public void testCreateMatViewSampleByOrderedOutput() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String desc = "SELECT ts, k, avg(v) avg_v FROM " + TABLE1 + " SAMPLE BY 30s ORDER BY ts DESC";
+            final String aliasDesc = "SELECT ts AS bucket, k, avg(v) avg_v FROM " + TABLE1 + " SAMPLE BY 30s ORDER BY bucket DESC";
+            final String byKey = "SELECT ts, k, avg(v) avg_v FROM " + TABLE1 + " SAMPLE BY 30s ORDER BY k";
+            final String outerDesc = "SELECT * FROM (SELECT ts, k, avg(v) avg_v FROM " + TABLE1 + " SAMPLE BY 30s) ORDER BY ts DESC";
+            execute("CREATE MATERIALIZED VIEW desc_day AS (" + desc + ") PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW desc_default AS (" + desc + ")");
+            execute("CREATE MATERIALIZED VIEW alias_desc AS (" + aliasDesc + ") PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW by_key AS (" + byKey + ")");
+            execute("CREATE MATERIALIZED VIEW outer_desc AS (" + outerDesc + ") PARTITION BY DAY");
+
+            assertQuery0("ts\tk\tavg_v\n", "desc_day", "ts");
+            assertQuery0("ts\tk\tavg_v\n", "desc_default", "ts");
+            assertQuery0("bucket\tk\tavg_v\n", "alias_desc", "bucket");
+            assertQuery0("ts\tk\tavg_v\n", "by_key", "ts");
+            assertQuery0("ts\tk\tavg_v\n", "outer_desc", "ts");
+            try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("desc_default"))) {
+                assertEquals(PartitionBy.DAY, metadata.getPartitionBy());
+            }
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "desc_day", desc, TABLE1, 30, 's', null, null);
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "desc_default", desc, TABLE1, 30, 's', null, null);
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "alias_desc", aliasDesc, TABLE1, 30, 's', null, null);
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "by_key", byKey, TABLE1, 30, 's', null, null);
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "outer_desc", outerDesc, TABLE1, 30, 's', null, null);
+        });
+    }
+
+    @Test
+    public void testCreateMatViewSampleBySubQueryOrderByTimestampDesc() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            // The view takes its timestamp from the SAMPLE BY bucket it selects, over a sub-query as over the table.
+            final String query = "SELECT ts, k, avg(v) avg_v FROM (SELECT * FROM " + TABLE1 + " WHERE v > 0) SAMPLE BY 30s ORDER BY ts DESC";
+            execute("CREATE MATERIALIZED VIEW test AS (" + query + ") PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW test_default AS (" + query + ")");
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 30, 's', null, null);
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test_default", query, TABLE1, 30, 's', null, null);
+            drainQueues();
+            final String expected = """
+                    ts\tk\tavg_v
+                    1970-01-01T00:00:00.000000Z\tk1\t1.0
+                    1970-01-01T00:00:00.000000Z\tk2\t2.0
+                    1970-01-01T00:00:30.000000Z\tk3\t3.0
+                    1970-01-01T00:00:30.000000Z\tk4\t4.0
+                    1970-01-01T00:00:30.000000Z\tk5\t5.0
+                    1970-01-01T00:01:00.000000Z\tk6\t6.0
+                    1970-01-01T00:01:00.000000Z\tk7\t7.0
+                    1970-01-01T00:01:00.000000Z\tk8\t8.0
+                    """;
+            for (String view : new String[]{"test", "test_default"}) {
+                assertQuery("SELECT * FROM " + view + " ORDER BY ts, k")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns(expected);
+            }
+            // k1's 10 moves its first bucket's average to 5.5, k3's 0 fails the filter, and k9 opens the 90s bucket
+            execute("""
+                    INSERT INTO %s VALUES
+                        ('1970-01-01T00:00:20.000000Z', 'k1', 'k2_1', 10),
+                        ('1970-01-01T00:00:40.000000Z', 'k3', 'k2_3', 0),
+                        ('1970-01-01T00:01:30.000000Z', 'k9', 'k2_9', 9)
+                    """.formatted(TABLE1));
+            drainQueues();
+            final String refreshed = """
+                    ts\tk\tavg_v
+                    1970-01-01T00:00:00.000000Z\tk1\t5.5
+                    1970-01-01T00:00:00.000000Z\tk2\t2.0
+                    1970-01-01T00:00:30.000000Z\tk3\t3.0
+                    1970-01-01T00:00:30.000000Z\tk4\t4.0
+                    1970-01-01T00:00:30.000000Z\tk5\t5.0
+                    1970-01-01T00:01:00.000000Z\tk6\t6.0
+                    1970-01-01T00:01:00.000000Z\tk7\t7.0
+                    1970-01-01T00:01:00.000000Z\tk8\t8.0
+                    1970-01-01T00:01:30.000000Z\tk9\t9.0
+                    """;
+            for (String view : new String[]{"test", "test_default"}) {
+                assertQuery("SELECT * FROM " + view + " ORDER BY ts, k")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns(refreshed);
+            }
+        });
+    }
+
+    @Test
     public void testCreateMatViewSampleByTimeZone() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
@@ -1517,6 +2132,16 @@ public class CreateMatViewTest extends AbstractCairoTest {
             assertQuery0("ts\tavg\n", "test", "ts");
             assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 1, 'd', tz, offset);
             assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 1, 'd', tz, offset);
+        });
+    }
+
+    @Test
+    public void testCreateMatViewSampleByUnderscoreStride() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String query = "select ts, avg(v) avg from " + TABLE1 + " sample by 1_000s";
+            execute("create materialized view test as (" + query + ") partition by day");
+            assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 1000, 's', null, null);
         });
     }
 
@@ -3366,6 +3991,14 @@ public class CreateMatViewTest extends AbstractCairoTest {
                 .expectSize()
                 .noLeakCheck()
                 .returns(expected);
+    }
+
+    private void assertTimestampFloorRejected(String baseTableName, String query, String offender, String message) throws Exception {
+        final String prefix = "create materialized view test with base " + baseTableName + " as (";
+        assertQuery(prefix + query + ") partition by day")
+                .noLeakCheck()
+                .fails(prefix.length() + query.indexOf(offender), message);
+        assertNull(getMatViewDefinition("test"));
     }
 
     private void createTable(String tableName, boolean walEnabled, String timestampType) throws SqlException {

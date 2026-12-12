@@ -247,9 +247,8 @@ public final class LiveViewCheckpointSegmentChangeSet implements QuietCloseable 
             if (start == Long.MIN_VALUE || end == Numbers.LONG_NULL || end > activeSegmentStart) {
                 // An open-below start is a refusal rather than a floor - the plan reports it
                 // for a row under a non-zero alignment origin or in the first aligned bucket
-                // above it, and for a zone floor a transition makes non-monotone, and it
-                // comes with a finite end often enough that reading the end alone is not
-                // enough. Installed as a floor it would swallow every row below that end,
+                // above it, and it comes with a finite end often enough that reading the end
+                // alone is not enough. Installed as a floor it would swallow every row below that end,
                 // however far back, and nest the segments those rows belong to inside it. No
                 // representable segment end is H = EOF, which no localized repair can stand
                 // on; an end above the active segment's start means the arithmetic does not

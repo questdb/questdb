@@ -25,17 +25,38 @@
 package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.constants.DoubleConstant;
+import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
 public class GeomeanDoubleGroupByFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
+        // the geometric mean of a constant is the constant, which a function of another class returns
+        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE
+                | (args.getQuick(0).isConstant() ? 0 : HashJoinGroupByAggregates.fusibleOver(args, ColumnType.DOUBLE));
+    }
+
+    @Override
+    public int getSampleByFlags() {
+        return GroupByFunction.SAMPLE_BY_FILL_VALUE
+                | GroupByFunction.SAMPLE_BY_FILL_NONE
+                | GroupByFunction.SAMPLE_BY_FILL_NULL
+                | GroupByFunction.SAMPLE_BY_FILL_PREVIOUS;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
 
     @Override
     public String getSignature() {
@@ -56,19 +77,6 @@ public class GeomeanDoubleGroupByFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) {
         final Function arg = args.getQuick(0);
-
-        // If argument is constant, return constant directly
-        // geomean(c) = c for any positive constant c
-        if (arg.isConstant()) {
-            final double value = arg.getDouble(null);
-            if (Numbers.isNull(value) || value <= 0) {
-                Misc.freeObjList(args);
-                return DoubleConstant.NULL;
-            }
-            Misc.freeObjList(args);
-            return new DoubleConstant(value);
-        }
-
-        return new GeomeanDoubleGroupByFunction(arg);
+        return arg.isConstant() ? new GeomeanConstantGroupByFunction(arg) : new GeomeanDoubleGroupByFunction(arg);
     }
 }

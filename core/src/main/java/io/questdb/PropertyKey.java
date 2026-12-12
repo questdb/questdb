@@ -313,6 +313,7 @@ public enum PropertyKey implements ConfigPropertyKey {
     CAIRO_SQL_SUBSAMPLE_MAX_ROWS("cairo.sql.subsample.max.rows"),
     CAIRO_SQL_ANALYTIC_STORE_PAGE_SIZE("cairo.sql.analytic.store.page.size"),
     CAIRO_SQL_WINDOW_MAX_RECURSION("cairo.sql.window.max.recursion"),
+    CAIRO_SQL_EXPRESSION_MAX_DEPTH("cairo.sql.expression.max.depth"),
     CAIRO_SQL_WINDOW_STORE_PAGE_SIZE("cairo.sql.window.store.page.size"),
     CAIRO_SQL_ANALYTIC_STORE_MAX_PAGES("cairo.sql.analytic.store.max.pages"),
     CAIRO_SQL_WINDOW_STORE_MAX_PAGES("cairo.sql.window.store.max.pages"),
@@ -333,6 +334,8 @@ public enum PropertyKey implements ConfigPropertyKey {
     CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE("cairo.sql.interval.max.intervals.after.merge"),
     CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD("cairo.sql.interval.incremental.merge.threshold"),
     CAIRO_SQL_LEGACY_OPERATOR_PRECEDENCE("cairo.sql.legacy.operator.precedence"),
+    CAIRO_SQL_LEGACY_PLANNER_ENABLED("cairo.sql.legacy.planner.enabled"),
+    // nothing reads it; PropertyValidator accepts it as deprecated, so a server.conf that sets it still starts
     CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION("cairo.sql.legacy.union.column.propagation"),
     CAIRO_O3_TXN_SCOREBOARD_ENTRY_COUNT("cairo.o3.txn.scoreboard.entry.count"),
     CAIRO_LATEST_ON_QUEUE_CAPACITY("cairo.latestby.queue.capacity"),

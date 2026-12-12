@@ -48,10 +48,9 @@ import io.questdb.std.Os;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.RecordFreer, RecordCursor {
+class AsyncFilteredRecordCursor implements AbstractAsyncFilteredRecordCursorFactory.RecordFreer, RecordCursor {
     private static final Log LOG = LogFactory.getLog(AsyncFilteredRecordCursor.class);
     private final int defaultDispatchLimit;
-    private final Function filter;
     // Used for random access: we may have to deserialize Parquet page frame.
     private final PageFrameMemoryPool frameMemoryPool;
     private final boolean hasDescendingOrder;
@@ -86,7 +85,6 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
             Misc.free(frameMemoryPool);
             throw th;
         }
-        this.filter = filter;
         this.hasDescendingOrder = scanDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
         this.record = record;
         this.frameMemoryPool = frameMemoryPool;
@@ -333,8 +331,8 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
     @Override
     public void toTop() {
         collectCursor(false);
-        filter.toTop();
         frameSequence.toTop();
+        ((AsyncFilterAtom) frameSequence.getAtom()).toTop();
         rowsRemaining = ogRowsRemaining;
         // Don't reset frameLimit here since its value is used to prepare frame sequence for dispatch only once.
         frameIndex = -1;

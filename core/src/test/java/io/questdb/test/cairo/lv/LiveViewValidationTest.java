@@ -29,11 +29,14 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.lv.LiveViewInstance;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Chars;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.lv.LiveViewDefinition;
 import io.questdb.std.Files;
+import io.questdb.std.ObjList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
@@ -56,7 +59,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * when it sits in a WHERE that admits or drops rows). CREATE therefore rejects
  * non-deterministic functions in the projection, the WHERE filter and window-function
  * arguments - the same guard materialized views arm around their SELECT. (The ANCHOR
- * EXPRESSION is validated separately by validateAnchorPurity and is not covered here.)
+ * EXPRESSION has checks of its own, see LiveViewCompileErrorPositionTest.)
  */
 public class LiveViewValidationTest extends AbstractCairoTest {
 
@@ -163,7 +166,7 @@ public class LiveViewValidationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
 
-            // Single-partition OVER () - the O(1)-state hole validateLiveViewAnchors
+            // Single-partition OVER () - the O(1)-state hole the bare-unbounded rule
             // leaves open for non-ranking shapes.
             assertUnanchoredRankingRejected("SELECT ts, x, row_number() OVER () AS rn FROM base", "row_number");
             assertUnanchoredRankingRejected("SELECT ts, x, row_number() OVER (ORDER BY ts) AS rn FROM base", "row_number");
@@ -206,9 +209,9 @@ public class LiveViewValidationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x INT, y DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
 
-            // The single-partition hole validateLiveViewAnchors leaves open for
-            // O(1)-state windows: no PARTITION BY, so its bare-unbounded rule
-            // never fires, and the frame is the unbounded default.
+            // The single-partition hole the bare-unbounded rule leaves open for
+            // O(1)-state windows: no PARTITION BY, so it never fires, and the
+            // frame is the unbounded default.
             assertUnboundedFrameStartRejected("SELECT ts, x, sum(x) OVER () AS s FROM base", "sum");
             assertUnboundedFrameStartRejected("SELECT ts, x, avg(x) OVER (ORDER BY ts) AS a FROM base", "avg");
             // Case-insensitive token match.
@@ -427,6 +430,46 @@ public class LiveViewValidationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateRejectsASelectOverAnotherTableThanItsBase() throws Exception {
+        // A RENAME that swaps another table in under the base table's name after CREATE resolves the base, and before
+        // it compiles the SELECT, leaves the SELECT reading a table the view is not declared over. Both planners
+        // compile it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE other (ts TIMESTAMP, sym SYMBOL, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String sql = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM BEGINNING AS "
+                    + "SELECT ts, sym, avg(px) OVER (PARTITION BY sym ORDER BY ts ROWS 2 PRECEDING) a FROM base";
+            for (String isLegacyPlanner : new String[]{"false", "true"}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, isLegacyPlanner);
+                try (BaseSwappingExecutionContext context = new BaseSwappingExecutionContext()) {
+                    try {
+                        execute(sql, context);
+                        Assert.fail("CREATE must fail under legacy planner " + isLegacyPlanner);
+                    } catch (SqlException e) {
+                        Assert.assertEquals("live view select must read from the declared base table", Chars.toString(e.getFlyweightMessage()));
+                        Assert.assertEquals(sql.indexOf(" lv ") + 1, e.getPosition());
+                    }
+                    Assert.assertTrue(context.isSwapped);
+                }
+                Assert.assertNull(engine.getTableTokenIfExists("lv"));
+                Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
+                for (String table : new String[]{"base", "other"}) {
+                    final ObjList<LiveViewInstance> views = new ObjList<>();
+                    engine.getLiveViewRegistry().getViewsForBaseTable(table, views);
+                    Assert.assertEquals(0, views.size());
+                }
+            }
+            // the swaps cancel out, and the view creates over the base table
+            execute(sql);
+            final ObjList<LiveViewInstance> views = new ObjList<>();
+            engine.getLiveViewRegistry().getViewsForBaseTable("base", views);
+            Assert.assertEquals(1, views.size());
+            Assert.assertEquals("lv", views.getQuick(0).getDefinition().getViewName());
+            Assert.assertEquals(engine.getTableTokenIfExists("base"), views.getQuick(0).getDefinition().getBaseTableToken());
+        });
+    }
+
+    @Test
     public void testCreateRejectedWhenLiveViewsDisabled() throws Exception {
         // Parity with materialized views (CreateMatViewTest#testCreateMatViewDisabled): when the
         // feature is turned off, CREATE is rejected at parse time rather than silently creating a
@@ -513,11 +556,11 @@ public class LiveViewValidationTest extends AbstractCairoTest {
     @Test
     public void testExplainCreateLiveViewPlanMatchesTheRealCreate() throws Exception {
         // A plan is only useful if it is the plan the real CREATE compiles. Every
-        // isLiveViewCompile() consumer sits in the code generator - here, WhereClauseParser's
-        // useIndexedSymbolFilters, which a live view must suppress: its refresh reads raw WAL
-        // segments, which carry no symbol index. Arming the flag only around optimiser.optimise()
-        // left it false at codegen, so EXPLAIN printed an "Index forward scan" that the real
-        // CREATE never generates.
+        // isLiveViewCompile() consumer that matters here sits in the code generator:
+        // ScanFactoryGenerator skips indexed-symbol key extraction, which a live view must
+        // suppress because its refresh reads raw WAL segments, which carry no symbol index. With
+        // the flag unarmed at code generation, EXPLAIN would print an "Index forward scan" that
+        // the real CREATE never generates.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL INDEX, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final String body = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS "
@@ -753,6 +796,21 @@ public class LiveViewValidationTest extends AbstractCairoTest {
             assertLiveViewCreateRejected("SELECT ts, x, now() AS r, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM base", "now");
             assertLiveViewCreateRejected("SELECT ts, x, systimestamp() AS r, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM base", "systimestamp");
             assertLiveViewCreateRejected("SELECT ts, x, sysdate() AS r, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM base", "sysdate");
+        });
+    }
+
+    @Test
+    public void testRejectTableFunctionBeforeItsArguments() throws Exception {
+        // the parser refuses a table function in FROM, joined or alone, before the compiler reads its arguments
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x INT, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String frame = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS SELECT ts, x, "
+                    + "count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM ";
+            final String joined = frame + "base CROSS JOIN generate_series(now(), now(), 1)";
+            assertExceptionNoLeakCheck(joined, joined.indexOf("CROSS"), "live view requires a single base table in FROM clause");
+            final String alone = frame + "generate_series(now_ns(), now_ns(), 1)";
+            assertExceptionNoLeakCheck(alone, alone.indexOf("generate_series"), "live view requires a single base table in FROM clause");
+            Assert.assertNull(engine.getTableTokenIfExists("lv"));
         });
     }
 
@@ -1345,6 +1403,32 @@ public class LiveViewValidationTest extends AbstractCairoTest {
                     "position " + pos + " must point at '" + offendingToken + "' in: " + fullSql,
                     pos >= 0 && fullSql.startsWith(offendingToken, pos)
             );
+        }
+    }
+
+    // Swaps the tables base and other when the compile CREATE makes of the SELECT of a live view resolves base, as a
+    // concurrent RENAME would.
+    private static final class BaseSwappingExecutionContext extends SqlExecutionContextImpl {
+        private boolean isSwapped;
+
+        private BaseSwappingExecutionContext() {
+            super(engine, 1);
+            with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+        }
+
+        @Override
+        public TableToken getTableTokenIfExists(CharSequence tableName) {
+            if (!isSwapped && isLiveViewCreateCompile() && Chars.equalsIgnoreCase("base", tableName)) {
+                isSwapped = true;
+                try {
+                    execute("RENAME TABLE base TO swap");
+                    execute("RENAME TABLE other TO base");
+                    execute("RENAME TABLE swap TO other");
+                } catch (SqlException e) {
+                    throw new AssertionError(e);
+                }
+            }
+            return super.getTableTokenIfExists(tableName);
         }
     }
 }

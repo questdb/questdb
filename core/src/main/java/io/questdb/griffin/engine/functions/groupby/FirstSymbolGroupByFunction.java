@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -46,6 +47,7 @@ import org.jetbrains.annotations.TestOnly;
 
 public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupByFunction, UnaryFunction {
     protected final SymbolFunction arg;
+    private final NullIncludingSymbolTable.Slot staticSymbolTable = new NullIncludingSymbolTable.Slot();
     protected int valueIndex;
     // A view of its own: first(s) and last(s) would otherwise resolve through the one reader of
     // column s and rebind each other's values inside nullif(first(s), last(s)) and alike.
@@ -58,6 +60,7 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     @Override
     public void close() {
         UnaryFunction.super.close();
+        staticSymbolTable.clear();
         symbolTable = Misc.freeIfCloseable(symbolTable);
     }
 
@@ -100,7 +103,8 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
 
     @Override
     public @Nullable StaticSymbolTable getStaticSymbolTable() {
-        return arg.getStaticSymbolTable();
+        // Empty windows, empty aggregates and SAMPLE BY FILL(NULL) synthesize NULL even when the source has none.
+        return staticSymbolTable.getOrWrap(arg.getStaticSymbolTable());
     }
 
     @Override
@@ -169,7 +173,8 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     public @Nullable SymbolTable newSymbolTable() {
         // this implementation does not have its own symbol table
         // it fully relies on the argument
-        return arg.newSymbolTable();
+        final SymbolTable table = arg.newSymbolTable();
+        return arg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
     }
 
     @Override

@@ -25,21 +25,62 @@
 package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class EqIPv4StrFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression strExpr = args.getQuick(1);
+        if (strExpr instanceof ConstantExpression constant) {
+            switch (ColumnType.tagOf(constant.getDataType())) {
+                case ColumnType.NULL -> {
+                }
+                case ColumnType.VARCHAR -> SqlUtil.implicitCastStrAsIPv4(constant.getVarcharValue());
+                default -> SqlUtil.implicitCastStrAsIPv4(constant.getStr());
+            }
+            return null;
+        }
+        if (strExpr.isRuntimeConstant()) {
+            return null;
+        }
+        throw SqlException.$(argPositions.getQuick(1), "STRING constant expected");
+    }
+
+
+    /**
+     * Both arguments read as IPv4, text that parses to NULL included: NULL equals NULL and no other value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.equalityAs(args, argValues, ColumnType.IPv4);
+    }
+
     @Override
     public String getSignature() {
         return "=(XS)";
@@ -61,19 +102,31 @@ public class EqIPv4StrFunctionFactory implements FunctionFactory {
         Function ipv4Func = args.getQuick(0);
         int strFuncPosition = argPositions.getQuick(1);
         Function strFunc = args.getQuick(1);
+        final int ipv4 = constantIPv4(strFunc, strFuncPosition);
         if (strFunc.isConstant()) {
-            int ipv4 = strFunc.getIPv4(null);
             Misc.free(strFunc);
             return new ConstStrFunc(ipv4, ipv4Func);
-        } else if (strFunc.isRuntimeConstant()) {
-            return new RuntimeConstStrFunc(strFunc, ipv4Func);
         }
-        throw SqlException.$(strFuncPosition, "STRING constant expected");
+        return new RuntimeConstStrFunc(strFunc, ipv4Func);
     }
 
     @Override
     public boolean supportImplicitCastCharToStr() {
         return false;
+    }
+
+    /**
+     * The address a constant text operand spells, 0 for a bind variable; raises the errors for text that is no
+     * address and for an operand that is neither.
+     */
+    private static int constantIPv4(Function strFunc, int strFuncPosition) throws SqlException {
+        if (strFunc.isConstant()) {
+            return strFunc.getIPv4(null);
+        }
+        if (strFunc.isRuntimeConstant()) {
+            return 0;
+        }
+        throw SqlException.$(strFuncPosition, "STRING constant expected");
     }
 
     /**

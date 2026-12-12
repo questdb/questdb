@@ -420,6 +420,24 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGroupingSetsKeyExtract() throws Exception {
+        assertWithTable(
+                "SELECT json_extract(v, '$.p') k, s, count() c FROM t GROUP BY k, ROLLUP(s) ORDER BY k, s, c",
+                """
+                        k\ts\tc
+                        \t\t1
+                        \t\t2
+                        \tabc\t1
+                        abc\t\t1
+                        abc\tzabcz\t1
+                        xyz\t\t1
+                        xyz\txyz\t1
+                        """,
+                q -> q.expectSize().withPlanContaining("groupingSets: true")
+        );
+    }
+
+    @Test
     public void testHashFullJoinFilter() throws Exception {
         assertWithTable(
                 "SELECT a.s, b.s FROM t a FULL JOIN t b ON a.s = b.s AND json_extract(b.v, '$.p') = 'abc' ORDER BY a.s, b.s",
@@ -603,6 +621,36 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         """,
                 q -> q.withPlanContaining("Index backward scan on: si")
         );
+    }
+
+    @Test
+    public void testSampleByFirstLastTimezoneExtract() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tsfl (si SYMBOL INDEX, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tsfl VALUES
+                    ('abc', 10, '2024-01-01T00:00:00.000000Z'),
+                    ('abc', 20, '2024-01-01T00:30:00.000000Z'),
+                    ('xyz', 30, '2024-01-01T01:00:00.000000Z')
+                    """);
+            bindVariableService.setStr(0, "{\"tz\":\"UTC\",\"off\":\"00:00\"}");
+            assertQuery(
+                    """
+                            SELECT ts, si, first(x) f, last(x) l
+                            FROM (SELECT * FROM tsfl WHERE si = 'abc')
+                            SAMPLE BY 1h
+                            ALIGN TO CALENDAR TIME ZONE json_extract($1, '$.tz') WITH OFFSET json_extract($1, '$.off')
+                            """
+            )
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("SampleByFirstLast")
+                    .returns("""
+                            ts\tsi\tf\tl
+                            2024-01-01T00:00:00.000000Z\tabc\t10\t20
+                            """);
+        });
     }
 
     @Test
@@ -1105,6 +1153,32 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         2024-01-02T00:00:00.000000Z\tabc\tnull
                         2024-01-02T00:00:00.000000Z\txyz\tnull
                         2024-01-02T00:00:00.000000Z\tzabcz\t1
+                        """,
+                q -> q.timestamp("ts")
+        );
+    }
+
+    @Test
+    public void testSampleByKeyedToExtractFillNull() throws Exception {
+        // keyed SAMPLE BY ... FROM ... TO ... FILL(NULL) runs directly on SampleByFillNoneRecordCursor
+        // and must release fillGrid's json_extract buffers on close
+        assertWithJson(
+                "{\"d\":\"2024-01-04\"}",
+                "SELECT * FROM (SELECT ts, s, count() c FROM t SAMPLE BY 1d FROM '2024-01-01' TO to_timestamp(json_extract($1, '$.d'), 'yyyy-MM-dd') FILL(NULL)) ORDER BY ts, s",
+                """
+                        ts\ts\tc
+                        2024-01-01T00:00:00.000000Z\t\tnull
+                        2024-01-01T00:00:00.000000Z\tabc\t1
+                        2024-01-01T00:00:00.000000Z\txyz\t1
+                        2024-01-01T00:00:00.000000Z\tzabcz\tnull
+                        2024-01-02T00:00:00.000000Z\t\t1
+                        2024-01-02T00:00:00.000000Z\tabc\tnull
+                        2024-01-02T00:00:00.000000Z\txyz\tnull
+                        2024-01-02T00:00:00.000000Z\tzabcz\t1
+                        2024-01-03T00:00:00.000000Z\t\tnull
+                        2024-01-03T00:00:00.000000Z\tabc\tnull
+                        2024-01-03T00:00:00.000000Z\txyz\tnull
+                        2024-01-03T00:00:00.000000Z\tzabcz\tnull
                         """,
                 q -> q.timestamp("ts")
         );

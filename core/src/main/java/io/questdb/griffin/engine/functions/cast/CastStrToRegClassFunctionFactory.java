@@ -25,8 +25,10 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -34,7 +36,10 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.*;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cutlass.pgwire.PGOids.PG_CLASS_OID;
 import static io.questdb.cutlass.pgwire.PGOids.PG_NAMESPACE_OID;
@@ -42,6 +47,33 @@ import static io.questdb.cutlass.pgwire.PGOids.PG_NAMESPACE_OID;
 public class CastStrToRegClassFunctionFactory implements FunctionFactory {
     private static final CharSequenceObjHashMap<Function> funcMap = new CharSequenceObjHashMap<>();
     private static final CharSequenceIntHashMap valueMap = new CharSequenceIntHashMap(4, 0.6, Numbers.INT_NULL);
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(0) instanceof ConstantExpression c) {
+            final CharSequence name = c.getStr();
+            if (name == null) {
+                return bindContext.nullConstant(ColumnType.INT, position);
+            }
+            final int val = valueMap.get(name);
+            if (val != Numbers.INT_NULL) {
+                return bindContext.nextConstant().ofInt(val, position);
+            }
+            throw SqlException.$(argPositions.getQuick(0), "unsupported class [name=").put(name).put(']');
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.INT;
+    }
 
     @Override
     public String getSignature() {
@@ -58,11 +90,15 @@ public class CastStrToRegClassFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         final Function arg = args.getQuick(0);
         if (arg.isConstant()) {
-            Function result = funcMap.get(arg.getStrA(null));
+            final CharSequence name = arg.getStrA(null);
+            if (name == null) {
+                return IntConstant.NULL;
+            }
+            final Function result = funcMap.get(name);
             if (result != null) {
                 return result;
             }
-            throw SqlException.$(argPositions.getQuick(0), "unsupported class [name=").put(arg.getStrA(null)).put(']');
+            throw SqlException.$(argPositions.getQuick(0), "unsupported class [name=").put(name).put(']');
         }
         return new CastStrToRegClassFunction(arg);
     }

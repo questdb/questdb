@@ -26,24 +26,79 @@ package io.questdb.griffin.engine.functions.str;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf16Sink;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class ReplaceStrFunctionFactory implements FunctionFactory {
 
     private static final String SIGNATURE = "replace(SSS)";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(2) instanceof ConstantExpression withWhat && withWhat.getStr() == null) {
+            return bindContext.nullConstant(ColumnType.STRING, position);
+        }
+        if (args.getQuick(1) instanceof ConstantExpression term) {
+            final CharSequence termText = term.getStr();
+            if (termText == null) {
+                return bindContext.nullConstant(ColumnType.STRING, position);
+            }
+            if (termText.isEmpty()) {
+                return args.getQuick(0);
+            }
+        }
+        if (args.getQuick(0) instanceof ConstantExpression value) {
+            final CharSequence valText = value.getStr();
+            if (valText == null) {
+                return bindContext.nullConstant(ColumnType.STRING, position);
+            }
+            if (valText.isEmpty()) {
+                return ColumnType.tagOf(value.getDataType()) == ColumnType.STRING
+                        ? value
+                        : bindContext.nextConstant().ofString("", position);
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return argTypes.getQuick(0) == ColumnType.STRING ? ColumnType.STRING : ColumnType.UNDEFINED;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return ColumnType.STRING;
+    }
 
     @Override
     public String getSignature() {
@@ -55,7 +110,7 @@ public class ReplaceStrFunctionFactory implements FunctionFactory {
         final Function withWhat = args.getQuick(2);
         if (withWhat.isConstant() &&
                 withWhat.getStrLen(null) < 0) {
-            Misc.freeObjList(args);
+            CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
             return StrConstant.NULL;
         }
 
@@ -63,19 +118,31 @@ public class ReplaceStrFunctionFactory implements FunctionFactory {
         final Function value = args.getQuick(0);
         if (term.isConstant()) {
             if (term.getStrLen(null) < 0) {
-                Misc.freeObjList(args);
+                CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
                 return StrConstant.NULL;
             } else if (term.getStrLen(null) == 0) {
+                args.setQuick(1, null);
                 Misc.free(term);
+                args.setQuick(2, null);
                 Misc.free(withWhat);
-                return value;
+                return args.getQuick(0);
             }
         }
 
         if (value.isConstant()) {
             int len = value.getStrLen(null);
-            if (len < 1) {
+            if (len < 0) {
+                CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
+                return StrConstant.NULL;
+            }
+            if (len == 0) {
+                if (ColumnType.tagOf(value.getType()) != ColumnType.STRING) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
+                    return StrConstant.EMPTY;
+                }
+                args.setQuick(1, null);
                 Misc.free(term);
+                args.setQuick(2, null);
                 Misc.free(withWhat);
                 return value;
             }

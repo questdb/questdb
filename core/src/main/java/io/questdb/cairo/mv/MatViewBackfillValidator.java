@@ -328,7 +328,7 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         // FixedOffsetIterator branch).
         final char unit = def.getSamplingIntervalUnit();
         if (CommonUtils.isSubDayUnit(unit)) {
-            base.setOffset(fixedOffset - CommonUtils.getFloorUtcTzOffset(tzRules, 0, unit));
+            base.setOffset(fixedOffset - tzRules.getStandardOffset());
             return base;
         }
         // Super-day strides under a DST zone: bucket widths vary in UTC AND the refresh's

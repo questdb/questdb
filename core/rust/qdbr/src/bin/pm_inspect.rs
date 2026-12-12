@@ -350,6 +350,9 @@ fn print_column_descriptor(reader: &ParquetMetaReader, i: usize) {
     if flags.is_descending() {
         print!(", descending");
     }
+    if flags.is_unsigned_int() {
+        print!(", unsignedInt");
+    }
     println!();
 }
 
@@ -560,24 +563,31 @@ fn check_parquet_footer(reader: &ParquetMetaReader, parquet_file_size: u64) -> u
     let pm_footer_length = reader.parquet_footer_length() as u64;
 
     // Parquet layout: [data][thrift footer][footer_len:i32][PAR1:4B]
-    // So footer ends at file_size - 8, and footer_len is at file_size - 8.
-    // footer_offset = file_size - 8 - footer_length
-    let expected_end = pm_footer_offset + pm_footer_length;
-    let actual_end = parquet_file_size.saturating_sub(8);
-
-    if expected_end != actual_end {
-        println!(
-            "[FAIL] parquet footer: _pm says offset={} length={} (end={}), \
-             but parquet file size {} implies footer ends at {}",
-            pm_footer_offset, pm_footer_length, expected_end, parquet_file_size, actual_end
-        );
-        1
-    } else {
-        println!(
-            "[OK] parquet footer: offset={}, length={}",
-            pm_footer_offset, pm_footer_length
-        );
-        0
+    // So footer ends at file_size - 8, and total parquet size is offset + length + 8.
+    match reader.footer().parquet_file_size() {
+        Ok(expected_size) if expected_size == parquet_file_size => {
+            println!(
+                "[OK] parquet footer: offset={}, length={}",
+                pm_footer_offset, pm_footer_length
+            );
+            0
+        }
+        Ok(expected_size) => {
+            println!(
+                "[FAIL] parquet footer: _pm says offset={} length={} (file size={}), \
+                 but parquet file size is {}",
+                pm_footer_offset, pm_footer_length, expected_size, parquet_file_size
+            );
+            1
+        }
+        Err(err) => {
+            println!(
+                "[FAIL] parquet footer: _pm says offset={} length={} ({}), \
+                 but parquet file size is {}",
+                pm_footer_offset, pm_footer_length, err, parquet_file_size
+            );
+            1
+        }
     }
 }
 

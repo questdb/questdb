@@ -1,0 +1,238 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.plan.logical;
+
+import io.questdb.cairo.ColumnType;
+import io.questdb.std.Mutable;
+import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * A compilation-owned expression description. Populate before publication and do
+ * not change it until pool reset; rewrites acquire a replacement expression.
+ */
+public abstract sealed class BoundExpression implements Mutable
+        permits BindVariableExpression, ColumnExpression, ConstantExpression, CursorExpression, FunctionExpression, OuterColumnExpression, TypeExpression {
+    /**
+     * The aggregate function of the call requires its input in ascending designated timestamp order.
+     */
+    public static final int ASCENDING_TIMESTAMP = 512;
+    /**
+     * The aggregate function of the call supports batch computation over contiguous column buffers.
+     */
+    public static final int BATCH_COMPUTATION = 131072;
+    public static final int CONSTANT = 1;
+    /**
+     * The window function of the call relies on the designated timestamp of its input: its factory read the timestamp
+     * or whether the window orders by it. The binder records it from the window context, the function does not report
+     * it.
+     */
+    public static final int DESIGNATED_TIMESTAMP = 4096;
+    /**
+     * The aggregate function of the call can stop reading its input early.
+     */
+    public static final int EARLY_EXIT = 256;
+    /**
+     * The aggregate function of the call is one the fused hash join GROUP BY computes over arguments of the types the
+     * call passes: its factory declares it, see
+     * {@link io.questdb.griffin.engine.functions.groupby.HashJoinGroupByAggregates}, and the function it builds agrees.
+     */
+    public static final int HASH_JOIN_FUSIBLE = 262144;
+    /**
+     * The window function of the call needs more than one pass over its input.
+     */
+    public static final int MULTI_PASS = 64;
+    public static final int NON_DETERMINISTIC = 4;
+    /**
+     * The function, or a function under it, does not support parallel execution.
+     */
+    public static final int NO_PARALLELISM = 128;
+    /**
+     * The function, or a function under it, does not support random access to its records.
+     */
+    public static final int NO_RANDOM_ACCESS = 32;
+    /**
+     * The window function of the call requires its input in the order of its window, which orders by the designated
+     * timestamp: its factory read whether the window orders by it. The binder records it from the window context, the
+     * function does not report it.
+     */
+    public static final int ORDERED_INPUT = 8192;
+    /**
+     * The function, or a function under it, returns random values.
+     */
+    public static final int RANDOM = 16;
+    /**
+     * The window function of the call can enumerate the rows its BOOLEAN result keeps, so the light cached window
+     * factory can select them itself.
+     */
+    public static final int ROW_SELECTING = 2048;
+    public static final int RUNTIME_CONSTANT = 2;
+    /**
+     * The aggregate function of the call keeps a fixed-size state in its map value, which a copy of the map value holds
+     * whole.
+     */
+    public static final int SCALAR_STATE = 32768;
+    /**
+     * The aggregate function of the call keeps all of a group's state in the group's map value, so a stream GROUP BY
+     * may copy and merge that state and release it at once.
+     */
+    public static final int SELF_CONTAINED_STATE = 16384;
+    public static final int STABLE_WITHIN_EXECUTION = 8;
+    /**
+     * The window or aggregate function of the call returns the keys of a static symbol table, see
+     * {@link io.questdb.griffin.engine.functions.SymbolFunction#isSymbolTableStatic}, which the factory computing its column reports for that column.
+     */
+    public static final int STATIC_SYMBOL_TABLE = 65536;
+    /**
+     * The aggregate function of the call requires the designated timestamp of its input as its second argument.
+     */
+    public static final int TIMESTAMP_ARGUMENT = 1024;
+    /**
+     * The aggregate function of the call has a vector implementation, which a vector GROUP BY runs over the column the
+     * call passes, of the type it passes, or over every row for {@code count()}, see
+     * {@link io.questdb.griffin.engine.groupby.vect.VectorAggregateConstructors}. The function the factory builds does
+     * not report it.
+     */
+    public static final int VECTOR_AGGREGATE = 524288;
+    private int dataType = ColumnType.UNDEFINED;
+    // Expression sub-queries dropped by folding into this expression during a view definition compile.
+    // Lazily created only on that path; clear() empties the list for pooled reuse.
+    private @Nullable ObjList<Subquery> foldedSubqueries;
+    private int functionFlags;
+    private int position = -1;
+
+    /**
+     * The nesting depth of the expression, as the parser counts it for {@code cairo.sql.expression.max.depth}: the
+     * number of calls on the longest path from the expression down to a leaf, 0 for a leaf. Past {@code cap} it stops
+     * counting and returns {@code cap + 1}, so it never descends more than {@code cap + 1} levels.
+     */
+    public static int depth(BoundExpression expression, int cap) {
+        if (!(expression instanceof FunctionExpression call)) {
+            return 0;
+        }
+        if (cap == 0) {
+            return 1;
+        }
+        int deepest = 0;
+        for (int i = 0, n = call.getArgumentCount(); i < n && deepest < cap; i++) {
+            final BoundExpression argument = call.argumentAt(i);
+            if (argument != null) {
+                deepest = Math.max(deepest, depth(argument, cap - 1));
+            }
+        }
+        return deepest + 1;
+    }
+
+    public void addFoldedSubquery(Subquery subquery) {
+        if (foldedSubqueries == null) {
+            foldedSubqueries = new ObjList<>(1);
+        }
+        if (foldedSubqueries.indexOf(subquery) < 0) {
+            foldedSubqueries.add(subquery);
+        }
+    }
+
+    @Override
+    public void clear() {
+        dataType = ColumnType.UNDEFINED;
+        if (foldedSubqueries != null) {
+            foldedSubqueries.clear();
+        }
+        functionFlags = 0;
+        position = -1;
+    }
+
+    public void copyFoldedSubqueriesFrom(BoundExpression other) {
+        final ObjList<Subquery> source = other.foldedSubqueries;
+        if (source != null) {
+            for (int i = 0, n = source.size(); i < n; i++) {
+                addFoldedSubquery(source.getQuick(i));
+            }
+        }
+    }
+
+    public int getDataType() {
+        return dataType;
+    }
+
+    public @Nullable ObjList<Subquery> getFoldedSubqueries() {
+        return foldedSubqueries;
+    }
+
+    public int getFunctionFlags() {
+        return functionFlags;
+    }
+
+    public boolean hasFoldedSubqueries() {
+        return foldedSubqueries != null && foldedSubqueries.size() > 0;
+    }
+
+    public int getPosition() {
+        return position;
+    }
+
+    public boolean isConstant() {
+        return (functionFlags & CONSTANT) != 0;
+    }
+
+    public boolean isConstantOrRuntimeConstant() {
+        return (functionFlags & (CONSTANT | RUNTIME_CONSTANT)) != 0;
+    }
+
+    public boolean isRuntimeConstant() {
+        return (functionFlags & RUNTIME_CONSTANT) != 0;
+    }
+
+    /**
+     * Visits the expression and then, unless the visitor skips them, the arguments of a call, depth first; returns
+     * false when the visitor stops the walk.
+     */
+    public final boolean walk(ExpressionVisitor visitor) {
+        final TreeWalk action = visitor.visit(this);
+        if (action == TreeWalk.STOP) {
+            return false;
+        }
+        if (action == TreeWalk.CONTINUE && this instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                final BoundExpression argument = call.argumentAt(i);
+                if (argument != null && !argument.walk(visitor)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    protected void configure(int dataType, int position) {
+        this.dataType = dataType;
+        this.position = position;
+        this.functionFlags = STABLE_WITHIN_EXECUTION;
+    }
+
+    protected void configure(int dataType, int position, int functionFlags) {
+        configure(dataType, position);
+        this.functionFlags = functionFlags;
+    }
+}

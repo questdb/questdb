@@ -31,6 +31,7 @@ import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -45,7 +46,6 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
-import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
@@ -74,7 +74,7 @@ class LeadLagSymbolFunctionFactoryHelper {
         // Hold copies of values resolved through a table-less argument; see valueBOf()/valueOf().
         private final StringSink sinkA = new StringSink();
         private final StringSink sinkB = new StringSink();
-        private NullIncludingSymbolTable staticSymbolTable;
+        private final NullIncludingSymbolTable.Slot staticSymbolTable = new NullIncludingSymbolTable.Slot();
         // Resolves keys through a symbol table this function owns rather than through the
         // argument. A non-cached dictionary keeps a single A/B pair of buffers per table, so
         // resolving through the argument's table would let the source column, or any other
@@ -97,7 +97,7 @@ class LeadLagSymbolFunctionFactoryHelper {
 
         @Override
         public void close() {
-            staticSymbolTable = null;
+            staticSymbolTable.clear();
             freeSymbolTable();
             Misc.free(arg);
             Misc.free(defaultValue);
@@ -119,15 +119,12 @@ class LeadLagSymbolFunctionFactoryHelper {
         @Override
         public @Nullable StaticSymbolTable getStaticSymbolTable() {
             final StaticSymbolTable table = arg.getStaticSymbolTable();
-            if (offset == 0 || table == null) {
+            if (offset == 0) {
                 return table;
             }
             // Missing neighbors add NULL to the window's domain, even when the source has none.
             // Keep the view stable while its delegate stays the same, for dictionary-key caches.
-            if (staticSymbolTable == null || staticSymbolTable.delegate != table) {
-                staticSymbolTable = new NullIncludingSymbolTable(table, false);
-            }
-            return staticSymbolTable;
+            return staticSymbolTable.getOrWrap(table);
         }
 
         @Override
@@ -163,16 +160,13 @@ class LeadLagSymbolFunctionFactoryHelper {
         @Override
         public @Nullable SymbolTable newSymbolTable() {
             final SymbolTable table = arg.newSymbolTable();
-            if (offset > 0 && arg.isSymbolTableStatic() && table instanceof StaticSymbolTable staticTable) {
-                return new NullIncludingSymbolTable(staticTable, true);
-            }
             if (table == null) {
                 // A consumer that resolves keys through this function, such as a lag() nested over
                 // this column, would refill sinkA/sinkB and overwrite the value that reading this
                 // column returned. Give it buffers of its own.
                 return new CopyingSymbolTable(arg);
             }
-            return table;
+            return offset > 0 && arg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
         }
 
         @Override
@@ -721,53 +715,6 @@ class LeadLagSymbolFunctionFactoryHelper {
         @Override
         public CharSequence valueOf(int key) {
             return copyOf(arg.valueOf(key), sinkA);
-        }
-    }
-
-    private static class NullIncludingSymbolTable implements StaticSymbolTable, QuietCloseable {
-        private final StaticSymbolTable delegate;
-        private final boolean isOwned;
-
-        private NullIncludingSymbolTable(StaticSymbolTable delegate, boolean isOwned) {
-            this.delegate = delegate;
-            this.isOwned = isOwned;
-        }
-
-        @Override
-        public void close() {
-            if (isOwned) {
-                Misc.freeIfCloseable(delegate);
-            }
-        }
-
-        @Override
-        public boolean containsNullValue() {
-            return true;
-        }
-
-        @Override
-        public int getSymbolCount() {
-            return delegate.getSymbolCount();
-        }
-
-        @Override
-        public long getSymbolTableGeneration() {
-            return delegate.getSymbolTableGeneration();
-        }
-
-        @Override
-        public int keyOf(CharSequence value) {
-            return delegate.keyOf(value);
-        }
-
-        @Override
-        public CharSequence valueBOf(int key) {
-            return delegate.valueBOf(key);
-        }
-
-        @Override
-        public CharSequence valueOf(int key) {
-            return delegate.valueOf(key);
         }
     }
 }

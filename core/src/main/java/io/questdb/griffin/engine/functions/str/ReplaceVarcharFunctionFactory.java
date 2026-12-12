@@ -26,14 +26,18 @@ package io.questdb.griffin.engine.functions.str;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -48,6 +52,48 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
     private static final String SIGNATURE = "replace(ØØØ)";
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(2) instanceof ConstantExpression replaceWith && replaceWith.getUtf8() == null) {
+            return bindContext.nullConstant(ColumnType.VARCHAR, position);
+        }
+        if (args.getQuick(1) instanceof ConstantExpression lookFor) {
+            final Utf8Sequence lf = lookFor.getUtf8();
+            if (lf == null) {
+                return bindContext.nullConstant(ColumnType.VARCHAR, position);
+            }
+            if (lf.size() == 0) {
+                return args.getQuick(0);
+            }
+        }
+        if (args.getQuick(0) instanceof ConstantExpression value && value.getUtf8() == null) {
+            return bindContext.nullConstant(ColumnType.VARCHAR, position);
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return argTypes.getQuick(0) == ColumnType.VARCHAR ? ColumnType.VARCHAR : ColumnType.UNDEFINED;
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return ColumnType.VARCHAR;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
     }
@@ -59,19 +105,21 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
     ) {
         final Function replaceWith = args.getQuick(2);
         if (replaceWith.isConstant() && replaceWith.getVarcharSize(null) < 0) {
-            Misc.freeObjList(args);
+            CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
             return VarcharConstant.NULL;
         }
         final Function lookFor = args.getQuick(1);
         final Function value = args.getQuick(0);
         if (lookFor.isConstant()) {
             if (lookFor.getVarcharSize(null) < 0) {
-                Misc.freeObjList(args);
+                CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
                 return VarcharConstant.NULL;
             } else if (lookFor.getVarcharSize(null) == 0) {
+                args.setQuick(1, null);
                 Misc.free(lookFor);
+                args.setQuick(2, null);
                 Misc.free(replaceWith);
-                return value;
+                return args.getQuick(0);
             }
         }
 
@@ -79,14 +127,13 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
         if (value.isConstant()) {
             final Utf8Sequence valueValue = value.getVarcharA(null);
             if (valueValue == null) {
-                Misc.free(lookFor);
-                Misc.free(replaceWith);
-                return value;
+                CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
+                return VarcharConstant.NULL;
             }
 
             if (lookFor.isConstant() && replaceWith.isConstant()) {
                 try {
-                    final VarcharConstant result = new VarcharConstant(
+                    final VarcharConstant result = VarcharConstant.fromValue(
                             replace(
                                     valueValue,
                                     lookFor.getVarcharA(null),

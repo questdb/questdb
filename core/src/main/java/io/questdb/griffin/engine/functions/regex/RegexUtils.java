@@ -46,7 +46,7 @@ final class RegexUtils {
     }
 
     @NotNull
-    private static Matcher createMatcher(CharSequence regex, int position) throws SqlException {
+    static Matcher createMatcher(CharSequence regex, int position) throws SqlException {
         try {
             return Pattern.compile(Chars.toString(regex)).matcher("");
         } catch (PatternSyntaxException e) {

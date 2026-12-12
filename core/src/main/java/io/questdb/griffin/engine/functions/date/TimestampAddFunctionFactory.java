@@ -30,46 +30,64 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TimestampPrecisionUse;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
+import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.CommonUtils;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Factory for the dateadd function: dateadd(char period, int stride, timestamp).
  *
- * <p><b>IMPORTANT - Optimizer Integration:</b></p>
- * <p>The SqlOptimiser intrinsically understands this function and pushes timestamp predicates
- * through it when the timestamp column is wrapped in dateadd. For example:</p>
+ * <p>The factory declares its calls timestamp offsets, see {@link TimestampOffsetFunctionFactory}, so the planner
+ * pushes timestamp predicates through a projected call over the timestamp column. For example:</p>
  * <pre>
  *   SELECT * FROM (SELECT dateadd('h', -1, timestamp) as ts FROM t) WHERE ts > '2022-01-01'
  * </pre>
- * <p>The optimizer detects the dateadd pattern and pushes the predicate down with an offset
- * adjustment, enabling efficient interval scans on the underlying table.</p>
- *
- * <p><b>If this function's signature changes, the optimizer must be updated accordingly.</b></p>
- * <p>Specifically, the following components depend on this function's signature:</p>
- * <ul>
- *   <li>{@code SqlOptimiser.detectTimestampOffset()} - extracts offset info from dateadd</li>
- *   <li>{@code SqlOptimiser.isDateaddTimestampExpression()} - pattern matching</li>
- *   <li>{@code QueryModel.timestampOffsetValue} - stores the stride as int</li>
- *   <li>{@code WhereClauseParser.analyzeAndOffset()} - applies offset during interval extraction</li>
- * </ul>
- *
- * @see io.questdb.griffin.SqlOptimiser
- * @see io.questdb.griffin.model.QueryModel
+ * <p>The optimizer pushes the predicate down with an offset adjustment, enabling efficient interval scans on the
+ * underlying table.</p>
  */
-public class TimestampAddFunctionFactory implements FunctionFactory {
+public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory, TimestampOffsetFunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(0) instanceof ConstantExpression periodConst) {
+            final int timestampType = ColumnType.getImplicitTimestampType(args.getQuick(2).getDataType());
+            addMethod(periodConst.getChar(), timestampType, argPositions.getQuick(0));
+            if (args.getQuick(1) instanceof ConstantExpression strideConst && strideConst.getInt() == Numbers.INT_NULL) {
+                throw SqlException.$(argPositions.getQuick(1), "`null` is not a valid stride");
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.getImplicitTimestampType(argTypes.getQuick(2));
+    }
 
     @Override
     public String getSignature() {
@@ -77,30 +95,109 @@ public class TimestampAddFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int getOffsetStrideIndex() {
+        return 1;
+    }
+
+    @Override
+    public int getOffsetTimestampIndex() {
+        return 2;
+    }
+
+    @Override
+    public int getOffsetUnitIndex() {
+        return 0;
+    }
+
+    @Override
+    public int getTimestampArgumentIndex(FunctionExpression call, ConstantArguments arguments) {
+        return call.argumentAt(0) instanceof ConstantExpression && call.argumentAt(1) instanceof ConstantExpression ? 2 : -1;
+    }
+
+    @Override
+    public TimestampPrecisionUse getTimestampPrecisionUse(BoundExpression firstArgument) {
+        return periodPrecisionUse(firstArgument);
+    }
+
+    @Override
+    public int invertTimestampInterval(FunctionExpression call, Interval io, boolean isTimestampArgMonotonic, ConstantArguments arguments) throws SqlException {
+        final char period = arguments.constant(call.argumentAt(0)).getChar(null);
+        final int timestampType = call.getDataType();
+        return TimestampAddConstConstVar.invert(io, period, ColumnType.getTimestampDriver(timestampType).getAddMethod(period),
+                arguments.constant(call.argumentAt(1)).getInt(null), MonotonicTimestampFunction.shiftInputCeiling(isTimestampArgMonotonic, timestampType));
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         Function periodFunc = args.getQuick(0);
         Function strideFunc = args.getQuick(1);
         Function timestampFunc = args.getQuick(2);
-        int stride;
-        int timestampType = ColumnType.getHigherPrecisionTimestampType(ColumnType.getTimestampType(timestampFunc.getType()), ColumnType.TIMESTAMP_MICRO);
+        int timestampType = ColumnType.getImplicitTimestampType(timestampFunc.getType());
 
         if (periodFunc.isConstant()) {
             char period = periodFunc.getChar(null);
-            TimestampDriver.TimestampAddMethod periodAddFunc = ColumnType.getTimestampDriver(timestampType).getAddMethod(period);
-            if (periodAddFunc == null) {
-                throw SqlException.$(argPositions.getQuick(0), "invalid time period [unit=").put(period).put(']');
-            }
-
+            TimestampDriver.TimestampAddMethod periodAddFunc = addMethod(period, timestampType, argPositions.getQuick(0));
             if (strideFunc.isConstant()) {
-                if ((stride = strideFunc.getInt(null)) != Numbers.INT_NULL) {
-                    return new TimestampAddConstConstVar(period, periodAddFunc, stride, timestampFunc, timestampType);
-                } else {
-                    throw SqlException.$(argPositions.getQuick(1), "`null` is not a valid stride");
-                }
+                final int stride = constantStride(strideFunc, argPositions.getQuick(1));
+                return new TimestampAddConstConstVar(period, periodAddFunc, stride, timestampFunc, timestampType);
             }
             return new TimestampAddConstVarVar(period, periodAddFunc, strideFunc, timestampFunc, timestampType);
         }
         return new TimestampAddFunc(periodFunc, strideFunc, argPositions.getQuick(1), timestampFunc, timestampType);
+    }
+
+    @Override
+    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) throws SqlException {
+        final char period = arguments.constant(call.argumentAt(0)).getChar(null);
+        final long width = addMethod(period, call.getDataType(), call.argumentAt(0).getPosition()).add(0, 1);
+        final long shift = Math.multiplyExact(width, constantStride(arguments.constant(call.argumentAt(1)), call.argumentAt(1).getPosition()));
+        return MonotonicTimestampFunctionFactory.mapShiftRange(range, shift, shift);
+    }
+
+    @Override
+    public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) throws SqlException {
+        if (getTimestampArgumentIndex(call, arguments) < 0) {
+            return false;
+        }
+        final int type = call.getDataType();
+        final char period = arguments.constant(call.argumentAt(0)).getChar(null);
+        return preservesOrder(call.argumentAt(2).getDataType(), type, period, addMethod(period, type, call.argumentAt(0).getPosition()),
+                constantStride(arguments.constant(call.argumentAt(1)), call.argumentAt(1).getPosition()));
+    }
+
+    private static TimestampDriver.TimestampAddMethod addMethod(char period, int timestampType, int position) throws SqlException {
+        final TimestampDriver.TimestampAddMethod periodAddFunc = ColumnType.getTimestampDriver(timestampType).getAddMethod(period);
+        if (periodAddFunc == null) {
+            throw SqlException.$(position, "invalid time period [unit=").put(period).put(']');
+        }
+        return periodAddFunc;
+    }
+
+    private static int constantStride(Function strideFunc, int position) throws SqlException {
+        final int stride = strideFunc.getInt(null);
+        if (stride == Numbers.INT_NULL) {
+            throw SqlException.$(position, "`null` is not a valid stride");
+        }
+        return stride;
+    }
+
+    /**
+     * The {@code preservesTimestampOrder()} of adding {@code stride} {@code period}s to an argument of
+     * {@code argumentType}, returning {@code type}: a period of fixed duration shifts every timestamp by the same
+     * amount, which overflows no designated timestamp.
+     */
+    static boolean preservesOrder(int argumentType, int type, char period, TimestampDriver.TimestampAddMethod periodAddFunction, int stride) {
+        return argumentType == type && (stride == 0 || period == 'u' || period == 'H' || CommonUtils.isFixedDurationUnit(period))
+                && periodAddFunction.add(0, stride) <= Long.MAX_VALUE - ColumnType.getTimestampDriver(type).getMaxValidDesignatedTimestamp();
+    }
+
+    /**
+     * The use of the bound call by the constant period it adds, see {@link TimestampPrecisionUse#ofShift}, and
+     * {@link TimestampPrecisionUse#DEPENDENT} when the period is not a text or CHAR constant of one character.
+     */
+    static TimestampPrecisionUse periodPrecisionUse(BoundExpression period) {
+        final CharSequence letter = period instanceof ConstantExpression constant ? constant.getChars() : null;
+        return letter != null && letter.length() == 1 ? TimestampPrecisionUse.ofShift(letter.charAt(0)) : TimestampPrecisionUse.DEPENDENT;
     }
 
     private static class TimestampAddConstConstVar extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
@@ -138,16 +235,24 @@ public class TimestampAddFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean preservesTimestampOrder() {
-            if (timestampFunc.getType() != getType()
-                    || (stride != 0 && period != 'u' && period != 'H' && !CommonUtils.isFixedDurationUnit(period))) {
-                return false;
-            }
-            final long shift = periodAddFunction.add(0, stride);
-            return shift <= Long.MAX_VALUE - timestampDriver.getMaxDesignatedTimestamp();
+            return preservesOrder(timestampFunc.getType(), getType(), period, periodAddFunction, stride);
         }
 
         @Override
         public int invertTimestampInterval(Interval io) {
+            return invert(io, period, periodAddFunction, stride, shiftInputCeiling(getType()));
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val("dateadd('").val(period).val("',").val(stride).val(',').val(timestampFunc).val(')');
+        }
+
+        private static boolean addOverflows(long base, long result, int units) {
+            return units > 0 ? result <= base : units < 0 && result >= base;
+        }
+
+        static int invert(Interval io, char period, TimestampDriver.TimestampAddMethod periodAddFunction, int stride, long shiftInputCeiling) {
             if (stride == Integer.MIN_VALUE) {
                 return NONE;
             }
@@ -180,18 +285,9 @@ public class TimestampAddFunctionFactory implements FunctionFactory {
             }
             if (CommonUtils.isFixedDurationUnit(period)) {
                 // a fixed unit adds the same constant to every timestamp
-                return MonotonicTimestampFunction.invertConstantShift(io, periodAddFunction.add(0, stride), shiftInputCeiling(getType()));
+                return MonotonicTimestampFunction.invertConstantShift(io, periodAddFunction.add(0, stride), shiftInputCeiling);
             }
             return NONE;
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.val("dateadd('").val(period).val("',").val(stride).val(',').val(timestampFunc).val(')');
-        }
-
-        private static boolean addOverflows(long base, long result, int units) {
-            return units > 0 ? result <= base : units < 0 && result >= base;
         }
     }
 

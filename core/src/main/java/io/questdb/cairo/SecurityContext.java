@@ -295,6 +295,23 @@ public interface SecurityContext extends Mutable {
         return true;
     }
 
+    /**
+     * Returns whether {@link #authorizeSelect(ViewDefinition)} passes for the view, without throwing. A read that sets
+     * an OVERRIDABLE variable of a view through another view takes the columns the inner view lends every read only
+     * when the principal may read the inner view, see {@link TableReadAuthorizer}, which asks only about an inner view
+     * whose columns the read needs. The default asks
+     * {@link #authorizeSelect(ViewDefinition)}, so a context that overrides that method answers in step, and it
+     * answers false on any error that method throws.
+     */
+    default boolean isSelectAuthorized(ViewDefinition viewDefinition) {
+        try {
+            authorizeSelect(viewDefinition);
+            return true;
+        } catch (CairoException e) {
+            return false;
+        }
+    }
+
     boolean isSystemAdmin();
 
     /**

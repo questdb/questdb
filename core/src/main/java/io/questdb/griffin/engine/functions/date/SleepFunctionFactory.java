@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
@@ -82,6 +83,19 @@ public class SleepFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
+    }
+
+    /**
+     * The row it returns holds the time the sleep ends, which differs from one call to the next.
+     */
+    @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,
@@ -89,7 +103,27 @@ public class SleepFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new CursorFunction(new SleepRecordCursorFactory(args.getQuick(0), argPositions.getQuick(0)));
+        return new SleepCursorFunction(newSleepCursorFactory(args.getQuick(0), argPositions.getQuick(0)));
+    }
+
+    /**
+     * Builds the cursor of {@code sleep()}, which parks a fiber for the given seconds. TestFiberSleepFunctionFactory
+     * reuses it for a deterministic variant.
+     */
+    protected static RecordCursorFactory newSleepCursorFactory(Function seconds, int secondsPosition) {
+        return new SleepRecordCursorFactory(seconds, secondsPosition);
+    }
+
+    private static class SleepCursorFunction extends CursorFunction {
+
+        private SleepCursorFunction(RecordCursorFactory factory) {
+            super(factory);
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return true;
+        }
     }
 
     private static class SleepRecord implements Record {

@@ -230,7 +230,6 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final String cairoSqlCopyRoot;
     private final String cairoSqlCopyWorkRoot;
     private final boolean cairoSqlLegacyOperatorPrecedence;
-    private final boolean cairoSqlLegacyUnionColumnPropagation;
     private final long cairoTableRegistryAutoReloadFrequency;
     private final int cairoTableRegistryCompactionThreshold;
     private final long cairoTableStorageCacheTTL;
@@ -613,6 +612,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int sqlDistinctTimestampKeyCapacity;
     private final double sqlDistinctTimestampLoadFactor;
     private final int sqlExplainModelPoolCapacity;
+    private final int sqlExpressionMaxDepth;
     private final int sqlExpressionPoolCapacity;
     private final double sqlFastMapLoadFactor;
     private final long sqlGroupByAllocatorChunkSize;
@@ -645,6 +645,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int sqlJoinSymbolTranslationCacheCapacity;
     private final boolean sqlLatestByJitEnabled;
     private final long sqlLatestByRowCount;
+    private final boolean sqlLegacyPlannerEnabled;
     private final int sqlLexerPoolCapacity;
     private final int sqlMapMaxPages;
     private final int sqlMapMaxResizes;
@@ -1918,6 +1919,13 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.sqlCharacterStoreCapacity = getInt(properties, env, PropertyKey.CAIRO_CHARACTER_STORE_CAPACITY, 1024);
             this.sqlCharacterStoreSequencePoolCapacity = getInt(properties, env, PropertyKey.CAIRO_CHARACTER_STORE_SEQUENCE_POOL_CAPACITY, 64);
             this.sqlColumnPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_COLUMN_POOL_CAPACITY, 4096);
+            this.sqlExpressionMaxDepth = getInt(properties, env, PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 1000);
+            if (sqlExpressionMaxDepth < 1) {
+                throw new ServerConfigurationException(
+                        PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH.getPropertyPath()
+                                + " must be between 1 and " + Integer.MAX_VALUE
+                );
+            }
             this.sqlExpressionPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_EXPRESSION_POOL_CAPACITY, 8192);
             this.sqlFastMapLoadFactor = getDouble(properties, env, PropertyKey.CAIRO_FAST_MAP_LOAD_FACTOR, "0.7");
             this.sqlJoinContextPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_SQL_JOIN_CONTEXT_POOL_CAPACITY, 64);
@@ -1960,6 +1968,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.sqlHashJoinValuePageSize = Math.max(1, getIntSize(properties, env, PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 16777216));
             this.sqlHashJoinValueMaxPages = getIntSize(properties, env, PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, Integer.MAX_VALUE);
             this.sqlLatestByJitEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LATEST_BY_JIT_ENABLED, true);
+            this.sqlLegacyPlannerEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, false);
             this.sqlLatestByRowCount = getInt(properties, env, PropertyKey.CAIRO_SQL_LATEST_BY_ROW_COUNT, 1000);
             this.sqlHashJoinLightValuePageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 128 * 1024);
             validatePageSizeAtLeast(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, this.sqlHashJoinLightValuePageSize, MIN_VALUE_HEAP_PAGE_SIZE);
@@ -2290,7 +2299,6 @@ public class PropServerConfiguration implements ServerConfiguration {
                 );
             }
             this.cairoSqlLegacyOperatorPrecedence = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LEGACY_OPERATOR_PRECEDENCE, false);
-            this.cairoSqlLegacyUnionColumnPropagation = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION, false);
             this.sqlWindowInitialRangeBufferSize = getInt(properties, env, PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, 32);
             this.sqlTxnScoreboardEntryCount = Numbers.ceilPow2(getInt(properties, env, PropertyKey.CAIRO_O3_TXN_SCOREBOARD_ENTRY_COUNT, 16384));
             this.sqlTimerShardCount = Math.max(1, getInt(properties, env, PropertyKey.CAIRO_TIMER_SHARDS,
@@ -4351,6 +4359,8 @@ public class PropServerConfiguration implements ServerConfiguration {
             registerObsolete("shared.worker.affinity", PropertyKey.SHARED_NETWORK_WORKER_AFFINITY, PropertyKey.SHARED_QUERY_WORKER_AFFINITY, PropertyKey.SHARED_WRITE_WORKER_AFFINITY);
 
             registerDeprecated(PropertyKey.CAIRO_TXN_SCOREBOARD_FORMAT);
+            // the planner propagates UNION columns by position whatever it says
+            registerDeprecated(PropertyKey.CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION);
             registerDeprecated(
                     PropertyKey.HTTP_MIN_BIND_TO,
                     PropertyKey.HTTP_MIN_NET_BIND_TO
@@ -5950,6 +5960,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public int getSqlExpressionMaxDepth() {
+            return sqlExpressionMaxDepth;
+        }
+
+        @Override
         public int getSqlExpressionPoolCapacity() {
             return sqlExpressionPoolCapacity;
         }
@@ -6596,11 +6611,6 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
-        public boolean isCairoSqlLegacyUnionColumnPropagation() {
-            return cairoSqlLegacyUnionColumnPropagation;
-        }
-
-        @Override
         public boolean isCheckpointRecoveryEnabled() {
             return checkpointRecoveryEnabled;
         }
@@ -6781,14 +6791,6 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
-        public boolean isSqlDistinctGroupByRewriteEnabled() {
-            // No production property backs this seam: the rewrite is always on in
-            // a running server. Only tests override it (to reach
-            // DistinctTimeSeriesRecordCursorFactory) via a CairoConfiguration subclass.
-            return true;
-        }
-
-        @Override
         public boolean isSqlJitDebugEnabled() {
             return sqlJitDebugEnabled;
         }
@@ -6796,6 +6798,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isSqlLatestByJitEnabled() {
             return sqlLatestByJitEnabled;
+        }
+
+        @Override
+        public boolean isSqlLegacyPlannerEnabled() {
+            return sqlLegacyPlannerEnabled;
         }
 
         @Override

@@ -25,29 +25,100 @@
 package io.questdb.griffin;
 
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.model.WindowExpression;
+import io.questdb.std.Chars;
+import io.questdb.std.IntList;
 import io.questdb.std.IntStack;
+import io.questdb.std.ObjList;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
 
+/**
+ * Builds expression trees from the nodes {@link ExpressionParser} emits in reverse Polish order, and rejects a node
+ * that nests deeper than the configured maximum, see {@link #checkDepth}. A chain of AND or OR operators that would
+ * nest past the maximum becomes a balanced tree instead, see {@link #regroupChain}.
+ */
 public final class ExpressionTreeBuilder implements ExpressionParserListener {
-
     private final Deque<ExpressionNode> argStack = new ArrayDeque<>();
     private final IntStack argStackBottomStack = new IntStack();
-    private final Deque<IQueryModel> modelStack = new ArrayDeque<>();
+    // the nesting depth of each subtree regroupChain() pairs, at the index of the subtree in chainOperands
+    private final IntList chainDepths = new IntList();
+    // the index of the last operand of each subtree regroupChain() pairs, at the index of the subtree in chainOperands
+    private final IntList chainEnds = new IntList();
+    // the operands of the chain regroupChain() regroups, in order, and then the subtrees it pairs
+    private final ObjList<ExpressionNode> chainOperands = new ObjList<>();
+    // the operators of the chain regroupChain() regroups, each at the index of the operand to its left
+    private final ObjList<ExpressionNode> chainOperators = new ObjList<>();
+    // the operators regroupChain() has descended through and whose right-hand operand it has yet to take
+    private final ObjList<ExpressionNode> chainSpine = new ObjList<>();
+    // the nesting depth of each node on argStack, see checkDepth()
+    private final IntStack depthStack = new IntStack();
+    private final Deque<QueryModel> modelStack = new ArrayDeque<>();
+    // the nesting depth of each subtree depthOf() has visited and whose parent it has yet to visit
+    private final IntStack operandDepthStack = new IntStack();
+    private final PostOrderTreeTraversalAlgo operandTraversal = new PostOrderTreeTraversalAlgo();
+    private final PostOrderTreeTraversalAlgo.Visitor operandDepthVisitor = this::visitOperandDepth;
+    // the trees checkTreeDepth() has yet to check: the root, then the sub-expressions of each window it finds
+    private final ObjList<ExpressionNode> pendingTrees = new ObjList<>();
+    // the nesting depth of each subtree checkTreeDepth() has visited and whose parent it has yet to visit
+    private final IntStack treeDepthStack = new IntStack();
+    private final PostOrderTreeTraversalAlgo.Visitor treeDepthVisitor = this::visitTreeDepth;
     // parseExpr() is reentrant; nested parses must not consume outer operands.
     private int argStackBottom;
-    private IQueryModel model;
-    // > 0 while parsing a join ON clause; blocks unsupported ON-clause sub-queries.
-    private int subQueryBlockDepth;
+    // > 0 while parsing a join ON clause, which may be a bare value list but not a sub-query.
+    private int joinOnClauseDepth;
+    private int maxDepth;
+    private QueryModel model;
+    // the deepest operand pollArg() has taken for the node onNode() builds
+    private int operandDepth;
+    // the nesting depth of the tree regroupChain() returns
+    private int regroupedDepth;
+
+    public ExpressionTreeBuilder(int maxDepth) {
+        this.maxDepth = maxDepth;
+    }
+
+    /**
+     * Returns the nesting depth of the node at {@code position}, given the depth of its deepest operand, or -1 for a
+     * node without operands: the number of operator and function nodes on the longest path from the node down to a
+     * leaf. Rejects a node deeper than {@code maxDepth} at the node, so that the recursive walkers of the expression
+     * tree, from the parser's own rewrites through binding, optimisation and code generation to the functions the
+     * query runs, stay within the thread stack.
+     */
+    static int checkDepth(int position, int operandDepth, int maxDepth) throws SqlException {
+        final int depth = operandDepth + 1;
+        if (depth > maxDepth) {
+            throw SqlException.$(position, "expression is too deeply nested [max=").put(maxDepth).put(']');
+        }
+        return depth;
+    }
+
+    private static boolean isChainOperator(ExpressionNode node) {
+        return node.type == ExpressionNode.OPERATION && node.paramCount == 2
+                && (SqlKeywords.isAndKeyword(node.token) || SqlKeywords.isOrKeyword(node.token));
+    }
+
+    private static boolean isDeclaration(ExpressionNode node) {
+        return node.type == ExpressionNode.OPERATION && Chars.equals(node.token, ":=");
+    }
+
+    private static boolean isSameOperator(ExpressionNode node, ExpressionNode operator) {
+        return node.type == ExpressionNode.OPERATION && node.paramCount == 2 && Chars.equalsIgnoreCase(node.token, operator.token);
+    }
+
+    @Override
+    public boolean isValueListAllowed() {
+        return joinOnClauseDepth > 0;
+    }
 
     @Override
     public void onNode(ExpressionNode node) throws SqlException {
 
         if (node.type == ExpressionNode.QUERY && node.queryModel == null) {
             // this is a validation request
-            if (model == null || subQueryBlockDepth > 0) {
+            if (model == null || joinOnClauseDepth > 0) {
                 throw SqlException.$(node.position, "query is not allowed here");
             }
             return;
@@ -57,6 +128,7 @@ public final class ExpressionTreeBuilder implements ExpressionParserListener {
             model.addExpressionModel(node);
         }
 
+        operandDepth = node.paramCount == 0 ? -1 : 0;
         switch (node.paramCount) {
             case 0:
                 break;
@@ -73,17 +145,50 @@ public final class ExpressionTreeBuilder implements ExpressionParserListener {
                 }
                 break;
         }
-        argStack.push(node);
+        if (isDeclaration(node)) {
+            // a declaration names its value rather than nesting it
+            depthStack.push(operandDepth);
+            argStack.push(node);
+        } else if (operandDepth >= maxDepth && isChainOperator(node)) {
+            final ExpressionNode root = regroupChain(node);
+            depthStack.push(regroupedDepth);
+            argStack.push(root);
+        } else {
+            depthStack.push(checkDepth(node.position, operandDepth, maxDepth));
+            argStack.push(node);
+        }
     }
 
     public ExpressionNode poll() {
-        return argStack.size() > argStackBottom ? argStack.poll() : null;
+        if (argStack.size() > argStackBottom) {
+            depthStack.pop();
+            return argStack.poll();
+        }
+        return null;
     }
 
-    void popArgStackBottom() {
+    /**
+     * Rejects a node of the tree, or of the PARTITION BY, ORDER BY and frame bound expressions of a window in it, that
+     * nests deeper than the maximum, see {@link #checkDepth}: the parser checks a tree it has rewritten after building
+     * it, such as one where the values of declared variables replaced their references.
+     */
+    void checkTreeDepth(ExpressionNode root, PostOrderTreeTraversalAlgo traversalAlgo) throws SqlException {
+        pendingTrees.clear();
+        pendingTrees.add(root);
+        for (int i = 0; i < pendingTrees.size(); i++) {
+            final ExpressionNode tree = pendingTrees.getQuick(i);
+            if (tree != null) {
+                treeDepthStack.clear();
+                traversalAlgo.traverse(tree, treeDepthVisitor);
+            }
+        }
+        pendingTrees.clear();
+    }
+
+    void popJoinOnClause() {
         argStackBottom = argStackBottomStack.notEmpty() ? argStackBottomStack.pop() : 0;
-        if (subQueryBlockDepth > 0) {
-            subQueryBlockDepth--;
+        if (joinOnClauseDepth > 0) {
+            joinOnClauseDepth--;
         }
     }
 
@@ -93,15 +198,16 @@ public final class ExpressionTreeBuilder implements ExpressionParserListener {
     }
 
     // Brackets a join ON-clause parse: raises the arg-stack floor so the reentrant parse
-    // cannot poll the enclosing expression's operands, and blocks ON-clause sub-queries
-    // (unsupported) even when an outer model is in scope. Leaves the current model in place.
-    void pushArgStackBottom() {
+    // cannot poll the enclosing expression's operands, allows a bare value list, and blocks
+    // ON-clause sub-queries (unsupported) even when an outer model is in scope. Leaves the
+    // current model in place.
+    void pushJoinOnClause() {
         argStackBottomStack.push(argStackBottom);
         argStackBottom = argStack.size();
-        subQueryBlockDepth++;
+        joinOnClauseDepth++;
     }
 
-    void pushModel(IQueryModel model) {
+    void pushModel(QueryModel model) {
         if (this.model != null) {
             modelStack.push(this.model);
         }
@@ -110,19 +216,148 @@ public final class ExpressionTreeBuilder implements ExpressionParserListener {
         this.model = model;
     }
 
+    void setMaxDepth(int maxDepth) {
+        this.maxDepth = maxDepth;
+    }
+
     void reset() {
         argStack.clear();
+        depthStack.clear();
         argStackBottom = 0;
         argStackBottomStack.clear();
         modelStack.clear();
-        subQueryBlockDepth = 0;
+        joinOnClauseDepth = 0;
     }
 
     int size() {
         return argStack.size() - argStackBottom;
     }
 
+    /**
+     * Regroups the chain of the AND or OR operator at {@code root}, the operands it joins directly or through nested
+     * nodes of the same operator, into a balanced tree of the same operands in the same order, pairing adjacent
+     * subtrees level by level: each operator is associative under three-valued logic, so the tree computes the same
+     * value, and its operators nest log2 of the operand count deep rather than as deep as the operand count. The tree
+     * reuses the operator nodes, each joining two subtrees that its token separates. Returns the root of the tree,
+     * leaving its depth in {@link #regroupedDepth}, and rejects a node of the tree that still nests past the maximum.
+     */
+    private ExpressionNode regroupChain(ExpressionNode root) throws SqlException {
+        chainOperands.clear();
+        chainOperators.clear();
+        chainSpine.clear();
+        ExpressionNode node = root;
+        while (true) {
+            while (isSameOperator(node, root)) {
+                chainSpine.add(node);
+                node = node.lhs;
+            }
+            chainOperands.add(node);
+            final int spineSize = chainSpine.size();
+            if (spineSize == 0) {
+                break;
+            }
+            final ExpressionNode operator = chainSpine.getQuick(spineSize - 1);
+            chainSpine.setPos(spineSize - 1);
+            chainOperators.add(operator);
+            node = operator.rhs;
+        }
+        chainDepths.clear();
+        chainEnds.clear();
+        for (int i = 0, n = chainOperands.size(); i < n; i++) {
+            chainDepths.add(depthOf(chainOperands.getQuick(i)));
+            chainEnds.add(i);
+        }
+        int count = chainOperands.size();
+        while (count > 1) {
+            int paired = 0;
+            for (int i = 0; i < count; i += 2, paired++) {
+                if (i + 1 < count) {
+                    final ExpressionNode operator = chainOperators.getQuick(chainEnds.getQuick(i));
+                    operator.lhs = chainOperands.getQuick(i);
+                    operator.rhs = chainOperands.getQuick(i + 1);
+                    chainOperands.setQuick(paired, operator);
+                    chainDepths.setQuick(paired, checkDepth(operator.position, Math.max(chainDepths.getQuick(i), chainDepths.getQuick(i + 1)), maxDepth));
+                    chainEnds.setQuick(paired, chainEnds.getQuick(i + 1));
+                } else {
+                    chainOperands.setQuick(paired, chainOperands.getQuick(i));
+                    chainDepths.setQuick(paired, chainDepths.getQuick(i));
+                    chainEnds.setQuick(paired, chainEnds.getQuick(i));
+                }
+            }
+            count = paired;
+        }
+        regroupedDepth = chainDepths.getQuick(0);
+        final ExpressionNode regrouped = chainOperands.getQuick(0);
+        chainOperands.clear();
+        chainOperators.clear();
+        return regrouped;
+    }
+
+    /**
+     * Pushes the depth of the node as {@link #onNode} computes it, from the depths of its operands, which the post-order
+     * traversal visited just before it.
+     */
+    private void visitOperandDepth(ExpressionNode node) {
+        int depth = node.paramCount == 0 ? -1 : 0;
+        if (node.rhs != null) {
+            depth = Math.max(depth, operandDepthStack.pop());
+        }
+        if (node.paramCount < 3) {
+            if (node.lhs != null) {
+                depth = Math.max(depth, operandDepthStack.pop());
+            }
+        } else {
+            for (int i = 0; i < node.paramCount; i++) {
+                if (node.args.getQuick(i) != null) {
+                    depth = Math.max(depth, operandDepthStack.pop());
+                }
+            }
+        }
+        operandDepthStack.push(isDeclaration(node) ? depth : depth + 1);
+    }
+
+    /**
+     * Pops the depths of the operands of the node, which the post-order traversal visited just before it: the
+     * right-hand operand first, then the left-hand one or the arguments, as it descends. The traversal does not
+     * descend into the sub-expressions of a window, so the node queues them for checkTreeDepth() to check apart.
+     */
+    private void visitTreeDepth(ExpressionNode node) throws SqlException {
+        int depth = -1;
+        if (node.rhs != null) {
+            depth = treeDepthStack.pop();
+        }
+        if (node.paramCount < 3) {
+            if (node.lhs != null) {
+                depth = Math.max(depth, treeDepthStack.pop());
+            }
+        } else {
+            for (int i = 0; i < node.paramCount; i++) {
+                if (node.args.getQuick(i) != null) {
+                    depth = Math.max(depth, treeDepthStack.pop());
+                }
+            }
+        }
+        treeDepthStack.push(checkDepth(node.position, depth, maxDepth));
+        final WindowExpression window = node.windowExpression;
+        if (window != null) {
+            pendingTrees.addAll(window.getPartitionBy());
+            pendingTrees.addAll(window.getOrderBy());
+            pendingTrees.add(window.getRowsLoExpr());
+            pendingTrees.add(window.getRowsHiExpr());
+        }
+    }
+
+    private int depthOf(ExpressionNode node) throws SqlException {
+        operandDepthStack.clear();
+        operandTraversal.traverse(node, operandDepthVisitor);
+        return operandDepthStack.pop();
+    }
+
     private ExpressionNode pollArg() {
-        return argStack.size() > argStackBottom ? argStack.poll() : null;
+        if (argStack.size() > argStackBottom) {
+            operandDepth = Math.max(operandDepth, depthStack.pop());
+            return argStack.poll();
+        }
+        return null;
     }
 }

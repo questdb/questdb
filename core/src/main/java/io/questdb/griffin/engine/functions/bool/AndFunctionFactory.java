@@ -27,19 +27,58 @@ package io.questdb.griffin.engine.functions.bool;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.QuaternaryFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class AndFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        final BoundExpression left = args.getQuick(0);
+        final BoundExpression right = args.getQuick(1);
+        if (left instanceof ConstantExpression leftConst) {
+            return leftConst.getBooleanValue() ? right : bindContext.nextConstant().ofBoolean(false, position);
+        }
+        if (right instanceof ConstantExpression rightConst) {
+            return rightConst.getBooleanValue() ? left : bindContext.nextConstant().ofBoolean(false, position);
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.booleanConnective(argTypes.getQuick(0), argTypes.getQuick(1));
+    }
+
+    /**
+     * False when either argument is false, true when both are true.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return argValues.contains(NullValue.FALSE) ? NullValue.FALSE : argValues.getQuick(0) == NullValue.TRUE && argValues.getQuick(1) == NullValue.TRUE ? NullValue.TRUE : NullValue.UNKNOWN;
+    }
 
     @Override
     public String getSignature() {
@@ -111,6 +150,12 @@ public class AndFunctionFactory implements FunctionFactory {
             return right;
         }
 
+        // newInstance() folds a constant operand away, so no operand is constant.
+        @Override
+        public boolean isConstant() {
+            return false;
+        }
+
         @Override
         public void toPlan(PlanSink sink) {
             sink.val('(');
@@ -160,6 +205,11 @@ public class AndFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val('(');
             sink.val(func0);
@@ -202,6 +252,11 @@ public class AndFunctionFactory implements FunctionFactory {
         @Override
         public Function getRight() {
             return right;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return false;
         }
 
         @Override

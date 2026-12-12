@@ -29,6 +29,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMutable, Utf16Sink {
+    private final int initialCapacity;
     private char[] buffer;
     private int pos;
     private int[] ryuE10;
@@ -38,8 +39,13 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
     }
 
     public StringSink(int initialCapacity) {
+        this.initialCapacity = initialCapacity;
         this.buffer = new char[initialCapacity];
         this.pos = 0;
+    }
+
+    public int capacity() {
+        return buffer.length;
     }
 
     @Override
@@ -54,6 +60,17 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
     @Override
     public void clear() {
         clear(0);
+    }
+
+    /**
+     * Empties the sink, and gives it back its initial capacity when it has room for more than
+     * {@code maxRetainedCapacity} chars, so that a sink one large use grew does not keep that memory.
+     */
+    public void clearAndTrim(int maxRetainedCapacity) {
+        if (buffer.length > maxRetainedCapacity) {
+            buffer = new char[initialCapacity];
+        }
+        pos = 0;
     }
 
     @Override

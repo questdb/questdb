@@ -78,6 +78,61 @@ public class LatestByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLatestByAllIndexedWithPrefixesAndSubQueryBound() throws Exception {
+        // extractWithin() fills the outer query's WITHIN prefixes before WhereClauseParser compiles
+        // the scalar sub-query bound. The sub-query runs a LATEST ON ... WITHIN of its own, which
+        // must not replace the prefixes the outer LatestByAllIndexed factory filters by.
+        setProperty(PropertyKey.QUERY_WITHIN_LATEST_BY_OPTIMISATION_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            Assert.assertTrue(configuration.useWithinLatestByOptimisation());
+            execute("CREATE TABLE geo (s SYMBOL INDEX, v DOUBLE, g GEOHASH(8c), ts "
+                    + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO geo VALUES
+                    ('a', 1, #46swgj10, '2024-01-02'),
+                    ('b', 2, #u33d8b12, '2024-01-02'),
+                    ('c', 3, #46swgj10, '2023-12-30')
+                    """);
+            execute("CREATE TABLE geo2 (s SYMBOL INDEX, v DOUBLE, g GEOHASH(8c), ts "
+                    + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO geo2 VALUES
+                    ('x', 5, #u33d8b12, '2024-01-01'),
+                    ('y', 6, #46swgj10, '2023-12-01')
+                    """);
+            // The sub-query returns 2024-01-01, the latest row of geo2 within #u33d8b12. Of the
+            // two geo rows after it, only 'a' lies within #46swgj10.
+            final String bound = "ts > (SELECT ts FROM geo2 WHERE g WITHIN (#u33d8b12) LATEST ON ts PARTITION BY s)";
+            // the prefix of #46swgj10
+            final String outerPrefixFilter = "filter: g within(\"0010000110110001110001111100010000100000\")";
+            final String expected = """
+                    s\tv
+                    a\t1.0
+                    """;
+            // This test switches configuration and the generator keeps WITHIN prefixes between
+            // compilations; keep this compiler local, as assertLatestKeyWithinFallback() does.
+            try (SqlCompiler compiler = new SqlCompilerImpl(engine)) {
+                final String withinFirst = "SELECT s, v FROM geo WHERE g WITHIN (#46swgj10) AND " + bound + " LATEST ON ts PARTITION BY s";
+                assertQuery(withinFirst).withCompiler(compiler).noLeakCheck().expectSize().returns(expected);
+                assertQuery(withinFirst).withCompiler(compiler).noLeakCheck().assertsPlanContaining(outerPrefixFilter);
+                final String boundFirst = "SELECT s, v FROM geo WHERE " + bound + " AND g WITHIN (#46swgj10) LATEST ON ts PARTITION BY s";
+                assertQuery(boundFirst).withCompiler(compiler).noLeakCheck().expectSize().returns(expected);
+                assertQuery(boundFirst).withCompiler(compiler).noLeakCheck().assertsPlanContaining(outerPrefixFilter);
+                // without a WITHIN of its own, the outer query must not filter by the sub-query's prefixes
+                assertQuery("SELECT s, v FROM geo WHERE " + bound + " LATEST ON ts PARTITION BY s")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                s\tv
+                                a\t1.0
+                                b\t2.0
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testLatestByEscapedSymbolEquality() throws Exception {
         assertMemoryLeak(() -> assertLatestByEscapedSymbolPredicate("s = 'O''Brien'", "s\tv\nO'Brien\t1\n"));
     }
@@ -500,6 +555,8 @@ public class LatestByTest extends AbstractCairoTest {
                 execute("INSERT INTO " + table + " VALUES ('a', NULL, '2024-01-04')");
                 assertQuery(latestKeyQuery(table, "s = 'a' AND v = NULL", false))
                         .withPlanContaining("Filter filter:", singleKeyPlan).sizeMayVary().returns("v\nnull\n");
+                assertQuery(latestKeyQuery(table, "s = 'a' AND NOT (v < 10_000)", false))
+                        .withPlanContaining("Filter filter: not (v<10000)", singleKeyPlan).sizeMayVary().returns("v\nnull\n");
             }
         });
     }
@@ -545,10 +602,8 @@ public class LatestByTest extends AbstractCairoTest {
             assertLatestKeyRejectedPredicate("s = 'a' OR (s = 'b' AND v = 20)", "v\n11.0\n20.0\n");
             assertLatestKeyRejectedPredicate("s NOT IN ('a', 'b')", "v\n31.0\n40.0\n99.0\n");
             assertLatestKeyRejectedPredicate("s IN ('a', :key)", "v\n11.0\n20.0\n");
-            assertLatestKeyRejectedPredicate("s IN ('a', lower('B'))", "v\n11.0\n20.0\n");
             assertLatestKeyRejectedPredicate("s IN (SELECT 'a'::STRING)", "v\n11.0\n");
             assertLatestKeyRejectedPredicate("s = 'a' OR s = :key", "v\n11.0\n20.0\n");
-            assertLatestKeyRejectedPredicate("s = 'a' OR s = lower('B')", "v\n11.0\n20.0\n");
             assertLatestKeyRejectedPredicate("s = 'a' OR s IN ('b', 'é')", "v\n11.0\n20.0\n40.0\n");
             assertLatestKeyRejectedPredicate("s IN ('a', 'b') OR s IN ('é', 'other')", "v\n11.0\n20.0\n40.0\n99.0\n");
             assertQuery(latestKeyQuery("rejected", "s = 'a' AND v < rnd_double()", false))
@@ -559,6 +614,21 @@ public class LatestByTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setBin(0, null);
             assertQuery(latestKeyQuery("rejected", "s = $1", false)).failsWith("there is no matching operator `=` with the argument types: SYMBOL = BINARY");
+        });
+    }
+
+    @Test
+    public void testLatestKeyPushdownFoldedConstantKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int index = 0; index < 2; index++) {
+                String table = "folded_" + index;
+                createLatestKeyFixture(table, index == 1 ? " INDEX" : "");
+                String listPlan = index == 1 ? "symbolFilter:" : "includedSymbols:";
+                assertQuery(latestKeyQuery(table, "s IN ('a', lower('B'))", false))
+                        .withPlanContaining(listPlan).withPlanNotContaining("Filter filter:").sizeMayVary().returns("v\n11.0\n20.0\n");
+                assertQuery(latestKeyQuery(table, "s = 'a' OR s = lower('B')", false))
+                        .withPlanContaining(listPlan).withPlanNotContaining("Filter filter:").sizeMayVary().returns("v\n11.0\n20.0\n");
+            }
         });
     }
 
@@ -837,6 +907,36 @@ public class LatestByTest extends AbstractCairoTest {
                         .sizeMayVary().returns("v\n10.0\n20.0\n");
                 execute("DROP TABLE direct_or");
             }
+        });
+    }
+
+    @Test
+    public void testLatestByOrOnTextKeysStaysFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE text_or (s STRING, vc VARCHAR, y SYMBOL INDEX, v DOUBLE, ts "
+                    + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO text_or VALUES
+                    ('ab', 'ab', 'ab', 1, '2024-01-01T00:00:00Z'),
+                    ('cd', 'cd', 'cd', 2, '2024-01-01T01:00:00Z'),
+                    (NULL, NULL, NULL, 3, '2024-01-02T00:00:00Z'),
+                    ('ab', 'ab', 'ab', 4, '2024-01-02T01:00:00Z'),
+                    ('ef', 'ef', 'ef', 5, '2024-01-03T00:00:00Z')
+                    """);
+            for (String key : new String[]{"s", "vc"}) {
+                assertQuery("SELECT v FROM text_or WHERE " + key + " = 'ab' OR " + key + " = 'cd' LATEST ON ts PARTITION BY " + key)
+                        .noLeakCheck().withPlanContaining("LatestByAllFiltered", "filter: (" + key + "='ab' or " + key + "='cd')")
+                        .sizeMayVary().returns("v\n2.0\n4.0\n");
+                assertQuery("SELECT v FROM text_or WHERE " + key + " = 'ab' OR " + key + " = NULL LATEST ON ts PARTITION BY " + key)
+                        .noLeakCheck().withPlanContaining("LatestByAllFiltered", "filter: (" + key + "='ab' or " + key + " is null)")
+                        .sizeMayVary().returns("v\n3.0\n4.0\n");
+            }
+            assertQuery("SELECT v FROM text_or WHERE y = 'ab' OR y = 'cd' LATEST ON ts PARTITION BY y")
+                    .noLeakCheck().withPlanContaining("Index backward scan on: y", "symbolFilter: y in ['ab','cd']")
+                    .sizeMayVary().returns("v\n2.0\n4.0\n");
+            assertQuery("SELECT v FROM text_or WHERE y = 'ab' OR y = NULL LATEST ON ts PARTITION BY y")
+                    .noLeakCheck().withPlanContaining("Index backward scan on: y", "symbolFilter: y in ['ab',null]")
+                    .sizeMayVary().returns("v\n3.0\n4.0\n");
         });
     }
 
@@ -1164,58 +1264,103 @@ public class LatestByTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testLatestByAllIndexedWithPrefixesAndSubQueryBound() throws Exception {
-        // extractWithin() fills the outer query's WITHIN prefixes before WhereClauseParser compiles
-        // the scalar sub-query bound. The sub-query runs a LATEST ON ... WITHIN of its own, which
-        // must not replace the prefixes the outer LatestByAllIndexed factory filters by.
-        setProperty(PropertyKey.QUERY_WITHIN_LATEST_BY_OPTIMISATION_ENABLED, "true");
+    public void testLatestByWithinOutsideIndexedScan() throws Exception {
+        configOverrideUseWithinLatestByOptimisation();
+
         assertMemoryLeak(() -> {
-            Assert.assertTrue(configuration.useWithinLatestByOptimisation());
-            execute("CREATE TABLE geo (s SYMBOL INDEX, v DOUBLE, g GEOHASH(8c), ts "
-                    + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+            executeWithRewriteTimestamp(
+                    """
+                            CREATE TABLE pos (
+                              id INT,
+                              s SYMBOL INDEX,
+                              p SYMBOL INDEX TYPE POSTING,
+                              g GEOHASH(4c),
+                              ts #TIMESTAMP
+                            ) TIMESTAMP(ts) PARTITION BY DAY""",
+                    timestampType.getTypeName()
+            );
             execute("""
-                    INSERT INTO geo VALUES
-                    ('a', 1, #46swgj10, '2024-01-02'),
-                    ('b', 2, #u33d8b12, '2024-01-02'),
-                    ('c', 3, #46swgj10, '2023-12-30')
-                    """);
-            execute("CREATE TABLE geo2 (s SYMBOL INDEX, v DOUBLE, g GEOHASH(8c), ts "
-                    + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO geo2 VALUES
-                    ('x', 5, #u33d8b12, '2024-01-01'),
-                    ('y', 6, #46swgj10, '2023-12-01')
-                    """);
-            // The sub-query returns 2024-01-01, the latest row of geo2 within #u33d8b12. Of the
-            // two geo rows after it, only 'a' lies within #46swgj10.
-            final String bound = "ts > (SELECT ts FROM geo2 WHERE g WITHIN (#u33d8b12) LATEST ON ts PARTITION BY s)";
-            // the prefix of #46swgj10
-            final String outerPrefixFilter = "filter: g within(\"0010000110110001110001111100010000100000\")";
-            final String expected = """
-                    s\tv
-                    a\t1.0
-                    """;
-            // This test switches configuration and the generator keeps WITHIN prefixes between
-            // compilations; keep this compiler local, as assertLatestKeyWithinFallback() does.
-            try (SqlCompiler compiler = new SqlCompilerImpl(engine)) {
-                final String withinFirst = "SELECT s, v FROM geo WHERE g WITHIN (#46swgj10) AND " + bound + " LATEST ON ts PARTITION BY s";
-                assertQuery(withinFirst).withCompiler(compiler).noLeakCheck().expectSize().returns(expected);
-                assertQuery(withinFirst).withCompiler(compiler).noLeakCheck().assertsPlanContaining(outerPrefixFilter);
-                final String boundFirst = "SELECT s, v FROM geo WHERE " + bound + " AND g WITHIN (#46swgj10) LATEST ON ts PARTITION BY s";
-                assertQuery(boundFirst).withCompiler(compiler).noLeakCheck().expectSize().returns(expected);
-                assertQuery(boundFirst).withCompiler(compiler).noLeakCheck().assertsPlanContaining(outerPrefixFilter);
-                // without a WITHIN of its own, the outer query must not filter by the sub-query's prefixes
-                assertQuery("SELECT s, v FROM geo WHERE " + bound + " LATEST ON ts PARTITION BY s")
-                        .withCompiler(compiler)
-                        .noLeakCheck()
-                        .expectSize()
-                        .returns("""
-                                s\tv
-                                a\t1.0
-                                b\t2.0
-                                """);
-            }
+                    INSERT INTO pos VALUES
+                      (1, 'a', 'a', #dr5r, '2021-09-02T00:00:00.000000Z'),
+                      (2, 'b', 'b', #dr5x, '2021-09-02T00:00:01.000000Z'),
+                      (3, 'a', 'a', #u33d, '2021-09-02T00:00:02.000000Z')""");
+
+            // The indexed scan applies the prefixes to the latest row of each key.
+            assertQuery("SELECT id FROM pos WHERE g within(#dr5) LATEST ON ts PARTITION BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("LatestByAllIndexed")
+                    .returns("""
+                            id
+                            2
+                            """);
+            // Every other LATEST BY factory filters the rows before picking the latest row of each key.
+            assertQuery("SELECT id FROM pos WHERE g within(#dr5) AND id > 0 LATEST ON ts PARTITION BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("filter: (g in [\"011001011100101\"] and 0<id)")
+                    .returns("""
+                            id
+                            1
+                            2
+                            """);
+            assertQuery("SELECT id FROM pos WHERE g within(#dr5) AND s = 'a' LATEST ON ts PARTITION BY s")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: g in [\"011001011100101\"]")
+                    .returns("""
+                            id
+                            1
+                            """);
+            assertQuery("SELECT id FROM pos WHERE g within(#dr5) AND s IN ('a', 'b') LATEST ON ts PARTITION BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("filter: g in [\"011001011100101\"]")
+                    .returns("""
+                            id
+                            1
+                            2
+                            """);
+            assertQuery("SELECT /*+ no_index */ id FROM pos WHERE g within(#dr5) LATEST ON ts PARTITION BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("filter: g in [\"011001011100101\"]")
+                    .returns("""
+                            id
+                            1
+                            2
+                            """);
+            assertQuery("SELECT id FROM pos WHERE g within(#dr5) LATEST ON ts PARTITION BY s, s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("filter: g in [\"011001011100101\"]")
+                    .returns("""
+                            id
+                            1
+                            2
+                            """);
+            assertQuery("SELECT id FROM pos WHERE g within(#dr5) LATEST ON ts PARTITION BY p")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("filter: g in [\"011001011100101\"]")
+                    .returns("""
+                            id
+                            1
+                            2
+                            """);
+            final String narrowed = "SELECT id FROM (SELECT id, s, ts, g::GEOHASH(3c) g3 FROM pos) WHERE g3 within(#dr5) LATEST ON ts PARTITION BY s";
+            assertQuery(narrowed)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanNotContaining("LatestByAllIndexed")
+                    .returns("""
+                            id
+                            1
+                            2
+                            """);
+            assertSqlCursors("SELECT id FROM (SELECT id, ts, row_number() OVER (PARTITION BY s ORDER BY ts DESC) rn FROM pos WHERE g within(#dr5)) "
+                    + "WHERE rn = 1 ORDER BY ts", narrowed);
         });
+        engine.getSqlCompilerPool().releaseAll();
     }
 
     @Test
@@ -1275,7 +1420,7 @@ public class LatestByTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setBoolean("b0", false);
             // a boolean bind variable is a runtime constant; it does not fold, so it takes
-            // the generateLatestByTableQuery path (which already clears latestBy on a
+            // the ScanFactoryGenerator.generateLatestBy path (which already clears latestBy on a
             // constant-false runtime filter). It must agree with the folded literal form.
             assertQuery("SELECT * FROM t WHERE :b0 LATEST ON ts PARTITION BY c3")
                     .noLeakCheck()
@@ -1353,7 +1498,7 @@ public class LatestByTest extends AbstractCairoTest {
     @Test
     public void testLatestByIndexedSymbolFilterNotDropped() throws Exception {
         // A WHERE predicate over an INDEXED SYMBOL combined with LATEST ON ... PARTITION BY
-        // a non-symbol key used to be silently dropped. WhereClauseParser extracted the
+        // a non-symbol key used to be silently dropped. SymbolKeyExtractor extracted the
         // indexed-symbol predicate into a key-column intrinsic (expecting an index scan to
         // serve it), but the LatestByAllFiltered path - chosen because the partition key is
         // not a symbol - ignores that intrinsic and applies only the residual filter, which
@@ -1491,8 +1636,8 @@ public class LatestByTest extends AbstractCairoTest {
 
     @Test
     public void testLatestByNonIndexedSubQueryKeepsDesignatedTimestamp() throws Exception {
-        // SAMPLE BY written at the same query level can preserve the designation through its own
-        // rewrites. Keep this working without the general latest-by hoist. The dataset puts key order
+        // SAMPLE BY written at the same query level preserves the designation over the ordinary plan.
+        // The dataset puts key order
         // (x, y) out of step with latest-timestamp order.
         assertMemoryLeak(() -> {
             execute("create table nb (i int, s symbol, ts timestamp) timestamp(ts) partition by DAY");
@@ -1518,7 +1663,7 @@ public class LatestByTest extends AbstractCairoTest {
     @Test
     public void testLatestByIndexedSubQueryQualifiedFilterStaysCorrect() throws Exception {
         // Qualified predicates at either level keep their alias scope and the ordinary light plan.
-        // An index alone must not opt an ordinary sub-query into the scalar-expiry hoist.
+        // An index alone must not turn an ordinary sub-query into a direct read.
         assertMemoryLeak(() -> {
             execute("create table tab (v double, sym symbol index, ts timestamp) timestamp(ts) partition by DAY");
             execute("insert into tab values (10.0,'CC','1970-01-01T00:00:00.000000Z'),"
@@ -2194,6 +2339,102 @@ public class LatestByTest extends AbstractCairoTest {
             final String expected = "s\tt\tv\na\tx\t3\nb\tx\t4\na\t\t5\nb\t\t6\n";
             assertQuery("SELECT s, t, v FROM pair_nulls LATEST ON ts PARTITION BY s, t").sizeMayVary().returns(expected);
             assertQuery("SELECT s, t, v FROM pair_nulls WHERE v > 0 LATEST ON ts PARTITION BY s, t").sizeMayVary().returns(expected);
+        });
+    }
+
+    @Test
+    public void testLatestByFilterCrossesSortAndLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lrows (s SYMBOL, v DOUBLE, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO lrows VALUES
+                    ('a', 1, '2024-01-01T00:00:00Z'),
+                    ('b', 20, '2024-01-01T01:00:00Z'),
+                    ('a', 11, '2024-01-02T00:00:00Z'),
+                    ('c', 5, '2024-01-01T02:00:00Z'),
+                    ('b', 2, '2024-01-03T00:00:00Z')
+                    """);
+            final String latest = "SELECT ts, s, v FROM (SELECT * FROM lrows LATEST ON ts PARTITION BY s) ORDER BY ";
+            final String reference = "SELECT ts, s, v FROM (SELECT ts, s, v, row_number() OVER (PARTITION BY s ORDER BY ts DESC) rn FROM lrows) "
+                    + "WHERE rn = 1 AND v > 1 ORDER BY ";
+            final String ascending = replaceTimestampSuffix("""
+                    ts\ts\tv
+                    2024-01-01T02:00:00.000000Z\tc\t5.0
+                    2024-01-02T00:00:00.000000Z\ta\t11.0
+                    2024-01-03T00:00:00.000000Z\tb\t2.0
+                    """, timestampType.getTypeName());
+            // LATEST BY emits its rows by ascending timestamp, so the filter reads it directly and the sort goes.
+            assertQuery("SELECT * FROM (" + latest + "ts) WHERE v > 1")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Filter filter: 1<v")
+                    .withPlanNotContaining("Sort", "sort")
+                    .returns(ascending);
+            assertSqlCursors(reference + "ts", "SELECT * FROM (" + latest + "ts) WHERE v > 1");
+            // A sort by more keys, or by descending timestamp, stays over the filter.
+            assertQuery("SELECT * FROM (" + latest + "ts, v) WHERE v > 1")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("keys: [ts, v]", "Filter filter: 1<v")
+                    .returns(ascending);
+            assertSqlCursors(reference + "ts, v", "SELECT * FROM (" + latest + "ts, v) WHERE v > 1");
+            assertQuery("SELECT * FROM (" + latest + "ts DESC) WHERE v > 1")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .withPlanContaining("keys: [ts desc]", "Filter filter: 1<v")
+                    .returns(replaceTimestampSuffix("""
+                            ts\ts\tv
+                            2024-01-03T00:00:00.000000Z\tb\t2.0
+                            2024-01-02T00:00:00.000000Z\ta\t11.0
+                            2024-01-01T02:00:00.000000Z\tc\t5.0
+                            """, timestampType.getTypeName()));
+            assertSqlCursors(reference + "ts DESC", "SELECT * FROM (" + latest + "ts DESC) WHERE v > 1");
+            // Under a LIMIT without an order, only a selector of one key moves below LATEST BY: rows of several keys
+            // would come back in key order.
+            final String limited = "SELECT v FROM (SELECT s, v FROM lrows LATEST ON ts PARTITION BY s) WHERE s IN ";
+            final String limitedReference = "SELECT v FROM (SELECT s, v, ts, row_number() OVER (PARTITION BY s ORDER BY ts DESC) rn FROM lrows) "
+                    + "WHERE rn = 1 AND s IN ";
+            assertQuery(limited + "('a', 'b') LIMIT 1").noLeakCheck().returns("v\n11.0\n");
+            assertSqlCursors(limitedReference + "('a', 'b') ORDER BY ts LIMIT 1", limited + "('a', 'b') LIMIT 1");
+            assertQuery(limited + "('b') LIMIT 1").noLeakCheck().returns("v\n2.0\n");
+            assertSqlCursors(limitedReference + "('b') LIMIT 1", limited + "('b') LIMIT 1");
+            final String eitherKey = "SELECT v FROM (SELECT s, v FROM lrows LATEST ON ts PARTITION BY s) WHERE s = 'a' OR s = 'b' LIMIT 1";
+            assertQuery(eitherKey).noLeakCheck().returns("v\n11.0\n");
+            assertSqlCursors(limitedReference + "('a', 'b') ORDER BY ts LIMIT 1", eitherKey);
+        });
+    }
+
+    @Test
+    public void testLatestByPairKeysUnderKeyTestsThatBoundNoKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pair_tests (s SYMBOL, t SYMBOL, u SYMBOL, v INT, f BOOLEAN, ts " + timestampType.getTypeName()
+                    + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO pair_tests VALUES
+                    ('a', 'x', 'a', 1, false, '2024-01-01T00:00:00Z'),
+                    ('b', 'x', 'b', 2, true, '2024-01-01T01:00:00Z'),
+                    ('a', 'y', 'c', 3, false, '2024-01-01T02:00:00Z'),
+                    ('a', 'x', 'b', 4, true, '2024-01-02T00:00:00Z'),
+                    ('b', 'y', 'a', 5, false, '2024-01-02T01:00:00Z'),
+                    ('c', 'x', 'c', 6, true, '2024-01-02T02:00:00Z')
+                    """);
+            final String notA = "s\tt\tv\nb\tx\t2\nb\ty\t5\nc\tx\t6\n";
+            final String[][] cases = {
+                    {"'a' != s", notA},
+                    {"NOT s IN ('a')", notA},
+                    {"s IN ('a', 'b') AND 'a' != s", "s\tt\tv\nb\tx\t2\nb\ty\t5\n"},
+                    {"u != s", "s\tt\tv\na\ty\t3\na\tx\t4\nb\ty\t5\n"},
+                    {"NOT u IN ('a')", "s\tt\tv\nb\tx\t2\na\ty\t3\na\tx\t4\nc\tx\t6\n"},
+                    {"NOT v > 4", "s\tt\tv\nb\tx\t2\na\ty\t3\na\tx\t4\n"},
+                    {"s::SYMBOL = 'a'", "s\tt\tv\na\ty\t3\na\tx\t4\n"},
+                    {"NOT f", "s\tt\tv\na\tx\t1\na\ty\t3\nb\ty\t5\n"}
+            };
+            for (String[] c : cases) {
+                final String sql = "SELECT s, t, v FROM pair_tests WHERE " + c[0] + " LATEST ON ts PARTITION BY s, t";
+                assertQuery(sql).noLeakCheck().sizeMayVary().returns(c[1]);
+                assertSqlCursors("SELECT s, t, v FROM (SELECT s, t, v, ts, row_number() OVER (PARTITION BY s, t ORDER BY ts DESC) rn "
+                        + "FROM pair_tests WHERE " + c[0] + ") WHERE rn = 1 ORDER BY ts", sql);
+            }
         });
     }
 
@@ -3151,6 +3392,902 @@ public class LatestByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLatestOnHorizonAndWindowJoinsAppliesToMasterBeforeJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (ts " + timestampType.getTypeName() + ", sym SYMBOL, qty DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE prices (ts " + timestampType.getTypeName() + ", sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                    ('2000-01-01T00:00:01Z', 'A', 1),
+                    ('2000-01-01T00:00:03Z', 'A', 2),
+                    ('2000-01-01T00:00:02Z', 'B', 3),
+                    ('2000-01-01T00:00:04Z', 'B', 4)
+                    """);
+            execute("""
+                    INSERT INTO prices VALUES
+                    ('2000-01-01T00:00:00.5Z', 'A', 100),
+                    ('2000-01-01T00:00:02.5Z', 'A', 200),
+                    ('2000-01-01T00:00:01.5Z', 'B', 300),
+                    ('2000-01-01T00:00:03.5Z', 'B', 400)
+                    """);
+            final String horizon = "FROM trades t HORIZON JOIN prices p ON (t.sym = p.sym) RANGE FROM 0s TO 0s STEP 1s AS h ";
+            assertQuery("SELECT t.sym, t.qty, p.price " + horizon + "LATEST ON ts PARTITION BY sym")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            sym	qty	price
+                            A	2.0	200.0
+                            B	4.0	400.0
+                            """);
+            assertQuery("SELECT t.sym, t.qty, p.price " + horizon + "WHERE t.qty < 4 LATEST ON ts PARTITION BY sym")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            sym	qty	price
+                            B	3.0	300.0
+                            A	2.0	200.0
+                            """);
+            assertQuery("SELECT t.sym, t.qty, p.price " + horizon + "WHERE t.sym = 'A' LATEST ON ts PARTITION BY sym")
+                    .noRandomAccess()
+                    .withPlanContaining("""
+                                Horizon Join Projection offsets: 1
+                                    LatestByValueDeferredFiltered
+                                      symbolFilter: sym='A'
+                                        Frame backward scan on: trades
+                            """)
+                    .returns("""
+                            sym	qty	price
+                            A	2.0	200.0
+                            """);
+            assertQuery("SELECT t.sym, avg(p.price) " + horizon + "WHERE p.price > 0 LATEST ON ts PARTITION BY sym")
+                    .fails(121, "WHERE clause of HORIZON JOIN can only reference left-hand side columns");
+            final String window = "FROM trades t WINDOW JOIN prices p ON (t.sym = p.sym) RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING ";
+            assertQuery("SELECT t.sym, t.qty, sum(p.price) " + window + "EXCLUDE PREVAILING LATEST ON ts PARTITION BY sym")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            sym	qty	sum
+                            A	2.0	200.0
+                            B	4.0	400.0
+                            """);
+            assertQuery("SELECT t.sym, t.qty, sum(p.price) " + window + "LATEST ON ts PARTITION BY sym")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            sym	qty	sum
+                            A	2.0	300.0
+                            B	4.0	700.0
+                            """);
+            assertQuery("SELECT t.sym, t.qty, sum(p.price) " + window + "EXCLUDE PREVAILING WHERE t.qty < 4 LATEST ON ts PARTITION BY sym")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("""
+                                LatestByDeferredListValuesFiltered
+                                  jit: true
+                                  filter: qty<4
+                                    Frame backward scan on: trades
+                            """)
+                    .returns("""
+                            sym	qty	sum
+                            B	3.0	300.0
+                            A	2.0	200.0
+                            """);
+            assertQuery("SELECT t.sym, t.qty, sum(p.price) " + window + "EXCLUDE PREVAILING WHERE p.price > 0 LATEST ON ts PARTITION BY sym")
+                    .fails(169, "Invalid column: p.price");
+            assertQuery("SELECT t.sym, t.qty, sum(p.price) FROM trades t JOIN trades t2 ON t.sym = t2.sym "
+                    + "WINDOW JOIN prices p ON (t.sym = p.sym) RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING "
+                    + "EXCLUDE PREVAILING LATEST ON ts PARTITION BY sym")
+                    .noRandomAccess()
+                    .returns("""
+                            sym	qty	sum
+                            A	2.0	200.0
+                            A	2.0	200.0
+                            B	4.0	400.0
+                            B	4.0	400.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testLatestOnJoinAppliesToLeadingTableBeforeJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createLatestJoinTables();
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: pb.k=pa.x
+                                    LatestByDeferredListValuesFiltered
+                                        Frame backward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pb
+                            """)
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.y = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x >= pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            2	10
+                            2	20
+                            2	50
+                            4	10
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa CROSS JOIN pb LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            id	v
+                            2	10
+                            2	20
+                            2	50
+                            4	10
+                            4	20
+                            4	50
+                            """);
+            assertQuery("SELECT pa.id, pc.w FROM pa ASOF JOIN pc ON pa.x = pc.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            SelectedRecord
+                                AsOf Join Fast
+                                  condition: pc.k=pa.x
+                                    LatestByDeferredListValuesFiltered
+                                        Frame backward scan on: pa
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: pc
+                            """)
+                    .returns("""
+                            id	w
+                            2	700
+                            4	200
+                            """);
+            assertQuery("SELECT pa.id, pc.w FROM pa ASOF JOIN pc LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            id	w
+                            2	700
+                            4	200
+                            """);
+            assertQuery("SELECT pa.id, pc.w FROM pa LT JOIN pc ON pa.x = pc.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            id	w
+                            2	700
+                            4	200
+                            """);
+            assertQuery("SELECT pa.id, pb.v, pc.w FROM pa JOIN pb ON pa.x = pb.k JOIN pc ON pc.k = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v	w
+                            4	20	200
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k LATEST ON ts PARTITION BY s, s2")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            1	10
+                            3	20
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.x = pb.k LATEST ON ts PARTITION BY s2")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            3	20
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pa.x, pa.y, pa.s, pa.s2, pb.k, pb.v FROM pa JOIN pb ON pa.x = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	x	y	s	s2	k	v
+                            4	2	2	b	q	2	20
+                            """);
+            assertQuery("SELECT pa.s, count() FROM pa JOIN pb ON pa.x = pb.k LATEST ON ts PARTITION BY s")
+                    .expectSize()
+                    .returns("""
+                            s	count
+                            b	1
+                            """);
+        });
+    }
+
+    @Test
+    public void testLatestOnJoinColumnsResolveAgainstLeadingTable() throws Exception {
+        assertMemoryLeak(() -> {
+            createLatestJoinTables();
+            assertQuery("SELECT pa.id, pb.v FROM pb JOIN pa ON pa.x = pb.k LATEST ON ts PARTITION BY s")
+                    .fails(60, "Invalid column: ts");
+            assertQuery("SELECT pa.id, pc.w FROM pc JOIN pa ON pa.x = pc.k LATEST ON ts PARTITION BY s")
+                    .fails(76, "Invalid column: s");
+        });
+    }
+
+    @Test
+    public void testLatestOnJoinImpliedKeyEqualityFiltersAfterLatest() throws Exception {
+        assertMemoryLeak(() -> {
+            createLatestJoinTables();
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k AND pa.y = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: pb.k=pa.y
+                                    Filter filter: x=y
+                                        LatestByDeferredListValuesFiltered
+                                            Frame backward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pb
+                            """)
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM (SELECT * FROM pa LATEST ON ts PARTITION BY s) pa JOIN pb ON pa.x = pb.k AND pa.y = pb.k")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.y = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa, pb WHERE pa.x = pb.k AND pa.y = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k AND pa.y = pb.k WHERE pa.id > 1 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.x = pb.k AND pa.y = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            2	null
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa RIGHT JOIN pb ON pa.x = pb.k AND pa.y = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Right Outer Join Light
+                                  condition: pb.k=pa.x and pb.k=pa.y
+                                    LatestByDeferredListValuesFiltered
+                                        Frame backward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pb
+                            """)
+                    .returns("""
+                            id	v
+                            4	20
+                            null	10
+                            null	50
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa FULL JOIN pb ON pa.x = pb.k AND pa.y = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            2	null
+                            4	20
+                            null	10
+                            null	50
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.y = pb.k AND pa.x = pa.y LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            1	10
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.y = pb.k WHERE pa.x = pa.y LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: pb.k=pa.y
+                                    LatestByDeferredListValuesFiltered
+                                      jit: true
+                                      filter: x=y
+                                        Frame backward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pb
+                            """)
+                    .returns("""
+                            id	v
+                            1	10
+                            4	20
+                            """);
+        });
+    }
+
+    @Test
+    public void testLatestOnJoinOnConditions() throws Exception {
+        assertMemoryLeak(() -> {
+            createLatestJoinTables();
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k AND pa.id < 4 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: pb.k=pa.x
+                                    LatestByDeferredListValuesFiltered
+                                      jit: true
+                                      filter: id<4
+                                        Frame backward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pb
+                            """)
+                    .returns("""
+                            id	v
+                            3	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k AND pb.v = 10 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("id\tv\n");
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k AND pa.id + pb.v < 14 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("id\tv\n");
+            assertQuery("SELECT pa.id, pb.v, pc.w FROM pa JOIN pb ON pa.x = pb.k JOIN pc ON pc.k = pb.k AND pa.id < 4 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v	w
+                            3	20	200
+                            """);
+            assertQuery("SELECT pa.id, pb.v, pc.w FROM pa JOIN pb ON pa.x = pb.k AND pa.id < 4 RIGHT JOIN pc ON pc.k = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v	w
+                            3	20	200
+                            null	null	700
+                            null	null	100
+                            """);
+            assertQuery("SELECT pa.id, pb.v, pc.w FROM pa RIGHT JOIN pb ON pa.x = pb.k JOIN pc ON pc.k = pb.k AND pa.id < 4 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("id\tv\tw\n");
+            assertQuery("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.x = pb.k AND pa.id < 4 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            2	null
+                            4	null
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa RIGHT JOIN pb ON pa.x = pb.k AND pa.id < 4 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            null	50
+                            null	20
+                            null	10
+                            """);
+        });
+    }
+
+    @Test
+    public void testLatestOnJoinOverSubQueries() throws Exception {
+        assertMemoryLeak(() -> {
+            createLatestJoinTables();
+            assertQuery("SELECT id, v FROM (SELECT pa.id, pa.s, pa.ts, pb.v FROM pa JOIN pb ON pa.x = pb.k) LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            id	v
+                            1	10
+                            4	20
+                            """);
+            assertQuery("SELECT id, v FROM (SELECT pa.id, pa.s, pa.ts, pb.v FROM pa JOIN pb ON pa.x = pb.k) WHERE v = 10 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            id	v
+                            1	10
+                            """);
+            assertQuery("SELECT t.id, pb.v FROM (SELECT * FROM pa WHERE id > 0) t JOIN pb ON t.x = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT t.id, pb.v FROM (SELECT * FROM pa ORDER BY ts) t JOIN pb ON t.x = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT t.id, pb.v FROM (SELECT * FROM pa) t JOIN pb ON t.x >= pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            2	10
+                            2	20
+                            2	50
+                            4	10
+                            4	20
+                            """);
+            assertQuery("SELECT t.id, pb.v FROM (SELECT * FROM pa) t CROSS JOIN pb LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            id	v
+                            2	10
+                            2	20
+                            2	50
+                            4	10
+                            4	20
+                            4	50
+                            """);
+        });
+    }
+
+    @Test
+    public void testLatestOnJoinWhereConditions() throws Exception {
+        assertMemoryLeak(() -> {
+            createLatestJoinTables();
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.id < 4 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: pb.k=pa.x
+                                    LatestByDeferredListValuesFiltered
+                                      jit: true
+                                      filter: id<4
+                                        Frame backward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pb
+                            """)
+                    .returns("""
+                            id	v
+                            3	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pb.v = 10 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: pb.k=pa.x
+                                    LatestByDeferredListValuesFiltered
+                                        Frame backward scan on: pa
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: v=10
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: pb
+                            """)
+                    .returns("id\tv\n");
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pb.v < 50 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.id + pb.v < 14 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("id\tv\n");
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.id < 4 AND pb.v = 10 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("id\tv\n");
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.id < 4 OR pb.v = 20 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE 1 = 1 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.s IN ('a', 'b') AND pa.id < 4 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: pb.k=pa.x
+                                    LatestByDeferredListValuesFiltered
+                                      jit: true
+                                      filter: id<4
+                                      includedSymbols: ['a','b']
+                                        Frame backward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pb
+                            """)
+                    .returns("""
+                            id	v
+                            3	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.s = 'a' LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: pb.k=pa.x
+                                    LatestByValueDeferredFiltered
+                                      symbolFilter: s='a'
+                                        Frame backward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pb
+                            """)
+                    .returns("id\tv\n");
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.s = 'b' AND pb.v > 0 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.s IN (SELECT s FROM pa WHERE id = 1) LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("id\tv\n");
+            assertQuery("SELECT pa.id, pb.v FROM pa JOIN pb ON pa.x = pb.k WHERE pa.ts > '2024-01-01T00:20:00Z' LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlanContaining("""
+                                    LatestByDeferredListValuesFiltered
+                                        Interval backward scan on: pa
+                            """)
+                    .returns("""
+                            id	v
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa CROSS JOIN pb WHERE pa.id < 4 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            id	v
+                            3	10
+                            3	20
+                            3	50
+                            2	10
+                            2	20
+                            2	50
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa CROSS JOIN pb WHERE pb.v = 10 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            2	10
+                            4	10
+                            """);
+            assertQuery("SELECT pa.id, pc.w FROM pa ASOF JOIN pc ON pa.x = pc.k WHERE pa.id < 4 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            id	w
+                            3	null
+                            2	700
+                            """);
+            assertQuery("SELECT pa.id, pc.w FROM pa ASOF JOIN pc ON pa.x = pc.k WHERE pc.w = 100 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("id\tw\n");
+        });
+    }
+
+    @Test
+    public void testLatestOnNonDesignatedColumnOfSubQuery() throws Exception {
+        // Rows ascend on ts and descend on ts2, so a key's latest row by ts2 is the first it writes, and by ts the last.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (i INT, s SYMBOL, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO a VALUES
+                    (1, 'x', '2024-01-01', '2024-01-09'),
+                    (2, 'x', '2024-01-02', '2024-01-08'),
+                    (3, 'y', '2024-01-03', '2024-01-07'),
+                    (4, 'y', '2024-01-04', '2024-01-06'),
+                    (5, 'z', '2024-01-05', '2024-01-05')
+                    """);
+            execute("CREATE TABLE b (s2 SYMBOL, v DOUBLE)");
+            execute("INSERT INTO b VALUES ('x', 1.0), ('x', 2.0), ('y', 3.0), ('q', 4.0)");
+            execute("CREATE TABLE n (i INT, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String latestByTs2 = """
+                    s\ti\tts\tts2
+                    x\t1\t2024-01-01T00:00:00.000000Z\t2024-01-09T00:00:00.000000Z
+                    y\t3\t2024-01-03T00:00:00.000000Z\t2024-01-07T00:00:00.000000Z
+                    z\t5\t2024-01-05T00:00:00.000000Z\t2024-01-05T00:00:00.000000Z
+                    """;
+            final String latestByTs = """
+                    s\ti\tts\tts2
+                    x\t2\t2024-01-02T00:00:00.000000Z\t2024-01-08T00:00:00.000000Z
+                    y\t4\t2024-01-04T00:00:00.000000Z\t2024-01-06T00:00:00.000000Z
+                    z\t5\t2024-01-05T00:00:00.000000Z\t2024-01-05T00:00:00.000000Z
+                    """;
+            assertQuery("SELECT s, i, ts, ts2 FROM (SELECT * FROM a) LATEST ON ts2 PARTITION BY s")
+                    .expectSize()
+                    .withPlan("""
+                            LatestBy light order_by_timestamp: false
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
+                            """)
+                    .returns(latestByTs2);
+            assertQuery("SELECT ts2, ts, s, i FROM (SELECT * FROM a) LATEST ON ts2 PARTITION BY s")
+                    .expectSize()
+                    .withPlan("""
+                            LatestBy light order_by_timestamp: false
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
+                            """)
+                    .returns("""
+                            ts2\tts\ts\ti
+                            2024-01-09T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z\tx\t1
+                            2024-01-07T00:00:00.000000Z\t2024-01-03T00:00:00.000000Z\ty\t3
+                            2024-01-05T00:00:00.000000Z\t2024-01-05T00:00:00.000000Z\tz\t5
+                            """);
+            assertQuery("SELECT s, i, ts, ts2 FROM (SELECT * FROM a) LATEST ON ts PARTITION BY s")
+                    .expectSize()
+                    .withPlan("""
+                            LatestBy light order_by_timestamp: true
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
+                            """)
+                    .returns(latestByTs);
+            assertQuery("SELECT s, i, ts, ts2 FROM (SELECT * FROM a WHERE ts >= '2024-01-01') LATEST ON ts PARTITION BY s")
+                    .expectSize()
+                    .withPlan("""
+                            LatestBy light order_by_timestamp: true
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: a
+                                      intervals: [("2024-01-01T00:00:00.000000Z","MAX")]
+                            """)
+                    .returns(latestByTs);
+            assertQuery("SELECT s, i, ts, ts2 FROM (SELECT * FROM a) LATEST ON ts2 PARTITION BY s ORDER BY i DESC")
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort light
+                              keys: [i desc]
+                                LatestBy light order_by_timestamp: false
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                            """)
+                    .returns("""
+                            s\ti\tts\tts2
+                            z\t5\t2024-01-05T00:00:00.000000Z\t2024-01-05T00:00:00.000000Z
+                            y\t3\t2024-01-03T00:00:00.000000Z\t2024-01-07T00:00:00.000000Z
+                            x\t1\t2024-01-01T00:00:00.000000Z\t2024-01-09T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT s, i, ts, ts2 FROM (SELECT * FROM a) LATEST ON ts2 PARTITION BY s LIMIT 1")
+                    .withPlan("""
+                            Limit value: 1 skip-rows-max: 0 take-rows-max: 1
+                                LatestBy light order_by_timestamp: false
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                            """)
+                    .returns("""
+                            s\ti\tts\tts2
+                            x\t1\t2024-01-01T00:00:00.000000Z\t2024-01-09T00:00:00.000000Z
+                            """);
+
+            assertQuery("WITH c AS (SELECT * FROM a) SELECT s, i, ts, ts2 FROM c LATEST ON ts2 PARTITION BY s")
+                    .expectSize()
+                    .withPlanContaining("LatestBy light order_by_timestamp: false")
+                    .returns(latestByTs2);
+            execute("CREATE VIEW av AS (SELECT * FROM a)");
+            drainWalAndViewQueues();
+            assertQuery("SELECT s, i, ts, ts2 FROM av LATEST ON ts2 PARTITION BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("LatestBy light order_by_timestamp: false")
+                    .returns(latestByTs2);
+
+            // A projection that narrows the record and a filter below it keep the scan out of the projection's order.
+            final String latestOfFilteredByTs2 = """
+                    s\tts2\tts
+                    x\t2024-01-08T00:00:00.000000Z\t2024-01-02T00:00:00.000000Z
+                    y\t2024-01-07T00:00:00.000000Z\t2024-01-03T00:00:00.000000Z
+                    z\t2024-01-05T00:00:00.000000Z\t2024-01-05T00:00:00.000000Z
+                    """;
+            assertQuery("SELECT s, ts2, ts FROM (SELECT i, s, ts, ts2 FROM a WHERE i > 1) LATEST ON ts2 PARTITION BY s")
+                    .expectSize()
+                    .withPlanContaining("LatestBy light order_by_timestamp: false")
+                    .returns(latestOfFilteredByTs2);
+
+            // An explicit TIMESTAMP over a derived input names the column but does not prove the order of the rows.
+            assertQuery("SELECT s, ts2, ts FROM (SELECT i, s, ts, ts2 FROM a WHERE i > 1) TIMESTAMP(ts2) LATEST ON ts2 PARTITION BY s")
+                    .expectSize()
+                    .withPlanContaining("LatestBy light order_by_timestamp: false")
+                    .returns(latestOfFilteredByTs2);
+            assertQuery("SELECT s, i, ts, ts2 FROM ((SELECT * FROM a) TIMESTAMP(ts2)) LATEST ON ts2 PARTITION BY s")
+                    .expectSize()
+                    .withPlanContaining("LatestBy light order_by_timestamp: false")
+                    .returns(latestByTs2);
+
+            // SAMPLE BY of the same block buckets on the column LATEST ON names.
+            assertQuery("SELECT s, count() FROM (SELECT * FROM a) LATEST ON ts2 PARTITION BY s SAMPLE BY 1d")
+                    .expectSize()
+                    .withPlanContaining("keys: [s,ts2]")
+                    .returns("""
+                            s\tcount
+                            z\t1
+                            y\t1
+                            x\t1
+                            """);
+
+            // A LATEST BY over a join keeps its input's order, which LATEST ON ts2 leaves undesignated.
+            assertQuery("SELECT * FROM (SELECT s, i, ts, ts2 FROM a JOIN b ON s2 = s) LATEST ON ts2 PARTITION BY s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            s\ti\tts\tts2
+                            x\t1\t2024-01-01T00:00:00.000000Z\t2024-01-09T00:00:00.000000Z
+                            y\t3\t2024-01-03T00:00:00.000000Z\t2024-01-07T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT ts2, s, i, ts FROM (SELECT * FROM a UNION ALL SELECT * FROM a) LATEST ON ts2 PARTITION BY s")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ts2\ts\ti\tts
+                            2024-01-09T00:00:00.000000Z\tx\t1\t2024-01-01T00:00:00.000000Z
+                            2024-01-07T00:00:00.000000Z\ty\t3\t2024-01-03T00:00:00.000000Z
+                            2024-01-05T00:00:00.000000Z\tz\t5\t2024-01-05T00:00:00.000000Z
+                            """);
+
+            // The light LATEST BY designates no timestamp for the time series join to read.
+            assertQuery("SELECT * FROM (SELECT * FROM a) x ASOF JOIN n ON (s) LATEST ON ts PARTITION BY s")
+                    .fails(34, "left side of time series join has no timestamp");
+            assertQuery("SELECT * FROM (SELECT * FROM a) x ASOF JOIN n ON (s) LATEST ON ts2 PARTITION BY s")
+                    .fails(34, "left side of time series join has no timestamp");
+        });
+    }
+
+    @Test
+    public void testLatestOnOuterJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            createLatestJoinTables();
+            assertQuery("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.x = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            2	null
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.x = pb.k WHERE pa.s IN ('a', 'b') LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Left Outer Join Light
+                                  condition: pb.k=pa.x
+                                    LatestByDeferredListValuesFiltered
+                                      includedSymbols: ['a','b']
+                                        Frame backward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pb
+                            """)
+                    .returns("""
+                            id	v
+                            2	null
+                            4	20
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.x = pb.k WHERE pa.id < 4 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            3	20
+                            2	null
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.x = pb.k WHERE pb.v = 10 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("id\tv\n");
+            assertQuery("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.x = pb.k WHERE pb.v IS NULL LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            2	null
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa RIGHT JOIN pb ON pa.x = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Right Outer Join Light
+                                  condition: pb.k=pa.x
+                                    LatestByDeferredListValuesFiltered
+                                        Frame backward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pb
+                            """)
+                    .returns("""
+                            id	v
+                            4	20
+                            null	50
+                            null	10
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa RIGHT JOIN pb ON pa.x = pb.k WHERE pa.id < 4 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("id\tv\n");
+            assertQuery("SELECT pa.id, pb.v FROM pa FULL JOIN pb ON pa.x = pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Full Outer Join Light
+                                  condition: pb.k=pa.x
+                                    LatestByDeferredListValuesFiltered
+                                        Frame backward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pb
+                            """)
+                    .returns("""
+                            id	v
+                            2	null
+                            4	20
+                            null	50
+                            null	10
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa FULL JOIN pb ON pa.x = pb.k WHERE pa.id < 4 LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            2	null
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa RIGHT JOIN pb ON pa.x >= pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            2	10
+                            4	10
+                            2	20
+                            4	20
+                            2	50
+                            """);
+            assertQuery("SELECT pa.id, pb.v FROM pa FULL JOIN pb ON pa.x >= pb.k LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .returns("""
+                            id	v
+                            2	10
+                            2	20
+                            2	50
+                            4	10
+                            4	20
+                            """);
+        });
+    }
+
+    @Test
     public void testLatestOnVarchar() throws Exception {
         String suffix = getTimestampSuffix(timestampType.getTypeName());
         assertQuery("t " +
@@ -3361,6 +4498,26 @@ public class LatestByTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .returns(expected);
         });
+    }
+
+    private void createLatestJoinTables() throws SqlException {
+        execute("CREATE TABLE pa (id INT, x INT, y INT, s SYMBOL, s2 SYMBOL, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE pb (k INT, v INT)");
+        execute("CREATE TABLE pc (k INT, w INT, ts " + timestampType.getTypeName() + ") TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO pa VALUES
+                (1, 1, 1, 'a', 'p', '2024-01-01T00:00:00Z'),
+                (2, 7, 8, 'a', 'q', '2024-01-01T01:00:00Z'),
+                (3, 2, 2, 'b', 'p', '2024-01-01T00:30:00Z'),
+                (4, 2, 2, 'b', 'q', '2024-01-01T02:00:00Z')
+                """);
+        execute("INSERT INTO pb VALUES (1, 10), (2, 20), (5, 50)");
+        execute("""
+                INSERT INTO pc VALUES
+                (1, 100, '2023-12-31T00:00:00Z'),
+                (2, 200, '2024-01-01T01:30:00Z'),
+                (7, 700, '2024-01-01T00:10:00Z')
+                """);
     }
 
     private String selectDistinctSym() throws SqlException {
@@ -4038,4 +5195,5 @@ public class LatestByTest extends AbstractCairoTest {
             }
         };
     }
+
 }

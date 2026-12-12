@@ -52,6 +52,11 @@ public class TestOwnerCountingFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,

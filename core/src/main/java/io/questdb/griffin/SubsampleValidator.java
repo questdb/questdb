@@ -24,82 +24,78 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.griffin.engine.functions.window.LttbFunctionFactory;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
-import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 
-final class SubsampleValidator {
+public final class SubsampleValidator {
     private SubsampleValidator() {
     }
 
-    static void validateLttbGapOrThrow(ExpressionNode gapNode) throws SqlException {
-        final CharSequence gapStr = gapNode.token;
-        if (gapNode.type != ExpressionNode.CONSTANT || !Chars.isQuoted(gapStr)) {
-            throw SqlException.$(gapNode.position, "gap threshold must be a string constant such as '1h'");
+    /**
+     * Whether the compdev names a column or a bind variable no execution defines, outside its sub-queries: such a
+     * reference keeps the sdt shape error even when binding meets another error first.
+     */
+    public static boolean hasUnresolvableSdtCompdevReference(ExpressionNode compdev, SqlExecutionContext sqlExecutionContext) {
+        if (compdev == null || compdev.type == ExpressionNode.QUERY) {
+            return false;
         }
-        LttbFunctionFactory.parseGapThresholdMicros(Chars.toString(gapStr, 1, gapStr.length() - 1), gapNode.position);
+        if (compdev.paramCount == 0) {
+            return compdev.type == ExpressionNode.LITERAL
+                    || compdev.type == ExpressionNode.BIND_VARIABLE && isUndefinedBindVariable(compdev.token, sqlExecutionContext.getBindVariableService());
+        }
+        if (compdev.paramCount < 3) {
+            return hasUnresolvableSdtCompdevReference(compdev.lhs, sqlExecutionContext)
+                    || hasUnresolvableSdtCompdevReference(compdev.rhs, sqlExecutionContext);
+        }
+        for (int i = 0; i < compdev.paramCount; i++) {
+            if (hasUnresolvableSdtCompdevReference(compdev.args.getQuick(i), sqlExecutionContext)) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    static void validateNumericType(int valueType, int position) throws SqlException {
-        final int valueTag = ColumnType.tagOf(valueType);
-        if (valueTag != ColumnType.DOUBLE && valueTag != ColumnType.FLOAT
-                && valueTag != ColumnType.INT && valueTag != ColumnType.LONG
-                && valueTag != ColumnType.SHORT && valueTag != ColumnType.BYTE) {
-            throw SqlException.$(position, "numeric column expected, got: ").put(ColumnType.nameOf(valueType));
+    /**
+     * Validates a constant seed; a NULL seed selects random cadence.
+     */
+    public static void validateCadenceSeedOrThrow(ConstantExpression seed, int position) throws SqlException {
+        if (ColumnType.isNull(seed.getDataType())) {
+            return;
+        }
+        if (!isIntegerTag(ColumnType.tagOf(seed.getDataType()))) {
+            throw SqlException.$(position, "integer or NULL expected for seed");
         }
     }
 
-    // Callers own the AST: FunctionParser can reassociate even a successfully parsed constant.
-    static void validatePositionTargetOrThrow(
-            ExpressionNode node,
-            boolean isCadence,
-            FunctionParser functionParser,
-            SqlExecutionContext sqlExecutionContext
-    ) throws SqlException {
-        if (node.type == ExpressionNode.LITERAL) {
-            throw SqlException.$(node.position, isCadence ? "stride" : "target point count")
-                    .put(" must be a constant or bind variable");
+    private static boolean isIntegerTag(int tag) {
+        return tag == ColumnType.INT || tag == ColumnType.LONG || tag == ColumnType.SHORT || tag == ColumnType.BYTE;
+    }
+
+    private static boolean isUndefinedBindVariable(CharSequence token, BindVariableService bindVariableService) {
+        if (token.charAt(0) == ':') {
+            return bindVariableService != null && bindVariableService.getFunction(token) == null;
         }
-        Function func = null;
         try {
-            func = functionParser.parseFunction(node, EmptyRecordMetadata.INSTANCE, sqlExecutionContext);
-            final boolean isConstant = func.isConstant();
-            if (!isConstant && !func.isRuntimeConstant()) {
-                throw SqlException.$(node.position, isCadence ? "stride" : "target point count")
-                        .put(" must be a constant or bind variable");
-            }
-            if (isConstant) {
-                if (ColumnType.isNull(func.getType())) {
-                    throw SqlException.$(node.position, isCadence ? "stride must be set" : "target point count must be set");
-                }
-                final int tag = ColumnType.tagOf(func.getType());
-                if (tag != ColumnType.INT && tag != ColumnType.LONG && tag != ColumnType.SHORT && tag != ColumnType.BYTE) {
-                    throw SqlException.$(node.position, isCadence ? "integer expected for stride" : "integer expected for target point count");
-                }
-                if (isCadence) {
-                    validateStride(func, tag, node.position);
-                } else {
-                    validateTargetPoints(func, tag, node.position);
-                }
-            }
-            // Existing window factories validate runtime constants and binds per execution.
-        } finally {
-            Misc.free(func);
+            return Numbers.parseInt(token, 1, token.length()) < 1;
+        } catch (NumericException e) {
+            return true;
         }
     }
 
-    private static void validateStride(Function targetFunc, int targetType, int position) throws SqlException {
+    private static void validateStride(ConstantExpression target, int targetTag, int position) throws SqlException {
         final long value;
-        if (targetType == ColumnType.LONG) {
-            value = targetFunc.getLong(null);
+        if (targetTag == ColumnType.LONG) {
+            value = target.getLong();
             if (value == Numbers.LONG_NULL) {
                 throw SqlException.$(position, "stride must be set");
             }
         } else {
-            final int intValue = targetFunc.getInt(null);
+            final int intValue = target.getInt();
             if (intValue == Numbers.INT_NULL) {
                 throw SqlException.$(position, "stride must be set");
             }
@@ -113,15 +109,15 @@ final class SubsampleValidator {
         }
     }
 
-    private static void validateTargetPoints(Function targetFunc, int targetType, int position) throws SqlException {
+    private static void validateTargetPoints(ConstantExpression target, int targetTag, int position) throws SqlException {
         final long value;
-        if (targetType == ColumnType.LONG) {
-            value = targetFunc.getLong(null);
+        if (targetTag == ColumnType.LONG) {
+            value = target.getLong();
             if (value == Numbers.LONG_NULL) {
                 throw SqlException.$(position, "target point count must be set");
             }
         } else {
-            final int intValue = targetFunc.getInt(null);
+            final int intValue = target.getInt();
             if (intValue == Numbers.INT_NULL) {
                 throw SqlException.$(position, "target point count must be set");
             }
@@ -133,5 +129,52 @@ final class SubsampleValidator {
         if (value > Integer.MAX_VALUE) {
             throw SqlException.$(position, "target points exceeds maximum of ").put(Integer.MAX_VALUE);
         }
+    }
+
+    public static void validateLttbGapOrThrow(ExpressionNode gapNode) throws SqlException {
+        final CharSequence gapStr = gapNode.token;
+        if (gapNode.type != ExpressionNode.CONSTANT || !Chars.isQuoted(gapStr)) {
+            throw SqlException.$(gapNode.position, "gap threshold must be a string constant such as '1h'");
+        }
+        LttbFunctionFactory.parseGapThresholdMicros(Chars.toString(gapStr, 1, gapStr.length() - 1), gapNode.position);
+    }
+
+    public static void validateNumericType(int valueType, int position) throws SqlException {
+        final int valueTag = ColumnType.tagOf(valueType);
+        if (valueTag != ColumnType.DOUBLE && valueTag != ColumnType.FLOAT
+                && valueTag != ColumnType.INT && valueTag != ColumnType.LONG
+                && valueTag != ColumnType.SHORT && valueTag != ColumnType.BYTE) {
+            throw SqlException.$(position, "numeric column expected, got: ").put(ColumnType.nameOf(valueType));
+        }
+    }
+
+    /**
+     * Validates a constant stride or target point count; the window function validates a bind variable at each
+     * execution.
+     */
+    public static void validatePositionTargetOrThrow(ConstantExpression target, int position, boolean isCadence) throws SqlException {
+        if (ColumnType.isNull(target.getDataType())) {
+            throw SqlException.$(position, isCadence ? "stride must be set" : "target point count must be set");
+        }
+        final int tag = ColumnType.tagOf(target.getDataType());
+        if (!isIntegerTag(tag)) {
+            throw SqlException.$(position, isCadence ? "integer expected for stride" : "integer expected for target point count");
+        }
+        if (isCadence) {
+            validateStride(target, tag, position);
+        } else {
+            validateTargetPoints(target, tag, position);
+        }
+    }
+
+    public static void validateSdtCompdev(ConstantExpression compdev, int position) throws SqlException {
+        final int tag = ColumnType.tagOf(compdev.getDataType());
+        if (tag == ColumnType.DOUBLE || tag == ColumnType.FLOAT || isIntegerTag(tag)) {
+            final double value = compdev.getDouble();
+            if (value >= 0 && Numbers.isFinite(value)) {
+                return;
+            }
+        }
+        throw SqlException.$(position, "SUBSAMPLE sdt requires a constant, non-negative finite compdev");
     }
 }

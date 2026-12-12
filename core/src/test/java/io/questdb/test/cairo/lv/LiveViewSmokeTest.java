@@ -23754,6 +23754,25 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAcceptAnchorExpressionWithKeyedCaseEquality() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
+                    "SELECT ts, x, sum(x) OVER w AS s FROM base " +
+                    "WINDOW w AS (PARTITION BY x ORDER BY ts ANCHOR EXPRESSION switch(x, 1.5, timestamp_floor('1h', ts), timestamp_floor('1d', ts)))");
+            execute("DROP LIVE VIEW lv");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
+                    "SELECT ts, x, sum(x) OVER w AS s FROM base " +
+                    "WINDOW w AS (PARTITION BY x ORDER BY ts ANCHOR EXPRESSION CASE x WHEN 1.5 THEN timestamp_floor('1h', ts) ELSE timestamp_floor('1d', ts) END)");
+            execute("DROP LIVE VIEW lv");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
+                    "SELECT ts, x, sum(x) OVER w AS s FROM base " +
+                    "WINDOW w AS (PARTITION BY x ORDER BY ts ANCHOR EXPRESSION CASE WHEN x = 1 THEN timestamp_floor('1h', ts) ELSE timestamp_floor('1d', ts) END)");
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
     public void testAcceptAnchorDaily() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -24449,9 +24468,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
         // date_trunc-of-literal: length('hello') folds to the constant 5
         // before the validator walks it, so the top-level isConstant() check
         // is the surface that fires the reject. Position must land on the
-        // ANCHOR keyword in the user's CREATE SQL - validateAnchorPurity walks
-        // a re-parsed expression tree, so the rootPosition has to come from
-        // the captured LvAnchorSpec rather than the re-parse.
+        // ANCHOR keyword in the user's CREATE SQL.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final String sql = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
@@ -24473,14 +24490,6 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
     @Test
     public void testAnchorExpressionWithParserRewrittenOperator() throws Exception {
-        // ANCHOR EXPRESSION is the one production position that SqlParser.rewriteKnownStatements
-        // skips, so the anchor node reaches LvAnchorSpec still carrying '||' as an OPERATION node.
-        // SqlParser.captureAnchoredWindow renders it back to SQL with toSink, and both consumers -
-        // the CREATE-time pass-2 validator in CairoEngine and LiveViewRefreshJob.ensureAnchorFunction
-        // - re-parse that text through the rewriting SqlParser.expr(...) overload, where
-        // rewriteConcat finally folds the chain into concat(). A maintainer who deletes that
-        // round-trip hands FunctionParser a '||' node no factory answers to, and this CREATE stops
-        // compiling. See core/src/main/java/io/questdb/griffin/CLAUDE.md.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, s STRING, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
@@ -24597,6 +24606,29 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                         e.getMessage().contains("must return TIMESTAMP, LONG, or INT")
                 );
             }
+        });
+    }
+
+    @Test
+    public void testDailyAnchorRequiresAnOrderByColumn() throws Exception {
+        // ANCHOR DAILY floors the first ORDER BY column of its window, which the parser reads as it builds the
+        // call the clause stands for. A window without one, or ordered by an expression, fails as the clause
+        // parses, before the rules on the window it sits in, once its time and time zone have parsed.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String prefix = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS SELECT ts, x, sum(x) OVER ";
+            final String noOrder = "ANCHOR DAILY requires ORDER BY <timestamp column>";
+            String sql = prefix + "w s FROM base WINDOW w AS (PARTITION BY x ANCHOR DAILY '00:00')";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("ANCHOR"), noOrder);
+            sql = prefix + "w s FROM base WINDOW w AS (ANCHOR DAILY '00:00' 'Europe/London')";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("ANCHOR"), noOrder);
+            sql = prefix + "(PARTITION BY x ANCHOR DAILY '00:00') s FROM base";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("ANCHOR"), noOrder);
+            sql = prefix + "w s FROM base WINDOW w AS (PARTITION BY x ORDER BY ts::long ANCHOR DAILY '00:00')";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("::long"), "ANCHOR DAILY requires ORDER BY a base timestamp column");
+            sql = prefix + "w s FROM base WINDOW w AS (PARTITION BY x ANCHOR DAILY '24:00')";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("'24:00'"), "ANCHOR DAILY 'HH:MM' out of range");
+            Assert.assertNull(engine.getTableTokenIfExists("lv"));
         });
     }
 

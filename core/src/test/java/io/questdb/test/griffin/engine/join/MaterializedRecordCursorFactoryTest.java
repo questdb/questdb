@@ -25,23 +25,41 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
+import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.sql.DelegatingRecord;
+import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.LimitOverflowException;
+import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestMatchFunctionFactory;
+import io.questdb.griffin.engine.join.CrossJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.MaterializedRecordCursorFactory;
+import io.questdb.griffin.engine.join.NestedLoopFullJoinRecordCursorFactory;
+import io.questdb.griffin.engine.join.NestedLoopLeftJoinRecordCursorFactory;
+import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.mp.CarrierIdentity;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberRuntime;
@@ -61,6 +79,8 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.CustomisableRunnable;
 import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
+import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -796,6 +816,28 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFullFatHashJoinUnderRightNestedLoopHashesStreamOnce() throws Exception {
+        run((engine, compiler, context) -> {
+            createTables(engine, context);
+            engine.execute("CREATE TABLE k AS (SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END::SYMBOL sym, x y FROM long_sequence(2))", context);
+            final String query = "SELECT k.y, s.c, m.x FROM k JOIN ($sub) s ON k.sym = s.sym RIGHT JOIN m ON s.c < m.x ORDER BY m.x, k.y, s.c";
+            final String expected = TestUtils.printSqlToString(engine, context, query.replace("$sub", SUBQUERIES[1][1]), new StringSink());
+            final String sql = query.replace("$sub", SUBQUERIES[1][0]);
+            compiler.setFullFatJoins(true);
+            try (RecordCursorFactory factory = compiler.compile("EXPLAIN " + sql, context).getRecordCursorFactory()) {
+                final String plan = readRows(factory, context);
+                Assert.assertTrue(plan, plan.contains("Nested Loop Right Join") && plan.contains("Hash Join\n") && !plan.contains("Materialize"));
+            }
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                for (int pass = 0; pass < 2; pass++) {
+                    Assert.assertEquals(expected, readRows(factory, context));
+                }
+            }
+            Assert.assertEquals(0, countRewinds(compiler, context, sql));
+        });
+    }
+
+    @Test
     public void testFullJoin() throws Exception {
         run((engine, compiler, context) -> {
             createTables(engine, context);
@@ -972,7 +1014,17 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                     Assert.assertEquals(query, 0, assertMaterialized(engine, context, query, subquery, null, true, false));
                 }
             }
-            assertQuery("SELECT m.x, s.* FROM m FULL JOIN (SELECT * FROM t_hash UNION ALL SELECT * FROM t_hash) s ON s.v < m.x")
+            // The full nested loop reads its slave in place, so only the legacy planner copies it.
+            final String fullJoin = "SELECT m.x, s.* FROM m FULL JOIN (SELECT * FROM t_hash UNION ALL SELECT * FROM t_hash) s ON s.v < m.x";
+            assertQuery("SELECT count() FROM (" + fullJoin + ")")
+                    .withEngine(engine)
+                    .withContext(context)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n413\n");
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            assertQuery(fullJoin)
                     .withEngine(engine)
                     .withContext(context)
                     .noLeakCheck()
@@ -1009,6 +1061,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                 try {
                     for (String join : new String[]{
                             crossJoin,
+                            "SELECT m.x, s.* FROM m JOIN (" + sub + ") s ON s.c = m.x",
                             "SELECT m.x, s.* FROM m LEFT JOIN (" + sub + ") s ON s.s < m.x",
                             "SELECT m.x, s.* FROM (" + sub + ") s RIGHT JOIN m ON s.s < m.x",
                             "SELECT m.x, s.* FROM m FULL JOIN (" + sub + ") s ON s.s < m.x"
@@ -1182,6 +1235,15 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .returns("count\n1005\n");
+            // The full nested loop reads its slave in place, so only the legacy planner copies it.
+            assertQuery(join.formatted("2024-01-01T01:00"))
+                    .withEngine(engine)
+                    .withContext(context)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n3005\n");
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
             assertQuery(join.formatted("2024-01-01T01:00"))
                     .withEngine(engine)
                     .withContext(context)
@@ -1335,7 +1397,727 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
         assertMaterialized(engine, context, query, subquery, isLimit ? "ts" : null, true, isLimit);
         final String sql = query.replace("$sub", input).replace("$keys", keys);
         assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck().assertsPlanContaining(operator);
-        Assert.assertEquals(sql, countRewinds(compiler, context, input), countRewinds(compiler, context, sql));
+        // A copy under the operator runs the stream once and rewinds it less than the input alone does.
+        Assert.assertEquals(sql, countRuns(compiler, context, input), countRuns(compiler, context, sql));
+        Assert.assertTrue(sql, countRewinds(compiler, context, sql) <= countRewinds(compiler, context, input));
+    }
+
+    @Test
+    public void testBaseErrorsPropagateAndFactoryReopens() throws Exception {
+        assertMemoryLeak(() -> {
+            final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+            try (RecordCursorFactory factory = materialize(base, 16, 1)) {
+                for (int i = 0; i < 2; i++) {
+                    final CairoException failure = i == 0
+                            ? CairoException.nonCritical().setOutOfMemory(true).put("base getter OOM")
+                            : LimitOverflowException.instance().put("base getter page limit");
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        base.getterFailure = failure;
+                        Assert.assertSame(failure, Assert.assertThrows(CairoException.class, cursor::hasNext));
+                        base.getterFailure = null;
+                    }
+                }
+                for (int i = 0; i < 2; i++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        if (i == 1) {
+                            assertRows(cursor, 1, 3);
+                        }
+                        base.nextFailure = CairoException.nonCritical().setOutOfMemory(true).put("base next OOM");
+                        Assert.assertSame(base.nextFailure, Assert.assertThrows(CairoException.class, cursor::hasNext));
+                        base.nextFailure = null;
+                    }
+                }
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertRows(cursor, 1, 5);
+                    Assert.assertFalse(cursor.hasNext());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCalculateSizeAfterPartialPrefixRewind() throws Exception {
+        assertMemoryLeak(() -> {
+            final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+            try (RecordCursorFactory factory = materialize(base, 16, 1);
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                assertRows(cursor, 1, 2);
+                cursor.toTop();
+                assertRows(cursor, 1, 1);
+                final RecordCursor.Counter count = new RecordCursor.Counter();
+                count.set(10);
+                cursor.calculateSize(null, count);
+                Assert.assertEquals(14, count.get());
+                Assert.assertEquals(1, base.calculateSizeCalls);
+                Assert.assertFalse(cursor.hasNext());
+                cursor.toTop();
+                count.clear();
+                cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), count);
+                Assert.assertEquals(5, count.get());
+            }
+        });
+    }
+
+    @Test
+    public void testCloseFailureReleasesCache() throws Exception {
+        assertMemoryLeak(() -> {
+            final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+            try (RecordCursorFactory factory = materialize(base, 16, 8)) {
+                final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                final RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                assertRows(cursor, 1, 1);
+                Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > before);
+                base.closeFailure = new IllegalStateException("base close");
+                Assert.assertSame(base.closeFailure, Assert.assertThrows(IllegalStateException.class, cursor::close));
+                base.closeFailure = null;
+                Assert.assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                try (RecordCursor reopened = factory.getCursor(sqlExecutionContext)) {
+                    assertRows(reopened, 1, 5);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testExactPageRetryRetainsCache() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int maxPages : new int[]{3, 8}) {
+                try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(maxPages == 3 ? 128 : 48)) {
+                    sqlExecutionContext.setMemoryTracker(tracker);
+                    final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+                    try (RecordCursorFactory factory = materialize(base, 16, maxPages);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertRows(cursor, 1, 5);
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(48, tracker.getUsed());
+                        final int reads = base.hasNextCalls;
+                        cursor.toTop();
+                        assertRows(cursor, 1, 5);
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(reads, base.hasNextCalls);
+                    } finally {
+                        sqlExecutionContext.setMemoryTracker(null);
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNoInitialHeadroomAndChangingLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(15)) {
+                sqlExecutionContext.setMemoryTracker(tracker);
+                final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+                try (RecordCursorFactory factory = materialize(base, 16, 8)) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertRows(cursor, 1, 1);
+                        Assert.assertEquals(0, tracker.getUsed());
+                        tracker.setLimit(128);
+                        assertRows(cursor, 2, 5);
+                        Assert.assertEquals(0, tracker.getUsed());
+                        cursor.toTop();
+                        Assert.assertEquals(1, base.toTopCalls);
+                    }
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertRows(cursor, 1, 2);
+                        Assert.assertEquals(16, tracker.getUsed());
+                        tracker.setLimit(16);
+                        assertRows(cursor, 3, 5);
+                        Assert.assertEquals(0, tracker.getUsed());
+                    }
+                } finally {
+                    sqlExecutionContext.setMemoryTracker(null);
+                }
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
+    }
+
+    @Test
+    public void testOuterJoinConsumersKeepRecordAcrossFallback() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int i = 0; i < 2; i++) {
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("m", ColumnType.LONG));
+                metadata.add(new TableColumnMetadata("s", ColumnType.LONG));
+                final CountingFactory master = new CountingFactory(select("SELECT x FROM long_sequence(3)"));
+                final RecordCursorFactory slave = materialize(new CountingFactory(select("SELECT x FROM long_sequence(5)")), 16, 1);
+                final BooleanFunction filter = new BooleanFunction() {
+                    @Override
+                    public boolean getBool(Record record) {
+                        return record.getLong(0) > record.getLong(1);
+                    }
+                };
+                try (RecordCursorFactory factory = i == 0
+                        ? new NestedLoopLeftJoinRecordCursorFactory(metadata, master, slave, 1, filter,
+                        NullRecordFactory.getInstance(slave.getMetadata()))
+                        : new NestedLoopFullJoinRecordCursorFactory(configuration, metadata, master, slave, 1, filter,
+                        NullRecordFactory.getInstance(master.getMetadata()), NullRecordFactory.getInstance(slave.getMetadata()))) {
+                    assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("""
+                            m\ts
+                            1\tnull
+                            2\t1
+                            3\t1
+                            3\t2
+                            """ + (i == 0 ? "" : "null\t3\nnull\t4\nnull\t5\n"));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testReplaySkipsAndCountsWithoutBaseWork() throws Exception {
+        assertMemoryLeak(() -> {
+            final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+            try (RecordCursorFactory factory = materialize(base, 16, 8);
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertFalse(factory.recordCursorSupportsRandomAccess());
+                Assert.assertThrows(UnsupportedOperationException.class, cursor::getRecordB);
+                Assert.assertThrows(UnsupportedOperationException.class, () -> cursor.recordAt(cursor.getRecord(), 0));
+                final Record record = cursor.getRecord();
+                assertRows(cursor, 1, 5);
+                Assert.assertFalse(cursor.hasNext());
+                final int reads = base.hasNextCalls;
+                cursor.toTop();
+                final RecordCursor.Counter count = new RecordCursor.Counter();
+                count.set(2);
+                cursor.skipRows(count, RecordCursor.UNBOUNDED_ROW_COUNT);
+                Assert.assertEquals(0, count.get());
+                assertRows(cursor, 3, 3);
+                cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), count);
+                Assert.assertEquals(2, count.get());
+                Assert.assertFalse(cursor.hasNext());
+                Assert.assertEquals(reads, base.hasNextCalls);
+                Assert.assertEquals(0, base.toTopCalls);
+                Assert.assertEquals(0, base.calculateSizeCalls);
+                Assert.assertSame(record, cursor.getRecord());
+                Assert.assertEquals(5, cursor.size());
+            }
+        });
+    }
+
+    @Test
+    public void testSharedCopyBaseFailures() throws Exception {
+        assertMemoryLeak(() -> {
+            final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+            try (RecordCursorFactory factory = strictCopy(base, true)) {
+                base.openFailure = CairoException.nonCritical().put("base open");
+                Assert.assertSame(base.openFailure, Assert.assertThrows(CairoException.class, () -> factory.getSharedCursor(sqlExecutionContext, 1)));
+                base.openFailure = null;
+                try (RecordCursor shared = factory.getSharedCursor(sqlExecutionContext, 1)) {
+                    assertRows(shared, 1, 2);
+                    base.nextFailure = CairoException.nonCritical().setOutOfMemory(true).put("base next OOM");
+                    Assert.assertSame(base.nextFailure, Assert.assertThrows(CairoException.class, shared::hasNext));
+                    base.nextFailure = null;
+                }
+                try (
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                        RecordCursor shared = factory.getSharedCursor(sqlExecutionContext, 1)
+                ) {
+                    assertRows(shared, 1, 5);
+                    Assert.assertFalse(shared.hasNext());
+                    assertRows(cursor, 1, 5);
+                    Assert.assertFalse(cursor.hasNext());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSharedCopyClosedByItsOpener() throws Exception {
+        assertMemoryLeak(() -> {
+            final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+            try (RecordCursorFactory factory = strictCopy(base, true)) {
+                try (RecordCursor opener = factory.getSharedCursor(sqlExecutionContext, 1)) {
+                    try (RecordCursor other = factory.getSharedCursor(sqlExecutionContext, 2)) {
+                        assertRows(other, 1, 2);
+                    }
+                    Assert.assertEquals(0, base.closeCalls);
+                    assertRows(opener, 1, 5);
+                    Assert.assertFalse(opener.hasNext());
+                }
+                Assert.assertEquals(1, base.closeCalls);
+
+                final RecordCursor opener = factory.getSharedCursor(sqlExecutionContext, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    opener.close();
+                    Assert.assertEquals(1, base.closeCalls);
+                    assertRows(cursor, 1, 5);
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                Assert.assertEquals(2, base.closeCalls);
+            }
+        });
+    }
+
+    @Test
+    public void testSharedCopyCalculateSize() throws Exception {
+        assertMemoryLeak(() -> {
+            final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+            try (RecordCursorFactory factory = strictCopy(base, true)) {
+                final SqlExecutionCircuitBreaker cancelled = new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER) {
+                    @Override
+                    public void statefulThrowExceptionIfTrippedOrYield() {
+                        throw CairoException.queryCancelled();
+                    }
+                };
+                try (RecordCursor shared = factory.getSharedCursor(sqlExecutionContext, 1)) {
+                    assertRows(shared, 1, 1);
+                    final CairoException failure = Assert.assertThrows(CairoException.class,
+                            () -> shared.calculateSize(cancelled, new RecordCursor.Counter()));
+                    Assert.assertTrue(failure.isCancellation());
+                }
+
+                final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+                try (
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                        RecordCursor shared = factory.getSharedCursor(sqlExecutionContext, 1)
+                ) {
+                    assertRows(shared, 1, 1);
+                    shared.calculateSize(counting, counter);
+                    Assert.assertEquals(4, counter.get());
+                    Assert.assertEquals(4, counting.getCheckCount());
+                    Assert.assertEquals(0, shared.preComputedStateSize());
+                    Assert.assertEquals(5, cursor.preComputedStateSize());
+                    assertRows(cursor, 1, 5);
+                    Assert.assertFalse(cursor.hasNext());
+                    Assert.assertFalse(shared.hasNext());
+                }
+
+                counter.clear();
+                try (
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                        RecordCursor shared = factory.getSharedCursor(sqlExecutionContext, 1)
+                ) {
+                    assertRows(cursor, 1, 2);
+                    shared.calculateSize(null, counter);
+                    Assert.assertEquals(5, counter.get());
+                    assertRows(cursor, 3, 5);
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                Assert.assertEquals(0, base.calculateSizeCalls);
+            }
+        });
+    }
+
+    @Test
+    public void testSharedCopyMemoryLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(1)) {
+                sqlExecutionContext.setMemoryTracker(tracker);
+                final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+                try (RecordCursorFactory factory = strictCopy(base, true)) {
+                    try (
+                            RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                            RecordCursor shared = factory.getSharedCursor(sqlExecutionContext, 1)
+                    ) {
+                        final CairoException failure = Assert.assertThrows(CairoException.class, shared::hasNext);
+                        TestUtils.assertContains(failure.getFlyweightMessage(), "query memory limit exceeded [workload=QUERY");
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                    tracker.setLimit(0);
+                    try (
+                            RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                            RecordCursor shared = factory.getSharedCursor(sqlExecutionContext, 1)
+                    ) {
+                        assertRows(shared, 1, 5);
+                        assertRows(cursor, 1, 5);
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                } finally {
+                    sqlExecutionContext.setMemoryTracker(null);
+                }
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
+    }
+
+    @Test
+    public void testSharedCopyReadAfterCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+            try (RecordCursorFactory factory = strictCopy(base, true)) {
+                Assert.assertTrue(factory.supportsSharedCursors());
+                for (int execution = 1; execution <= 2; execution++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertRows(cursor, 1, 2);
+                        final long secondRowId = cursor.getRecord().getRowId();
+                        try (
+                                RecordCursor first = factory.getSharedCursor(sqlExecutionContext, 1);
+                                RecordCursor second = factory.getSharedCursor(sqlExecutionContext, 2)
+                        ) {
+                            assertRows(first, 1, 4);
+                            assertRows(second, 1, 5);
+                            Assert.assertFalse(second.hasNext());
+                            assertRows(first, 5, 5);
+                            Assert.assertFalse(first.hasNext());
+                            Assert.assertEquals(5, first.size());
+                            final Record record = first.getRecordB();
+                            first.recordAt(record, secondRowId);
+                            Assert.assertEquals(2, record.getLong(0));
+                            first.toTop();
+                            assertRows(first, 1, 1);
+                            final RecordCursor.Counter count = new RecordCursor.Counter();
+                            first.calculateSize(sqlExecutionContext.getCircuitBreaker(), count);
+                            Assert.assertEquals(4, count.get());
+                            Assert.assertFalse(first.hasNext());
+                        }
+                        assertRows(cursor, 3, 5);
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                    // each execution reads the five base rows and the end of the base once for the cursor and both readers
+                    Assert.assertEquals(6 * execution, base.hasNextCalls);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSharedCopyReadBeforeCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+            try (RecordCursorFactory factory = strictCopy(base, true)) {
+                for (int execution = 1; execution <= 2; execution++) {
+                    try (RecordCursor shared = factory.getSharedCursor(sqlExecutionContext, 1)) {
+                        assertRows(shared, 1, 5);
+                        Assert.assertFalse(shared.hasNext());
+                        final RecordCursor.Counter count = new RecordCursor.Counter();
+                        shared.toTop();
+                        shared.calculateSize(null, count);
+                        Assert.assertEquals(5, count.get());
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertRows(cursor, 1, 5);
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                    }
+                    Assert.assertEquals(6 * execution, base.hasNextCalls);
+                }
+                // a reader that no cursor takes over closes the cursor it opened, and the next execution reads the
+                // base from its first row
+                try (RecordCursor shared = factory.getSharedCursor(sqlExecutionContext, 1)) {
+                    assertRows(shared, 1, 2);
+                }
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertRows(cursor, 1, 5);
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                Assert.assertEquals(12 + 2 + 6, base.hasNextCalls);
+            }
+        });
+    }
+
+    @Test
+    public void testSkipAcrossFallbackAndEmptyInput() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int rows : new int[]{0, 5}) {
+                final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(" + rows + ")"));
+                try (RecordCursorFactory factory = materialize(base, 16, 1);
+                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final RecordCursor.Counter count = new RecordCursor.Counter();
+                    count.set(4);
+                    cursor.skipRows(count, RecordCursor.UNBOUNDED_ROW_COUNT);
+                    Assert.assertEquals(rows == 0 ? 4 : 0, count.get());
+                    if (rows > 0) {
+                        Assert.assertEquals(1, base.skipCalls);
+                        assertRows(cursor, 5, 5);
+                    }
+                    Assert.assertFalse(cursor.hasNext());
+                    count.set(10);
+                    cursor.skipRows(count, RecordCursor.UNBOUNDED_ROW_COUNT);
+                    Assert.assertEquals(10, count.get());
+                    cursor.toTop();
+                    count.clear();
+                    cursor.calculateSize(null, count);
+                    Assert.assertEquals(rows, count.get());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testStreamingAfterPartialPrefixRewind() throws Exception {
+        assertMemoryLeak(() -> {
+            final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));
+            try (RecordCursorFactory factory = materialize(base, 16, 1);
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                final Record record = cursor.getRecord();
+                assertRows(cursor, 1, 2);
+                Assert.assertEquals(before + 16, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                cursor.toTop();
+                assertRows(cursor, 1, 3);
+                Assert.assertSame(record, cursor.getRecord());
+                Assert.assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                assertRows(cursor, 4, 5);
+                Assert.assertFalse(cursor.hasNext());
+                cursor.toTop();
+                Assert.assertEquals(1, base.toTopCalls);
+                final RecordCursor.Counter count = new RecordCursor.Counter();
+                count.set(3);
+                cursor.skipRows(count, RecordCursor.UNBOUNDED_ROW_COUNT);
+                Assert.assertEquals(1, base.skipCalls);
+                Assert.assertEquals(0, count.get());
+                assertRows(cursor, 4, 5);
+                Assert.assertFalse(cursor.hasNext());
+                Assert.assertSame(record, cursor.getRecord());
+            }
+        });
+    }
+
+    @Test
+    public void testVariableWidthAuxiliaryHeadroom() throws Exception {
+        assertMemoryLeak(() -> {
+            for (long limit : new long[]{131_072, 139_264, 270_336}) {
+                try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(limit)) {
+                    sqlExecutionContext.setMemoryTracker(tracker);
+                    final CountingFactory base = new CountingFactory(select("SELECT x, 'a'::STRING s FROM long_sequence(1)"));
+                    try (RecordCursorFactory factory = materialize(base, 131_072, 2);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertRows(cursor, 1, 1);
+                        Assert.assertEquals("a", cursor.getRecord().getStrA(1).toString());
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(limit < 139_264 ? 0 : 139_264, tracker.getUsed());
+                        cursor.toTop();
+                        assertRows(cursor, 1, 1);
+                        Assert.assertEquals(limit < 139_264 ? 1 : 0, base.toTopCalls);
+                    } finally {
+                        sqlExecutionContext.setMemoryTracker(null);
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSymbolsAndNullsAcrossFallback() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE symbols (x LONG, s SYMBOL)");
+            execute("INSERT INTO symbols VALUES (1, 'a'), (2, null), (3, 'b')");
+            final CountingFactory base = new CountingFactory(select("SELECT x, s FROM symbols"));
+            try (RecordCursorFactory factory = materialize(base, 16, 1);
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final Record record = cursor.getRecord();
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int row = 1; row <= 3; row++) {
+                        assertRows(cursor, row, row);
+                        final String expected = row == 1 ? "a" : row == 2 ? null : "b";
+                        final CharSequence symbol = record.getSymA(1);
+                        Assert.assertEquals(expected, symbol == null ? null : symbol.toString());
+                        final CharSequence symbolB = record.getSymB(1);
+                        Assert.assertEquals(expected, symbolB == null ? null : symbolB.toString());
+                        TestUtils.assertEquals(expected, cursor.getSymbolTable(1).valueOf(record.getInt(1)));
+                        TestUtils.assertEquals(expected, cursor.newSymbolTable(1).valueOf(record.getInt(1)));
+                        Assert.assertSame(record, cursor.getRecord());
+                    }
+                    Assert.assertFalse(cursor.hasNext());
+                    cursor.toTop();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testUnsharedCopyServesNoSharedCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            try (RecordCursorFactory factory = strictCopy(select("SELECT x FROM long_sequence(1)"), false)) {
+                Assert.assertFalse(factory.supportsSharedCursors());
+                Assert.assertThrows(UnsupportedOperationException.class, () -> factory.getSharedCursor(sqlExecutionContext, 1));
+            }
+        });
+    }
+
+    @Test
+    public void testWideValuesStreamWithoutCopying() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<String> expressions = new ObjList<>(
+                    "rpad('v', 200_000, 'v')::STRING",
+                    "rpad('v', 400_000, 'v')::VARCHAR",
+                    "array_build(1, 50_000, 1.0)"
+            );
+            for (int i = 0; i < expressions.size(); i++) {
+                final String expression = expressions.getQuick(i);
+                final CountingFactory base = new CountingFactory(select("SELECT x, " + expression + " v FROM long_sequence(3)"));
+                try (RecordCursorFactory factory = materialize(base, 131_072, 2);
+                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final Record record = cursor.getRecord();
+                    final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                    for (int pass = 0; pass < 2; pass++) {
+                        for (int row = 1; row <= 3; row++) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(row, record.getLong(0));
+                            final int type = factory.getMetadata().getColumnType(1);
+                            switch (ColumnType.tagOf(type)) {
+                                case ColumnType.STRING -> Assert.assertEquals(200_000, record.getStrLen(1));
+                                case ColumnType.VARCHAR -> Assert.assertEquals(400_000, record.getVarcharSize(1));
+                                case ColumnType.ARRAY ->
+                                        Assert.assertEquals(50_000, record.getArray(1, type).getFlatViewLength());
+                                default -> Assert.fail("unexpected type");
+                            }
+                            Assert.assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN));
+                            Assert.assertSame(record, cursor.getRecord());
+                        }
+                        Assert.assertFalse(cursor.hasNext());
+                        cursor.toTop();
+                    }
+                    Assert.assertEquals(2, base.toTopCalls);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCrossJoinConsumerSkipsAcrossFallback() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("m", ColumnType.LONG));
+            metadata.add(new TableColumnMetadata("s", ColumnType.LONG));
+            final CountingFactory master = new CountingFactory(select("SELECT x FROM long_sequence(2)"));
+            final RecordCursorFactory slave = materialize(new CountingFactory(select("SELECT x FROM long_sequence(5)")), 16, 1);
+            try (RecordCursorFactory factory = new CrossJoinRecordCursorFactory(metadata, master, slave, 1)) {
+                for (int pass = 0; pass < 2; pass++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final Record record = cursor.getRecord();
+                        final RecordCursor.Counter count = new RecordCursor.Counter();
+                        // A fresh skip calculates the slave size; a partial skip advances its current scan.
+                        if (pass == 1) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(1, record.getLong(0));
+                            Assert.assertEquals(1, record.getLong(1));
+                        }
+                        count.set(pass == 0 ? 4 : 3);
+                        cursor.skipRows(count, RecordCursor.UNBOUNDED_ROW_COUNT);
+                        Assert.assertEquals(0, count.get());
+                        TestUtils.assertCursor("""
+                                m\ts
+                                1\t5
+                                2\t1
+                                2\t2
+                                2\t3
+                                2\t4
+                                2\t5
+                                """, cursor, metadata, true, sink);
+                        Assert.assertSame(record, cursor.getRecord());
+                        cursor.toTop();
+                        TestUtils.assertCursor("""
+                                m\ts
+                                1\t1
+                                1\t2
+                                1\t3
+                                1\t4
+                                1\t5
+                                2\t1
+                                2\t2
+                                2\t3
+                                2\t4
+                                2\t5
+                                """, cursor, metadata, true, sink);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFullJoinEmptyMasterAcrossFallback() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("m", ColumnType.LONG));
+            metadata.add(new TableColumnMetadata("s", ColumnType.LONG));
+            final CountingFactory master = new CountingFactory(select("SELECT x FROM long_sequence(0)"));
+            final RecordCursorFactory slave = materialize(new CountingFactory(select("SELECT x FROM long_sequence(5)")), 16, 1);
+            try (RecordCursorFactory factory = new NestedLoopFullJoinRecordCursorFactory(
+                    configuration, metadata, master, slave, 1, BooleanConstant.TRUE,
+                    NullRecordFactory.getInstance(master.getMetadata()), NullRecordFactory.getInstance(slave.getMetadata())
+            )) {
+                assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("""
+                        m\ts
+                        null\t1
+                        null\t2
+                        null\t3
+                        null\t4
+                        null\t5
+                        """);
+            }
+        });
+    }
+
+    @Test
+    public void testWrappedMaterializerKeepsJoinRecordAcrossFallback() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("m", ColumnType.LONG));
+            metadata.add(new TableColumnMetadata("s", ColumnType.LONG));
+            final CountingFactory master = new CountingFactory(select("SELECT x FROM long_sequence(2)"));
+            final RecordCursorFactory slave = new CountingFactory(materialize(
+                    new CountingFactory(select("SELECT x FROM long_sequence(5)")), 16, 1
+            ));
+            try (RecordCursorFactory factory = new CrossJoinRecordCursorFactory(metadata, master, slave, 1)) {
+                assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("""
+                        m\ts
+                        1\t1
+                        1\t2
+                        1\t3
+                        1\t4
+                        1\t5
+                        2\t1
+                        2\t2
+                        2\t3
+                        2\t4
+                        2\t5
+                        """);
+            }
+        });
+    }
+
+    private static void assertRows(RecordCursor cursor, int lo, int hi) {
+        for (int row = lo; row <= hi; row++) {
+            Assert.assertTrue(cursor.hasNext());
+            Assert.assertEquals(row, cursor.getRecord().getLong(0));
+        }
+    }
+
+    private static RecordCursorFactory strictCopy(RecordCursorFactory base, boolean isShared) {
+        final EntityColumnFilter filter = new EntityColumnFilter();
+        filter.of(base.getMetadata().getColumnCount());
+        return new MaterializedRecordCursorFactory(configuration, base,
+                RecordSinkFactory.getInstance(configuration, new BytecodeAssembler(), base.getMetadata(), filter), true, false, false, isShared);
+    }
+
+    private static RecordCursorFactory materialize(RecordCursorFactory base, int pageSize, int maxPages) {
+        final EntityColumnFilter filter = new EntityColumnFilter();
+        filter.of(base.getMetadata().getColumnCount());
+        return new MaterializedRecordCursorFactory(new CairoConfigurationWrapper(configuration) {
+            @Override
+            public int getSqlHashJoinLightValuePageSize() {
+                return pageSize;
+            }
+
+            @Override
+            public int getSqlHashJoinValueMaxPages() {
+                return maxPages;
+            }
+
+            @Override
+            public int getSqlHashJoinValuePageSize() {
+                return pageSize;
+            }
+        }, base, RecordSinkFactory.getInstance(configuration, new BytecodeAssembler(), base.getMetadata(), filter), false, true, false);
+    }
+
+    private static int countRuns(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+            final int openCount = TestMatchFunctionFactory.getOpenCounter();
+            try (RecordCursor cursor = factory.getCursor(context)) {
+                while (cursor.hasNext()) {
+                    // drain the cursor
+                }
+            }
+            return TestMatchFunctionFactory.getOpenCounter() - openCount;
+        }
     }
 
     // Allocates against the tracker on the calling thread or on another one, and returns the address.
@@ -1445,6 +2227,14 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
         return new MaterializedRecordCursorFactory(configuration, base, recordSink, isStrict, false, isCopiedInBatches);
     }
 
+    private static String readRows(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
+        final StringSink sink = new StringSink();
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            CursorPrinter.println(cursor, factory.getMetadata(), sink);
+        }
+        return sink.toString();
+    }
+
     // Runs the body on a fiber that two carriers resume in turn, so that it moves at each yield.
     private static void runOnCarriersInTurn(TestUtils.LeakProneCode body) throws Exception {
         final AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -1536,5 +2326,119 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
     @FunctionalInterface
     private interface LaxCopyTest {
         void run(MemoryTracker tracker, RecordCursor cursor) throws Exception;
+    }
+
+    private static class CountingFactory extends AbstractRecordCursorFactory {
+        private final RecordCursorFactory base;
+        private int calculateSizeCalls;
+        private int closeCalls;
+        private RuntimeException closeFailure;
+        private CairoException getterFailure;
+        private int hasNextCalls;
+        private CairoException nextFailure;
+        private CairoException openFailure;
+        private int skipCalls;
+        private int toTopCalls;
+
+        private CountingFactory(RecordCursorFactory base) {
+            super(base.getMetadata());
+            this.base = base;
+        }
+
+        @Override
+        public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+            if (openFailure != null) {
+                throw openFailure;
+            }
+            // Query registration installs its own tracker; these tests supply the tracker directly.
+            final RecordCursor cursor = (base instanceof QueryProgress ? base.getBaseFactory() : base).getCursor(executionContext);
+            final DelegatingRecord record = new DelegatingRecord() {
+                @Override
+                public long getLong(int col) {
+                    if (getterFailure != null) {
+                        throw getterFailure;
+                    }
+                    return super.getLong(col);
+                }
+            };
+            record.of(cursor.getRecord());
+            return new NoRandomAccessRecordCursor() {
+                @Override
+                public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
+                    calculateSizeCalls++;
+                    cursor.calculateSize(circuitBreaker, counter);
+                }
+
+                @Override
+                public void close() {
+                    closeCalls++;
+                    cursor.close();
+                    if (closeFailure != null) {
+                        throw closeFailure;
+                    }
+                }
+
+                @Override
+                public Record getRecord() {
+                    return record;
+                }
+
+                @Override
+                public SymbolTable getSymbolTable(int columnIndex) {
+                    return cursor.getSymbolTable(columnIndex);
+                }
+
+                @Override
+                public boolean hasNext() {
+                    hasNextCalls++;
+                    if (nextFailure != null) {
+                        throw nextFailure;
+                    }
+                    return cursor.hasNext();
+                }
+
+                @Override
+                public SymbolTable newSymbolTable(int columnIndex) {
+                    return cursor.newSymbolTable(columnIndex);
+                }
+
+                @Override
+                public long preComputedStateSize() {
+                    return cursor.preComputedStateSize();
+                }
+
+                @Override
+                public long size() {
+                    return cursor.size();
+                }
+
+                @Override
+                public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
+                    skipCalls++;
+                    cursor.skipRows(rowCount, maxRowsAfterSkip);
+                }
+
+                @Override
+                public void toTop() {
+                    toTopCalls++;
+                    cursor.toTop();
+                }
+            };
+        }
+
+        @Override
+        public boolean recordCursorSupportsRandomAccess() {
+            return false;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            base.toPlan(sink);
+        }
+
+        @Override
+        protected void _close() {
+            base.close();
+        }
     }
 }

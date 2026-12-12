@@ -29,12 +29,18 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Shared cold-path implementation of the {@code int (< | >) (sub-query)} factories: validates the
@@ -43,6 +49,35 @@ import io.questdb.std.ObjList;
  * factory.
  */
 public abstract class AbstractIntCursorFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final OutputSchema output = ((CursorExpression) args.getQuick(1)).getPlan().getOutput();
+        if (output.getColumnCount() != 1) {
+            throw SqlException.$(argPositions.getQuick(1), "select must provide exactly one column");
+        }
+        final int arg0Type = args.getQuick(0).getDataType();
+        switch (ColumnType.tagOf(arg0Type)) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.NULL -> {
+            }
+            default -> throw ScalarSubQueryUtils.unsupportedOperand(argPositions.getQuick(0), arg0Type);
+        }
+        final int cursorType = output.getColumnType(0);
+        switch (ColumnType.tagOf(cursorType)) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.NULL,
+                 ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE -> {
+                return null;
+            }
+            default ->
+                    throw SqlException.$(argPositions.getQuick(1), "cannot compare INT and ").put(ColumnType.nameOf(cursorType));
+        }
+    }
 
     @Override
     public boolean isBoolean() {
@@ -70,8 +105,7 @@ public abstract class AbstractIntCursorFunctionFactory implements FunctionFactor
                 // sentinel-null comparison convention on whichever typed path the cursor selects
                 break;
             default:
-                throw SqlException.$(argPositions.getQuick(0), "left operand must be BYTE, SHORT or INT, found: ")
-                        .put(ColumnType.nameOf(arg0.getType()));
+                throw ScalarSubQueryUtils.unsupportedOperand(argPositions.getQuick(0), arg0.getType());
         }
         final int cursorTag = ColumnType.tagOf(metadata.getColumnType(0));
         return switch (cursorTag) {

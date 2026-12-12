@@ -25,7 +25,6 @@
 package io.questdb.cairo;
 
 import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.IntervalConstant;
@@ -35,6 +34,7 @@ import io.questdb.griffin.engine.groupby.SimpleTimestampSampler;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.groupby.WeekTimestampNanosSampler;
 import io.questdb.griffin.engine.groupby.YearTimestampNanosSampler;
+import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunction;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.Interval;
 import io.questdb.std.LongList;
@@ -90,6 +90,8 @@ public class NanosTimestampDriver implements TimestampDriver {
             return 0;
         }
     };
+    private static final long MAX_DESIGNATED_TIMESTAMP_MICROS = CommonUtils.MAX_TIMESTAMP / Nanos.MICRO_NANOS;
+    private static final long MAX_NANOS_DATE = Long.MAX_VALUE / Nanos.MILLI_NANOS;
     private static final String MAX_NANO_TIMESTAMP_STR = "2261-12-31 23:59:59.999999999";
     private static final DateFormat PARTITION_DAY_FORMAT = new IsoDatePartitionFormat(NanosTimestampDriver::partitionFloorDD, NanosFormatUtils.DAY_FORMAT);
     private static final DateFormat PARTITION_HOUR_FORMAT = new IsoDatePartitionFormat(NanosTimestampDriver::partitionFloorHH, NanosFormatUtils.HOUR_FORMAT);
@@ -111,6 +113,16 @@ public class NanosTimestampDriver implements TimestampDriver {
 
     public static long floor(CharSequence value) throws NumericException {
         return INSTANCE.parseFloorLiteral(value);
+    }
+
+    public static long fromMicrosForDesignatedTimestamp(long micros) {
+        if (Long.compareUnsigned(micros, MAX_DESIGNATED_TIMESTAMP_MICROS) > 0) {
+            if (micros == Numbers.LONG_NULL) {
+                return Numbers.LONG_NULL;
+            }
+            throw designatedTimestampOutOfBounds();
+        }
+        return micros * Nanos.MICRO_NANOS;
     }
 
     public static long parseDayTime(CharSequence seq, int lim, int pos, long ts, int dayRange, int dayDigits) throws NumericException {
@@ -242,6 +254,11 @@ public class NanosTimestampDriver implements TimestampDriver {
     }
 
     @Override
+    public long ceilFrom(long timestamp, int timestampType) {
+        return timestampType == ColumnType.DATE ? fromDate(timestamp) : from(timestamp, timestampType);
+    }
+
+    @Override
     public long ceilYYYY(long timestamp) {
         return Nanos.ceilYYYY(timestamp);
     }
@@ -254,13 +271,14 @@ public class NanosTimestampDriver implements TimestampDriver {
     @Override
     public Interval fixInterval(Interval interval, int intervalType) {
         if (intervalType == ColumnType.INTERVAL_TIMESTAMP_MICRO) {
-            long lo = interval.getLo();
-            long hi = interval.getHi();
-            lo = (lo == Numbers.LONG_NULL ? lo : lo * Nanos.MICRO_NANOS);
-            hi = (hi == Numbers.LONG_NULL ? hi : hi * Nanos.MICRO_NANOS);
-            interval.of(lo, hi);
+            interval.of(CommonUtils.microsToNanos(interval.getLo()), CommonUtils.microsToNanos(interval.getHi()));
         }
         return interval;
+    }
+
+    @Override
+    public long floorFrom(long timestamp, int timestampType) {
+        return timestampType == ColumnType.DATE ? fromDate(timestamp) : from(timestamp, timestampType);
     }
 
     @Override
@@ -322,7 +340,24 @@ public class NanosTimestampDriver implements TimestampDriver {
 
     @Override
     public long fromDate(long date) {
-        return date == Numbers.LONG_NULL ? Numbers.LONG_NULL : date * Nanos.MILLI_NANOS;
+        if (isNanosDate(date)) {
+            return date * Nanos.MILLI_NANOS;
+        }
+        if (date == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        throw ImplicitCastException.inconvertibleValue(date, ColumnType.DATE, ColumnType.TIMESTAMP_NANO);
+    }
+
+    @Override
+    public long fromDateChecked(long date) throws NumericException {
+        if (isNanosDate(date)) {
+            return date * Nanos.MILLI_NANOS;
+        }
+        if (date == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        throw NumericException.instance();
     }
 
     @Override
@@ -358,6 +393,22 @@ public class NanosTimestampDriver implements TimestampDriver {
     @Override
     public long fromSeconds(long seconds) {
         return seconds * Nanos.SECOND_NANOS;
+    }
+
+    @Override
+    public long fromStr(CharSequence value, int tupleIndex, int fromType, int toType) {
+        try {
+            return parseFloorLiteral(value);
+        } catch (NumericException e) {
+            try {
+                final long micros = MicrosTimestampDriver.INSTANCE.parseFloorLiteral(value);
+                if (micros < 0 || micros > MAX_DESIGNATED_TIMESTAMP_MICROS) {
+                    throw designatedTimestampOutOfBounds();
+                }
+            } catch (NumericException ignore) {
+            }
+            throw ImplicitCastException.inconvertibleValue(tupleIndex, value, fromType, toType);
+        }
     }
 
     @Override
@@ -465,7 +516,7 @@ public class NanosTimestampDriver implements TimestampDriver {
 
     @Override
     public int getGKKHourInt() {
-        return SqlCodeGenerator.GKK_NANO_HOUR_INT;
+        return VectorAggregateFunction.GKK_NANO_HOUR_INT;
     }
 
     @Override
@@ -500,6 +551,11 @@ public class NanosTimestampDriver implements TimestampDriver {
         // still hold rows above the ceiling. Stay conservative and report the long ceiling: it only
         // declines interval pruning, while a tighter value would prune those legacy rows away.
         return Long.MAX_VALUE;
+    }
+
+    @Override
+    public long getMaxValidDesignatedTimestamp() {
+        return CommonUtils.MAX_TIMESTAMP;
     }
 
     @Override
@@ -806,33 +862,55 @@ public class NanosTimestampDriver implements TimestampDriver {
                     new SimpleTimestampSampler(interval, ColumnType.TIMESTAMP_NANO);
             case 'U' ->
                 // micros
-                    new SimpleTimestampSampler(interval * Nanos.MICRO_NANOS, ColumnType.TIMESTAMP_NANO);
+                    new SimpleTimestampSampler(TimestampDriver.samplerBucket(interval, Nanos.MICRO_NANOS, position), ColumnType.TIMESTAMP_NANO);
             case 'T' ->
                 // millis
-                    new SimpleTimestampSampler(Nanos.MILLI_NANOS * interval, ColumnType.TIMESTAMP_NANO);
+                    new SimpleTimestampSampler(TimestampDriver.samplerBucket(interval, Nanos.MILLI_NANOS, position), ColumnType.TIMESTAMP_NANO);
             case 's' ->
                 // seconds
-                    new SimpleTimestampSampler(Nanos.SECOND_NANOS * interval, ColumnType.TIMESTAMP_NANO);
+                    new SimpleTimestampSampler(TimestampDriver.samplerBucket(interval, Nanos.SECOND_NANOS, position), ColumnType.TIMESTAMP_NANO);
             case 'm' ->
                 // minutes
-                    new SimpleTimestampSampler(Nanos.MINUTE_NANOS * interval, ColumnType.TIMESTAMP_NANO);
+                    new SimpleTimestampSampler(TimestampDriver.samplerBucket(interval, Nanos.MINUTE_NANOS, position), ColumnType.TIMESTAMP_NANO);
             case 'h' ->
                 // hours
-                    new SimpleTimestampSampler(Nanos.HOUR_NANOS * interval, ColumnType.TIMESTAMP_NANO);
+                    new SimpleTimestampSampler(TimestampDriver.samplerBucket(interval, Nanos.HOUR_NANOS, position), ColumnType.TIMESTAMP_NANO);
             case 'd' ->
                 // days
-                    new SimpleTimestampSampler(Nanos.DAY_NANOS * interval, ColumnType.TIMESTAMP_NANO);
-            case 'w' ->
+                    new SimpleTimestampSampler(TimestampDriver.samplerBucket(interval, Nanos.DAY_NANOS, position), ColumnType.TIMESTAMP_NANO);
+            case 'w' -> {
                 // weeks
-                    new WeekTimestampNanosSampler((int) interval);
+                TimestampDriver.samplerBucket(interval, Nanos.WEEK_NANOS, position);
+                yield new WeekTimestampNanosSampler(TimestampDriver.intSamplerInterval(interval, position));
+            }
             case 'M' ->
                 // months
-                    new MonthTimestampNanosSampler((int) interval);
+                    new MonthTimestampNanosSampler(TimestampDriver.intSamplerInterval(interval, position));
             case 'y' ->
                 // years
-                    new YearTimestampNanosSampler((int) interval);
+                    new YearTimestampNanosSampler(TimestampDriver.intSamplerInterval(interval, position));
             default -> throw SqlException.$(position, "unsupported interval qualifier");
         };
+    }
+
+    @Override
+    public void validateTimestampSampler(long interval, char timeUnit, int position) throws SqlException {
+        switch (timeUnit) {
+            case 'n' -> {
+            }
+            case 'U' -> TimestampDriver.samplerBucket(interval, Nanos.MICRO_NANOS, position);
+            case 'T' -> TimestampDriver.samplerBucket(interval, Nanos.MILLI_NANOS, position);
+            case 's' -> TimestampDriver.samplerBucket(interval, Nanos.SECOND_NANOS, position);
+            case 'm' -> TimestampDriver.samplerBucket(interval, Nanos.MINUTE_NANOS, position);
+            case 'h' -> TimestampDriver.samplerBucket(interval, Nanos.HOUR_NANOS, position);
+            case 'd' -> TimestampDriver.samplerBucket(interval, Nanos.DAY_NANOS, position);
+            case 'w' -> {
+                TimestampDriver.samplerBucket(interval, Nanos.WEEK_NANOS, position);
+                TimestampDriver.intSamplerInterval(interval, position);
+            }
+            case 'M', 'y' -> TimestampDriver.intSamplerInterval(interval, position);
+            default -> throw SqlException.$(position, "unsupported interval qualifier");
+        }
     }
 
     @Override
@@ -843,7 +921,7 @@ public class NanosTimestampDriver implements TimestampDriver {
     @Override
     public CommonUtils.TimestampUnitConverter getTimestampUnitConverter(int srcTimestampType) {
         if (ColumnType.isTimestampMicro(srcTimestampType)) {
-            return CommonUtils::microsToNanos;
+            return NanosTimestampDriver::fromMicrosForDesignatedTimestamp;
         }
         return null;
     }
@@ -945,8 +1023,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                                 }
                                 nano *= CommonUtils.tenPow(nanoLim - p);
                                 // micros
-                                ts = Nanos.yearNanos(year, l)
-                                        + Nanos.monthOfYearNanos(month, l)
+                                ts = Nanos.monthOfYearNanos(month, l)
                                         + (day - 1) * Nanos.DAY_NANOS
                                         + hour * Nanos.HOUR_NANOS
                                         + min * Nanos.MINUTE_NANOS
@@ -955,8 +1032,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                                         + checkTimezoneTail(str, p, hi);
                             } else {
                                 // seconds
-                                ts = Nanos.yearNanos(year, l)
-                                        + Nanos.monthOfYearNanos(month, l)
+                                ts = Nanos.monthOfYearNanos(month, l)
                                         + (day - 1) * Nanos.DAY_NANOS
                                         + hour * Nanos.HOUR_NANOS
                                         + min * Nanos.MINUTE_NANOS
@@ -965,8 +1041,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                             }
                         } else {
                             // minute
-                            ts = Nanos.yearNanos(year, l)
-                                    + Nanos.monthOfYearNanos(month, l)
+                            ts = Nanos.monthOfYearNanos(month, l)
                                     + (day - 1) * Nanos.DAY_NANOS
                                     + hour * Nanos.HOUR_NANOS
                                     + min * Nanos.MINUTE_NANOS;
@@ -974,27 +1049,25 @@ public class NanosTimestampDriver implements TimestampDriver {
                         }
                     } else {
                         // year + month + day + hour
-                        ts = Nanos.yearNanos(year, l)
-                                + Nanos.monthOfYearNanos(month, l)
+                        ts = Nanos.monthOfYearNanos(month, l)
                                 + (day - 1) * Nanos.DAY_NANOS
                                 + hour * Nanos.HOUR_NANOS;
 
                     }
                 } else {
                     // year + month + day
-                    ts = Nanos.yearNanos(year, l)
-                            + Nanos.monthOfYearNanos(month, l)
+                    ts = Nanos.monthOfYearNanos(month, l)
                             + (day - 1) * Nanos.DAY_NANOS;
                 }
             } else {
                 // year + month
-                ts = (Nanos.yearNanos(year, l) + Nanos.monthOfYearNanos(month, l));
+                ts = Nanos.monthOfYearNanos(month, l);
             }
         } else {
             // year
-            ts = (Nanos.yearNanos(year, l) + Nanos.monthOfYearNanos(1, l));
+            ts = 0;
         }
-        return ts;
+        return addYearNanos(year, l, ts);
     }
 
     @Override
@@ -1048,8 +1121,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                                 nano *= CommonUtils.tenPow(nanoLim - p);
 
                                 // nanos
-                                ts = Nanos.yearNanos(year, l)
-                                        + Nanos.monthOfYearNanos(month, l)
+                                ts = Nanos.monthOfYearNanos(month, l)
                                         + (day - 1) * Nanos.DAY_NANOS
                                         + hour * Nanos.HOUR_NANOS
                                         + min * Nanos.MINUTE_NANOS
@@ -1058,8 +1130,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                                         + checkTimezoneTail(str, p, hi);
                             } else {
                                 // seconds
-                                ts = Nanos.yearNanos(year, l)
-                                        + Nanos.monthOfYearNanos(month, l)
+                                ts = Nanos.monthOfYearNanos(month, l)
                                         + (day - 1) * Nanos.DAY_NANOS
                                         + hour * Nanos.HOUR_NANOS
                                         + min * Nanos.MINUTE_NANOS
@@ -1068,8 +1139,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                             }
                         } else {
                             // minute
-                            ts = Nanos.yearNanos(year, l)
-                                    + Nanos.monthOfYearNanos(month, l)
+                            ts = Nanos.monthOfYearNanos(month, l)
                                     + (day - 1) * Nanos.DAY_NANOS
                                     + hour * Nanos.HOUR_NANOS
                                     + min * Nanos.MINUTE_NANOS;
@@ -1077,27 +1147,25 @@ public class NanosTimestampDriver implements TimestampDriver {
                         }
                     } else {
                         // year + month + day + hour
-                        ts = Nanos.yearNanos(year, l)
-                                + Nanos.monthOfYearNanos(month, l)
+                        ts = Nanos.monthOfYearNanos(month, l)
                                 + (day - 1) * Nanos.DAY_NANOS
                                 + hour * Nanos.HOUR_NANOS;
 
                     }
                 } else {
                     // year + month + day
-                    ts = Nanos.yearNanos(year, l)
-                            + Nanos.monthOfYearNanos(month, l)
+                    ts = Nanos.monthOfYearNanos(month, l)
                             + (day - 1) * Nanos.DAY_NANOS;
                 }
             } else {
                 // year + month
-                ts = (Nanos.yearNanos(year, l) + Nanos.monthOfYearNanos(month, l));
+                ts = Nanos.monthOfYearNanos(month, l);
             }
         } else {
             // year
-            ts = (Nanos.yearNanos(year, l) + Nanos.monthOfYearNanos(1, l));
+            ts = 0;
         }
-        return ts;
+        return addYearNanos(year, l, ts);
     }
 
     public void parseInterval(CharSequence input, int pos, int lim, short operation, LongList out) throws NumericException {
@@ -1289,8 +1357,7 @@ public class NanosTimestampDriver implements TimestampDriver {
 
         // Calculate Monday of the week
         boolean leap = CommonUtils.isLeapYear(year);
-        long ts = Nanos.yearNanos(year, leap)
-                + CommonUtils.getIsoYearDayOffset(year) * Nanos.DAY_NANOS
+        long ts = CommonUtils.getIsoYearDayOffset(year) * Nanos.DAY_NANOS
                 + (week - 1) * Nanos.WEEK_NANOS;
 
         // Check for day-of-week (-D)
@@ -1351,7 +1418,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                 }
             }
         }
-        return ts;
+        return addYearNanos(year, leap, ts);
     }
 
     /**
@@ -1369,8 +1436,7 @@ public class NanosTimestampDriver implements TimestampDriver {
 
         // Calculate Monday of the week
         boolean leap = CommonUtils.isLeapYear(year);
-        long ts = Nanos.yearNanos(year, leap)
-                + CommonUtils.getIsoYearDayOffset(year) * Nanos.DAY_NANOS
+        long ts = CommonUtils.getIsoYearDayOffset(year) * Nanos.DAY_NANOS
                 + (week - 1) * Nanos.WEEK_NANOS;
 
         // Check for day-of-week (-D)
@@ -1431,7 +1497,7 @@ public class NanosTimestampDriver implements TimestampDriver {
                 }
             }
         }
-        return ts;
+        return addYearNanos(year, leap, ts);
     }
 
     /**
@@ -1729,6 +1795,27 @@ public class NanosTimestampDriver implements TimestampDriver {
         }
     }
 
+    private static long addYearNanos(int year, boolean isLeap, long nanos) throws NumericException {
+        if (year > 1677 && year < 2262) {
+            return Nanos.yearNanos(year, isLeap) + nanos;
+        }
+        if (year < 1677 || year > 2262) {
+            throw NumericException.instance();
+        }
+        final long yearNanos;
+        if (year == 1677) {
+            yearNanos = Nanos.yearNanos(1678, false);
+            nanos -= 365 * Nanos.DAY_NANOS;
+        } else {
+            yearNanos = Nanos.yearNanos(year, isLeap);
+        }
+        if (nanos < 0 && yearNanos <= Long.MIN_VALUE - nanos
+                || nanos > 0 && yearNanos > Long.MAX_VALUE - nanos) {
+            throw NumericException.instance();
+        }
+        return yearNanos + nanos;
+    }
+
     private static long checkTimezoneTail(CharSequence seq, int p, int lim) throws NumericException {
         if (lim == p) {
             return 0;
@@ -1789,6 +1876,17 @@ public class NanosTimestampDriver implements TimestampDriver {
             }
         }
         throw NumericException.instance();
+    }
+
+    private static CairoException designatedTimestampOutOfBounds() {
+        return CairoException.nonCritical().put("designated timestamp_ns before 1970-01-01 and beyond ").put(MAX_NANO_TIMESTAMP_STR).put(" is not allowed");
+    }
+
+    /**
+     * Whether a DATE, not NULL, lies within the range of TIMESTAMP_NS.
+     */
+    private static boolean isNanosDate(long date) {
+        return date >= -MAX_NANOS_DATE && date <= MAX_NANOS_DATE;
     }
 
     private static long partitionCeilDD(long nanos) {
@@ -1896,7 +1994,7 @@ public class NanosTimestampDriver implements TimestampDriver {
             throw CairoException.nonCritical().put("designated timestamp column cannot be NULL");
         }
         if (timestamp < TableWriter.TIMESTAMP_EPOCH || timestamp > CommonUtils.MAX_TIMESTAMP) {
-            throw CairoException.nonCritical().put("designated timestamp_ns before 1970-01-01 and beyond ").put(MAX_NANO_TIMESTAMP_STR).put(" is not allowed");
+            throw designatedTimestampOutOfBounds();
         }
     }
 

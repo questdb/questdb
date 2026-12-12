@@ -26,18 +26,24 @@ package io.questdb.griffin.engine.functions.geo;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Returns distance in meters between two lat/lon points using equirectangular projection.
@@ -60,6 +66,37 @@ import io.questdb.std.ObjList;
 public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
     // Approximate meters per degree of latitude (constant everywhere on Earth)
     private static final double METERS_PER_DEG = 111_320.0;
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(0) instanceof ConstantExpression lat1Expr && args.getQuick(1) instanceof ConstantExpression lon1Expr) {
+            final double lat1 = lat1Expr.getDouble();
+            final double lon1 = lon1Expr.getDouble();
+            if (Numbers.isNull(lat1) || Numbers.isNull(lon1)) {
+                return bindContext.nextConstant().ofDouble(Double.NaN, position);
+            }
+            if (lat1 < -90.0 || lat1 > 90.0) {
+                throw SqlException.position(argPositions.getQuick(0))
+                        .put("latitude must be between -90 and 90 [value=").put(lat1).put(']');
+            }
+            if (lon1 < -180.0 || lon1 > 180.0) {
+                throw SqlException.position(argPositions.getQuick(1))
+                        .put("longitude must be between -180 and 180 [value=").put(lon1).put(']');
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
 
     @Override
     public String getSignature() {
@@ -126,6 +163,11 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         );
     }
 
+    // an argument the function reads once per execution, constant or runtime constant
+    private static boolean isFixed(Function function) {
+        return function.isConstant() || function.isRuntimeConstant();
+    }
+
     /**
      * Constant function that always returns NaN (for null/NaN constant inputs).
      */
@@ -138,11 +180,6 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         @Override
         public boolean isConstant() {
             return true;
-        }
-
-        @Override
-        public boolean isEquivalentTo(Function other) {
-            return other instanceof ConstNaNFunction;
         }
 
         @Override
@@ -184,8 +221,7 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            Misc.free(lat2Func);
-            Misc.free(lon2Func);
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, lat2Func), lon2Func));
         }
 
         @Override
@@ -238,22 +274,51 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isEquivalentTo(Function other) {
-            if (this == other) {
-                return true;
-            }
-            if (other instanceof ConstPoint1GeoDistanceFunction that) {
-                return lat1 == that.lat1
-                        && lon1 == that.lon1
-                        && lat2Func.isEquivalentTo(that.lat2Func)
-                        && lon2Func.isEquivalentTo(that.lon2Func);
-            }
-            return false;
+        public boolean isNonDeterministic() {
+            return lat2Func.isNonDeterministic() || lon2Func.isNonDeterministic();
+        }
+
+        @Override
+        public boolean isRandom() {
+            return lat2Func.isRandom() || lon2Func.isRandom();
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return !isConstant() && isFixed(lat2Func) && isFixed(lon2Func);
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return lat2Func.isStableWithinExecution() && lon2Func.isStableWithinExecution();
         }
 
         @Override
         public boolean isThreadSafe() {
             return lat2Func.isThreadSafe() && lon2Func.isThreadSafe();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof ConstPoint1GeoDistanceFunction other) {
+                lat2Func.offerStateTo(other.lat2Func);
+                lon2Func.offerStateTo(other.lon2Func);
+            }
+        }
+
+        @Override
+        public boolean shouldMemoize() {
+            return lat2Func.shouldMemoize() || lon2Func.shouldMemoize();
+        }
+
+        @Override
+        public boolean supportsParallelism() {
+            return lat2Func.supportsParallelism() && lon2Func.supportsParallelism();
+        }
+
+        @Override
+        public boolean supportsRandomAccess() {
+            return lat2Func.supportsRandomAccess() && lon2Func.supportsRandomAccess();
         }
 
         @Override
@@ -308,10 +373,9 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            Misc.free(lat1Func);
-            Misc.free(lon1Func);
-            Misc.free(lat2Func);
-            Misc.free(lon2Func);
+            Throwable failure = Misc.freeBestEffort(Misc.freeBestEffort(null, lat1Func), lon1Func);
+            failure = Misc.freeBestEffort(failure, lat2Func);
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, lon2Func));
         }
 
         @Override
@@ -389,17 +453,33 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isEquivalentTo(Function other) {
-            if (this == other) {
-                return true;
-            }
-            if (other instanceof GeoDistanceFunction that) {
-                return lat1Func.isEquivalentTo(that.lat1Func)
-                        && lon1Func.isEquivalentTo(that.lon1Func)
-                        && lat2Func.isEquivalentTo(that.lat2Func)
-                        && lon2Func.isEquivalentTo(that.lon2Func);
-            }
-            return false;
+        public boolean isNonDeterministic() {
+            return lat1Func.isNonDeterministic()
+                    || lon1Func.isNonDeterministic()
+                    || lat2Func.isNonDeterministic()
+                    || lon2Func.isNonDeterministic();
+        }
+
+        @Override
+        public boolean isRandom() {
+            return lat1Func.isRandom()
+                    || lon1Func.isRandom()
+                    || lat2Func.isRandom()
+                    || lon2Func.isRandom();
+        }
+
+        // the factory builds this function only over a first point that is not constant, so it is never constant
+        @Override
+        public boolean isRuntimeConstant() {
+            return isFixed(lat1Func) && isFixed(lon1Func) && isFixed(lat2Func) && isFixed(lon2Func);
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return lat1Func.isStableWithinExecution()
+                    && lon1Func.isStableWithinExecution()
+                    && lat2Func.isStableWithinExecution()
+                    && lon2Func.isStableWithinExecution();
         }
 
         @Override
@@ -408,6 +488,40 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
                     && lon1Func.isThreadSafe()
                     && lat2Func.isThreadSafe()
                     && lon2Func.isThreadSafe();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof GeoDistanceFunction other) {
+                lat1Func.offerStateTo(other.lat1Func);
+                lat2Func.offerStateTo(other.lat2Func);
+                lon1Func.offerStateTo(other.lon1Func);
+                lon2Func.offerStateTo(other.lon2Func);
+            }
+        }
+
+        @Override
+        public boolean shouldMemoize() {
+            return lat1Func.shouldMemoize()
+                    || lon1Func.shouldMemoize()
+                    || lat2Func.shouldMemoize()
+                    || lon2Func.shouldMemoize();
+        }
+
+        @Override
+        public boolean supportsParallelism() {
+            return lat1Func.supportsParallelism()
+                    && lon1Func.supportsParallelism()
+                    && lat2Func.supportsParallelism()
+                    && lon2Func.supportsParallelism();
+        }
+
+        @Override
+        public boolean supportsRandomAccess() {
+            return lat1Func.supportsRandomAccess()
+                    && lon1Func.supportsRandomAccess()
+                    && lat2Func.supportsRandomAccess()
+                    && lon2Func.supportsRandomAccess();
         }
 
         @Override

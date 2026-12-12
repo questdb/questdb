@@ -1593,48 +1593,6 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testUnlimitedFullOnDstCollapsedGridNarrowsToCollapsedBucket() throws Exception {
-        // ALIGN TO CALENDAR TIME ZONE 'Africa/Cairo', which falls back at local midnight 2023-10-27, 10-26T21:00Z, from
-        // UTC+3 to UTC+2. The FULL's first row, 10-27T01:00Z, lies in local day 10-27, whose midnight lies in the
-        // repeated hour, so the refresh grid collapses it into the bucket of local day 10-26, [10-25T21:00Z,
-        // 10-26T22:00Z), a day below the plain local floor 10-26T22:00Z, see
-        // MatViewTest#testMatViewBackfillTimeZoneAlignedMidnightDstRefreshLimit. The ALTER applies at the FULL's first
-        // batch commit: a row in the collapsed bucket is refused at its start 10-25T21:00Z, though the own floor,
-        // min(10-28T12:00, 10-28T13:00) - 1h on the local grid, 10-27T22:00Z, would take it; a row of local day 10-25,
-        // which ends at 10-25T21:00Z, is accepted and kept.
-        oneBucketPerCommit();
-        assertMemoryLeak(() -> {
-            createBase("('a', 1.0, '2023-10-27T01:00'), ('a', 2.0, '2023-10-28T12:00')");
-            final String viewSql = "SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Africa/Cairo'";
-            execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL DEFERRED AS (" + viewSql + ") PARTITION BY MONTH");
-            drainWalQueue();
-            setClock("2023-10-28T13:00:00");
-            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1d"));
-            final AtomicInteger batches = new AtomicInteger();
-            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
-            runRefresh("REFRESH MATERIALIZED VIEW price_1d FULL", job -> job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
-                if (batches.getAndIncrement() == 0) {
-                    execute("ALTER MATERIALIZED VIEW price_1d SET REFRESH LIMIT 1 HOUR");
-                    drainWalQueue();
-                    assertRefused(
-                            managedZoneMessage("price_1d", "2023-10-25T21:30:00", "2023-10-25T21:00:00", "2023-10-26T22:00:00", "2023-10-25T21:00:00"),
-                            () -> execute("INSERT INTO price_1d VALUES ('c', 99.0, '2023-10-25T21:30')")
-                    );
-                    execute("INSERT INTO price_1d VALUES ('b', 99.0, '2023-10-25T12:00')");
-                    Assert.assertEquals(ts("2023-10-25T21:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
-                }
-            })));
-            rethrow(seamFailure);
-            drainWalQueue();
-            assertQuery("SELECT sym, price, ts FROM price_1d WHERE sym <> 'a'").timestamp("ts").noLeakCheck().returns(replaceTs("""
-                    sym\tprice\tts
-                    b\t99.0\t2023-10-25T12:00:00.000000Z
-                    """));
-            assertSqlCursors(viewSql, "SELECT sym, price, ts FROM price_1d WHERE sym = 'a'");
-        });
-    }
-
-    @Test
     public void testUnlimitedFullOnEmptyBaseClearsFloorAfterTruncate() throws Exception {
         // The FULL over an empty base read no limit: the ALTER applies at its snapshot seam, and the check refuses 06:20
         // at the floor below every row. Once the FULL truncated, its range is empty, so it holds no floor for the rest of
@@ -1660,6 +1618,49 @@ public class MatViewBackfillRefreshRaceTest extends AbstractCairoTest {
                     sym\tprice\tts
                     o\t99.0\t2024-09-10T06:20:00.000000Z
                     """);
+        });
+    }
+
+    @Test
+    public void testUnlimitedFullOnMidnightDstGridNarrowsToLocalBucket() throws Exception {
+        // ALIGN TO CALENDAR TIME ZONE 'Africa/Cairo', which falls back at local midnight 2023-10-27, 10-26T21:00Z, from
+        // UTC+3 to UTC+2: local 10-26 23:00-24:00 repeats, so local day 10-26 spans [10-25T21:00Z, 10-26T22:00Z). The
+        // local midnight that ends the repeated hour occurs once, so local day 10-27 starts at 10-26T22:00Z and the grid
+        // joins no buckets, see MatViewTest#testMatViewBackfillTimeZoneAlignedMidnightDstRefreshLimit. The FULL's first
+        // row, 10-27T01:00Z, lies in local day 10-27. The ALTER applies at the FULL's first batch commit: a row of that
+        // day is refused at its start 10-26T22:00Z, though the own floor, min(10-28T12:00, 10-28T13:00) - 1h on the
+        // local grid, 10-27T22:00Z, would take it; rows of local days 10-25 and 10-26, the fall-back day, are accepted
+        // and kept.
+        oneBucketPerCommit();
+        assertMemoryLeak(() -> {
+            createBase("('a', 1.0, '2023-10-27T01:00'), ('a', 2.0, '2023-10-28T12:00')");
+            final String viewSql = "SELECT sym, last(price) AS price, ts FROM base_price SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Africa/Cairo'";
+            execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL DEFERRED AS (" + viewSql + ") PARTITION BY MONTH");
+            drainWalQueue();
+            setClock("2023-10-28T13:00:00");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1d"));
+            final AtomicInteger batches = new AtomicInteger();
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            runRefresh("REFRESH MATERIALIZED VIEW price_1d FULL", job -> job.setOnBatchCommittedForTesting(guarded(seamFailure, () -> {
+                if (batches.getAndIncrement() == 0) {
+                    execute("ALTER MATERIALIZED VIEW price_1d SET REFRESH LIMIT 1 HOUR");
+                    drainWalQueue();
+                    assertRefused(
+                            managedZoneMessage("price_1d", "2023-10-26T22:30:00", "2023-10-26T22:00:00", "2023-10-27T22:00:00", "2023-10-26T22:00:00"),
+                            () -> execute("INSERT INTO price_1d VALUES ('d', 99.0, '2023-10-26T22:30')")
+                    );
+                    execute("INSERT INTO price_1d VALUES ('b', 99.0, '2023-10-25T12:00'), ('c', 98.0, '2023-10-25T21:30')");
+                    Assert.assertEquals(ts("2023-10-26T22:00:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                }
+            })));
+            rethrow(seamFailure);
+            drainWalQueue();
+            assertQuery("SELECT sym, price, ts FROM price_1d WHERE sym <> 'a'").timestamp("ts").noLeakCheck().returns(replaceTs("""
+                    sym\tprice\tts
+                    b\t99.0\t2023-10-25T12:00:00.000000Z
+                    c\t98.0\t2023-10-25T21:30:00.000000Z
+                    """));
+            assertSqlCursors(viewSql, "SELECT sym, price, ts FROM price_1d WHERE sym = 'a'");
         });
     }
 

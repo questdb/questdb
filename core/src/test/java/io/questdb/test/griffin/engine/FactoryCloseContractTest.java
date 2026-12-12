@@ -53,6 +53,7 @@ import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.PriorityMetadata;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRecordCursor;
+import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.groupby.DistinctRecordCursorFactory;
@@ -61,8 +62,11 @@ import io.questdb.griffin.engine.join.AsOfJoinLightNoKeyRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.HashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
+import io.questdb.griffin.engine.join.NestedLoopFullJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.WindowJoinRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortedRecordCursorFactory;
+import io.questdb.griffin.engine.table.AbstractAsyncFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncFilterAtom;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByAtom;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
@@ -75,11 +79,12 @@ import io.questdb.griffin.engine.table.PageFrameRecordCursor;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.union.UnionAllRecordCursorFactory;
-import io.questdb.griffin.model.JoinContext;
 import io.questdb.jit.CompiledCountOnlyFilter;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.RostiAllocFacade;
@@ -105,23 +110,24 @@ public class FactoryCloseContractTest extends AbstractCairoTest {
             final CallbackCloseFactory base = new CallbackCloseFactory(() -> {
                 callbackCount.incrementAndGet();
                 assertFieldsNull(
-                        AsyncFilteredRecordCursorFactory.class,
+                        AbstractAsyncFilteredRecordCursorFactory.class,
                         factory,
                         "base",
                         "cursor",
-                        "filter",
                         "frameSequence",
+                        "limitBounds",
                         "negativeLimitCursor",
                         "negativeLimitRows"
                 );
             });
             final Object cursor = allocate(Class.forName("io.questdb.griffin.engine.table.AsyncFilteredRecordCursor"));
             final CloseTrackingBooleanFunction filter = new CloseTrackingBooleanFunction(null);
-            final PageFrameSequence<CloseTrackingAtom> frameSequence = new PageFrameSequence<>(
+            final CloseTrackingBooleanFunction limitLoFunction = new CloseTrackingBooleanFunction(null);
+            final PageFrameSequence<AsyncFilterAtom> frameSequence = new PageFrameSequence<>(
                     engine,
                     engine.getConfiguration(),
                     engine.getMessageBus(),
-                    new CloseTrackingAtom(null, null),
+                    new AsyncFilterAtom(engine.getConfiguration(), null, null, null, filter, new IntHashSet(), null, new IntList(), false),
                     null,
                     null,
                     1,
@@ -131,17 +137,18 @@ public class FactoryCloseContractTest extends AbstractCairoTest {
                     "io.questdb.griffin.engine.table.AsyncFilteredNegativeLimitRecordCursor"
             ));
             final DirectLongList negativeLimitRows = new DirectLongList(2, MemoryTag.NATIVE_OFFLOAD);
-            setField(AsyncFilteredRecordCursorFactory.class, factory, "base", base);
-            setField(AsyncFilteredRecordCursorFactory.class, factory, "cursor", cursor);
-            setField(AsyncFilteredRecordCursorFactory.class, factory, "filter", filter);
-            setField(AsyncFilteredRecordCursorFactory.class, factory, "frameSequence", frameSequence);
-            setField(AsyncFilteredRecordCursorFactory.class, factory, "negativeLimitCursor", negativeLimitCursor);
-            setField(AsyncFilteredRecordCursorFactory.class, factory, "negativeLimitRows", negativeLimitRows);
+            setField(AbstractAsyncFilteredRecordCursorFactory.class, factory, "base", base);
+            setField(AbstractAsyncFilteredRecordCursorFactory.class, factory, "cursor", cursor);
+            setField(AbstractAsyncFilteredRecordCursorFactory.class, factory, "frameSequence", frameSequence);
+            setField(AbstractAsyncFilteredRecordCursorFactory.class, factory, "limitBounds", new LimitBounds(limitLoFunction, null, 0));
+            setField(AbstractAsyncFilteredRecordCursorFactory.class, factory, "negativeLimitCursor", negativeLimitCursor);
+            setField(AbstractAsyncFilteredRecordCursorFactory.class, factory, "negativeLimitRows", negativeLimitRows);
 
             factory.close();
             Assert.assertEquals(1, callbackCount.get());
             Assert.assertEquals(1, base.getCloseCount());
             Assert.assertEquals(1, filter.closeCount);
+            Assert.assertEquals(1, limitLoFunction.closeCount);
         });
     }
 
@@ -258,16 +265,12 @@ public class FactoryCloseContractTest extends AbstractCairoTest {
             final CallbackCloseFactory base = new CallbackCloseFactory(() -> {
                 callbackCount.incrementAndGet();
                 assertFieldsNull(
-                        AsyncJitFilteredRecordCursorFactory.class,
+                        AbstractAsyncFilteredRecordCursorFactory.class,
                         factory,
                         "base",
-                        "bindVarFunctions",
-                        "bindVarMemory",
-                        "compiledCountOnlyFilter",
-                        "compiledFilter",
                         "cursor",
-                        "filter",
                         "frameSequence",
+                        "limitBounds",
                         "negativeLimitCursor",
                         "negativeLimitRows"
                 );
@@ -281,11 +284,23 @@ public class FactoryCloseContractTest extends AbstractCairoTest {
             final CompiledFilter compiledFilter = new CompiledFilter();
             final Object cursor = allocate(Class.forName("io.questdb.griffin.engine.table.AsyncFilteredRecordCursor"));
             final CloseTrackingBooleanFunction filter = new CloseTrackingBooleanFunction(filterFailure);
-            final PageFrameSequence<CloseTrackingAtom> frameSequence = new PageFrameSequence<>(
+            final CloseTrackingBooleanFunction limitLoFunction = new CloseTrackingBooleanFunction(null);
+            final PageFrameSequence<AsyncJitFilteredRecordCursorFactory.AsyncJitFilterAtom> frameSequence = new PageFrameSequence<>(
                     engine,
                     engine.getConfiguration(),
                     engine.getMessageBus(),
-                    new CloseTrackingAtom(null, null),
+                    new AsyncJitFilteredRecordCursorFactory.AsyncJitFilterAtom(
+                            engine.getConfiguration(),
+                            filter,
+                            new IntHashSet(),
+                            null,
+                            compiledFilter,
+                            compiledCountOnlyFilter,
+                            bindVarMemory,
+                            bindVarFunctions,
+                            new IntList(),
+                            false
+                    ),
                     null,
                     null,
                     1,
@@ -295,29 +310,27 @@ public class FactoryCloseContractTest extends AbstractCairoTest {
                     "io.questdb.griffin.engine.table.AsyncFilteredNegativeLimitRecordCursor"
             ));
             final DirectLongList negativeLimitRows = new DirectLongList(2, MemoryTag.NATIVE_OFFLOAD);
-            setField(AsyncJitFilteredRecordCursorFactory.class, factory, "base", base);
-            setField(AsyncJitFilteredRecordCursorFactory.class, factory, "bindVarFunctions", bindVarFunctions);
-            setField(AsyncJitFilteredRecordCursorFactory.class, factory, "bindVarMemory", bindVarMemory);
-            setField(AsyncJitFilteredRecordCursorFactory.class, factory, "compiledCountOnlyFilter", compiledCountOnlyFilter);
-            setField(AsyncJitFilteredRecordCursorFactory.class, factory, "compiledFilter", compiledFilter);
-            setField(AsyncJitFilteredRecordCursorFactory.class, factory, "cursor", cursor);
-            setField(AsyncJitFilteredRecordCursorFactory.class, factory, "filter", filter);
-            setField(AsyncJitFilteredRecordCursorFactory.class, factory, "frameSequence", frameSequence);
-            setField(AsyncJitFilteredRecordCursorFactory.class, factory, "negativeLimitCursor", negativeLimitCursor);
-            setField(AsyncJitFilteredRecordCursorFactory.class, factory, "negativeLimitRows", negativeLimitRows);
+            setField(AbstractAsyncFilteredRecordCursorFactory.class, factory, "base", base);
+            setField(AbstractAsyncFilteredRecordCursorFactory.class, factory, "cursor", cursor);
+            setField(AbstractAsyncFilteredRecordCursorFactory.class, factory, "frameSequence", frameSequence);
+            setField(AbstractAsyncFilteredRecordCursorFactory.class, factory, "limitBounds", new LimitBounds(limitLoFunction, null, 0));
+            setField(AbstractAsyncFilteredRecordCursorFactory.class, factory, "negativeLimitCursor", negativeLimitCursor);
+            setField(AbstractAsyncFilteredRecordCursorFactory.class, factory, "negativeLimitRows", negativeLimitRows);
 
             try {
                 factory.close();
                 Assert.fail();
             } catch (RuntimeException e) {
                 Assert.assertSame(baseFailure, e);
-                Assert.assertArrayEquals(new Throwable[]{filterFailure, bindVarFailure}, e.getSuppressed());
+                Assert.assertArrayEquals(new Throwable[]{bindVarFailure}, e.getSuppressed());
+                Assert.assertArrayEquals(new Throwable[]{filterFailure}, bindVarFailure.getSuppressed());
             }
             factory.close();
             Assert.assertEquals(1, callbackCount.get());
             Assert.assertEquals(1, base.getCloseCount());
             Assert.assertEquals(1, bindVarFunction.closeCount);
             Assert.assertEquals(1, filter.closeCount);
+            Assert.assertEquals(1, limitLoFunction.closeCount);
         });
     }
 
@@ -330,8 +343,7 @@ public class FactoryCloseContractTest extends AbstractCairoTest {
             final CloseTrackingBooleanFunction limitHiFunction = new CloseTrackingBooleanFunction(null);
             final DistinctRecordCursorFactory factory = allocate(DistinctRecordCursorFactory.class);
             setField(DistinctRecordCursorFactory.class, factory, "base", base);
-            setField(DistinctRecordCursorFactory.class, factory, "limitLoFunction", limitLoFunction);
-            setField(DistinctRecordCursorFactory.class, factory, "limitHiFunction", limitHiFunction);
+            setField(DistinctRecordCursorFactory.class, factory, "limit", new LimitBounds(limitLoFunction, limitHiFunction, 0));
 
             try {
                 factory.close();
@@ -479,7 +491,8 @@ public class FactoryCloseContractTest extends AbstractCairoTest {
                         null,
                         null,
                         0,
-                        new JoinContext(),
+                        sink -> {
+                        },
                         new int[]{0},
                         new int[]{0}
                 );
@@ -1112,6 +1125,142 @@ public class FactoryCloseContractTest extends AbstractCairoTest {
             Assert.assertEquals(1, firstCast.closeCount);
             Assert.assertEquals(1, secondCast.closeCount);
         });
+    }
+
+    @Test
+    public void testNestedLoopFullJoinCursorCloseCallsFilterOnceAndFreesResourcesOnFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata meta = new GenericRecordMetadata();
+            meta.add(new TableColumnMetadata("x", ColumnType.INT));
+            final GenericRecordMetadata joinedMeta = new GenericRecordMetadata();
+            joinedMeta.add(new TableColumnMetadata("x", ColumnType.INT));
+            joinedMeta.add(new TableColumnMetadata("x1", ColumnType.INT));
+
+            // Normal close invokes filter.cursorClosed() once, and closing again is a no-op.
+            final AtomicInteger cursorClosedCalls = new AtomicInteger();
+            final AtomicInteger masterCloses = new AtomicInteger();
+            final AtomicInteger slaveCloses = new AtomicInteger();
+            final BooleanFunction trackingFilter = new BooleanFunction() {
+                @Override
+                public void cursorClosed() {
+                    cursorClosedCalls.incrementAndGet();
+                }
+
+                @Override
+                public boolean getBool(Record rec) {
+                    return true;
+                }
+            };
+            final RecordCursorFactory masterFactory = countingCursorFactory(meta, masterCloses);
+            final RecordCursorFactory slaveFactory = countingCursorFactory(meta, slaveCloses);
+            try (NestedLoopFullJoinRecordCursorFactory factory = new NestedLoopFullJoinRecordCursorFactory(
+                    configuration,
+                    joinedMeta,
+                    masterFactory,
+                    slaveFactory,
+                    1,
+                    trackingFilter,
+                    new Record() {
+                    },
+                    new Record() {
+                    }
+            )) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                Assert.assertEquals(1, cursorClosedCalls.get());
+                Assert.assertEquals(1, masterCloses.get());
+                Assert.assertEquals(1, slaveCloses.get());
+            }
+            Assert.assertEquals(1, cursorClosedCalls.get());
+
+            // A throwing filter.cursorClosed() still closes both child cursors and frees matchedSlaveRows.
+            final AtomicInteger failMasterCloses = new AtomicInteger();
+            final AtomicInteger failSlaveCloses = new AtomicInteger();
+            final RuntimeException filterCloseFailure = new RuntimeException("filter close failed");
+            final BooleanFunction failingFilter = new BooleanFunction() {
+                @Override
+                public void cursorClosed() {
+                    throw filterCloseFailure;
+                }
+
+                @Override
+                public boolean getBool(Record rec) {
+                    return true;
+                }
+            };
+            final RecordCursorFactory failMasterFactory = countingCursorFactory(meta, failMasterCloses);
+            final RecordCursorFactory failSlaveFactory = countingCursorFactory(meta, failSlaveCloses);
+            try (NestedLoopFullJoinRecordCursorFactory factory = new NestedLoopFullJoinRecordCursorFactory(
+                    configuration,
+                    joinedMeta,
+                    failMasterFactory,
+                    failSlaveFactory,
+                    1,
+                    failingFilter,
+                    new Record() {
+                    },
+                    new Record() {
+                    }
+            )) {
+                final RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                try {
+                    cursor.close();
+                    Assert.fail("expected filter close failure");
+                } catch (RuntimeException e) {
+                    Assert.assertSame(filterCloseFailure, e);
+                }
+                Assert.assertEquals(1, failMasterCloses.get());
+                Assert.assertEquals(1, failSlaveCloses.get());
+            }
+        });
+    }
+
+    private static RecordCursorFactory countingCursorFactory(RecordMetadata metadata, AtomicInteger cursorCloses) {
+        return new CloseTrackingFactory(metadata, null) {
+            @Override
+            public RecordCursor getCursor(SqlExecutionContext executionContext) {
+                return new RecordCursor() {
+                    @Override
+                    public void close() {
+                        cursorCloses.incrementAndGet();
+                    }
+
+                    @Override
+                    public Record getRecord() {
+                        return EmptyTableRecordCursor.INSTANCE.getRecord();
+                    }
+
+                    @Override
+                    public Record getRecordB() {
+                        return EmptyTableRecordCursor.INSTANCE.getRecordB();
+                    }
+
+                    @Override
+                    public boolean hasNext() {
+                        return false;
+                    }
+
+                    @Override
+                    public long preComputedStateSize() {
+                        return 0;
+                    }
+
+                    @Override
+                    public void recordAt(Record record, long atRowId) {
+                    }
+
+                    @Override
+                    public long size() {
+                        return 0;
+                    }
+
+                    @Override
+                    public void toTop() {
+                    }
+                };
+            }
+        };
     }
 
     @Test

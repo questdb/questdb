@@ -24,7 +24,12 @@
 
 package io.questdb.test.griffin.engine.functions.date;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.engine.functions.columns.TimestampColumn;
+import io.questdb.griffin.engine.functions.date.TimestampFloorOffsetFunction;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class TimestampFloorFromFunctionFactoryTest extends AbstractCairoTest {
@@ -81,6 +86,60 @@ public class TimestampFloorFromFunctionFactoryTest extends AbstractCairoTest {
                             timestamp_floor
                             2016-03-08T00:00:00.000000Z
                             """);
+        });
+    }
+
+    @Test
+    public void testEpochOrigin() throws Exception {
+        // FROM at the epoch clamps earlier values to Thursday. Calendar weeks start on Monday.
+        record Grid(String unit, ObjList<String> calendar, ObjList<String> fromEpoch) {
+        }
+        final ObjList<Grid> grids = new ObjList<>(
+                new Grid("w",
+                        new ObjList<>("1969-12-15", "1969-12-29", "1969-12-29", "1970-01-05", "1970-01-12", "1970-03-30", "1970-04-27"),
+                        new ObjList<>("1970-01-01", "1970-01-01", "1970-01-01", "1970-01-08", "1970-01-08", "1970-03-26", "1970-04-30")),
+                new Grid("2w",
+                        new ObjList<>("1969-12-15", "1969-12-29", "1969-12-29", "1969-12-29", "1970-01-12", "1970-03-23", "1970-04-20"),
+                        new ObjList<>("1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-03-26", "1970-04-23")),
+                new Grid("1M",
+                        new ObjList<>("1969-12-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-03-01", "1970-05-01"),
+                        new ObjList<>("1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-03-01", "1970-05-01")),
+                new Grid("3M",
+                        new ObjList<>("1969-10-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-04-01"),
+                        new ObjList<>("1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-04-01")),
+                new Grid("3d",
+                        new ObjList<>("1969-12-20", "1970-01-01", "1970-01-04", "1970-01-07", "1970-01-13", "1970-03-29", "1970-05-01"),
+                        new ObjList<>("1970-01-01", "1970-01-01", "1970-01-04", "1970-01-07", "1970-01-13", "1970-03-29", "1970-05-01"))
+        );
+        assertMemoryLeak(() -> {
+            for (int precision = 0; precision < 2; precision++) {
+                final String type = precision == 0 ? "TIMESTAMP" : "TIMESTAMP_NS";
+                final String midnight = precision == 0 ? "T00:00:00.000000Z" : "T00:00:00.000000000Z";
+                execute("DROP TABLE IF EXISTS t");
+                execute("CREATE TABLE t (ts " + type + ")");
+                execute("""
+                        INSERT INTO t VALUES
+                        ('1969-12-20T10:00:00Z'), ('1970-01-01T00:00:00Z'), ('1970-01-04T12:00:00Z'), ('1970-01-08T00:00:00Z'),
+                        ('1970-01-14T06:00:00Z'), ('1970-03-31T23:00:00Z'), ('1970-05-02T00:00:00Z')
+                        """);
+                for (int i = 0; i < grids.size(); i++) {
+                    final Grid grid = grids.getQuick(i);
+                    final StringBuilder expected = new StringBuilder("c\tf\to\tu\tn\n");
+                    for (int j = 0; j < grid.calendar().size(); j++) {
+                        final String c = grid.calendar().getQuick(j) + midnight;
+                        final String f = grid.fromEpoch().getQuick(j) + midnight;
+                        expected.append(c).append('\t').append(f).append('\t').append(f).append('\t').append(f).append('\t').append(c).append('\n');
+                    }
+                    final String unit = grid.unit();
+                    assertQuery("SELECT timestamp_floor('" + unit + "', ts) c, timestamp_floor('" + unit + "', ts, '1970-01-01') f, "
+                            + "timestamp_floor('" + unit + "', ts, '1970-01-01', '00:00', null) o, "
+                            + "timestamp_floor_utc('" + unit + "', ts, '1970-01-01', '00:00', null) u, "
+                            + "timestamp_floor('" + unit + "', ts, null, '00:00', null) n FROM t")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns(expected);
+                }
+            }
         });
     }
 
@@ -357,6 +416,15 @@ public class TimestampFloorFromFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrderRequiresPositiveWeekStride() {
+        // SQL rejects zero strides at bind time. Direct callers can still ask the function about order.
+        final TimestampColumn ts = TimestampColumn.newInstance(0, ColumnType.TIMESTAMP_NANO);
+        try (TimestampFloorOffsetFunction floor = new TimestampFloorOffsetFunction("timestamp_floor", ts, 'w', 0, 0, ColumnType.TIMESTAMP_NANO)) {
+            Assert.assertFalse(floor.preservesTimestampOrder());
+        }
+    }
+
+    @Test
     public void testSecondsFloorWithStride() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("select timestamp_floor('6s', '2016-02-10T16:18:22.862145Z', '2016-02-10T00:00:00Z')")
@@ -389,6 +457,12 @@ public class TimestampFloorFromFunctionFactoryTest extends AbstractCairoTest {
                             2016-02-10T00:00:00.000000000Z
                             """);
         });
+    }
+
+    @Test
+    public void testUnsupportedOriginUnit() {
+        Assert.assertNull(ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO).getTimestampFloorFromOriginMethod('?'));
+        Assert.assertNull(ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO).getTimestampFloorFromOriginMethod('?'));
     }
 
     @Test

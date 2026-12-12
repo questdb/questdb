@@ -25,8 +25,10 @@
 package io.questdb.griffin.engine.functions.regex;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -34,16 +36,55 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 public class NotMatchStrFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final CharSequence regex = ((ConstantExpression) args.getQuick(1)).getStr();
+        if (regex == null) {
+            return bindContext.nextConstant().ofBoolean(false, position);
+        }
+        RegexUtils.createMatcher(regex, argPositions.getQuick(1));
+        return null;
+    }
+
+    @Override
+    public PatternMatch getPatternMatch() {
+        return PatternMatch.NOT_REGEX;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    /**
+     * A NULL pattern matches nothing, and a NULL value matches no pattern, so it does not match it.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return argValues.getQuick(1) == NullValue.NULL ? NullValue.FALSE : argValues.getQuick(0) == NullValue.NULL ? NullValue.TRUE : NullValue.UNKNOWN;
+    }
+
     @Override
     public String getSignature() {
         return "!~(Ss)";

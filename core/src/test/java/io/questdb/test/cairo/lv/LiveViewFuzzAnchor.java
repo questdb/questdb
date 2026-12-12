@@ -32,14 +32,11 @@ import io.questdb.std.Rnd;
  * window carries, the bucket expression the recompute oracle adds to its
  * {@code PARTITION BY}, and where the run's data starts.
  * <p>
- * The oracle is the same window over {@code PARTITION BY key, bucket}. That is exact for an
- * anchor whose value only moves forward in timestamp order, since a reset on a change of
- * value is then a reset per bucket. A zoned anchor moves backward across a DST fall-back
- * when its wall time falls inside the repeated hour, and there the view resets per run of
- * equal values rather than per bucket. A draw that asks for the run oracle may anchor
- * there, and its oracle numbers each key's runs of equal anchor values and partitions by
- * the run ({@link #oracleFrom}, {@link #oraclePartition}). Any other draw anchors at a wall
- * time its zone's fall-back does not repeat, so the bucket oracle stays exact.
+ * The oracle is the same window over {@code PARTITION BY key, bucket}. That is exact because
+ * every anchor here only moves forward in timestamp order, so a reset on a change of value is
+ * a reset per bucket. A zoned anchor too: through a DST fall-back the zone floor keeps the
+ * wall clock's highest reading, so the hour the fall-back repeats stays in the bucket the
+ * first occurrence of the wall time opened.
  * <p>
  * {@code ANCHOR WEEKLY} is not a shape here: the parser rejects it.
  */
@@ -64,9 +61,8 @@ final class LiveViewFuzzAnchor {
             "2026-04-03T00:00:00.000000Z",
             "2026-01-01T00:00:00.000000Z"
     };
-    // Europe/Berlin repeats 02:00 to 03:00 at its fall-back, so it never anchors at 02:30.
-    // New York repeats 01:00 to 02:00 and Lord Howe 01:30 to 02:00; the other zones repeat
-    // nothing.
+    // Europe/Berlin repeats 02:00 to 03:00 at its fall-back, New York 01:00 to 02:00 and Lord
+    // Howe 01:30 to 02:00; the other zones repeat nothing.
     private static final String[] TIMES = {"00:00", "02:30", "09:30"};
     // UTC+05:00 is an offset zone, which the plan once put on the UTC grid. Pacific/Apia has
     // a whole-day historical shift; Australia/Lord_Howe changes by half an hour.
@@ -81,12 +77,10 @@ final class LiveViewFuzzAnchor {
     // A step bound, in micros, under which the shape's data covers the instants it is about, and
     // no day jumps; 0 leaves the step to the caller.
     final int denseStepMaxMicros;
-    // Whether the oracle partitions by runs of equal anchor values rather than by bucket.
-    final boolean isRunOracle;
     final int mode;
 
-    private LiveViewFuzzAnchor(int mode, String clause, String bucket, long dataStartMicros, long clockMicros, boolean isRunOracle) {
-        this(mode, clause, bucket, dataStartMicros, clockMicros, isRunOracle, 0);
+    private LiveViewFuzzAnchor(int mode, String clause, String bucket, long dataStartMicros, long clockMicros) {
+        this(mode, clause, bucket, dataStartMicros, clockMicros, 0);
     }
 
     private LiveViewFuzzAnchor(
@@ -95,7 +89,6 @@ final class LiveViewFuzzAnchor {
             String bucket,
             long dataStartMicros,
             long clockMicros,
-            boolean isRunOracle,
             int denseStepMaxMicros
     ) {
         this.mode = mode;
@@ -103,7 +96,6 @@ final class LiveViewFuzzAnchor {
         this.bucket = bucket;
         this.dataStartMicros = dataStartMicros;
         this.clockMicros = clockMicros;
-        this.isRunOracle = isRunOracle;
         this.denseStepMaxMicros = denseStepMaxMicros;
     }
 
@@ -112,11 +104,10 @@ final class LiveViewFuzzAnchor {
     }
 
     /**
-     * @param isRunOracle whether the caller compares with {@link #oracleFrom} and
-     *                    {@link #oraclePartition}, which lets a zoned anchor sit inside its
-     *                    zone's repeated hour
+     * @param hasRepeatedHourShape whether a zoned draw may be the dense night of data inside
+     *                             Berlin's repeated hour
      */
-    static LiveViewFuzzAnchor draw(Rnd rnd, int mode, boolean isRunOracle) {
+    static LiveViewFuzzAnchor draw(Rnd rnd, int mode, boolean hasRepeatedHourShape) {
         final String time = TIMES[rnd.nextInt(TIMES.length)];
         final String origin = "'1970-01-01T" + time + ":00.000000Z'::timestamp";
         switch (mode) {
@@ -128,8 +119,7 @@ final class LiveViewFuzzAnchor {
                         "ANCHOR EXPRESSION timestamp_floor('" + unit + "', ts)",
                         "timestamp_floor('" + unit + "', ts)",
                         start,
-                        start - 86_400_000_000L,
-                        false
+                        start - 86_400_000_000L
                 );
             }
             case DAILY_PLAIN -> {
@@ -139,16 +129,15 @@ final class LiveViewFuzzAnchor {
                         "ANCHOR DAILY '" + time + "'",
                         "timestamp_floor('1d', ts, " + origin + ")",
                         start,
-                        start - 86_400_000_000L,
-                        false
+                        start - 86_400_000_000L
                 );
             }
             case DAILY_ZONED -> {
-                if (isRunOracle && rnd.nextInt(3) == 0) {
+                if (hasRepeatedHourShape && rnd.nextInt(3) == 0) {
                     // Inside Berlin's repeated hour: the 2025-10-26 fall-back winds 03:00 CEST back
                     // to 02:00 CET at 01:00Z, so the rows of 01:00Z to 01:30Z read 02:00 to 02:29
-                    // again and carry the previous day's anchor value, above the segment that
-                    // started at 00:30Z. Dense data from 00:15Z covers that night.
+                    // again and stay in the segment that started at 00:30Z, the first 02:30. Dense
+                    // data from 00:15Z covers that night.
                     final long start = MicrosTimestampDriver.floor("2025-10-26T00:15:00.000000Z");
                     return new LiveViewFuzzAnchor(
                             mode,
@@ -156,21 +145,17 @@ final class LiveViewFuzzAnchor {
                             "timestamp_floor_utc('1d', ts, '1970-01-01T02:30:00.000000Z'::timestamp, '+00:00', 'Europe/Berlin')",
                             start,
                             start - 86_400_000_000L,
-                            true,
                             30_000_000
                     );
                 }
                 final String zone = ZONES[rnd.nextInt(ZONES.length)];
-                final String zonedTime = !isRunOracle && "Europe/Berlin".equals(zone) && "02:30".equals(time) ? "09:30" : time;
-                final String zonedOrigin = "'1970-01-01T" + zonedTime + ":00.000000Z'::timestamp";
                 final long start = MicrosTimestampDriver.floor(STARTS[rnd.nextInt(STARTS.length)]);
                 return new LiveViewFuzzAnchor(
                         mode,
-                        "ANCHOR DAILY '" + zonedTime + "' '" + zone + "'",
-                        "timestamp_floor_utc('1d', ts, " + zonedOrigin + ", '+00:00', '" + zone + "')",
+                        "ANCHOR DAILY '" + time + "' '" + zone + "'",
+                        "timestamp_floor_utc('1d', ts, " + origin + ", '+00:00', '" + zone + "')",
                         start,
-                        start - 86_400_000_000L,
-                        isRunOracle
+                        start - 86_400_000_000L
                 );
             }
             case DAILY_EPOCH -> {
@@ -183,8 +168,7 @@ final class LiveViewFuzzAnchor {
                         "ANCHOR DAILY '" + epochTime + "'",
                         "timestamp_floor('1d', ts, '1970-01-01T" + epochTime + ":00.000000Z'::timestamp)",
                         MicrosTimestampDriver.floor("1970-01-01T00:30:00.000000Z"),
-                        0,
-                        false
+                        0
                 );
             }
             default -> throw new IllegalArgumentException("anchor mode=" + mode);
@@ -204,8 +188,7 @@ final class LiveViewFuzzAnchor {
                     "ANCHOR DAILY '00:00'",
                     "timestamp_floor('1d', ts, '1970-01-01T00:00:00.000000Z'::timestamp)",
                     start,
-                    start - 86_400_000_000L,
-                    false
+                    start - 86_400_000_000L
             );
         }
         final long start = MicrosTimestampDriver.floor(STARTS[3]);
@@ -214,31 +197,8 @@ final class LiveViewFuzzAnchor {
                 "ANCHOR EXPRESSION timestamp_floor('1d', ts)",
                 "timestamp_floor('1d', ts)",
                 start,
-                start - 86_400_000_000L,
-                false
+                start - 86_400_000_000L
         );
-    }
-
-    /**
-     * The FROM source of the oracle over {@code table}, whose columns are
-     * {@code (ts, sym, i, x)}, filtered by {@code where}, which is empty or starts with a
-     * space. A run oracle adds a {@code run} column: each key's runs of equal anchor values
-     * in timestamp order, numbered from 1.
-     */
-    String oracleFrom(String table, String where) {
-        if (!isRunOracle) {
-            return table + where;
-        }
-        return "(SELECT ts, sym, i, x, sum(chg) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM ("
-                + "SELECT ts, sym, i, x, CASE WHEN b = lag(b) OVER (PARTITION BY sym ORDER BY ts) THEN 0 ELSE 1 END AS chg FROM ("
-                + "SELECT ts, sym, i, x, " + bucket + " AS b FROM " + table + where + ")))";
-    }
-
-    /**
-     * What the oracle partitions by beside the key: the bucket, or the run.
-     */
-    String oraclePartition() {
-        return isRunOracle ? "run" : bucket;
     }
 
     @Override

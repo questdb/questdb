@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -452,6 +453,16 @@ public class SubsampleSdtDiagnosticTest extends AbstractCairoTest {
             final String name = "sdt_diagnostic_failure";
             ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
             descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+                @Override
+                public Constness getConstness() {
+                    return Constness.CONSTANT;
+                }
+
+                @Override
+                public int getResultType(IntList argTypes) {
+                    return ColumnType.DOUBLE;
+                }
+
                 @Override
                 public String getSignature() {
                     return name + "()";

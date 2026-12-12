@@ -38,7 +38,6 @@ import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.AsyncQueryProgressState;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
-import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.PerWorkerLockOwner;
@@ -51,16 +50,15 @@ import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdaterFactory;
 import io.questdb.griffin.engine.groupby.GroupByShardMerger;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.StreamGroupByMap;
-import io.questdb.jit.CompiledFilter;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.engine.table.GroupByMapFragment.NUM_SHARDS;
@@ -131,12 +129,7 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
             ObjList<ObjList<Function>> perWorkerKeys,
             ObjList<GroupByFunction> groupByFunctions,
             ObjList<ObjList<GroupByFunction>> perWorkerFunctions,
-            CompiledFilter compiledFilter,
-            MemoryCARW bindVarMemory,
-            ObjList<Function> bindVarFunctions,
-            Function filter,
-            IntHashSet filterUsedColumnIndexes,
-            ObjList<Function> perWorkerFilters,
+            @NotNull AsyncFilterResources filterResources,
             int workerCount,
             boolean isDescending,
             int initialDispatchLimit,
@@ -144,22 +137,22 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
     ) {
         this.configuration = configuration;
         this.initialDispatchLimit = initialDispatchLimit;
-        this.frameRecords = new ObjList<>(maxDispatchLimit);
-        this.frameRecords.setPos(maxDispatchLimit);
-        this.frameSegments = new long[maxDispatchLimit * SEGMENT_STRIDE];
-        this.frameValues = new ObjList<>(maxDispatchLimit);
-        this.frameValues.setPos(maxDispatchLimit);
         this.keyFunction = keyFunction;
         this.isDescending = isDescending;
-        this.keyFunctionIndex = streamKeyIndex - columnFilter.getColumnCount();
         this.keyFunctions = keyFunctions;
         this.perWorkerKeys = perWorkerKeys;
         this.groupByFunctions = groupByFunctions;
         this.perWorkerFunctions = perWorkerFunctions;
         try {
-            filterContext = filter == null ? null : new AsyncFilterContext(configuration, compiledFilter,
-                    bindVarMemory, bindVarFunctions, filter, filterUsedColumnIndexes, perWorkerFilters,
-                    workerCount, workerCount, 0, 0);
+            this.keyFunctionIndex = streamKeyIndex - columnFilter.getColumnCount();
+            this.frameRecords = new ObjList<>(maxDispatchLimit);
+            this.frameRecords.setPos(maxDispatchLimit);
+            this.frameSegments = new long[maxDispatchLimit * SEGMENT_STRIDE];
+            this.frameValues = new ObjList<>(maxDispatchLimit);
+            this.frameValues.setPos(maxDispatchLimit);
+            filterContext = filterResources.getFilter() == null
+                    ? null
+                    : new AsyncFilterContext(configuration, filterResources, workerCount, workerCount, 0, 0);
             stateTypes = new ArrayColumnTypes().addAll(valueTypes);
             stateTypes.add(keyFunction.getType());
             batchColumnIndexes = new int[groupByFunctions.size()];
@@ -215,24 +208,24 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
     @Override
     public void clear() {
         releaseAllResults();
-        CairoException.rethrowCleanupFailure(closeMaps(null));
-        if (filterContext != null) {
-            filterContext.clear();
-        }
-        cursorClosed(groupByFunctions);
-        cursorClosed(keyFunctions);
+        Throwable th = closeMaps(null);
+        th = Misc.clearBestEffort(th, filterContext);
+        th = cursorClosedBestEffort(th, groupByFunctions);
+        th = cursorClosedBestEffort(th, keyFunctions);
         Misc.clearObjList(groupByFunctions);
         if (perWorkerFunctions != null) {
             for (int i = 0, n = perWorkerFunctions.size(); i < n; i++) {
-                cursorClosed(perWorkerFunctions.getQuick(i));
-                PerWorkerFunctionList.clear(perWorkerFunctions.getQuick(i));
+                final ObjList<GroupByFunction> workerFunctions = perWorkerFunctions.getQuick(i);
+                th = cursorClosedBestEffort(th, workerFunctions);
+                PerWorkerFunctionList.clear(workerFunctions);
             }
         }
         if (perWorkerKeys != null) {
             for (int i = 0, n = perWorkerKeys.size(); i < n; i++) {
-                cursorClosed(perWorkerKeys.getQuick(i));
+                th = cursorClosedBestEffort(th, perWorkerKeys.getQuick(i));
             }
         }
+        CairoException.rethrowCleanupFailure(th);
     }
 
     @Override
@@ -242,8 +235,8 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
         th = closeMaps(th);
         th = Misc.freeObjListBestEffort(th, frameRecords);
         th = Misc.freeObjListBestEffort(th, frameValues);
-        th = AsyncGroupByAtom.closePerWorkerFunctions(th, perWorkerKeys);
-        th = AsyncGroupByAtom.closePerWorkerFunctions(th, perWorkerFunctions);
+        th = PerWorkerFunctionList.closePerWorker(th, perWorkerKeys);
+        th = PerWorkerFunctionList.closePerWorker(th, perWorkerFunctions);
         CairoException.rethrowCleanupFailure(th);
     }
 
@@ -599,6 +592,7 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
     }
 
     private Throwable closeMaps(Throwable th) {
+        memoryTracker = null;
         mergeSources.clear();
         for (int i = 0, n = destShards.size(); i < n; i++) {
             th = Misc.freeBestEffort(th, destShards.getQuick(i));
@@ -620,12 +614,15 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
         return th;
     }
 
-    private static void cursorClosed(ObjList<? extends Function> functions) {
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            if (PerWorkerFunctionList.isOwned(functions, i)) {
-                functions.getQuick(i).cursorClosed();
+    private static Throwable cursorClosedBestEffort(Throwable th, ObjList<? extends Function> functions) {
+        if (functions != null) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                if (PerWorkerFunctionList.isOwned(functions, i)) {
+                    th = Function.cursorClosedBestEffort(th, functions.getQuick(i));
+                }
             }
         }
+        return th;
     }
 
     // Merges the second half of a bucket's span maps, which the caller sorts largest first, into the first half, a pair per task.

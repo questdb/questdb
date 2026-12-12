@@ -28,6 +28,7 @@ import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.map.Map;
@@ -40,16 +41,18 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.RecordComparator;
 import io.questdb.griffin.engine.functions.DoubleFunction;
+import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
@@ -71,8 +74,39 @@ public class PercentRankFunctionFactory extends AbstractWindowFunctionFactory {
     private static final String SIGNATURE = NAME + "()";
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (windowContext.isEmpty()) {
+            throw SqlException.emptyWindowContext(position);
+        }
+        if (windowContext.getNullsDescPos() > 0) {
+            throw SqlException.$(windowContext.getNullsDescPos(), "RESPECT/IGNORE NULLS is not supported for current window function");
+        }
+        if (!windowContext.isDefaultFrame()) {
+            throw SqlException.$(position, "percent_rank() does not support framing; remove ROWS/RANGE clause");
+        }
+        return windowContext.isOrdered() ? BoundExpression.MULTI_PASS : 0;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isPeerRanking() {
+        return true;
     }
 
     @Override
@@ -122,7 +156,7 @@ public class PercentRankFunctionFactory extends AbstractWindowFunctionFactory {
         private int columnIndex;
         private long count = 1;
         private long lastRecordOffset;
-        private ObjList<ExpressionNode> orderBy;
+        private ObjList<CharSequence> orderBy;
         private long rank;
         private ObjList<DirectIntList> rankMaps;
         private RecordComparator recordComparator;
@@ -154,15 +188,17 @@ public class PercentRankFunctionFactory extends AbstractWindowFunctionFactory {
         }
 
         @Override
-        public void initRecordComparator(SqlCodeGenerator sqlGenerator,
+        public void initRecordComparator(BytecodeAssembler asm,
+                                         RecordComparatorCompiler comparatorCompiler,
+                                         ListColumnFilter columnFilter,
                                          RecordMetadata metadata,
                                          ArrayColumnTypes chainTypes,
                                          IntList orderIndices,
-                                         ObjList<ExpressionNode> orderBy,
+                                         IntList orderPositions,
+                                         ObjList<CharSequence> orderBy,
                                          IntList orderByDirection) throws SqlException {
-            IntList indices = orderIndices != null ? orderIndices : sqlGenerator.toOrderIndices(metadata, orderBy, orderByDirection);
-            this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, indices);
-            this.rankMaps = SortKeyEncoder.createRankMaps(metadata, indices);
+            this.recordComparator = comparatorCompiler.newInstance(metadata, orderIndices);
+            this.rankMaps = SortKeyEncoder.createRankMaps(metadata, orderIndices);
             this.orderBy = orderBy;
         }
 
@@ -338,7 +374,7 @@ public class PercentRankFunctionFactory extends AbstractWindowFunctionFactory {
         private final RecordSink partitionBySink;
         private int columnIndex;
         private Map map;
-        private ObjList<ExpressionNode> orderBy;
+        private ObjList<CharSequence> orderBy;
         private ObjList<DirectIntList> rankMaps;
         private RecordComparator recordComparator;
 
@@ -398,13 +434,15 @@ public class PercentRankFunctionFactory extends AbstractWindowFunctionFactory {
         }
 
         @Override
-        public void initRecordComparator(SqlCodeGenerator sqlGenerator,
+        public void initRecordComparator(BytecodeAssembler asm,
+                                         RecordComparatorCompiler comparatorCompiler,
+                                         ListColumnFilter columnFilter,
                                          RecordMetadata metadata,
                                          ArrayColumnTypes chainTypes,
                                          IntList orderIndices,
-                                         ObjList<ExpressionNode> orderBy,
+                                         IntList orderPositions,
+                                         ObjList<CharSequence> orderBy,
                                          IntList orderByDirection) throws SqlException {
-            IntList indices = orderIndices != null ? orderIndices : sqlGenerator.toOrderIndices(metadata, orderBy, orderByDirection);
             // Lazy: reopen() allocates the backing after setMemoryTracker() binds
             // the per-query tracker, keeping malloc/free on the per-query counter.
             map = MapFactory.createUnorderedMap(
@@ -414,8 +452,8 @@ public class PercentRankFunctionFactory extends AbstractWindowFunctionFactory {
                     false,
                     false
             );
-            this.recordComparator = sqlGenerator.getRecordComparatorCompiler().newInstance(metadata, indices);
-            this.rankMaps = SortKeyEncoder.createRankMaps(metadata, indices);
+            this.recordComparator = comparatorCompiler.newInstance(metadata, orderIndices);
+            this.rankMaps = SortKeyEncoder.createRankMaps(metadata, orderIndices);
             this.orderBy = orderBy;
         }
 

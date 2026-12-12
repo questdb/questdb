@@ -38,6 +38,30 @@ import org.junit.Test;
 public class MergeUnionAllTest extends AbstractCairoTest {
 
     @Test
+    public void testIsLegacyStableWithinExecution() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table a (px double, ts timestamp) timestamp(ts) partition by day");
+            execute("create table b (px double, ts timestamp) timestamp(ts) partition by day");
+            execute("insert into a values (10.0, 1), (30.0, 3)");
+            execute("insert into b values (20.0, 2), (40.0, 4)");
+            try (RecordCursorFactory factory = select(
+                    "((select * from a) union all (select * from b)) order by ts")) {
+                Assert.assertTrue(factory.getBaseFactory() instanceof MergeUnionAllRecordCursorFactory);
+                final MergeUnionAllRecordCursorFactory mergeFactory = (MergeUnionAllRecordCursorFactory) factory.getBaseFactory();
+                Assert.assertFalse(mergeFactory.isNonDeterministic());
+                Assert.assertTrue(mergeFactory.isLegacyStableWithinExecution());
+            }
+            try (RecordCursorFactory factory = select(
+                    "((select * from a) union all (select px, ts from b where rnd_double() < 2)) order by ts")) {
+                Assert.assertTrue(factory.getBaseFactory() instanceof MergeUnionAllRecordCursorFactory);
+                final MergeUnionAllRecordCursorFactory mergeFactory = (MergeUnionAllRecordCursorFactory) factory.getBaseFactory();
+                Assert.assertTrue(mergeFactory.isNonDeterministic());
+                Assert.assertFalse(mergeFactory.isLegacyStableWithinExecution());
+            }
+        });
+    }
+
+    @Test
     public void testCalculateSizeHonorsCircuitBreakerAfterHasNext() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table a (px double, ts timestamp) timestamp(ts) partition by day");
@@ -536,6 +560,61 @@ public class MergeUnionAllTest extends AbstractCairoTest {
                             30.0
                             20.0
                             """);
+        });
+    }
+
+    @Test
+    public void testRightBranchSortsOnlyIntoMerge() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ua (px DOUBLE, ts TIMESTAMP)");
+            execute("CREATE TABLE ub (px DOUBLE, ts TIMESTAMP)");
+            execute("CREATE TABLE oc (px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ua VALUES (40.0, 4), (10.0, 1)");
+            execute("INSERT INTO ub VALUES (50.0, 5), (20.0, 2)");
+            execute("INSERT INTO oc VALUES (30.0, 3), (60.0, 6)");
+            final String unproven = "SELECT px FROM ((ua TIMESTAMP(ts)) UNION ALL (ub TIMESTAMP(ts)) UNION ALL (ub TIMESTAMP(ts))) ORDER BY ts";
+            assertPlanShape(unproven, 0, 1);
+            assertQuery(unproven).expectSize().returns("""
+                    px
+                    10.0
+                    20.0
+                    20.0
+                    40.0
+                    50.0
+                    50.0
+                    """);
+            final String unprovenLeft = "SELECT px FROM ((ua TIMESTAMP(ts)) UNION ALL oc UNION ALL (ub TIMESTAMP(ts))) ORDER BY ts";
+            assertPlanShape(unprovenLeft, 0, 1);
+            assertQuery(unprovenLeft).expectSize().returns("""
+                    px
+                    10.0
+                    20.0
+                    30.0
+                    40.0
+                    50.0
+                    60.0
+                    """);
+            final String undesignatedRight = "SELECT px FROM (oc UNION ALL ua) ORDER BY ts";
+            assertPlanShape(undesignatedRight, 0, 1);
+            assertQuery(undesignatedRight).expectSize().returns("""
+                    px
+                    10.0
+                    30.0
+                    40.0
+                    60.0
+                    """);
+            final String provenLeft = "SELECT px FROM (oc UNION ALL (ua TIMESTAMP(ts)) UNION ALL (ub TIMESTAMP(ts))) ORDER BY ts DESC";
+            assertPlanShape(provenLeft, 1, 2);
+            Assert.assertTrue(getPlanSink(provenLeft).getSink().toString().contains("branches: 3"));
+            assertQuery(provenLeft).noRandomAccess().expectSize().returns("""
+                    px
+                    60.0
+                    50.0
+                    40.0
+                    30.0
+                    20.0
+                    10.0
+                    """);
         });
     }
 

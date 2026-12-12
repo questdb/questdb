@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.groupby;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.functions.test.TestCloseCounterFunctionFactory;
@@ -113,6 +114,7 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
             TestCloseCounterFunctionFactory.reset();
             TestFaultFunctionFactory.armCloseFailures();
             try {
+                // Unused trailing FILL arguments are never instantiated at bind or codegen time.
                 select(
                         "SELECT test_close_counter('8') || sym key, sum(price) total, avg(price) value, ts " +
                                 "FROM t SAMPLE BY 1d " +
@@ -120,12 +122,8 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
                                 "TIME ZONE test_close_counter('residual-timezone-owner') " +
                                 "WITH OFFSET test_close_counter('residual-offset-owner')"
                 ).close();
-                Assert.fail("residual fill close failure expected");
-            } catch (Throwable failure) {
-                Assert.assertSame(TestFaultFunctionFactory.closeFailure(0), failure);
-                Assert.assertEquals(0, failure.getSuppressed().length);
-                Assert.assertEquals(1, TestFaultFunctionFactory.created());
-                Assert.assertEquals(1, TestFaultFunctionFactory.closeCalls());
+                Assert.assertEquals(0, TestFaultFunctionFactory.created());
+                Assert.assertEquals(0, TestFaultFunctionFactory.closeCalls());
                 Assert.assertTrue(TestCloseCounterFunctionFactory.created("8") > 0);
                 Assert.assertEquals(
                         TestCloseCounterFunctionFactory.created("8"),
@@ -166,27 +164,13 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
             } catch (Throwable failure) {
                 Assert.assertTrue(failure.toString(), failure instanceof io.questdb.griffin.SqlException);
                 TestUtils.assertContains(failure.getMessage(), "PREV(col): column not found in output");
-                Assert.assertArrayEquals(
-                        new Throwable[]{TestFaultFunctionFactory.closeFailure(0)},
-                        failure.getSuppressed()
-                );
-                Assert.assertEquals(1, TestFaultFunctionFactory.created());
-                Assert.assertEquals(1, TestFaultFunctionFactory.closeCalls());
-                Assert.assertTrue(TestCloseCounterFunctionFactory.created("7") > 0);
-                Assert.assertEquals(
-                        TestCloseCounterFunctionFactory.created("7"),
-                        TestCloseCounterFunctionFactory.closeCalls("7")
-                );
-                Assert.assertTrue(TestCloseCounterFunctionFactory.created("timezone-owner") > 0);
-                Assert.assertEquals(
-                        TestCloseCounterFunctionFactory.created("timezone-owner"),
-                        TestCloseCounterFunctionFactory.closeCalls("timezone-owner")
-                );
-                Assert.assertTrue(TestCloseCounterFunctionFactory.created("offset-owner") > 0);
-                Assert.assertEquals(
-                        TestCloseCounterFunctionFactory.created("offset-owner"),
-                        TestCloseCounterFunctionFactory.closeCalls("offset-owner")
-                );
+                // PREV validation rejects the query during binding, before any function is instantiated.
+                Assert.assertEquals(0, failure.getSuppressed().length);
+                Assert.assertEquals(0, TestFaultFunctionFactory.created());
+                Assert.assertEquals(0, TestFaultFunctionFactory.closeCalls());
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.created("7"));
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.created("timezone-owner"));
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.created("offset-owner"));
                 Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
             } finally {
                 TestFaultFunctionFactory.disarm();
@@ -239,9 +223,9 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
 
     @Test
     public void testTimezoneNormalizationClosesReplacedBounds() throws Exception {
-        // Sub-day calendar sampling with a timezone converts FROM/TO to UTC at compile time by
-        // swapping in TimestampConstant replacements. The replaced original functions must be
-        // closed exactly once at the swap; the replacements then live and die with the factory.
+        // Sub-day calendar sampling with a timezone converts runtime-constant FROM/TO bounds to
+        // UTC through wrappers that own the original functions; every function lives and dies
+        // with the factory.
         assertMemoryLeak(() -> {
             createPriceTable();
             TestCloseCounterFunctionFactory.reset();
@@ -258,7 +242,7 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
             }
             Assert.assertEquals(
                     "every temporal function must close exactly once, including the originals " +
-                            "replaced by the timezone normalization",
+                            "the timezone normalization wraps",
                     TestCloseCounterFunctionFactory.created(),
                     TestCloseCounterFunctionFactory.closeCalls()
             );
@@ -268,26 +252,38 @@ public class SampleByTemporalFunctionOwnershipTest extends AbstractCairoTest {
 
     @Test
     public void testTimezoneNormalizationFailureClosesAllBounds() throws Exception {
-        // When the FROM bound has already been replaced and the TO bound's compile-time
-        // conversion then throws, every function - the replaced original, the replacement, the
-        // still-current TO original, timezone and offset - must be closed exactly once.
+        // Runtime-constant bounds convert to UTC when the cursor reads them. A TO bound that fails
+        // that conversion fails the execution; the factory then still owns every function - the
+        // FROM and TO originals inside their UTC conversions, timezone and offset - and closes
+        // each exactly once.
         assertMemoryLeak(() -> {
             createPriceTable();
             TestCloseCounterFunctionFactory.reset();
-            try {
-                select(
-                        "select ts, sum(price) s from t sample by 1h " +
-                                "from test_close_counter('1970-01-01') to test_close_counter('nope') " +
-                                "align to calendar time zone test_close_counter('UTC') " +
-                                "with offset test_close_counter('00:00')"
-                ).close();
-                Assert.fail("conversion failure expected");
-            } catch (Throwable e) {
-                TestUtils.assertContains(e.getMessage(), "inconvertible value");
+            try (RecordCursorFactory factory = select(
+                    "select ts, sum(price) s from t sample by 1h " +
+                            "from test_close_counter('1970-01-01') to test_close_counter('nope') " +
+                            "align to calendar time zone test_close_counter('UTC') " +
+                            "with offset test_close_counter('00:00')"
+            )) {
+                Assert.assertTrue(TestCloseCounterFunctionFactory.created() > 0);
+                boolean isFailed = false;
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        cursor.getRecord();
+                    }
+                } catch (ImplicitCastException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                    isFailed = true;
+                }
+                Assert.assertTrue("conversion failure expected", isFailed);
+                Assert.assertEquals(
+                        "no temporal function may close before the owning factory closes",
+                        0,
+                        TestCloseCounterFunctionFactory.closeCalls()
+                );
             }
             Assert.assertEquals(
-                    "every temporal function must close exactly once when the TO conversion " +
-                            "fails after FROM was replaced",
+                    "every temporal function must close exactly once when the TO conversion fails",
                     TestCloseCounterFunctionFactory.created(),
                     TestCloseCounterFunctionFactory.closeCalls()
             );

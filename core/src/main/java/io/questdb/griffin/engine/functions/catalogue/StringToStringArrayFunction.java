@@ -46,6 +46,110 @@ public class StringToStringArrayFunction extends StrArrayFunction implements Fun
     private final ObjList<CharSequence> items = new ObjList<>();
     private final StringSink sink = new StringSink();
 
+    public static int validate(int position, CharSequence type) throws SqlException {
+        if (type == null) {
+            throw SqlException.$(position, "NULL is not allowed");
+        }
+        int charIndex = findArrayOpeningBracketIndexStatic(position, type);
+        int branch = BRANCH_BEFORE_ITEM;
+        int itemCount = 0;
+        int lastBackslashIndex = -1;
+        final int len = type.length();
+
+        out:
+        for (charIndex++; charIndex < len; charIndex++) {
+            if (lastBackslashIndex == charIndex - 1) {
+                if (branch != BRANCH_ITEM && branch != BRANCH_DOUBLE_QUOTE) {
+                    branch = BRANCH_ITEM;
+                }
+                continue;
+            }
+
+            final char ch = type.charAt(charIndex);
+            switch (ch) {
+                case '\\':
+                    if (branch == BRANCH_AFTER_ITEM) {
+                        throw SqlException.$(position, "unexpected character after '\"'");
+                    }
+                    lastBackslashIndex = charIndex;
+                    break;
+                case '"':
+                    if (branch == BRANCH_AFTER_ITEM) {
+                        throw SqlException.$(position, "unexpected character after '\"'");
+                    }
+                    if (branch == BRANCH_ITEM) {
+                        throw SqlException.$(position, "unexpected '\"' character");
+                    }
+                    if (branch == BRANCH_BEFORE_ITEM) {
+                        branch = BRANCH_DOUBLE_QUOTE;
+                    } else {
+                        branch = BRANCH_AFTER_ITEM;
+                    }
+                    break;
+                case '{':
+                    if (branch != BRANCH_DOUBLE_QUOTE) {
+                        throw SqlException.$(position, "unexpected '{' character");
+                    }
+                    break;
+                case '}':
+                    if (branch == BRANCH_DOUBLE_QUOTE) {
+                        break;
+                    }
+                    if (branch == BRANCH_BEFORE_ITEM && itemCount > 0) {
+                        throw SqlException.$(position, "unexpected '}' character");
+                    }
+                    if (branch == BRANCH_ITEM || branch == BRANCH_AFTER_ITEM) {
+                        itemCount++;
+                    }
+                    branch = BRANCH_AFTER_LAST_ITEM;
+                    break out;
+                case ',':
+                    if (branch == BRANCH_DOUBLE_QUOTE) {
+                        break;
+                    }
+                    if (branch == BRANCH_BEFORE_ITEM) {
+                        throw SqlException.$(position, "unexpected ',' character");
+                    }
+                    itemCount++;
+                    branch = BRANCH_BEFORE_ITEM;
+                    break;
+                default:
+                    if (!GenericLexer.WHITESPACE_CH.contains(ch)) {
+                        if (branch == BRANCH_AFTER_ITEM) {
+                            throw SqlException.$(position, "unexpected character after '\"'");
+                        }
+                        if (branch == BRANCH_BEFORE_ITEM) {
+                            branch = BRANCH_ITEM;
+                        }
+                    }
+            }
+        }
+
+        if (branch != BRANCH_AFTER_LAST_ITEM) {
+            throw SqlException.$(position, "array must end with '}'");
+        }
+
+        for (charIndex++; charIndex < len; charIndex++) {
+            if (!GenericLexer.WHITESPACE_CH.contains(type.charAt(charIndex))) {
+                throw SqlException.$(position, "unexpected character after '}'");
+            }
+        }
+        return itemCount;
+    }
+
+    private static int findArrayOpeningBracketIndexStatic(int position, CharSequence type) throws SqlException {
+        for (int charIndex = 0, len = type.length(); charIndex < len; charIndex++) {
+            final char ch = type.charAt(charIndex);
+            if (ch == '{') {
+                return charIndex;
+            }
+            if (!GenericLexer.WHITESPACE_CH.contains(ch)) {
+                break;
+            }
+        }
+        throw SqlException.$(position, "array must start with '{'");
+    }
+
     public StringToStringArrayFunction(int position, CharSequence type) throws SqlException {
         if (type == null) {
             throw SqlException.$(position, "NULL is not allowed");

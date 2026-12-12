@@ -25,23 +25,50 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.NullBinConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public class CastStrToBinaryFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (!(args.getQuick(0) instanceof ConstantExpression c && c.isNull())) {
+            throw SqlException.$(argPositions.getQuick(1), "unsupported cast");
+        }
+        return bindContext.nullConstant(ColumnType.BINARY, position);
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BINARY;
+    }
+
     @Override
     public String getSignature() {
         return "cast(Su)";
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
-        // expression parser will only allow casting 'null' to binary, nothing else.
+    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
+        if (!args.getQuick(0).isNullConstant()) {
+            throw SqlException.$(argPositions.getQuick(1), "unsupported cast");
+        }
         Misc.freeObjList(args);
         return new NullBinConstant();
     }

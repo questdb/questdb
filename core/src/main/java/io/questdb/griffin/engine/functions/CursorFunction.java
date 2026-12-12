@@ -41,9 +41,20 @@ import org.jetbrains.annotations.NotNull;
 
 public class CursorFunction implements Function {
     private final RecordCursorFactory factory;
+    private final boolean isRuntimeConstant;
 
     public CursorFunction(RecordCursorFactory factory) {
+        this(factory, false);
+    }
+
+    public CursorFunction(RecordCursorFactory factory, boolean isRuntimeConstant) {
         this.factory = factory;
+        this.isRuntimeConstant = isRuntimeConstant;
+    }
+
+    @Override
+    public boolean isRuntimeConstant() {
+        return isRuntimeConstant;
     }
 
     @Override
@@ -208,13 +219,6 @@ public class CursorFunction implements Function {
     // true up through any enclosing operator, so `n > (SELECT count() FROM t)` gets rejected with
     // "non-deterministic function: >". Consumers that genuinely need the factory's determinism hold
     // their own factory reference (see ScalarSubQueryTimestampFunction) and read it directly.
-
-    // Stability is only ever used to *disable* optimizations, so the fail-safe direction is correct
-    // here and this delegation is safe.
-    @Override
-    public boolean isStableWithinExecution() {
-        return factory.isStableWithinExecution();
-    }
 
     @Override
     public final short getShort(Record rec) {

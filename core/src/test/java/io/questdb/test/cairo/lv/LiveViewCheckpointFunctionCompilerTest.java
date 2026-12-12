@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts.DependencyKind;
 import io.questdb.cairo.lv.LiveViewCheckpointDependency;
@@ -33,9 +34,12 @@ import io.questdb.cairo.lv.LiveViewCheckpointFunctionIdentity;
 import io.questdb.cairo.lv.LiveViewCheckpointRangePlan;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.functions.window.LastValueDoubleWindowFunctionFactory;
 import io.questdb.griffin.engine.window.LiveViewCheckpointFunctionCompiler;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
@@ -88,6 +92,53 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
             );
             Assert.assertFalse(Arrays.equals(first.identity.getEncoded(), otherFactory.identity.getEncoded()));
             Assert.assertNotEquals(first.identity.getFactorySignature(), otherFactory.identity.getFactorySignature());
+        });
+    }
+
+    @Test
+    public void testIdentityKeepsTheFormEarlierBuildsAndTheLegacyPlannerWrite() throws Exception {
+        // A checkpoint restores only into functions whose identity matches the one it was written with, so the
+        // identity keeps the form earlier builds wrote: the window name in lower case, empty for an inline window,
+        // and PARTITION BY and ORDER BY as written, each term as the length of its text, a colon and the text, an
+        // ORDER BY term then a colon and its direction, 0 for ascending. The legacy planner, which the server can
+        // switch back to, writes the same identity for a window that spells its columns as the table does, so such
+        // a view keeps its checkpoints across the switch. It writes the table's spelling of a column the window
+        // spells otherwise, so that view rebuilds after the switch.
+        assertMemoryLeak(() -> {
+            execute("create table base (ts timestamp, sym symbol, x double) timestamp(ts) partition by day wal");
+            // {the query, the window name, the PARTITION BY, the ORDER BY, whether the legacy planner agrees}
+            final String[][] cases = {
+                    {
+                            "select ts, sym, avg(x) over w as a from base "
+                                    + "window w as (partition by sym order by ts range between 10 preceding and current row)",
+                            "w", "1:3:sym;", "1:2:ts:0;", "true"
+                    },
+                    {
+                            "select ts, sym, avg(x) over Win as a from base "
+                                    + "window WIN as (partition by Sym order by TS rows between 3 preceding and current row)",
+                            "win", "1:3:Sym;", "1:2:TS:0;", "false"
+                    },
+                    {
+                            "select ts, sym, avg(x) over (partition by sym, x order by ts rows between 3 preceding and current row) as a from base",
+                            "", "2:3:sym;1:x;", "1:2:ts:0;", "true"
+                    }
+            };
+            for (String[] c : cases) {
+                final Metadata metadata = compileMetadata(c[0], 0);
+                Assert.assertEquals(c[0], c[1], metadata.identity.getCanonicalWindowName());
+                Assert.assertEquals(c[0], c[2], metadata.identity.getPartitionSignature());
+                Assert.assertEquals(c[0], c[3], metadata.identity.getOrderSignature());
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+                try {
+                    Assert.assertEquals(
+                            c[0],
+                            Boolean.parseBoolean(c[4]),
+                            Arrays.equals(metadata.identity.getEncoded(), compileMetadata(c[0], 0).identity.getEncoded())
+                    );
+                } finally {
+                    setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+                }
+            }
         });
     }
 
@@ -594,6 +645,18 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
             // Unbounded look-behind: no dependency floor below the correction.
             assertNotFiniteRange("select ts, sym, first_value(x) ignore nulls over (partition by sym order by ts "
                     + "range between unbounded preceding and '2' second preceding) a from base");
+            // A frame ending at a FOLLOWING bound, even a zero one, is no lagging RANGE end.
+            final Metadata zeroFollowing = compileMetadata("select ts, sym, avg(x) over (partition by sym order by ts "
+                    + "range between '2' second preceding and '0' second following) a from base", 0);
+            Assert.assertEquals(DependencyKind.FOLLOWING_OR_DATA_DEPENDENT, zeroFollowing.dependency.getKind());
+            Assert.assertNull(zeroFollowing.rangePlan);
+            // A GROUPS frame is no RANGE frame, so its ORDER BY answers to no timestamp rule; the factory refuses it.
+            assertRangeBoundRejected("select ts, sym, sum(x) over (partition by sym order by x "
+                    + "groups between 1 preceding and current row) s from base", "function not implemented for given window parameters");
+            // A RANGE frame over an input without a designated timestamp orders by no timestamp.
+            assertRangeBoundRejected("select sym, avg(x) over (partition by sym order by x "
+                            + "range between 2 preceding and current row) a from (select sym, x from base)",
+                    "live view RANGE window function must ORDER BY the designated timestamp ASC [function=avg()]");
         });
     }
 
@@ -680,14 +743,21 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
                 );
             }
 
-            // SqlOptimiser.normalizeWindowFrame() negates a Long.MAX_VALUE PRECEDING bound on a
-            // ROWS frame into Long.MIN_VALUE, the encoding an unbounded look-behind uses, which
-            // leaves the frame ending below its own start. The window layer answers that with a
-            // constant null function carrying no descriptor at all, so the shape never
-            // reaches the eligible kinds - and the classifier's own Long.MIN_VALUE test is
-            // what keeps it out if that empty-frame handling ever changes.
-            assertNoCheckpointDependency("select ts, sym, sum(x) over (partition by sym order by ts "
-                    + "rows between 10 preceding and 9223372036854775807 preceding) s from base");
+            // A ROWS frame takes no width above Integer.MAX_VALUE, so a Long.MAX_VALUE PRECEDING
+            // end never reaches the classifier as the Long.MIN_VALUE encoding an unbounded
+            // look-behind uses - and the classifier's own Long.MIN_VALUE test is what keeps it
+            // out if that rejection ever goes.
+            try {
+                compileMetadata(
+                        "select ts, sym, sum(x) over (partition by sym order by ts "
+                                + "rows between 10 preceding and 9223372036854775807 preceding) s from base",
+                        0
+                );
+                Assert.fail("expected over-int ROWS frame end rejection");
+            } catch (SqlException e) {
+                Assert.assertEquals(108, e.getPosition());
+                TestUtils.assertEquals("frame end exceeds maximum supported size", e.getFlyweightMessage());
+            }
         });
     }
 
@@ -1120,6 +1190,46 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
     }
 
     /**
+     * The state extent follows what the factory of the call declares, not the name of the
+     * function: {@code plain_last()} builds the function {@code last_value()} builds, but its
+     * factory declares no frame-end value, so its extent is the frame's look-behind, as an
+     * accumulator's is.
+     */
+    @Test
+    public void testStateExtentFollowsTheFactoryDeclaration() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table base (ts timestamp, sym symbol, x double) timestamp(ts) partition by day wal");
+            final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
+            descriptors.add(new FunctionFactoryDescriptor(new LastValueDoubleWindowFunctionFactory() {
+                @Override
+                public String getSignature() {
+                    return "plain_last(D)";
+                }
+
+                @Override
+                public boolean isFrameEndValue() {
+                    return false;
+                }
+            }));
+            engine.getFunctionFactoryCache().getFactories().put("plain_last", descriptors);
+            try {
+                final Metadata undeclared = compileMetadata(
+                        "select ts, sym, plain_last(x) over (partition by sym order by ts "
+                                + "rows between 10 preceding and 3 preceding) l from base",
+                        0
+                );
+                Assert.assertEquals(DependencyKind.ROWS_N_PRECEDING_BOUNDED_HI, undeclared.dependency.getKind());
+                Assert.assertEquals(-10, undeclared.dependency.getFrameLo());
+                Assert.assertEquals(-3, undeclared.dependency.getFrameHi());
+                Assert.assertEquals(-10, undeclared.dependency.getStateExtentLo());
+                Assert.assertEquals(10, undeclared.dependency.getRowsPrecedingCount());
+            } finally {
+                engine.getFunctionFactoryCache().getFactories().remove("plain_last");
+            }
+        });
+    }
+
+    /**
      * The unbounded frame start is admitted for one function and one frame shape. Everything
      * else that reads from one keeps the descriptor it had, which is the ineligible kind and
      * no plan - and, at CREATE, the reject
@@ -1140,6 +1250,16 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
             Assert.assertFalse(accumulator.dependency.isFiniteRows());
             Assert.assertNull(accumulator.rowsPlan);
             Assert.assertFalse(accumulator.isDependencyComplete);
+
+            // A ranking function without an ANCHOR numbers each row by every row before it in its partition, which the
+            // refresh compile, unlike CREATE, does not refuse.
+            final Metadata rank = compileMetadata(
+                    "select ts, sym, row_number() over (partition by sym order by ts "
+                            + "rows between unbounded preceding and unbounded following) r from base",
+                    0
+            );
+            Assert.assertEquals(DependencyKind.UNANCHORED_RANK, rank.dependency.getKind());
+            Assert.assertNull(rank.rowsPlan);
 
             // The IGNORE NULLS spelling of the admitted function goes the same way: its state
             // is the whole frame, so an unbounded start leaves it unbounded.
@@ -1362,23 +1482,6 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
      * dependency to read, {@code isDependencyComplete} declines the repair however many
      * plans the factory holds.
      */
-    private static void assertNoCheckpointDependency(String sql) throws Exception {
-        sqlExecutionContext.setLiveViewCompile(true);
-        try (SqlCompiler compiler = engine.getSqlCompiler();
-             RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)) {
-            RecordCursorFactory root = factory;
-            while (root instanceof QueryProgress) {
-                root = root.getBaseFactory();
-            }
-            Assert.assertTrue(sql, root instanceof WindowRecordCursorFactory);
-            final ObjList<WindowFunction> functions = ((WindowRecordCursorFactory) root).getWindowFunctions();
-            Assert.assertNull(sql, functions.getQuick(0).checkpointDependency());
-            Assert.assertFalse(sql, LiveViewCheckpointFunctionCompiler.isDependencyComplete(functions, true, true, true));
-        } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
-        }
-    }
-
     private static void assertNoRowsPlan(String sql) throws Exception {
         Assert.assertNull(sql, compileMetadata(sql, 0).rowsPlan);
     }
@@ -1417,9 +1520,9 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
     }
 
     private static Metadata compileMetadata(String sql, int functionIndex) throws Exception {
-        sqlExecutionContext.setLiveViewCompile(true);
-        try (SqlCompiler compiler = engine.getSqlCompiler();
-             RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext)) {
+        try (SqlExecutionContext context = new AbstractLiveViewTest.UncheckedLiveViewCompileContext();
+             SqlCompiler compiler = engine.getSqlCompiler();
+             RecordCursorFactory factory = select(compiler, sql, context)) {
             RecordCursorFactory root = factory;
             while (root instanceof QueryProgress) {
                 root = root.getBaseFactory();
@@ -1444,8 +1547,6 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
                             false
                     )
             );
-        } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
         }
     }
 

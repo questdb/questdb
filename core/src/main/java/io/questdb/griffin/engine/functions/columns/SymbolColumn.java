@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.columns;
 
+import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -53,6 +54,11 @@ public class SymbolColumn extends SymbolFunction implements ColumnFunction {
     }
 
     @Override
+    public @Nullable SymbolMapReader getBackingSymbolMapReader() {
+        return symbolTableStatic && symbolTable != null ? symbolTable.getBackingSymbolMapReader() : null;
+    }
+
+    @Override
     public int getColumnIndex() {
         return columnIndex;
     }
@@ -72,13 +78,7 @@ public class SymbolColumn extends SymbolFunction implements ColumnFunction {
 
     @Override
     public @Nullable StaticSymbolTable getStaticSymbolTable() {
-        if (symbolTable instanceof StaticSymbolTable) {
-            return (StaticSymbolTable) symbolTable;
-        }
-        if (symbolTable instanceof SymbolFunction) {
-            return ((SymbolFunction) symbolTable).getStaticSymbolTable();
-        }
-        return null;
+        return symbolTable != null ? symbolTable.getStaticSymbolTable() : null;
     }
 
     @Override

@@ -57,6 +57,8 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.wal.WalUtils;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
@@ -2656,9 +2658,11 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
     @Test
     public void testAReaderPinnedOnALeadTheTableNeverCommitsKeepsLaterDrainsFromReadersUntilTheCadenceFlush() throws Exception {
         // A reader pins the slot that holds a four-commit lead: acct-3, new to the view, and three
-        // commits of accounts the view's table has. The base drops the day acct-3 came from, and a
-        // mid-drain fault's recovery rebuilds the view from the applied base, which no longer holds
-        // acct-3's row. The view's table then never commits acct-3, so the pinned slot lists it past
+        // commits of accounts the view's table has. A REPLACE_RANGE empties the day acct-3 came
+        // from, and a mid-drain fault's recovery rebuilds the view from the applied base, which no
+        // longer holds acct-3's row. The view follows the base over a REPLACE_RANGE band, as the
+        // repair of one the drain meets does, so the rebuild drops acct-3's row, which a drop of
+        // its day would have frozen. The view's table then never commits acct-3, so the pinned slot lists it past
         // the committed accounts for as long as the reader stays open, and the symbol id the
         // discarded turns interned it at stays stranded.
         //
@@ -2705,14 +2709,11 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     """);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // acct-3 drains on a turn of its own into the un-flushed lead, at the first id past
-                // the two committed accounts, the view walks past the drop of its day, and three
-                // commits drain on turns of their own into the same lead. The clock stays on the
+                // the two committed accounts, and three commits drain on turns of their own into
+                // the same lead. The clock stays on the
                 // last flush, so nothing flushes.
                 setCurrentMicros(instance.getLastFlushTimeUs());
                 execute("INSERT INTO tx VALUES ('2026-01-03T09:00:00.000000Z', 'acct-3', 16.0)");
-                drainWalQueue();
-                drainJob(job);
-                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-03'");
                 drainWalQueue();
                 drainJob(job);
                 for (int i = 0; i < 3; i++) {
@@ -2732,19 +2733,20 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     // so the notification of the commit after it drains both in one pass, and
                     // the fault fails the read of the second after the first fed. A live repair
                     // marker declines the restore, so the recovery rebuilds the view from the
-                    // applied base: every commit but acct-3's, whose day the base dropped. It
-                    // cannot take back the id acct-3 holds, which the pinned slot lists.
+                    // applied base, after a REPLACE_RANGE empties acct-3's day: every commit but
+                    // acct-3's. It cannot take back the id acct-3 holds, which the pinned slot lists.
                     laterTxns[3] = insertAndDrainWalQueue(alternatingAccountCommit(3));
                     runFrozenTurn(job, instance);
                     Assert.assertEquals("the frozen turn must drain nothing", laterTxns[2], instance.getRefreshedUpToSeqTxn());
                     laterTxns[4] = insertAndDrainWalQueue(alternatingAccountCommit(4));
+                    final long emptiedDayTxn = emptyBaseDay3AndDrainWalQueue();
                     writeRepairMarker(instance);
                     fault.arm(1);
                     drainJob(job);
                     Assert.assertTrue("the mid-drain segment read must have been failed exactly once", fault.hasFired());
                     events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
                     events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
-                    Assert.assertEquals(laterTxns[4], instance.getLastProcessedSeqTxn());
+                    Assert.assertEquals(emptiedDayTxn, instance.getLastProcessedSeqTxn());
                     for (int i = 0; i < 5; i++) {
                         expectedRows.put(alternatingAccountRow(i));
                     }
@@ -2869,9 +2871,11 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
     @Test
     public void testAReaderPinnedOnALeadTheTableNeverCommitsKeepsTheViewWithinAFlushIntervalOfTheBase() throws Exception {
         // A reader pins the slot that holds a four-commit lead: acct-3, new to the view, and three
-        // commits of accounts the view's table has. The base drops the day acct-3 came from, and a
-        // mid-drain fault's recovery rebuilds the view from the applied base, which no longer holds
-        // acct-3's row. The view's table then never commits acct-3, so the pinned slot lists it
+        // commits of accounts the view's table has. A REPLACE_RANGE empties the day acct-3 came
+        // from, and a mid-drain fault's recovery rebuilds the view from the applied base, which no
+        // longer holds acct-3's row. The view follows the base over a REPLACE_RANGE band, as the
+        // repair of one the drain meets does, so the rebuild drops acct-3's row, which a drop of
+        // its day would have frozen. The view's table then never commits acct-3, so the pinned slot lists it
         // past the committed accounts for as long as the reader stays open, and no later commit
         // brings a new account to take its place.
         //
@@ -2914,14 +2918,11 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             final StringSink expectedRows = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 // acct-3 drains on a turn of its own into the un-flushed lead, at the first id past
-                // the two committed accounts, the view walks past the drop of its day, and three
-                // commits drain on turns of their own into the same lead. The clock stays on the
+                // the two committed accounts, and three commits drain on turns of their own into
+                // the same lead. The clock stays on the
                 // last flush, so nothing flushes.
                 setCurrentMicros(instance.getLastFlushTimeUs());
                 execute("INSERT INTO tx VALUES ('2026-01-03T09:00:00.000000Z', 'acct-3', 16.0)");
-                drainWalQueue();
-                drainJob(job);
-                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-03'");
                 drainWalQueue();
                 drainJob(job);
                 for (int i = 0; i < 3; i++) {
@@ -2938,19 +2939,21 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     TestUtils.assertEquals(pinnedRows, pinnedSink);
 
                     // As testAReaderPinnedOnALeadTheTableNeverCommitsKeepsLaterDrainsFromReadersUntilTheCadenceFlush:
-                    // the recovery rebuilds the view from the applied base, which lost acct-3's row,
-                    // so the id acct-3 holds stays stranded behind the pinned slot.
+                    // the recovery rebuilds the view from the applied base, which a REPLACE_RANGE
+                    // emptied of acct-3's row, so the id acct-3 holds stays stranded behind the
+                    // pinned slot.
                     laterTxns[3] = insertAndDrainWalQueue(alternatingAccountCommit(3));
                     runFrozenTurn(job, instance);
                     Assert.assertEquals("the frozen turn must drain nothing", laterTxns[2], instance.getRefreshedUpToSeqTxn());
                     laterTxns[4] = insertAndDrainWalQueue(alternatingAccountCommit(4));
+                    final long emptiedDayTxn = emptyBaseDay3AndDrainWalQueue();
                     writeRepairMarker(instance);
                     fault.arm(1);
                     drainJob(job);
                     Assert.assertTrue("the mid-drain segment read must have been failed exactly once", fault.hasFired());
                     events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
                     events.assertNotLogged(LiveViewEvent.SYMBOL_IDS_REWOUND);
-                    Assert.assertEquals(laterTxns[4], instance.getLastProcessedSeqTxn());
+                    Assert.assertEquals(emptiedDayTxn, instance.getLastProcessedSeqTxn());
                     assertAccountIdsStandAt(instance, 2, 3);
 
                     // One commit per turn from here, and a backlog of three commits the base
@@ -3067,13 +3070,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             final long[] laterTxns = new long[12];
             final StringSink pinnedSink = new StringSink();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-                // acct-3 and three more commits drain into one un-flushed lead, and the view walks
-                // past the drop of acct-3's day.
+                // acct-3 and three more commits drain into one un-flushed lead.
                 setCurrentMicros(instance.getLastFlushTimeUs());
                 execute("INSERT INTO tx VALUES ('2026-01-03T09:00:00.000000Z', 'acct-3', 16.0)");
-                drainWalQueue();
-                drainJob(job);
-                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-03'");
                 drainWalQueue();
                 drainJob(job);
                 for (int i = 0; i < 3; i++) {
@@ -3089,16 +3088,18 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     println(factory.getMetadata(), cursor, pinnedSink);
                     TestUtils.assertEquals(pinnedRows, pinnedSink);
 
-                    // The recovery rebuilds the view from the applied base, which lost acct-3's row,
-                    // so the id acct-3 holds stays stranded behind the pinned slot.
+                    // The recovery rebuilds the view from the applied base, which a REPLACE_RANGE
+                    // emptied of acct-3's row, so the id acct-3 holds stays stranded behind the
+                    // pinned slot.
                     laterTxns[3] = insertAndDrainWalQueue(alternatingAccountCommit(3));
                     runFrozenTurn(job, instance);
                     laterTxns[4] = insertAndDrainWalQueue(alternatingAccountCommit(4));
+                    final long emptiedDayTxn = emptyBaseDay3AndDrainWalQueue();
                     writeRepairMarker(instance);
                     fault.arm(1);
                     drainJob(job);
                     Assert.assertTrue("the mid-drain segment read must have been failed exactly once", fault.hasFired());
-                    Assert.assertEquals(laterTxns[4], instance.getLastProcessedSeqTxn());
+                    Assert.assertEquals(emptiedDayTxn, instance.getLastProcessedSeqTxn());
                     assertAccountIdsStandAt(instance, 2, 3);
 
                     // One commit per turn over a backlog of three, with a flush due: the first drain
@@ -3257,13 +3258,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 drainJob(job);
                 Assert.assertEquals(0, instance.getLeadRowCount());
 
-                // acct-3 and three more commits drain into one un-flushed lead, and the view walks
-                // past the drop of acct-3's day.
+                // acct-3 and three more commits drain into one un-flushed lead.
                 setCurrentMicros(instance.getLastFlushTimeUs());
                 execute("INSERT INTO tx VALUES ('2026-01-03T09:00:00.000000Z', 'acct-3', 16.0)");
-                drainWalQueue();
-                drainJob(job);
-                execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-03'");
                 drainWalQueue();
                 drainJob(job);
                 for (int i = 0; i < 3; i++) {
@@ -3279,16 +3276,18 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                     println(factory.getMetadata(), cursor, pinnedSink);
                     TestUtils.assertEquals(pinnedRows, pinnedSink);
 
-                    // The recovery rebuilds the view from the applied base, which lost acct-3's row,
-                    // so the id acct-3 holds stays stranded behind the pinned slot.
+                    // The recovery rebuilds the view from the applied base, which a REPLACE_RANGE
+                    // emptied of acct-3's row, so the id acct-3 holds stays stranded behind the
+                    // pinned slot.
                     laterTxns[3] = insertAndDrainWalQueue(alternatingAccountCommit(3));
                     runFrozenTurn(job, instance);
                     laterTxns[4] = insertAndDrainWalQueue(alternatingAccountCommit(4));
+                    final long emptiedDayTxn = emptyBaseDay3AndDrainWalQueue();
                     writeRepairMarker(instance);
                     fault.arm(1);
                     drainJob(job);
                     Assert.assertTrue("the mid-drain segment read must have been failed exactly once", fault.hasFired());
-                    Assert.assertEquals(laterTxns[4], instance.getLastProcessedSeqTxn());
+                    Assert.assertEquals(emptiedDayTxn, instance.getLastProcessedSeqTxn());
                     assertAccountIdsStandAt(instance, 2, 3);
 
                     // One commit per turn over a backlog of three, with no flush due.
@@ -3743,9 +3742,9 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
         // so does every pass that derives a discarded lead again, so the view's WAL writer can
         // hold one of them ahead of that order only from a pass that read the applied base
         // instead. Here that pass is the whole-view rebuild a failed restore falls back to,
-        // over a base that has dropped the day that brought the earlier account: the rebuild
-        // appends the later account alone, fails further on, and the rolled-back writer goes
-        // back to the pool still holding it. The flush of the lead the next turn derives from
+        // over a base that has dropped the day that brought the earlier account, which no reader
+        // has seen: the rebuild appends the later account alone, fails further on, and the
+        // rolled-back writer goes back to the pool still holding it. The flush of the lead the next turn derives from
         // the WAL then commits the later account first, although the lead interned the earlier
         // one first. The ids the slot holds would swap the two accounts' labels, so the flush
         // has to compare the values themselves and leave the slot un-stamped.
@@ -3808,36 +3807,41 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             final long durableSeqTxn = instance("lv").getLastProcessedSeqTxn();
             // The view keeps acct-A's row: its drain read the commit from the base's WAL and
             // walked past the DROP PARTITION behind it.
-            final String sevenRows = """
+            final String eightRows = """
                     created_at\taccount_id\tcumulative_sum\tcumulative_count
                     2026-01-01T09:00:00.000000Z\tacct-1\t1.0\t1
                     2026-01-01T09:10:00.000000Z\tacct-2\t2.0\t1
                     2026-01-02T09:00:00.000000Z\tacct-1\t4.0\t1
                     2026-01-02T09:10:00.000000Z\tacct-1\t12.0\t2
+                    2026-01-02T09:20:00.000000Z\tacct-2\t0.5\t1
                     2026-01-03T09:00:00.000000Z\tacct-A\t16.0\t1
                     2026-01-04T09:00:00.000000Z\tacct-B\t32.0\t1
                     2026-01-05T09:00:00.000000Z\tacct-1\t64.0\t1
                     """;
             final String fourAccounts = """
                     acct-1\t4
-                    acct-2\t1
+                    acct-2\t2
                     acct-A\t1
                     acct-B\t1
                     """;
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-                // acct-A and acct-B each open a day, a third commit opens the day after, and the
-                // base then drops acct-A's day. The clock stays on the last flush, so nothing
-                // flushes before the fault, which fails the read of the third commit in the turn
-                // that fed acct-B. Both recoveries behind it fail: the restore on its first open
-                // of the timeline, and the rebuild on the last day of the applied base, after it
-                // appended acct-B to the view's WAL writer without ever meeting acct-A.
+                // An acct-2 commit drains on a turn of its own into the un-flushed lead. acct-A
+                // and acct-B each open a day, a third commit opens the day after, and the base
+                // then drops acct-A's day. The clock stays on the last flush, so nothing flushes
+                // on the cadence before the fault, which fails the read of the third commit in the
+                // turn that fed acct-A and acct-B, so no reader has seen either. The recovery
+                // stores the lead, which readers have seen, as the base dropped a day since the
+                // watermark. Both recoveries behind it fail: the restore on its first open of the
+                // timeline, and the rebuild on the last day of the applied base, after it appended
+                // acct-B to the view's WAL writer without ever meeting acct-A.
                 setCurrentMicros(instance("lv").getLastFlushTimeUs());
+                execute("INSERT INTO tx VALUES ('2026-01-02T09:20:00.000000Z', 'acct-2', 0.5)");
                 execute("INSERT INTO tx VALUES ('2026-01-03T09:00:00.000000Z', 'acct-A', 16.0)");
                 execute("INSERT INTO tx VALUES ('2026-01-04T09:00:00.000000Z', 'acct-B', 32.0)");
                 execute("INSERT INTO tx VALUES ('2026-01-05T09:00:00.000000Z', 'acct-1', 64.0)");
                 execute("ALTER TABLE tx DROP PARTITION LIST '2026-01-03'");
                 drainWalQueue();
-                walReadCountdown.set(2);
+                walReadCountdown.set(3);
                 isTimelineOpenArmed.set(true);
                 isLastDayOpenArmed.set(true);
                 drainJob(job);
@@ -3846,7 +3850,10 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 Assert.assertFalse("the recovery's rebuild must have been failed on the last day", isLastDayOpenArmed.get());
                 final LiveViewInstance recovering = instance("lv");
                 Assert.assertTrue("the failed recovery must leave the window-state debt", recovering.isWindowStateDirty());
-                Assert.assertEquals(durableSeqTxn, recovering.getLastProcessedSeqTxn());
+                Assert.assertEquals(durableSeqTxn + 1, recovering.getLastProcessedSeqTxn());
+                // The failed turn interned acct-A and acct-B past the committed accounts, so the
+                // recovery's flush of the acct-2 lead finds the slot's ids out of step as well.
+                Assert.assertEquals(1, events.count(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK, SYMBOL_IDS_OUT_OF_STEP));
 
                 // The next turn's gate restores the runtime, now that nothing fails, the drain
                 // derives the three commits again from the WAL, and the flush commits them
@@ -3854,7 +3861,7 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 driveRefreshToQuiescence(job);
 
                 // Reads behind that flush name every row's own account.
-                assertViewRows(sevenRows);
+                assertViewRows(eightRows);
                 assertViewAccountCounts(fourAccounts);
                 assertViewAccountRows("acct-A", "2026-01-03T09:00:00.000000Z\tacct-A\n");
                 assertAccountRowsMatchTheBase("acct-B", "2026-01-04T09:00:00.000000Z\tacct-B\n");
@@ -3882,10 +3889,10 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
                 }
                 // The flush detected it and left the slot un-stamped instead of re-stamping ids
                 // the view's table gives to the other account, so the reads above ran disk-only.
-                events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK, SYMBOL_IDS_OUT_OF_STEP);
+                Assert.assertEquals(2, events.count(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK, SYMBOL_IDS_OUT_OF_STEP));
                 Assert.assertEquals(1, pending.getCheckpointRuntimeRestores());
                 Assert.assertEquals("the mid-drain fault is the one fault", 1, pending.getRefreshFaultCount());
-                Assert.assertEquals(durableSeqTxn + 4, pending.getLastProcessedSeqTxn());
+                Assert.assertEquals(durableSeqTxn + 5, pending.getLastProcessedSeqTxn());
                 Assert.assertTrue("the out-of-step flush must mark the tier stale", pending.isTierStale());
                 Assert.assertEquals(
                         "the out-of-step flush must un-stamp the published slot",
@@ -3907,11 +3914,11 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
             }
 
             events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_REWOUND, SYMBOL_IDS_REWOUND);
-            events.assertOnlyOnce(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK, SYMBOL_IDS_OUT_OF_STEP);
+            Assert.assertEquals(2, events.count(LiveViewEvent.SYMBOL_IDS_OUT_OF_STEP_SERVING_FROM_DISK, SYMBOL_IDS_OUT_OF_STEP));
             final LiveViewInstance instance = instance("lv");
             Assert.assertEquals("the mid-drain fault is the one fault", 1, instance.getRefreshFaultCount());
             assertSlotStampedAtTheViewTable(instance);
-            assertViewRows(sevenRows
+            assertViewRows(eightRows
                     + "2026-01-05T10:00:00.000000Z\tacct-C\t128.0\t1\n"
                     + "2026-01-05T10:10:00.000000Z\tacct-D\t256.0\t1\n");
             assertViewAccountCounts(fourAccounts + "acct-C\t1\nacct-D\t1\n");
@@ -9033,6 +9040,20 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
      * Commits one row to the base, lets the base apply it, and returns the commit's seqTxn. The
      * commit's notification stays queued for the caller's refresh job.
      */
+    // Commits a REPLACE_RANGE that empties the base's 2026-01-03 and has the apply job apply it.
+    private long emptyBaseDay3AndDrainWalQueue() {
+        final TableToken baseToken = engine.verifyTableName("tx");
+        try (WalWriter walWriter = engine.getWalWriter(baseToken)) {
+            walWriter.commitWithParams(
+                    ts("2026-01-03T00:00:00.000000Z"),
+                    ts("2026-01-04T00:00:00.000000Z"),
+                    WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE
+            );
+        }
+        drainWalQueue();
+        return engine.getTableSequencerAPI().lastTxn(baseToken);
+    }
+
     private long insertAndDrainWalQueue(String values) throws Exception {
         execute("INSERT INTO tx VALUES " + values);
         drainWalQueue();

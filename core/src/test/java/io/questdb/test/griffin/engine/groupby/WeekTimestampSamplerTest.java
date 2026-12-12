@@ -45,6 +45,12 @@ public class WeekTimestampSamplerTest {
     private static final String FIXED_PART = "T15:31:57.000000Z\n";
 
     @Test
+    public void testEpochStartAndCalendarOffset() {
+        assertEpochStart(new WeekTimestampMicrosSampler(1), MicrosTimestampDriver.INSTANCE);
+        assertEpochStart(new WeekTimestampNanosSampler(1), NanosTimestampDriver.INSTANCE);
+    }
+
+    @Test
     public void testRound() throws NumericException {
         testRound(1, "2025-08-24T23:59:59.999999Z", "2025-08-18T00:00:00.000000Z");
         testRound(1, "2025-08-25T00:00:00.000000Z", "2025-08-25T00:00:00.000000Z");
@@ -120,15 +126,29 @@ public class WeekTimestampSamplerTest {
         );
     }
 
+    private static void assertEpochStart(TimestampSampler sampler, TimestampDriver driver) {
+        final long day = driver.fromDays(1);
+        sampler.setStart(0);
+        Assert.assertEquals(0, sampler.round(-1));
+        Assert.assertEquals(0, sampler.round(7 * day - 1));
+        Assert.assertEquals(7 * day, sampler.round(7 * day));
+        // Resetting the calendar offset restores Monday even if this sampler last used Thursday.
+        sampler.setOffset(0);
+        Assert.assertEquals(-3 * day, sampler.round(0));
+        Assert.assertEquals(4 * day, sampler.round(7 * day));
+        sampler.setStart(day);
+        Assert.assertEquals(day, sampler.round(7 * day));
+    }
+
     private void testRound(int stepWeeks, String timestamp, String expectedRounded) throws NumericException {
         final WeekTimestampMicrosSampler samplerUs = new WeekTimestampMicrosSampler(stepWeeks);
-        samplerUs.setStart(0);
+        samplerUs.setOffset(0);
         final long tsUs = MicrosFormatUtils.parseUTCTimestamp(timestamp);
         final long expectedUs = MicrosFormatUtils.parseUTCTimestamp(expectedRounded);
         Assert.assertEquals(expectedUs, samplerUs.round(tsUs));
 
         final WeekTimestampNanosSampler samplerNs = new WeekTimestampNanosSampler(stepWeeks);
-        samplerNs.setStart(0);
+        samplerNs.setOffset(0);
         final long tsNs = tsUs * Nanos.MICRO_NANOS;
         Assert.assertEquals(expectedUs * Nanos.MICRO_NANOS, samplerNs.round(tsNs));
     }
@@ -145,7 +165,7 @@ public class WeekTimestampSamplerTest {
         };
 
         final TimestampSampler sampler = timestampDriver.getTimestampSampler(1, 'w', 0);
-        sampler.setStart(0);
+        sampler.setOffset(0);
 
         final TimestampDriver.TimestampFloorMethod floorMethod = timestampDriver.getTimestampFloorMethod("week");
         final TimestampDriver.TimestampFloorWithStrideMethod floorWithStrideMethod = timestampDriver.getTimestampFloorWithStrideMethod("week");

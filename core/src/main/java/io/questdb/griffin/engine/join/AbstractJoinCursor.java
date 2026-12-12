@@ -25,12 +25,16 @@
 package io.questdb.griffin.engine.join;
 
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 
 public abstract class AbstractJoinCursor implements NoRandomAccessRecordCursor {
     protected final int columnSplit;
+    // Cached NullIncludingSymbolTable wrappers for columns on a null-extended join side.
+    private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
     protected RecordCursor masterCursor;
     protected RecordCursor slaveCursor;
 
@@ -42,21 +46,43 @@ public abstract class AbstractJoinCursor implements NoRandomAccessRecordCursor {
     public void close() {
         masterCursor = Misc.free(masterCursor);
         slaveCursor = Misc.free(slaveCursor);
+        nullSymbolTables.clear();
+    }
+
+    @Override
+    public void expectLimitedIteration() {
+        masterCursor.expectLimitedIteration();
     }
 
     @Override
     public SymbolTable getSymbolTable(int columnIndex) {
         if (columnIndex < columnSplit) {
-            return masterCursor.getSymbolTable(columnIndex);
+            final SymbolTable st = masterCursor.getSymbolTable(columnIndex);
+            return isMasterNullExtended() ? wrapNullExtendedSymbolTable(columnIndex, st) : st;
         }
-        return slaveCursor.getSymbolTable(columnIndex - columnSplit);
+        final SymbolTable st = slaveCursor.getSymbolTable(columnIndex - columnSplit);
+        return isSlaveNullExtended() ? wrapNullExtendedSymbolTable(columnIndex, st) : st;
     }
 
     @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         if (columnIndex < columnSplit) {
-            return masterCursor.newSymbolTable(columnIndex);
+            final SymbolTable st = masterCursor.newSymbolTable(columnIndex);
+            return isMasterNullExtended() ? NullIncludingSymbolTable.wrapOwned(st) : st;
         }
-        return slaveCursor.newSymbolTable(columnIndex - columnSplit);
+        final SymbolTable st = slaveCursor.newSymbolTable(columnIndex - columnSplit);
+        return isSlaveNullExtended() ? NullIncludingSymbolTable.wrapOwned(st) : st;
+    }
+
+    protected boolean isMasterNullExtended() {
+        return false;
+    }
+
+    protected boolean isSlaveNullExtended() {
+        return false;
+    }
+
+    protected final SymbolTable wrapNullExtendedSymbolTable(int columnIndex, SymbolTable st) {
+        return NullIncludingSymbolTable.wrapBorrowed(st, columnIndex, nullSymbolTables);
     }
 }

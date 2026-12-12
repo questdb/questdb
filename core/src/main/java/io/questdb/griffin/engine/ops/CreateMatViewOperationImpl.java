@@ -38,20 +38,38 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.sql.OperationFuture;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
-import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.engine.functions.date.TimestampFloorFromOffsetUtcFunctionFactory;
+import io.questdb.griffin.engine.functions.date.TimestampFloorFunctionFactory;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
 import io.questdb.griffin.model.CreateTableColumnModel;
-import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
-import io.questdb.griffin.model.QueryColumn;
+import io.questdb.griffin.plan.logical.AggregatePlan;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.FillPlan;
+import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.ForwardingPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.GroupingPlan;
+import io.questdb.griffin.plan.logical.LatestByPlan;
+import io.questdb.griffin.plan.logical.LimitPlan;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.SortPlan;
+import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.mp.SCSequence;
 import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
@@ -60,25 +78,22 @@ import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Misc;
+import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateLocaleFactory;
+import io.questdb.std.datetime.FixedTimeZoneRule;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.millitime.Dates;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.ArrayDeque;
-
-import static io.questdb.griffin.model.ExpressionNode.FUNCTION;
-import static io.questdb.griffin.model.ExpressionNode.LITERAL;
-
 /**
  * Create mat view operation relies on implicit create table as select operation.
  * <p>
  * The supported clauses are the following:
- * - column list, which defines the view's columns instead of the query
  * - index
  * - timestamp
  * - partition by
@@ -91,24 +106,27 @@ import static io.questdb.griffin.model.ExpressionNode.LITERAL;
  * queries.
  */
 public class CreateMatViewOperationImpl implements CreateMatViewOperation {
-    // the error of the rule isBucketedBaseTimestampColumn() tells, which ALTER MATERIALIZED VIEW ... AS applies too
+    // the error of the rule isBaseTimestampColumn() tells for an aggregating view, which ALTER MATERIALIZED VIEW ... AS
+    // applies too
     public static final String AGGREGATING_TIMESTAMP_ERROR = "aggregating materialized view timestamp must bucket the base table designated timestamp without transformation";
-    // the error of the rule isPassthroughTimestampColumn() tells, which ALTER MATERIALIZED VIEW ... AS applies too
+    // the error of the rule isBaseTimestampColumn() tells for a passthrough view, which ALTER MATERIALIZED VIEW ... AS
+    // applies too
     public static final String PASSTHROUGH_TIMESTAMP_ERROR = "passthrough materialized view timestamp must reference the base table designated timestamp without transformation";
+    private static final TimeZoneRules UTC_RULES = new FixedTimeZoneRule(0);
+    private static final String ZERO_OFFSET = "00:00";
     private final String baseTableName;
     private final int baseTableNamePosition;
-    // the names of the query columns that take the base table's designated timestamp as the view's kind requires: as
-    // it is, for a passthrough view, or bucketed, for an aggregating view
+    // the names of the query's columns that take the base table's designated timestamp as the view's designated
+    // timestamp must, see isBaseTimestampColumn()
     private final LowerCaseCharSequenceHashSet baseTimestampColumnNames = new LowerCaseCharSequenceHashSet();
-    // The view's columns the statement lists, or null when the view takes the query's columns. The CREATE TABLE
-    // operation creates them, with the definitions the statement gives, and refresh fills them by name.
+    // the columns the statement lists for the view, in the list's order, or null without a column list
     private final @Nullable GenericRecordMetadata columnListMetadata;
-    // where the first listed column's name starts in the statement
     private final int columnListPosition;
-    // where each listed column's type starts in the statement
+    // the position of the type of each listed column, in the list's order
     private final @Nullable IntList columnListTypePositions;
-    // where each named column of the outermost SELECT starts in the statement, as the parser saw it
+    // where each named column of the query's outermost SELECT starts in the statement, keyed by the column's name
     private final LowerCaseCharSequenceIntHashMap columnPositions = new LowerCaseCharSequenceIntHashMap();
+    private final ColumnTrace columnTrace = new ColumnTrace();
     private final CairoConfiguration configuration;
     private final LowerCaseCharSequenceObjHashMap<CreateTableColumnModel> createColumnModelMap = new LowerCaseCharSequenceObjHashMap<>();
     // Index definitions the CREATE statement declares. initColumnMetadata() replaces the create-table
@@ -118,20 +136,20 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     // PARTITION BY the CREATE statement declares, or NONE. updateMatViewTablePartitionBy() writes the
     // derived partitioning into the create-table operation, so each pass restores this value first.
     private final int declaredPartitionBy;
+    private final int declaredPeriodLength;
+    private final char declaredPeriodLengthUnit;
+    private final long declaredTimerStartUs;
+    private final String declaredTimerTimeZone;
+    private final String declaredTimestampColumnName;
+    private final int declaredTimestampColumnNamePosition;
     private final boolean deferred;
-    // whether the statement declares the view's designated timestamp with TIMESTAMP(...) after the query
-    private final boolean isTimestampDeclared;
+    private final SamplingGrid grid = new SamplingGrid();
     private final int periodDelay;
     private final char periodDelayUnit;
     private final int refreshType;
-    private final ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
     private final String sqlText;
-    private final String timeZone;
-    private final String timeZoneOffset;
     private final int timerInterval;
     private final char timerUnit;
-    private final IntList tmpColumnIndexes = new IntList();
-    private final LowerCaseCharSequenceHashSet tmpLiterals = new LowerCaseCharSequenceHashSet();
     private final MatViewDefinition viewDefinition = new MatViewDefinition();
     private int baseTableTimestampType;
     private CreateTableOperationImpl createTableOperation;
@@ -140,6 +158,8 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     private char periodLengthUnit;
     private long samplingInterval;
     private char samplingIntervalUnit;
+    private String timeZone;
+    private String timeZoneOffset = ZERO_OFFSET;
     private long timerStartUs;
     private String timerTimeZone;
 
@@ -151,8 +171,6 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
             boolean deferred,
             @NotNull String baseTableName,
             int baseTableNamePosition,
-            @Nullable String timeZone,
-            @Nullable String timeZoneOffset,
             int timerInterval,
             char timerUnit,
             long timerStartUs,
@@ -174,13 +192,16 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         this.createTableOperation = createTableOperation;
         declaredColumnMetadata.putAll(createTableOperation.getAugmentedColumnMetadata());
         this.declaredPartitionBy = createTableOperation.getPartitionBy();
-        this.isTimestampDeclared = createTableOperation.getTimestampColumnName() != null;
+        this.declaredTimestampColumnName = createTableOperation.getTimestampColumnName();
+        this.declaredTimestampColumnNamePosition = createTableOperation.getTimestampColumnNamePosition();
+        this.declaredPeriodLength = periodLength;
+        this.declaredPeriodLengthUnit = periodLengthUnit;
+        this.declaredTimerStartUs = timerStartUs;
+        this.declaredTimerTimeZone = timerTimeZone;
         this.refreshType = refreshType;
         this.deferred = deferred;
         this.baseTableName = baseTableName;
         this.baseTableNamePosition = baseTableNamePosition;
-        this.timeZone = timeZone;
-        this.timeZoneOffset = timeZoneOffset;
         this.timerInterval = timerInterval;
         this.timerUnit = timerUnit;
         this.timerStartUs = timerStartUs;
@@ -197,54 +218,39 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     }
 
     /**
-     * Returns the node of the sampling interval of a materialized view's optimised query: the interval of its SAMPLE
-     * BY, or that of its GROUP BY timestamp_floor(), or null when it has neither, as a non-aggregating passthrough
-     * view. ALTER MATERIALIZED VIEW ... AS requires the interval of the view's.
+     * The name of the column that CREATE MATERIALIZED VIEW without a TIMESTAMP clause makes the view's designated
+     * timestamp in place of the bound query's own, see {@link SamplingGrid#getTimestampColumnName}; null when it takes
+     * the query's own.
      */
-    public static @Nullable ExpressionNode findSamplingIntervalNode(@NotNull IQueryModel queryModel) {
-        // the optimiser rewrites a materialized view's SAMPLE BY to GROUP BY timestamp_floor()
-        final QueryColumn queryColumn = findTimestampFloorColumn(queryModel);
-        return queryColumn != null ? SqlUtil.getTimestampFloorInterval(queryColumn.getAst()) : findSampleByNode(queryModel);
+    public static @Nullable String findTimestampColumnName(@NotNull LogicalPlan root) {
+        final SamplingGrid grid = new SamplingGrid();
+        return grid.find(root, null) ? grid.getTimestampColumnName() : null;
     }
 
     /**
-     * Returns the name of the column that CREATE MATERIALIZED VIEW without a TIMESTAMP clause makes the view's
-     * designated timestamp in place of the optimised query's own, the column of the query's GROUP BY timestamp_floor()
-     * when the query has no SAMPLE BY, or null when it takes the query's designated timestamp.
-     */
-    public static @Nullable String findTimestampFloorColumnName(@NotNull IQueryModel queryModel) {
-        if (findSampleByNode(queryModel) != null) {
-            return null;
-        }
-        final QueryColumn queryColumn = findTimestampFloorColumn(queryModel);
-        return queryColumn != null ? SqlUtil.toColumnName(queryColumn.getName()) : null;
-    }
-
-    /**
-     * Puts into {@code indexes}, keyed by column name, the index each column of a passthrough view's optimised query
+     * Puts into {@code indexes}, keyed by column name, the index each column of a passthrough view's bound query
      * inherits from the base table under CREATE MATERIALIZED VIEW without a column list and an INDEX clause, see
-     * inheritBaseSymbolColumnIndex(): a column that passes an indexed SYMBOL column of the base table through, as the
-     * first of the view's columns that pass it. The columns of an aggregating view inherit no index.
+     * {@link #inheritBaseSymbolColumnIndex}: a column that passes an indexed SYMBOL column of the base table through, as
+     * the first of the view's columns that pass it. The columns of an aggregating view inherit no index.
      */
     public static void inheritBaseSymbolColumnIndexes(
-            @NotNull IQueryModel queryModel,
-            @NotNull CharSequence baseTableName,
+            @NotNull LogicalPlan root,
+            @NotNull TableToken baseTableToken,
             @NotNull TableMetadata baseTableMetadata,
             @NotNull LowerCaseCharSequenceObjHashMap<CreateTableColumnModel> indexes
     ) {
-        final ObjList<QueryColumn> columns = queryModel.getBottomUpColumns();
+        final ColumnTrace trace = new ColumnTrace();
+        final OutputSchema columns = root.getOutput();
         final ObjList<String> passthroughColumnNames = new ObjList<>(baseTableMetadata.getColumnCount());
-        collectPassthroughColumnNames(columns, queryModel, baseTableName, baseTableMetadata, passthroughColumnNames);
-        for (int i = 0, n = columns.size(); i < n; i++) {
-            final QueryColumn column = columns.getQuick(i);
-            final String columnName = SqlUtil.toColumnName(column.getName());
+        collectPassthroughColumnNames(trace, root, baseTableToken, baseTableMetadata, passthroughColumnNames);
+        for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
+            final String columnName = Chars.toString(columns.getColumnName(i));
             final CreateTableColumnModel columnModel = CreateTableColumnModel.FACTORY.newInstance();
             inheritBaseSymbolColumnIndex(
-                    column.getAst(),
-                    queryModel.getNestedModel(),
+                    trace.baseColumnIndex(root, columns.getColumnId(i), baseTableToken, baseTableMetadata, false),
+                    0,
                     columnModel,
                     columnName,
-                    baseTableName,
                     baseTableMetadata,
                     passthroughColumnNames
             );
@@ -255,47 +261,44 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     }
 
     /**
-     * Returns true when an output column of an aggregating view's optimised query buckets the base table's designated
-     * timestamp: it references that timestamp through aliases, nested selects, the master of a join and the floored
-     * argument of timestamp_floor(), which SAMPLE BY lowers to, with no other transformation. Refresh recomputes the
-     * buckets of the base table's intervals of that timestamp, so a view whose designated timestamp buckets another
-     * column, as under TIMESTAMP(ts2), would miss rows while it reports valid. ALTER MATERIALIZED VIEW ... AS applies
-     * the rule as CREATE MATERIALIZED VIEW does.
+     * Whether column {@code columnId} of a materialized view's bound query takes the designated timestamp of the base
+     * table as the view's designated timestamp must: as itself, through aliases, nested selects, joins and set
+     * operations, for a passthrough view, and bucketed, through the bucket of SAMPLE BY and the floored timestamp of
+     * timestamp_floor() too, for an aggregating view, whose timestamp must also read through the view's grid first,
+     * see {@link SamplingGrid#isBucketedByGrid}. Refresh replaces the base table's intervals of that timestamp in the
+     * view, or recomputes their buckets, so a view whose designated timestamp is another column, as under
+     * TIMESTAMP(ts2), would miss rows while it reports valid. ALTER MATERIALIZED VIEW ... AS applies the rule as
+     * CREATE MATERIALIZED VIEW does.
      */
-    public static boolean isBucketedBaseTimestampColumn(
-            @NotNull IQueryModel queryModel,
-            @NotNull QueryColumn column,
-            @NotNull CharSequence baseTableName,
-            @NotNull TableMetadata baseTableMetadata
+    public static boolean isBaseTimestampColumn(
+            @NotNull LogicalPlan root,
+            int columnId,
+            @NotNull TableToken baseTableToken,
+            @NotNull TableMetadata baseTableMetadata,
+            boolean isPassthrough
     ) {
-        // The projection AST references the input model, not its own output aliases.
-        return resolveBaseColumnIndex(column.getAst(), queryModel.getNestedModel(), baseTableName, baseTableMetadata, true)
-                == baseTableMetadata.getTimestampIndex();
+        return isBaseTimestampColumn(new ColumnTrace(), root, columnId, baseTableToken, baseTableMetadata, isPassthrough);
     }
 
     /**
-     * Returns true when a materialized view's optimised query, which has no sampling interval, is a non-aggregating
-     * passthrough query over one table, as CREATE MATERIALIZED VIEW tells it.
+     * Whether the query reads rows of the base table 1:1 or fewer: plain select levels, filters, a sort and a limit
+     * over a scan of that table, with no level that aggregates, joins, deduplicates, picks the latest rows, or sets
+     * operands together. A view of anything else holds rows that are not base rows, so EXPIRE ROWS physical cleanup
+     * must never run on it. The caller has already established there is no SAMPLE BY or timestamp_floor().
      */
-    public static boolean isPassthroughQuery(@NotNull FunctionFactoryCache functionFactoryCache, @NotNull IQueryModel queryModel) {
-        return isPassthrough(functionFactoryCache, queryModel, new IntList(), new LowerCaseCharSequenceHashSet(), new ArrayDeque<>());
-    }
-
-    /**
-     * Returns true when an output column of a passthrough view's optimised query references the base table's designated
-     * timestamp without transformation, through aliases and nested selects, as a passthrough view's designated timestamp
-     * must: refresh replaces the base table's intervals of that timestamp in the view. ALTER MATERIALIZED VIEW ... AS
-     * applies the rule as CREATE MATERIALIZED VIEW does.
-     */
-    public static boolean isPassthroughTimestampColumn(
-            @NotNull IQueryModel queryModel,
-            @NotNull QueryColumn column,
-            @NotNull CharSequence baseTableName,
-            @NotNull TableMetadata baseTableMetadata
-    ) {
-        // The projection AST references the input model, not its own output aliases.
-        return resolveBaseColumnIndex(column.getAst(), queryModel.getNestedModel(), baseTableName, baseTableMetadata, false)
-                == baseTableMetadata.getTimestampIndex();
+    public static boolean isPassthroughQuery(@NotNull LogicalPlan root, @NotNull TableToken baseTableToken) {
+        LogicalPlan plan = root;
+        while (true) {
+            switch (plan) {
+                case ScanPlan scan -> {
+                    return scan.getTableToken().equals(baseTableToken);
+                }
+                case ProjectPlan _, FilterPlan _, SortPlan _, LimitPlan _ -> plan = plan.inputAt(0);
+                default -> {
+                    return false;
+                }
+            }
+        }
     }
 
     @Override
@@ -363,6 +366,11 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     @Override
     public int getIndexBlockCapacity(int columnIndex) {
         return createTableOperation.getIndexBlockCapacity(columnIndex);
+    }
+
+    @Override
+    public byte getIndexType(int index) {
+        return createTableOperation.getIndexType(index);
     }
 
     @Override
@@ -492,11 +500,6 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     }
 
     @Override
-    public byte getIndexType(int index) {
-        return createTableOperation.getIndexType(index);
-    }
-
-    @Override
     public boolean isMatView() {
         return true;
     }
@@ -512,6 +515,24 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         return true;
     }
 
+    @Override
+    public void resetDerivedMetadata() {
+        baseTimestampColumnNames.clear();
+        grid.clear();
+        passthrough = false;
+        samplingInterval = 0;
+        samplingIntervalUnit = 0;
+        timeZone = null;
+        timeZoneOffset = ZERO_OFFSET;
+        periodLength = declaredPeriodLength;
+        periodLengthUnit = declaredPeriodLengthUnit;
+        timerStartUs = declaredTimerStartUs;
+        timerTimeZone = declaredTimerTimeZone;
+        createTableOperation.setPartitionBy(declaredPartitionBy);
+        createTableOperation.setTimestampColumnName(declaredTimestampColumnName);
+        createTableOperation.setTimestampColumnNamePosition(declaredTimestampColumnNamePosition);
+    }
+
     /**
      * This is SQLCompiler side API to set table token after the operation has been executed.
      *
@@ -523,63 +544,24 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     }
 
     @Override
-    public void validateAndUpdateMetadataFromModel(
+    public void validateAndUpdateMetadataFromPlan(
             @NotNull SqlExecutionContext sqlExecutionContext,
-            @NotNull FunctionFactoryCache functionFactoryCache,
-            @NotNull IQueryModel queryModel
+            @NotNull @Transient LogicalPlan root,
+            @NotNull @Transient IntList positions
     ) throws SqlException {
-        // Create view columns based on query.
-        final ObjList<QueryColumn> columns = queryModel.getBottomUpColumns();
-        assert columns.size() > 0;
-
+        final OutputSchema columns = root.getOutput();
+        assert columns.getColumnCount() > 0;
         // We do not know types of columns at this stage.
         // Compiler must put table together using query metadata.
-        createColumnModelMap.clear();
-        baseTimestampColumnNames.clear();
-        passthrough = false;
-        createTableOperation.setPartitionBy(declaredPartitionBy);
-        for (int i = 0, n = columns.size(); i < n; i++) {
-            final QueryColumn qc = columns.getQuick(i);
-            // Key the column-model map by the clean display name, matching the factory metadata names
-            // (CreateTableOperation resolves these verbatim). toColumnName is identity for ordinary
-            // names, so only a quote-protected alias (operator token / dotted) is affected - without
-            // this its index/dedup/cast/symbol-capacity defs would silently miss downstream.
-            final CharSequence columnName = SqlUtil.toColumnName(qc.getName());
-            final CreateTableColumnModel model = CreateTableColumnModel.FACTORY.newInstance();
-            model.setColumnNamePos(qc.getAst().position);
-            model.setColumnType(ColumnType.UNDEFINED);
-            // Copy the declared index() definitions, so that we don't lose them.
-            final TableColumnMetadata declaredMetadata = declaredColumnMetadata.get(columnName);
-            if (declaredMetadata != null && declaredMetadata.isIndexed()) {
-                model.setIndexType(declaredMetadata.getIndexType(), qc.getAst().position, declaredMetadata.getIndexValueBlockCapacity());
-            }
-            createColumnModelMap.put(columnName, model);
+        resetDerivedMetadata();
+        if (columnListMetadata != null && declaredTimestampColumnName != null && columns.getColumnIndexQuiet(declaredTimestampColumnName) < 0) {
+            // the parser has checked that the column list has the column
+            throw SqlException.position(declaredTimestampColumnNamePosition)
+                    .put("materialized view query does not produce the designated timestamp column [column=")
+                    .put(declaredTimestampColumnName).put(']');
         }
-
+        createTableOperation.initColumnModels(createColumnModelMap, columns, positions, declaredColumnMetadata);
         final String timestamp = createTableOperation.getTimestampColumnName();
-        final int timestampPos = createTableOperation.getTimestampColumnNamePosition();
-        if (timestamp != null) {
-            final CreateTableColumnModel timestampModel = createColumnModelMap.get(timestamp);
-            if (timestampModel == null) {
-                if (columnListMetadata != null) {
-                    // the parser has checked that the column list has the column
-                    throw SqlException.position(timestampPos)
-                            .put("materialized view query does not produce the designated timestamp column [column=")
-                            .put(timestamp).put(']');
-                }
-                throw SqlException.position(timestampPos)
-                        .put("TIMESTAMP column does not exist [name=")
-                        .put(timestamp).put(']');
-            }
-            final int timestampType = timestampModel.getColumnType();
-            // type can be -1 for create table as select because types aren't known yet
-            if (!ColumnType.isTimestamp(timestampType) && timestampType != ColumnType.UNDEFINED) {
-                throw SqlException.position(timestampPos)
-                        .put("TIMESTAMP column expected [actual=")
-                        .put(ColumnType.nameOf(timestampType)).put(']');
-            }
-        }
-
         final int selectTextPosition = createTableOperation.getSelectTextPosition();
 
         final TableToken baseTableToken = sqlExecutionContext.getTableTokenIfExists(baseTableName);
@@ -599,38 +581,39 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                     "live views are not allowed as base tables [name=").put(baseTableName).put(']');
         }
 
-        // Find sampling interval.
-        CharSequence intervalExpr = null;
-        int intervalPos = 0;
-        final ExpressionNode sampleBy = findSampleByNode(queryModel);
+        // Find sampling interval: a SAMPLE BY whose bucket the view selects, or else the timestamp_floor() that
+        // spells the view's timestamp, the declared one when there is one.
+        grid.find(root, timestamp);
+        final GroupingPlan sampleBy = grid.sampleBy;
+        final FunctionExpression floor = grid.floor;
         // Vanilla SAMPLE BY.
-        if (sampleBy != null && sampleBy.type == ExpressionNode.CONSTANT) {
-            intervalExpr = sampleBy.token;
-            intervalPos = sampleBy.position;
+        if (sampleBy != null && timestamp == null) {
+            if (grid.bucketIndex >= 0) {
+                createTableOperation.setTimestampColumnName(Chars.toString(columns.getColumnName(grid.bucketIndex)));
+                createTableOperation.setTimestampColumnNamePosition(positions.getQuick(grid.bucketIndex));
+            }
+            if (isDirectTableSampleBy(sampleBy)) {
+                // SAMPLE BY buckets a column of the table, which the view must select.
+                final String tsName = sampleByTimestampName(sampleBy);
+                if (tsName != null && createColumnModelMap.get(tsName) == null && !isTimestampSelected(root, tsName)) {
+                    throw SqlException.position(selectTextPosition)
+                            .put("TIMESTAMP column does not exist or not present in select list [name=")
+                            .put(tsName).put(']');
+                }
+            }
         }
 
         // GROUP BY timestamp_floor(ts) (optimized SAMPLE BY).
-        if (intervalExpr == null) {
-            final QueryColumn queryColumn = findTimestampFloorColumn(queryModel);
-            if (queryColumn != null) {
-                final ExpressionNode ast = queryColumn.getAst();
-                final ExpressionNode intervalNode = SqlUtil.getTimestampFloorInterval(ast);
-                intervalExpr = intervalNode.token;
-                intervalPos = intervalNode.position;
-                if (timestamp == null) {
-                    // Clean name: the persisted designated-timestamp name is resolved verbatim against
-                    // factory metadata downstream, and the model map is keyed clean (see above). Compute
-                    // it once - toColumnName re-scans the alias and allocates a String on each call.
-                    final String tsName = SqlUtil.toColumnName(queryColumn.getName());
-                    createTableOperation.setTimestampColumnName(tsName);
-                    createTableOperation.setTimestampColumnNamePosition(ast.position);
-                    final CreateTableColumnModel timestampModel = createColumnModelMap.get(tsName);
-                    if (timestampModel == null) {
-                        throw SqlException.position(selectTextPosition)
-                                .put("TIMESTAMP column does not exist or not present in select list [name=")
-                                .put(tsName).put(']');
-                    }
-                }
+        if (floor != null && timestamp == null) {
+            // The persisted designated-timestamp name is resolved verbatim against factory metadata
+            // downstream, and the model map is keyed by the same output names.
+            final String tsName = grid.getTimestampColumnName();
+            createTableOperation.setTimestampColumnName(tsName);
+            createTableOperation.setTimestampColumnNamePosition(floor.getPosition());
+            if (createColumnModelMap.get(tsName) == null) {
+                throw SqlException.position(selectTextPosition)
+                        .put("TIMESTAMP column does not exist or not present in select list [name=")
+                        .put(tsName).put(']');
             }
         }
 
@@ -638,8 +621,8 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         // (e.g. SELECT * FROM base) when the query has no aggregates/joins. Such a view copies base
         // rows 1:1; samplingInterval becomes the granularity of refresh ranges (set later in
         // validateAndUpdateMetadataFromSelect), not an aggregation bucket.
-        if (intervalExpr == null) {
-            if (isPassthrough(functionFactoryCache, queryModel, tmpColumnIndexes, tmpLiterals, sqlNodeStack)) {
+        if (sampleBy == null && floor == null) {
+            if (isPassthroughQuery(root, baseTableToken)) {
                 passthrough = true;
             } else if (timestamp != null) {
                 // The designated timestamp column was already confirmed present in the select
@@ -659,106 +642,74 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                 throw SqlException.$(selectTextPosition, "PERIOD is not supported for non-aggregating (passthrough) materialized views");
             }
         } else {
-            // Parse sampling interval expression.
-            final CharSequence interval = GenericLexer.unquote(intervalExpr);
-            final int samplingIntervalEnd = CommonUtils.findPositiveIntervalEndIndex(interval, intervalPos, "sample");
-            assert samplingIntervalEnd < interval.length();
-            samplingInterval = CommonUtils.parsePositiveInterval(interval, samplingIntervalEnd, intervalPos, "sample", Numbers.INT_NULL, ' ');
-            assert samplingInterval > 0;
-            samplingIntervalUnit = interval.charAt(samplingIntervalEnd);
+            grid.read(sqlExecutionContext, baseTableToken, selectTextPosition);
+            samplingInterval = grid.interval;
+            samplingIntervalUnit = grid.unit;
+            timeZone = grid.timeZone;
+            timeZoneOffset = grid.timeZoneOffset;
         }
+        final int intervalPos = grid.intervalPosition;
 
         CairoEngine engine = sqlExecutionContext.getCairoEngine();
         try (TableMetadata baseTableMetadata = engine.getTableMetadata(baseTableToken)) {
             if (!passthrough) {
                 TimestampSamplerFactory.validateStride(baseTableMetadata.getTimestampType(), samplingInterval, samplingIntervalUnit, selectTextPosition + intervalPos);
             }
-            final ObjList<String> passthroughColumnNames = new ObjList<>(baseTableMetadata.getColumnCount());
-            if (passthrough) {
-                collectPassthroughColumnNames(columns, queryModel, baseTableName, baseTableMetadata, passthroughColumnNames);
-                for (int i = 0, n = columns.size(); i < n; i++) {
-                    final QueryColumn column = columns.getQuick(i);
-                    if (isPassthroughTimestampColumn(queryModel, column, baseTableName, baseTableMetadata)) {
-                        baseTimestampColumnNames.add(SqlUtil.toColumnName(column.getName()));
-                    }
-                }
-            } else {
-                for (int i = 0, n = columns.size(); i < n; i++) {
-                    final QueryColumn column = columns.getQuick(i);
-                    if (isBucketedBaseTimestampColumn(queryModel, column, baseTableName, baseTableMetadata)) {
-                        baseTimestampColumnNames.add(SqlUtil.toColumnName(column.getName()));
-                    }
+            for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
+                final int columnId = columns.getColumnId(i);
+                if (isBaseTimestampColumn(columnTrace, root, columnId, baseTableToken, baseTableMetadata, passthrough)
+                        && (passthrough || grid.isBucketedByGrid(columnId))) {
+                    baseTimestampColumnNames.add(Chars.toString(columns.getColumnName(i)));
                 }
             }
             // A column list defines its columns' SYMBOL capacity and index, with CREATE TABLE's defaults.
-            for (int i = 0, n = columns.size(); i < n; i++) {
-                final QueryColumn column = columns.getQuick(i);
-                if (columnListMetadata == null && hasNoAggregates(functionFactoryCache, queryModel, i, tmpColumnIndexes, tmpLiterals, sqlNodeStack)) {
-                    final String columnName = SqlUtil.toColumnName(column.getName());
-                    final CreateTableColumnModel columnModel = createColumnModelMap.get(columnName);
-                    if (columnModel == null) {
-                        throw SqlException.$(0, "missing column [name=").put(columnName).put(']');
-                    }
-                    copyBaseTableSymbolColumnCapacity(column.getAst(), queryModel, columnModel, baseTableName, baseTableMetadata);
-                    if (passthrough) {
-                        // A passthrough view (e.g. SELECT * FROM base, as used by EXPIRE ROWS retention
-                        // views) copies base rows 1:1, so a pass-through symbol column inherits the base
-                        // table's index - otherwise the view silently drops it, forcing full scans for
-                        // indexed/LATEST ON reads that could use an index seek. Passthrough-only: an
-                        // aggregating view's rows are not base rows, so it never inherits.
-                        inheritBaseSymbolColumnIndex(
-                                column.getAst(),
-                                queryModel.getNestedModel(),
-                                columnModel,
-                                columnName,
-                                baseTableName,
-                                baseTableMetadata,
-                                passthroughColumnNames
-                        );
+            if (columnListMetadata == null) {
+                final ObjList<String> passthroughColumnNames = new ObjList<>(baseTableMetadata.getColumnCount());
+                if (passthrough) {
+                    collectPassthroughColumnNames(columnTrace, root, baseTableToken, baseTableMetadata, passthroughColumnNames);
+                }
+                for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
+                    if (!readsAggregate(root, columns.getColumnId(i))) {
+                        final CharSequence columnName = columns.getColumnName(i);
+                        final CreateTableColumnModel columnModel = createColumnModelMap.get(columnName);
+                        if (columnModel == null) {
+                            throw SqlException.$(0, "missing column [name=").put(columnName).put(']');
+                        }
+                        final int baseColumnIndex = columnTrace.baseColumnIndex(root, columns.getColumnId(i), baseTableToken, baseTableMetadata, false);
+                        copyBaseTableSymbolColumnCapacity(baseColumnIndex, columnModel, baseTableMetadata);
+                        if (passthrough) {
+                            // A passthrough view (e.g. SELECT * FROM base, as used by EXPIRE ROWS retention
+                            // views) copies base rows 1:1, so a pass-through symbol column inherits the base
+                            // table's index - otherwise the view silently drops it, forcing full scans for
+                            // indexed/LATEST ON reads that could use an index seek. Passthrough-only: an
+                            // aggregating view's rows are not base rows, so it never inherits.
+                            inheritBaseSymbolColumnIndex(
+                                    baseColumnIndex,
+                                    positions.getQuick(i),
+                                    columnModel,
+                                    columnName,
+                                    baseTableMetadata,
+                                    passthroughColumnNames
+                            );
+                        }
                     }
                 }
             }
         }
 
-        // Don't forget to reset augmented columns in create table op with what we have scraped. The create table op
-        // keeps the definitions of a column list, which it received when the statement built it.
         if (columnListMetadata == null) {
+            // Don't forget to reset augmented columns in create table op with what we have scraped.
             createTableOperation.initColumnMetadata(createColumnModelMap);
         }
 
         if (periodLength == -1) {
             // It's PERIOD (SAMPLE BY INTERVAL) which means that we need to align the period to the SAMPLE BY bucket.
-            periodLength = (int) Math.min(samplingInterval, Integer.MAX_VALUE);
+            periodLength = CreateMatViewOperation.samplePeriodLength(samplingInterval);
             periodLengthUnit = samplingIntervalUnit;
-            CreateMatViewOperation.validateMatViewPeriodLength(periodLength, periodLengthUnit, intervalPos);
-            final TimestampSampler periodSamplerMicros = TimestampSamplerFactory.getInstance(
-                    MicrosTimestampDriver.INSTANCE,
-                    periodLength,
-                    periodLengthUnit,
-                    intervalPos
-            );
             assert timerTimeZone == null;
             timerTimeZone = timeZone;
-            TimeZoneRules tzRulesMicros = null;
-            if (timerTimeZone != null) {
-                try {
-                    tzRulesMicros = MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, timerTimeZone);
-                } catch (CairoException e) {
-                    throw SqlException.position(intervalPos).put(e.getFlyweightMessage());
-                }
-            }
-            if (timeZoneOffset != null) {
-                final long val = Dates.parseOffset(timeZoneOffset);
-                if (val == Numbers.LONG_NULL) {
-                    throw SqlException.position(intervalPos).put("invalid offset: ").put(timeZoneOffset);
-                }
-                if (Numbers.decodeLowInt(val) != 0) {
-                    throw SqlException.position(intervalPos).put("PERIOD (SAMPLE BY INTERVAL) can't be used with WITH OFFSET");
-                }
-            }
-            final long nowMicros = configuration.getMicrosecondClock().getTicks();
-            final long nowLocalMicros = tzRulesMicros != null ? nowMicros + tzRulesMicros.getOffset(nowMicros) : nowMicros;
-            timerStartUs = periodSamplerMicros.round(nowLocalMicros);
+            timerStartUs = CreateMatViewOperation.samplePeriodTimerStartUs(configuration.getMicrosecondClock().getTicks(), periodLength, periodLengthUnit,
+                    timeZone, timeZoneOffset, selectTextPosition + intervalPos);
         }
     }
 
@@ -769,15 +720,19 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
             int scanDirection
     ) throws SqlException {
         final int selectTextPosition = createTableOperation.getSelectTextPosition();
+        grid.checkConstantAlignment(selectTextPosition);
         // SELECT validation
-        if (createTableOperation.getTimestampColumnName() == null) {
-            if (selectMetadata.getTimestampIndex() == -1) {
-                throw SqlException.position(selectTextPosition)
-                        .put("materialized view query is required to have designated timestamp");
-            }
+        if (createTableOperation.getTimestampColumnName() == null
+                && (selectMetadata.getTimestampIndex() == -1 || scanDirection != RecordCursorFactory.SCAN_DIRECTION_FORWARD)) {
+            throw SqlException.position(selectTextPosition)
+                    .put("materialized view query is required to have designated timestamp");
         }
         if (columnListMetadata == null) {
-            createTableOperation.validateAndUpdateMetadataFromSelect(selectMetadata, scanDirection);
+            createTableOperation.validateAndUpdateMetadataFromSelect(
+                    selectMetadata,
+                    scanDirection,
+                    configuration.getMaxFileNameLength()
+            );
         }
         // Refresh recomputes the base table's intervals of its designated timestamp and replaces them in the view, so
         // the view's designated timestamp must be that timestamp, unchanged for a passthrough view and bucketed for an
@@ -790,7 +745,11 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         }
         if (columnListMetadata != null) {
             validateColumnList(selectMetadata, timestampName);
-            createTableOperation.validateAndUpdateMetadataFromSelect(columnListMetadata, scanDirection);
+            createTableOperation.validateAndUpdateMetadataFromSelect(
+                    columnListMetadata,
+                    scanDirection,
+                    configuration.getMaxFileNameLength()
+            );
         }
         if (passthrough) {
             setPassthroughChunkInterval();
@@ -799,205 +758,486 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         this.baseTableTimestampType = baseTableMetadata.getTimestampType();
     }
 
-    // Puts into passthroughColumnNames, at the index of each base table column, the name of the first column of the
-    // passthrough query that passes the base column through, or null when none does.
+    /**
+     * The position of a TIME ZONE or WITH OFFSET value of a SAMPLE BY, or {@code fallback} without one.
+     */
+    private static int alignmentPosition(@Nullable BoundExpression value, int fallback) {
+        return value != null ? value.getPosition() : fallback;
+    }
+
+    /**
+     * The name of the base table's designated timestamp; null when the table has none.
+     */
+    private static String baseTimestampName(SqlExecutionContext sqlExecutionContext, TableToken baseTableToken) {
+        try (TableMetadata metadata = sqlExecutionContext.getCairoEngine().getTableMetadata(baseTableToken)) {
+            final int index = metadata.getTimestampIndex();
+            return index < 0 ? null : Chars.toString(metadata.getColumnName(index));
+        }
+    }
+
+    /**
+     * The output column id of the bucket key of the SAMPLE BY {@code sampleBy}; -1 when it has none.
+     */
+    private static int bucketColumnId(GroupingPlan sampleBy) {
+        final int index = sampleBy.getBucketKeyIndex();
+        return index < 0 ? -1 : sampleBy.getOutput().getColumnId(index);
+    }
+
+    /**
+     * The bucket key of the SAMPLE BY {@code sampleBy}; null when it has none.
+     */
+    private static BoundExpression bucketKey(GroupingPlan sampleBy) {
+        final int index = sampleBy.getBucketKeyIndex();
+        return index < 0 ? null : sampleBy.getGroupingExpressions().getQuick(index);
+    }
+
+    // Fails for a timestamp_floor() call that floors from an origin other than the epoch, which a view's grid cannot carry.
+    private static void checkFloorOrigin(FunctionExpression floor, int selectTextPosition) throws SqlException {
+        if (floor.getArgumentCount() > 2 && !isEpochOrNull(floor.argumentAt(2))) {
+            throw SqlException.position(selectTextPosition + floor.argumentAt(2).getPosition()).put(floor.getName())
+                    .put("() in a materialized view does not support a from origin, use the offset argument");
+        }
+    }
+
+    /**
+     * Puts into {@code passthroughColumnNames}, at the index of each base table column, the name of the first root
+     * column of the passthrough query that passes the base column through, or null when none does.
+     */
     private static void collectPassthroughColumnNames(
-            ObjList<QueryColumn> columns,
-            IQueryModel queryModel,
-            CharSequence baseTableName,
+            ColumnTrace trace,
+            LogicalPlan root,
+            TableToken baseTableToken,
             TableMetadata baseTableMetadata,
             ObjList<String> passthroughColumnNames
     ) {
+        final OutputSchema columns = root.getOutput();
         passthroughColumnNames.setPos(baseTableMetadata.getColumnCount());
-        for (int i = 0, n = columns.size(); i < n; i++) {
-            final QueryColumn column = columns.getQuick(i);
-            final int baseColumnIndex = resolveBaseColumnIndex(
-                    column.getAst(),
-                    queryModel.getNestedModel(),
-                    baseTableName,
-                    baseTableMetadata,
-                    false
-            );
+        for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
+            final int baseColumnIndex = trace.baseColumnIndex(root, columns.getColumnId(i), baseTableToken, baseTableMetadata, false);
             if (baseColumnIndex > -1 && passthroughColumnNames.getQuick(baseColumnIndex) == null) {
-                passthroughColumnNames.setQuick(baseColumnIndex, SqlUtil.toColumnName(column.getName()));
+                passthroughColumnNames.setQuick(baseColumnIndex, Chars.toString(columns.getColumnName(i)));
             }
         }
     }
 
     private static void copyBaseTableSymbolColumnCapacity(
-            @Nullable ExpressionNode columnNode,
-            @Nullable IQueryModel queryModel,
+            int baseColumnIndex,
             @NotNull CreateTableColumnModel columnModel,
-            @NotNull CharSequence baseTableName,
             @NotNull TableMetadata baseTableMetadata
     ) {
-        if (columnNode != null && queryModel != null) {
-            if (columnNode.type == ExpressionNode.LITERAL) {
-                if (queryModel.getTableName() != null) {
-                    if (Chars.equalsIgnoreCase(queryModel.getTableName(), baseTableName)) {
-                        final CharSequence columnName = resolveColumnName(columnNode.token, queryModel);
-                        if (columnName != null) {
-                            final int columnIndex = baseTableMetadata.getColumnIndexQuiet(columnName);
-                            if (columnIndex > -1) {
-                                final TableColumnMetadata baseTableColumnMetadata = baseTableMetadata.getColumnMetadata(columnIndex);
-                                if (baseTableColumnMetadata.getColumnType() == ColumnType.SYMBOL) {
-                                    columnModel.setSymbolCapacity(baseTableColumnMetadata.getSymbolCapacity());
-                                }
-                            }
-                        }
+        if (baseColumnIndex > -1) {
+            final TableColumnMetadata baseTableColumnMetadata = baseTableMetadata.getColumnMetadata(baseColumnIndex);
+            if (baseTableColumnMetadata.getColumnType() == ColumnType.SYMBOL) {
+                columnModel.setSymbolCapacity(baseTableColumnMetadata.getSymbolCapacity());
+            }
+        }
+    }
+
+    /**
+     * Whether column {@code id} of {@code plan} copies column {@code sourceId} of {@code source} as a plain column,
+     * through the projections and the row-preserving levels between them, whatever order they sort the rows in.
+     */
+    private static boolean copiesColumn(LogicalPlan plan, int id, LogicalPlan source, int sourceId) {
+        while (plan != source) {
+            switch (plan) {
+                case ProjectPlan project -> {
+                    if (!(project.getExpressions().getQuick(project.getOutput().getColumnIndexById(id)) instanceof ColumnExpression column)
+                            || column.isCast()) {
+                        return false;
                     }
-                } else {
-                    // Check nested queryModel.
-                    final QueryColumn column = queryModel.getAliasToColumnMap().get(columnNode.token);
-                    copyBaseTableSymbolColumnCapacity(
-                            column != null ? column.getAst() : columnNode,
-                            queryModel.getNestedModel(),
-                            columnModel,
-                            baseTableName,
-                            baseTableMetadata
-                    );
+                    id = column.getColumnId();
+                }
+                case ForwardingPlan _, WindowPlan _ -> {
+                }
+                default -> {
+                    return false;
                 }
             }
-
-            for (int i = 1, n = queryModel.getJoinModels().size(); i < n; i++) {
-                copyBaseTableSymbolColumnCapacity(columnNode, queryModel.getJoinModels().getQuick(i), columnModel, baseTableName, baseTableMetadata);
-            }
-
-            copyBaseTableSymbolColumnCapacity(columnNode, queryModel.getUnionModel(), columnModel, baseTableName, baseTableMetadata);
+            plan = plan.inputAt(0);
         }
+        return id == sourceId;
     }
 
-    private static ExpressionNode findSampleByNode(IQueryModel model) {
-        while (model != null) {
-            if (SqlUtil.isNotPlainSelectModel(model)) {
-                break;
+    /**
+     * The index of the last root column that copies column {@code sourceId} of {@code source}, or -1 when none does;
+     * the last, as the binder names a SAMPLE BY bucket after the last alias of the timestamp.
+     */
+    private static int copyingColumnIndex(LogicalPlan root, LogicalPlan source, int sourceId) {
+        final OutputSchema columns = root.getOutput();
+        for (int i = columns.getColumnCount() - 1; i >= 0; i--) {
+            if (copiesColumn(root, columns.getColumnId(i), source, sourceId)) {
+                return i;
             }
-
-            final ExpressionNode sampleBy = model.getSampleBy();
-            if (sampleBy != null && sampleBy.type == ExpressionNode.CONSTANT) {
-                return sampleBy;
-            }
-
-            model = model.getNestedModel();
         }
-        return null;
+        return -1;
     }
 
-    private static QueryColumn findTimestampFloorColumn(IQueryModel model) {
-        while (model != null) {
-            if (SqlUtil.isNotPlainSelectModel(model)) {
-                break;
-            }
-
-            final ObjList<QueryColumn> queryColumns = model.getBottomUpColumns();
-            for (int i = 0, n = queryColumns.size(); i < n; i++) {
-                final QueryColumn queryColumn = queryColumns.getQuick(i);
-                final ExpressionNode ast = queryColumn.getAst();
-                if (SqlUtil.isTimestampFloorFunction(ast)) {
-                    return queryColumn;
+    /**
+     * The first SAMPLE BY, plain select levels down from the root, whose period is spelled as a constant: its
+     * cursor, or the aggregate grouped by its bucket; null when there is none. A level that aggregates, joins, reads
+     * a table with LATEST ON or is a set operation ends the search, as the outermost aggregate's bucket is the view's
+     * grid.
+     */
+    private static GroupingPlan findSampleBy(LogicalPlan root) {
+        LogicalPlan plan = root;
+        while (true) {
+            switch (plan) {
+                case GroupingPlan grouping -> {
+                    return grouping.getPeriodToken() != null ? grouping : null;
                 }
-            }
-            model = model.getNestedModel();
-        }
-        return null;
-    }
-
-    private static boolean hasNoAggregates(
-            FunctionFactoryCache functionFactoryCache,
-            IQueryModel queryModel,
-            int columnIndex,
-            IntList tmpColumnIndexes,
-            LowerCaseCharSequenceHashSet tmpLiterals,
-            ArrayDeque<ExpressionNode> sqlNodeStack
-    ) {
-        tmpColumnIndexes.clear();
-        tmpColumnIndexes.add(columnIndex);
-
-        for (; ; ) {
-            // First, check the columns for aggregate functions
-            // and accumulate all literals we've met on the way.
-            tmpLiterals.clear();
-            for (int i = 0, n = tmpColumnIndexes.size(); i < n; i++) {
-                final int idx = tmpColumnIndexes.getQuick(i);
-                ExpressionNode node = queryModel.getBottomUpColumns().getQuick(idx).getAst();
-                // pre-order iterative tree traversal
-                // see: http://en.wikipedia.org/wiki/Tree_traversal
-                sqlNodeStack.clear();
-                while (!sqlNodeStack.isEmpty() || node != null) {
-                    if (node != null) {
-                        switch (node.type) {
-                            case LITERAL:
-                                tmpLiterals.add(node.token);
-                                node = null;
-                                continue;
-                            case FUNCTION:
-                                if (functionFactoryCache.isGroupBy(node.token)) {
-                                    return false;
-                                }
-                                break;
-                            default:
-                                for (int j = 0, m = node.args.size(); j < m; j++) {
-                                    sqlNodeStack.add(node.args.getQuick(j));
-                                }
-                                if (node.rhs != null) {
-                                    sqlNodeStack.push(node.rhs);
-                                }
-                                break;
-                        }
-                        node = node.lhs;
-                    } else {
-                        node = sqlNodeStack.poll();
-                    }
-                }
-            }
-
-            // If the model is not an outer select, we're done.
-            if (queryModel.getNestedModel() == null || SqlUtil.isNotPlainSelectModel(queryModel)) {
-                return true;
-            }
-
-            // OK, it's a simple select model, so we need to check the nested model
-            // as the column may reference nested aggregates.
-            // Example:
-            //   SELECT c FROM (SELECT count() AS c FROM x);
-            queryModel = queryModel.getNestedModel();
-
-            // Collect column indexes to check in the next iteration and carry on.
-            tmpColumnIndexes.clear();
-            for (int i = 0, n = queryModel.getBottomUpColumns().size(); i < n; i++) {
-                final QueryColumn column = queryModel.getBottomUpColumns().getQuick(i);
-                if (tmpLiterals.contains(column.getAlias())) {
-                    tmpColumnIndexes.add(i);
+                case ProjectPlan _, FilterPlan _, SortPlan _, LimitPlan _, DistinctPlan _, WindowPlan _, FillPlan _ ->
+                        plan = plan.inputAt(0);
+                default -> {
+                    return null;
                 }
             }
         }
     }
 
     /**
-     * Inherits the base table's SYMBOL index (type, value block capacity, and available covering columns)
-     * into {@code columnModel}
-     * when {@code columnNode} is a bare column reference that resolves - through the nested-model chain,
-     * exactly like {@link #copyBaseTableSymbolColumnCapacity} - to an indexed SYMBOL column of the base
-     * table. A reference that lands on an expression at any level (e.g. {@code upper(k) sym} in an inner
-     * projection shadowing an indexed base column of the same name) resolves to no base column and
-     * inherits nothing. An index the CREATE statement declared explicitly is kept as-is. The caller
-     * invokes this for passthrough views only, which have no join/union models, so only the nested chain
-     * is walked.
+     * Whether each bucket of the inner bucketing lies within one bucket of the outer one, given their strides, units,
+     * time zones and offsets in minutes, from the epoch on, as no designated timestamp precedes it. Sub-day buckets
+     * floor on the zone's standard offset, see {@link CommonUtils#floorUtcToLocal}, so they start a whole number of
+     * strides from an origin, as do the days of a zone that converts their local start by one offset. A coarser
+     * bucketing fits them when its stride is a multiple of theirs and each of its starts lies a whole number of their
+     * strides from that origin: a sub-day start by its own origin, and a start of a day or longer by each offset by
+     * which its zone converts its local time, see {@link TimeZoneRules#getLocalTimeOffsetGcd}. Days whose offsets vary,
+     * weeks, months and years fit only the local starts of the same time zone: days under a multiple of days, weeks,
+     * months or years at an offset a whole number of strides apart, weeks under weeks, and months under months and
+     * years, at the same offset.
+     */
+    private static boolean fits(
+            long innerStride,
+            char innerUnit,
+            @Nullable CharSequence innerZone,
+            int innerOffset,
+            long outerStride,
+            char outerUnit,
+            @Nullable CharSequence outerZone,
+            int outerOffset,
+            TimestampDriver driver
+    ) {
+        final TimeZoneRules innerRules = timeZoneRules(innerZone, driver);
+        final TimeZoneRules outerRules = timeZoneRules(outerZone, driver);
+        if (innerRules == null || outerRules == null) {
+            return false;
+        }
+        final long innerShift = driver.fromMinutes(innerOffset);
+        final long outerShift = driver.fromMinutes(outerOffset);
+        final boolean isOuterSubDay = CommonUtils.isSubDayUnit(outerUnit);
+        if (CommonUtils.isFixedAlignedUnit(innerUnit)) {
+            final long length = driver.from(innerStride, innerUnit);
+            if (length <= 0) {
+                return false;
+            }
+            final long outerPeriod = isOuterSubDay || outerUnit == 'd' ? driver.from(outerStride, outerUnit) : driver.fromDays(1);
+            final boolean isInnerSubDay = CommonUtils.isSubDayUnit(innerUnit);
+            if (isInnerSubDay || innerRules.getLocalTimeOffsetGcd(0, innerShift) == 0) {
+                final long origin = innerShift - (isInnerSubDay ? innerRules.getStandardOffset() : innerRules.getOffset(0));
+                if (isOuterSubDay) {
+                    return outerPeriod % length == 0 && Math.floorMod(outerShift - outerRules.getStandardOffset() - origin, length) == 0;
+                }
+                return outerPeriod % length == 0
+                        && outerRules.getLocalTimeOffsetGcd(0, outerShift) % length == 0
+                        && Math.floorMod(outerShift - outerRules.getOffset(0) - origin, length) == 0;
+            }
+            return !isOuterSubDay
+                    && isSameTimeZone(innerZone, innerRules, outerZone, outerRules)
+                    && outerPeriod % length == 0
+                    && Math.floorMod(outerShift - innerShift, length) == 0;
+        }
+        if (outerShift != innerShift || !isSameTimeZone(innerZone, innerRules, outerZone, outerRules)) {
+            return false;
+        }
+        if (innerUnit == 'w') {
+            return outerUnit == 'w' && outerStride % innerStride == 0;
+        }
+        return (outerUnit == 'M' || outerUnit == 'y') && (outerUnit == 'y' ? 12 * outerStride : outerStride) % (innerUnit == 'y' ? 12 * innerStride : innerStride) == 0;
+    }
+
+    // The position of the offset, 3, or time zone, 4, argument of a timestamp_floor() call, or the fallback without one.
+    private static int floorArgumentPosition(FunctionExpression floor, int index, int fallback) {
+        return floor.getArgumentCount() == 5 ? floor.argumentAt(index).getPosition() : fallback;
+    }
+
+    // The interval of a timestamp_floor() call, a constant by its signature.
+    private static CharSequence floorInterval(FunctionExpression floor) {
+        return GenericLexer.unquote(((ConstantExpression) floor.argumentAt(0)).getChars());
+    }
+
+    // The offset text of a timestamp_floor() call, null without one or for NULL; fails for one that is not a constant.
+    private static @Nullable String floorOffset(FunctionExpression floor, int selectTextPosition) throws SqlException {
+        return floor.getArgumentCount() == 5 ? timestampFloorArgument(floor, 3, selectTextPosition) : null;
+    }
+
+    // The time zone of a timestamp_floor() call, null without one or for NULL; fails for one that is not a constant, and
+    // for a timestamp_floor() that floors to the local time of a zone, which a view's grid cannot carry.
+    private static @Nullable String floorTimeZone(FunctionExpression floor, int selectTextPosition) throws SqlException {
+        if (floor.getArgumentCount() != 5) {
+            return null;
+        }
+        final String zone = timestampFloorArgument(floor, 4, selectTextPosition);
+        if (zone != null && TimestampFloorFunctionFactory.NAME.equals(floor.getName())) {
+            final TimeZoneRules rules = MicrosTimestampDriver.INSTANCE.getTimezoneRules(DateLocaleFactory.EN_LOCALE, zone);
+            if (!rules.hasFixedOffset() || rules.getOffset(0) != 0) {
+                throw SqlException.$(selectTextPosition + floor.argumentAt(4).getPosition(),
+                        "timestamp_floor() with a time zone floors to local time, use timestamp_floor_utc() in a materialized view");
+            }
+        }
+        return zone;
+    }
+
+    /**
+     * The id of the column whose timestamp a timestamp_floor call buckets as itself, see {@link #flooredTimestamp}: a
+     * column, or a cast of it to its own type, which keeps its values; -1 for any other floored expression.
+     */
+    private static int flooredColumnId(FunctionExpression floor) {
+        return flooredTimestamp(floor) instanceof ColumnExpression column ? column.getColumnId() : -1;
+    }
+
+    /**
+     * The timestamp that a timestamp_floor call buckets as itself: the argument it floors, or the timestamp under a
+     * DATE cast of it at a grid no finer than a millisecond, which keeps the timestamp's buckets; null when the floor
+     * returns another type than the timestamp's, or floors a DATE cast at a finer grid or at an interval that is not a
+     * constant.
+     */
+    private static @Nullable BoundExpression flooredTimestamp(FunctionExpression floor) {
+        BoundExpression floored = floor.argumentAt(1);
+        if (floored instanceof FunctionExpression cast && SqlKeywords.isCastKeyword(cast.getName()) && floored.getDataType() == ColumnType.DATE) {
+            if (!(floor.argumentAt(0) instanceof ConstantExpression interval) || isSubMillisecondUnit(interval)) {
+                return null;
+            }
+            floored = cast.argumentAt(0);
+        }
+        return floored.getDataType() == floor.getDataType() ? floored : null;
+    }
+
+    /**
+     * The grouping beneath {@code project}, under the sorts, limits and fills between them; null when there is none.
+     */
+    private static GroupingPlan groupingBelow(ProjectPlan project) {
+        LogicalPlan input = project.getChild();
+        while (input instanceof SortPlan || input instanceof LimitPlan || input instanceof FillPlan) {
+            input = input.inputAt(0);
+        }
+        return input instanceof GroupingPlan grouping ? grouping : null;
+    }
+
+    private static boolean isBaseTimestampColumn(
+            ColumnTrace trace,
+            LogicalPlan root,
+            int columnId,
+            TableToken baseTableToken,
+            TableMetadata baseTableMetadata,
+            boolean isPassthrough
+    ) {
+        final int baseColumnIndex = trace.baseColumnIndex(root, columnId, baseTableToken, baseTableMetadata, !isPassthrough);
+        return baseColumnIndex > -1 && baseColumnIndex == baseTableMetadata.getTimestampIndex();
+    }
+
+    /**
+     * Whether the SAMPLE BY buckets a table directly, rather than a joined source or a sub-query.
+     */
+    private static boolean isDirectTableSampleBy(GroupingPlan sampleBy) {
+        LogicalPlan input = sampleBy.getChild();
+        while (input instanceof FilterPlan || input instanceof LatestByPlan) {
+            input = input.inputAt(0);
+        }
+        return input instanceof ScanPlan;
+    }
+
+    /**
+     * Whether a timestamp_floor from argument is NULL or the epoch, which floor from the epoch as the two-argument
+     * form does.
+     */
+    private static boolean isEpochOrNull(BoundExpression from) {
+        return from instanceof ConstantExpression origin
+                && (ColumnType.isNull(origin.getDataType())
+                || ColumnType.isTimestamp(origin.getDataType()) && (origin.getLongValue() == 0 || origin.getLongValue() == Numbers.LONG_NULL));
+    }
+
+    /**
+     * Whether two time zones convert local times alike from the epoch on: the same name, or one offset that each of
+     * them keeps, which UTC, standing for a null zone, does.
+     */
+    private static boolean isSameTimeZone(@Nullable CharSequence zone, TimeZoneRules rules, @Nullable CharSequence other, TimeZoneRules otherRules) {
+        return zone != null && other != null && Chars.equalsIgnoreCase(zone, other)
+                || rules.getLocalTimeOffsetGcd(0, 0) == 0 && otherRules.getLocalTimeOffsetGcd(0, 0) == 0 && rules.getOffset(0) == otherRules.getOffset(0);
+    }
+
+    /**
+     * Whether the constant timestamp_floor interval steps by microseconds or nanoseconds, finer than a DATE holds.
+     */
+    private static boolean isSubMillisecondUnit(ConstantExpression interval) {
+        final CharSequence text = GenericLexer.unquote(interval.getChars());
+        final int unitIndex = TimestampSamplerFactory.periodUnitIndex(text);
+        if (unitIndex < 0) {
+            return false;
+        }
+        final char unit = text.charAt(unitIndex);
+        return unit == 'U' || unit == 'n';
+    }
+
+    private static boolean isTimestampFloor(BoundExpression expression) {
+        return expression instanceof FunctionExpression call
+                && (TimestampFloorFunctionFactory.NAME.equals(call.getName()) || TimestampFloorFromOffsetUtcFunctionFactory.NAME.equals(call.getName()));
+    }
+
+    /**
+     * The plan the next plain select level down from {@code plan} starts at; null below a level that is not plain:
+     * a table, a join, a LATEST ON, an explicit GROUP BY, a SAMPLE BY or a set operation.
+     */
+    private static LogicalPlan nextLevel(LogicalPlan plan) {
+        return switch (plan) {
+            case ProjectPlan _, FilterPlan _, SortPlan _, LimitPlan _, DistinctPlan _, WindowPlan _, FillPlan _ ->
+                    plan.inputAt(0);
+            case AggregatePlan aggregate ->
+                    aggregate.hasExplicitGrouping() || aggregate.getBucketKeyIndex() >= 0 ? null : aggregate.getChild();
+            default -> null;
+        };
+    }
+
+    /**
+     * The id of the column the expression reads as itself; -1 for any other expression.
+     */
+    private static int readColumnId(BoundExpression expression) {
+        return expression instanceof ColumnExpression column && !column.isCast() ? column.getColumnId() : -1;
+    }
+
+    /**
+     * Whether the expression, over {@code input}, reads an aggregate: directly, or through the plain select levels
+     * beneath it.
+     */
+    private static boolean readsAggregate(LogicalPlan input, BoundExpression expression) {
+        if (expression instanceof ColumnExpression column) {
+            return input.getOutput().getColumnIndexById(column.getColumnId()) >= 0 && readsAggregate(input, column.getColumnId());
+        }
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (readsAggregate(input, call.argumentAt(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether column {@code id} of {@code plan} is an aggregate, or computes over one through the plain select
+     * levels beneath; a key of an explicit GROUP BY counts as none, as it does in its select model.
+     */
+    private static boolean readsAggregate(LogicalPlan plan, int id) {
+        while (true) {
+            switch (plan) {
+                case ProjectPlan project -> {
+                    final BoundExpression expression = project.getExpressions().getQuick(project.getOutput().getColumnIndexById(id));
+                    if (!(expression instanceof ColumnExpression column)) {
+                        return readsAggregate(project.getChild(), expression);
+                    }
+                    id = column.getColumnId();
+                    plan = project.getChild();
+                }
+                case GroupingPlan grouping -> {
+                    final int index = grouping.getOutput().getColumnIndexById(id);
+                    if (index >= grouping.getGroupingExpressions().size()) {
+                        return true;
+                    }
+                    if (grouping.hasExplicitGrouping()) {
+                        return false;
+                    }
+                    final BoundExpression key = grouping.getGroupingExpressions().getQuick(index);
+                    if (!(key instanceof ColumnExpression column)) {
+                        return readsAggregate(grouping.getChild(), key);
+                    }
+                    id = column.getColumnId();
+                    plan = grouping.getChild();
+                }
+                case SetOperationPlan operation -> {
+                    id = operation.getLeft().getOutput().getColumnId(operation.getOutput().getColumnIndexById(id));
+                    plan = operation.getLeft();
+                }
+                default -> {
+                    LogicalPlan next = null;
+                    for (int i = 0, n = plan.inputCount(); i < n && next == null; i++) {
+                        final LogicalPlan input = plan.inputAt(i);
+                        if (input != null && input.getOutput().getColumnIndexById(id) >= 0) {
+                            next = input;
+                        }
+                    }
+                    if (next == null) {
+                        return false;
+                    }
+                    plan = next;
+                }
+            }
+        }
+    }
+
+    /**
+     * The text of the constant offset or time zone argument {@code index} of a timestamp_floor call; null for NULL.
+     */
+    private static String timestampFloorArgument(FunctionExpression floor, int index, int selectTextPosition) throws SqlException {
+        if (!(floor.argumentAt(index) instanceof ConstantExpression constant)) {
+            throw SqlException.position(selectTextPosition + floor.argumentAt(index).getPosition()).put(floor.getName())
+                    .put("() in a materialized view requires a constant offset and time zone");
+        }
+        return Chars.toString(constant.getChars());
+    }
+
+    /**
+     * The timestamp_floor call that defines visible column {@code index} of {@code project}: its expression, whose
+     * arguments read the projection's input, or the key of the {@link #groupingBelow grouping beneath it} that the
+     * column reads as spelled, whose arguments read the grouping's input; null for any other column.
+     */
+    private static FunctionExpression timestampFloorCall(ProjectPlan project, int index) {
+        if (!project.getOutput().isVisible(index)) {
+            return null;
+        }
+        final BoundExpression expression = project.getExpressions().getQuick(index);
+        if (isTimestampFloor(expression)) {
+            return (FunctionExpression) expression;
+        }
+        if (!(expression instanceof ColumnExpression column) || column.isCast()) {
+            return null;
+        }
+        final GroupingPlan grouping = groupingBelow(project);
+        if (grouping == null) {
+            return null;
+        }
+        final int keyIndex = grouping.getOutput().getColumnIndexById(column.getColumnId());
+        return keyIndex >= 0 && keyIndex < grouping.getGroupingExpressions().size() && isTimestampFloor(grouping.getGroupingExpressions().getQuick(keyIndex))
+                ? (FunctionExpression) grouping.getGroupingExpressions().getQuick(keyIndex) : null;
+    }
+
+    /**
+     * The rules of the time zone, or of UTC, which null stands for; null for a name that is not a time zone.
+     */
+    private static TimeZoneRules timeZoneRules(@Nullable CharSequence zone, TimestampDriver driver) {
+        if (zone == null) {
+            return UTC_RULES;
+        }
+        try {
+            return driver.getTimezoneRules(DateLocaleFactory.EN_LOCALE, zone);
+        } catch (CairoException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Inherits the base table's SYMBOL index (type, value block capacity, and available covering columns) into
+     * {@code columnModel} when the output column copies an indexed SYMBOL column of the base table. An index the
+     * CREATE statement declared explicitly is kept as-is.
      */
     private static void inheritBaseSymbolColumnIndex(
-            @Nullable ExpressionNode columnNode,
-            @Nullable IQueryModel queryModel,
+            int columnIndex,
+            int position,
             @NotNull CreateTableColumnModel columnModel,
             @NotNull CharSequence outputColumnName,
-            @NotNull CharSequence baseTableName,
             @NotNull TableMetadata baseTableMetadata,
             @NotNull ObjList<String> passthroughColumnNames
     ) {
-        if (columnNode == null || queryModel == null || columnNode.type != ExpressionNode.LITERAL || columnModel.isIndexed()) {
-            return;
-        }
-        final int columnIndex = resolveBaseColumnIndex(columnNode, queryModel, baseTableName, baseTableMetadata, false);
         if (columnIndex < 0
+                || columnModel.isIndexed()
                 || !ColumnType.isSymbol(baseTableMetadata.getColumnType(columnIndex))
                 || !baseTableMetadata.isColumnIndexed(columnIndex)) {
             return;
@@ -1013,7 +1253,7 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         final TableColumnMetadata baseColumnMetadata = baseTableMetadata.getColumnMetadata(columnIndex);
         columnModel.setIndexType(
                 baseColumnMetadata.getIndexType(),
-                columnNode.position,
+                position,
                 baseTableMetadata.getIndexValueBlockCapacity(columnIndex)
         );
         final IntList coveringColumnWriterIndices = baseColumnMetadata.getCoveringColumnIndices();
@@ -1026,152 +1266,11 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
                 if (coveringColumnIndex > -1) {
                     final String coveringOutputColumnName = passthroughColumnNames.getQuick(coveringColumnIndex);
                     if (coveringOutputColumnName != null) {
-                        columnModel.addCoveringColumnName(coveringOutputColumnName, columnNode.position);
+                        columnModel.addCoveringColumnName(coveringOutputColumnName, position);
                     }
                 }
             }
         }
-    }
-
-    // The scratch collections are hasNoAggregates()'s.
-    private static boolean isPassthrough(
-            FunctionFactoryCache functionFactoryCache,
-            IQueryModel queryModel,
-            IntList tmpColumnIndexes,
-            LowerCaseCharSequenceHashSet tmpLiterals,
-            ArrayDeque<ExpressionNode> sqlNodeStack
-    ) {
-        // A non-aggregating projection over a single table (e.g. SELECT * FROM base [WHERE ...]).
-        // The caller has already established there is no SAMPLE BY / timestamp_floor(). Reject anything
-        // whose rows are not 1:1 with the base: a top-level table name / GROUP BY / top-level JOIN / LATEST
-        // ON / UNION here (isNotPlainSelectModel), then the same features on nested models in the walk
-        // below, and any aggregate in a column. (isNotPlainSelectModel does NOT catch DISTINCT or window
-        // functions - the nested-chain walk is what rejects DISTINCT.)
-        if (SqlUtil.isNotPlainSelectModel(queryModel)) {
-            return false;
-        }
-        if (queryModel.getJoinModels().size() > 1) {
-            return false;
-        }
-        // LATEST ON / UNION / GROUP BY / DISTINCT lower onto a NESTED model, which the top-level
-        // isNotPlainSelectModel() check above does not see. Walk the whole nested chain so a DERIVED view
-        // (e.g. SELECT * FROM base LATEST ON ts PARTITION BY k) is NOT misclassified as passthrough: its
-        // rows are not 1:1 with the base, so EXPIRE ROWS physical cleanup must never run on it. DISTINCT
-        // has three shapes to catch: a SELECT_MODEL_DISTINCT model, the isDistinct() flag, and - once
-        // isSqlDistinctGroupByRewriteEnabled() has rewritten DISTINCT to an implicit group-by - a
-        // SELECT_MODEL_GROUP_BY model whose explicit getGroupBy() list is empty. Rejecting every
-        // SELECT_MODEL_GROUP_BY covers that last shape and every other aggregating model; a genuine
-        // aggregating view never reaches here (intervalExpr would be set).
-        for (IQueryModel m = queryModel; m != null; m = m.getNestedModel()) {
-            if (m.getLatestByType() != IQueryModel.LATEST_BY_NONE
-                    || m.getUnionModel() != null
-                    || m.getGroupBy().size() > 0
-                    || m.getJoinModels().size() > 1
-                    || m.isDistinct()
-                    || m.getSelectModelType() == IQueryModel.SELECT_MODEL_DISTINCT
-                    || m.getSelectModelType() == IQueryModel.SELECT_MODEL_GROUP_BY) {
-                return false;
-            }
-        }
-        final ObjList<QueryColumn> cols = queryModel.getBottomUpColumns();
-        for (int i = 0, n = cols.size(); i < n; i++) {
-            if (!hasNoAggregates(functionFactoryCache, queryModel, i, tmpColumnIndexes, tmpLiterals, sqlNodeStack)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // Returns the index of the base table column whose values an expression over the columns of queryModel takes
-    // unchanged, or -1: the expression must be a column reference, which the method follows through the aliases of
-    // nested models down to the base table. With isFloorFollowed, it also follows the floored argument of
-    // timestamp_floor(), whose buckets keep the order and the intervals of the column it floors.
-    private static int resolveBaseColumnIndex(
-            @Nullable ExpressionNode columnNode,
-            @Nullable IQueryModel queryModel,
-            @NotNull CharSequence baseTableName,
-            @NotNull TableMetadata baseTableMetadata,
-            boolean isFloorFollowed
-    ) {
-        if (columnNode == null) {
-            return -1;
-        }
-        if (isFloorFollowed && SqlUtil.isTimestampFloorFunction(columnNode)) {
-            return resolveBaseColumnIndex(
-                    SqlUtil.getTimestampFloorTimestamp(columnNode),
-                    queryModel,
-                    baseTableName,
-                    baseTableMetadata,
-                    true
-            );
-        }
-        if (columnNode.type != ExpressionNode.LITERAL) {
-            return -1;
-        }
-        return resolveBaseColumnIndex(columnNode.token, queryModel, baseTableName, baseTableMetadata, isFloorFollowed);
-    }
-
-    // As above, for a reference to a column of queryModel. The reference may carry the name of the model as a prefix,
-    // as the columns of the master model of a join do, or the name of a model that queryModel joins.
-    private static int resolveBaseColumnIndex(
-            @NotNull CharSequence columnRef,
-            @Nullable IQueryModel queryModel,
-            @NotNull CharSequence baseTableName,
-            @NotNull TableMetadata baseTableMetadata,
-            boolean isFloorFollowed
-    ) {
-        if (queryModel == null) {
-            return -1;
-        }
-        // null under the prefix of another model
-        final CharSequence columnName = resolveColumnName(columnRef, queryModel);
-        if (columnName == null) {
-            final ObjList<IQueryModel> joinModels = queryModel.getJoinModels();
-            for (int i = 1, n = joinModels.size(); i < n; i++) {
-                final IQueryModel joinModel = joinModels.getQuick(i);
-                if (resolveColumnName(columnRef, joinModel) != null) {
-                    return resolveBaseColumnIndex(columnRef, joinModel, baseTableName, baseTableMetadata, isFloorFollowed);
-                }
-            }
-        }
-        if (queryModel.getTableName() != null) {
-            if (columnName != null && Chars.equalsIgnoreCase(queryModel.getTableName(), baseTableName)) {
-                return baseTableMetadata.getColumnIndexQuiet(columnName);
-            }
-            return -1;
-        }
-
-        QueryColumn column = queryModel.getAliasToColumnMap().get(columnRef);
-        if (column == null && columnName != null) {
-            column = queryModel.getAliasToColumnMap().get(columnName);
-        }
-        if (column != null) {
-            return resolveBaseColumnIndex(column.getAst(), queryModel.getNestedModel(), baseTableName, baseTableMetadata, isFloorFollowed);
-        }
-        // a model without a projection of its own, such as the master model of a join, passes its nested model's
-        // columns through
-        return resolveBaseColumnIndex(
-                columnName != null ? columnName : columnRef,
-                queryModel.getNestedModel(),
-                baseTableName,
-                baseTableMetadata,
-                isFloorFollowed
-        );
-    }
-
-    // Returns the name of the column a reference to a column of queryModel names, without the prefix of the model's
-    // name, or null when the reference carries the prefix of another model.
-    private static @Nullable CharSequence resolveColumnName(CharSequence columnRef, IQueryModel queryModel) {
-        final int dotIndex = Chars.indexOfLastUnquoted(columnRef, '.');
-        if (dotIndex > -1) {
-            final CharSequence modelName = queryModel.getName();
-            if (modelName != null && Chars.equalsIgnoreCase(modelName, columnRef, 0, dotIndex)) {
-                return columnRef.subSequence(dotIndex + 1, columnRef.length());
-            }
-        } else {
-            return columnRef;
-        }
-        return null;
     }
 
     private static int resolveDenseColumnIndex(TableMetadata metadata, int writerIndex) {
@@ -1183,12 +1282,24 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         return -1;
     }
 
-    // Where the view's designated timestamp is named in the statement: at TIMESTAMP(...) after the query, or at the
-    // query's column as the parser saw it. A column that only a wildcard of the outermost SELECT carries falls back to
-    // its column in the optimised query, which may be the column a nested SELECT names.
+    private void setPassthroughChunkInterval() {
+        // Refresh range granularity for a passthrough view. It is not an aggregation bucket: incremental
+        // refresh rounds the timestamp ranges the new base transactions touched out to this granularity
+        // and replaces each rounded range in the view. At one microsecond the rounded range matches the
+        // touched range to the microsecond, so a refresh rewrites only the view rows inside it. The
+        // rows-per-query estimate sizes each query step, independently of this granularity.
+        samplingInterval = 1;
+        samplingIntervalUnit = 'U';
+    }
+
+    /**
+     * Where the view's designated timestamp is named in the statement: at TIMESTAMP(...) after the query, or at the
+     * query's column as the parser saw it. A column that only a wildcard of the outermost SELECT carries falls back to
+     * its column in the bound query, which may be the column a nested SELECT names.
+     */
     private int getTimestampPosition(CharSequence timestampName) {
-        if (isTimestampDeclared) {
-            return createTableOperation.getTimestampColumnNamePosition();
+        if (declaredTimestampColumnName != null) {
+            return declaredTimestampColumnNamePosition;
         }
         final int index = columnPositions.keyIndex(timestampName);
         if (index < 0) {
@@ -1197,10 +1308,72 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         return createTableOperation.getSelectTextPosition() + createColumnModelMap.get(timestampName).getColumnNamePos();
     }
 
-    // The checks refresh makes when it fills the listed columns from the query's columns by name, see
-    // MatViewColumnMapping: the view's designated timestamp is listed, with the query's type, and each listed column
-    // the query produces takes the query column's type through the record copier. A listed column the query does not
-    // produce stays NULL, and a query column the list lacks is ignored. Each error points at the listed column's type.
+    /**
+     * Whether a column of the root reads, as a plain column, a table column named {@code timestampName}.
+     */
+    private boolean isTimestampSelected(LogicalPlan root, CharSequence timestampName) {
+        final OutputSchema columns = root.getOutput();
+        for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
+            final ScanPlan scan = columnTrace.of(root, columns.getColumnId(i), null, false);
+            if (scan != null && Chars.equalsIgnoreCase(scan.getOutput().getColumnName(columnTrace.scanColumnIndex(scan)), timestampName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The name of the table column that the SAMPLE BY {@code sampleBy}, directly over a table, buckets; null when it
+     * buckets a computed column.
+     */
+    private @Nullable String sampleByTimestampName(GroupingPlan sampleBy) {
+        final ScanPlan scan = columnTrace.of(sampleBy.getChild(), sampleBy.getTimestampColumnId(), null, false);
+        return scan != null ? Chars.toString(scan.getOutput().getColumnName(columnTrace.scanColumnIndex(scan))) : null;
+    }
+
+    private void updateMatViewTablePartitionBy(int timestampType, int basePartitionBy) throws SqlException {
+        // Check if PARTITION BY wasn't specified in SQL, so that we need
+        // to assign it based on the sampling interval.
+        if (createTableOperation.getPartitionBy() == PartitionBy.NONE) {
+            if (passthrough) {
+                // Mirror the base table's partitioning so refresh REPLACE_RANGE and expiry DROP/REPLACE
+                // align to base partitions and per-partition row counts match the base.
+                final int viewPartitionBy = basePartitionBy != PartitionBy.NONE ? basePartitionBy : PartitionBy.DAY;
+                createTableOperation.setPartitionBy(viewPartitionBy);
+                final int ttlHoursOrMonths = createTableOperation.getTtlHoursOrMonths();
+                if (ttlHoursOrMonths != 0) {
+                    PartitionBy.validateTtlGranularity(viewPartitionBy, ttlHoursOrMonths, createTableOperation.getTtlPosition());
+                }
+                return;
+            }
+            TimestampDriver timestampDriver = ColumnType.getTimestampDriver(timestampType);
+            final TimestampSampler timestampSampler = TimestampSamplerFactory.getInstance(
+                    timestampDriver,
+                    samplingInterval,
+                    samplingIntervalUnit,
+                    0
+            );
+            final long approxBucket = timestampSampler.getApproxBucketSize();
+            final int partitionBy = approxBucket > timestampDriver.fromHours(1) ? PartitionBy.YEAR
+                    : approxBucket > timestampDriver.fromMinutes(1) ? PartitionBy.MONTH
+                      : PartitionBy.DAY;
+            createTableOperation.setPartitionBy(partitionBy);
+            final int ttlHoursOrMonths = createTableOperation.getTtlHoursOrMonths();
+            if (ttlHoursOrMonths != 0) {
+                // Don't forget to validate TTL against PARTITION BY. Negative values are
+                // months-based TTL; validateTtlGranularity handles both signs.
+                PartitionBy.validateTtlGranularity(partitionBy, ttlHoursOrMonths, createTableOperation.getTtlPosition());
+            }
+        }
+    }
+
+    /**
+     * The checks refresh makes when it fills the listed columns from the query's columns by name, see
+     * {@link io.questdb.cairo.mv.MatViewColumnMapping}: the view's designated timestamp is listed, with the query's
+     * type, and each listed column the query produces takes the query column's type through the record copier. A
+     * listed column the query does not produce stays NULL, and a query column the list lacks is ignored. Each error
+     * points at the listed column's type.
+     */
     private void validateColumnList(RecordMetadata selectMetadata, CharSequence timestampName) throws SqlException {
         assert columnListMetadata != null && columnListTypePositions != null;
         final int listedTimestampIndex = columnListMetadata.getColumnIndexQuiet(timestampName);
@@ -1241,49 +1414,555 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         columnListMetadata.setTimestampIndex(listedTimestampIndex);
     }
 
-    private void setPassthroughChunkInterval() {
-        // Refresh range granularity for a passthrough view. It is not an aggregation bucket: incremental
-        // refresh rounds the timestamp ranges the new base transactions touched out to this granularity
-        // and replaces each rounded range in the view. At one microsecond the rounded range matches the
-        // touched range to the microsecond, so a refresh rewrites only the view rows inside it. The
-        // rows-per-query estimate sizes each query step, independently of this granularity.
-        samplingInterval = 1;
-        samplingIntervalUnit = 'U';
+    /**
+     * Traces a column of a plan down to the column of a table scan that it reads as itself, see {@link #of}.
+     */
+    private static final class ColumnTrace {
+        // the id of the scan column the last trace reached
+        private int scanColumnId;
+
+        /**
+         * The base table column that column {@code columnId} of {@code root} reads as itself, see {@link #of}; -1
+         * when it reads none.
+         */
+        int baseColumnIndex(
+                LogicalPlan root,
+                int columnId,
+                TableToken baseTableToken,
+                TableMetadata baseTableMetadata,
+                boolean isFloorFollowed
+        ) {
+            final ScanPlan scan = of(root, columnId, null, isFloorFollowed);
+            if (scan == null || !scan.getTableToken().equals(baseTableToken)) {
+                return -1;
+            }
+            return baseTableMetadata.getColumnIndexQuiet(scan.getOutput().getColumnName(scanColumnIndex(scan)));
+        }
+
+        /**
+         * The scan whose column, left in {@link #scanColumnId}, column {@code id} of {@code plan} reads as a plain
+         * column: through projections and grouping keys that copy it, the SAMPLE BY bucket key that floors the
+         * timestamp, joins and set operations (the right branch first), and, with {@code isFloorFollowed}, the floored
+         * timestamp of each timestamp_floor() call of a projection or a grouping key on the way, see
+         * {@link #flooredTimestamp}, as an aggregating view's buckets read it; null when a computation, a
+         * timestamp_floor() call without {@code isFloorFollowed} included, defines the column. Each SAMPLE BY whose
+         * bucket the column reads through, and each timestamp_floor() call it follows, goes to {@code nested} in the
+         * order the trace meets them, unless it is null.
+         */
+        ScanPlan of(LogicalPlan plan, int id, @Nullable NestedBucketings nested, boolean isFloorFollowed) {
+            while (true) {
+                switch (plan) {
+                    case ScanPlan scan -> {
+                        scanColumnId = id;
+                        return scan;
+                    }
+                    case ProjectPlan project -> {
+                        final BoundExpression expression = project.getExpressions().getQuick(project.getOutput().getColumnIndexById(id));
+                        id = isFloorFollowed && isTimestampFloor(expression)
+                                ? followedFloorColumnId((FunctionExpression) expression, nested)
+                                : readColumnId(expression);
+                        if (id < 0) {
+                            return null;
+                        }
+                        plan = project.getChild();
+                    }
+                    case GroupingPlan grouping -> {
+                        final int index = grouping.getOutput().getColumnIndexById(id);
+                        if (index >= grouping.getGroupingExpressions().size()) {
+                            return null;
+                        }
+                        if (id == bucketColumnId(grouping)) {
+                            if (nested != null) {
+                                nested.addSampleBy(grouping);
+                            }
+                            id = grouping.getTimestampColumnId();
+                        } else {
+                            final BoundExpression key = grouping.getGroupingExpressions().getQuick(index);
+                            id = isFloorFollowed && isTimestampFloor(key)
+                                    ? followedFloorColumnId((FunctionExpression) key, nested)
+                                    : readColumnId(key);
+                            if (id < 0) {
+                                return null;
+                            }
+                        }
+                        plan = grouping.getChild();
+                    }
+                    case SetOperationPlan operation -> {
+                        final int index = operation.getOutput().getColumnIndexById(id);
+                        final int nestedCount = nested != null ? nested.size() : 0;
+                        final ScanPlan right = of(operation.getRight(), operation.getRight().getOutput().getColumnId(index), nested, isFloorFollowed);
+                        if (right != null) {
+                            return right;
+                        }
+                        // the left branch is the one the column reads through
+                        if (nested != null) {
+                            nested.truncate(nestedCount);
+                        }
+                        id = operation.getLeft().getOutput().getColumnId(index);
+                        plan = operation.getLeft();
+                    }
+                    default -> {
+                        LogicalPlan next = null;
+                        for (int i = 0, n = plan.inputCount(); i < n && next == null; i++) {
+                            final LogicalPlan input = plan.inputAt(i);
+                            if (input != null && input.getOutput().getColumnIndexById(id) >= 0) {
+                                next = input;
+                            }
+                        }
+                        if (next == null) {
+                            return null;
+                        }
+                        plan = next;
+                    }
+                }
+            }
+        }
+
+        /**
+         * The index, in {@code scan}, of the column the last trace that reached the scan ended at.
+         */
+        int scanColumnIndex(ScanPlan scan) {
+            return scan.getOutput().getColumnIndexById(scanColumnId);
+        }
+
+        private static int followedFloorColumnId(FunctionExpression floor, @Nullable NestedBucketings nested) {
+            if (nested != null) {
+                nested.addFloor(floor);
+            }
+            return flooredColumnId(floor);
+        }
     }
 
-    private void updateMatViewTablePartitionBy(int timestampType, int basePartitionBy) throws SqlException {
-        // Check if PARTITION BY wasn't specified in SQL, so that we need
-        // to assign it based on the sampling interval.
-        if (createTableOperation.getPartitionBy() == PartitionBy.NONE) {
-            if (passthrough) {
-                // Mirror the base table's partitioning so refresh REPLACE_RANGE and expiry DROP/REPLACE
-                // align to base partitions and per-partition row counts match the base.
-                final int viewPartitionBy = basePartitionBy != PartitionBy.NONE ? basePartitionBy : PartitionBy.DAY;
-                createTableOperation.setPartitionBy(viewPartitionBy);
-                final int ttlHoursOrMonths = createTableOperation.getTtlHoursOrMonths();
-                if (ttlHoursOrMonths != 0) {
-                    PartitionBy.validateTtlGranularity(viewPartitionBy, ttlHoursOrMonths, createTableOperation.getTtlPosition());
+    /**
+     * The bucketings below a view's grid that its timestamp reads through, in the order a {@link ColumnTrace} meets
+     * them: at each index, a nested SAMPLE BY or a timestamp_floor() call.
+     */
+    private static final class NestedBucketings implements Mutable {
+        // at each index, the timestamp_floor() call, or null for a SAMPLE BY
+        private final ObjList<FunctionExpression> floors = new ObjList<>();
+        // at each index, the SAMPLE BY, or null for a timestamp_floor() call
+        private final ObjList<GroupingPlan> sampleBys = new ObjList<>();
+
+        @Override
+        public void clear() {
+            floors.clear();
+            sampleBys.clear();
+        }
+
+        void addFloor(FunctionExpression floor) {
+            floors.add(floor);
+            sampleBys.add(null);
+        }
+
+        void addSampleBy(GroupingPlan sampleBy) {
+            floors.add(null);
+            sampleBys.add(sampleBy);
+        }
+
+        @Nullable
+        FunctionExpression floorAt(int index) {
+            return floors.getQuick(index);
+        }
+
+        @Nullable
+        GroupingPlan sampleByAt(int index) {
+            return sampleBys.getQuick(index);
+        }
+
+        int size() {
+            return floors.size();
+        }
+
+        void truncate(int size) {
+            floors.setPos(size);
+            sampleBys.setPos(size);
+        }
+    }
+
+    /**
+     * The bucket grid of a materialized view's bound query, which CREATE MATERIALIZED VIEW stores in the view's
+     * definition and ALTER MATERIALIZED VIEW ... AS must keep: the SAMPLE BY whose bucket the query selects, or else
+     * the timestamp_floor() that spells a column of the query, with its interval, time zone and offset, fitted to the
+     * nested SAMPLE BYs and timestamp_floor() calls the view's timestamp reads through. A passthrough query has none. {@link #find} finds the grid,
+     * and {@link #read} reads it. Positions count from the start of the query's text.
+     */
+    public static final class SamplingGrid {
+        private final NestedBucketings nestedBucketings = new NestedBucketings();
+        private final ColumnTrace trace = new ColumnTrace();
+        // the index of the last root column that copies the bucket of the SAMPLE BY, or -1
+        private int bucketIndex = -1;
+        private FunctionExpression floor;
+        private int floorIndex;
+        private ProjectPlan floorLevel;
+        private long interval;
+        private int intervalPosition;
+        // the position of the first TIME ZONE or WITH OFFSET that is not a constant, or -1, see sampleByAlignmentText()
+        private int nonConstantAlignmentPosition = -1;
+        private LogicalPlan root;
+        private GroupingPlan sampleBy;
+        private String timeZone;
+        private String timeZoneOffset = ZERO_OFFSET;
+        private int timeZoneOffsetPosition;
+        private int timeZonePosition;
+        private char unit;
+
+        /**
+         * Fails unless the grid {@link #read} read {@link #hasConstantAlignment() has a constant alignment}, at the
+         * first TIME ZONE or WITH OFFSET that is not a constant.
+         *
+         * @param selectTextPosition the position of the query's text in the statement
+         */
+        public void checkConstantAlignment(int selectTextPosition) throws SqlException {
+            if (nonConstantAlignmentPosition > -1) {
+                throw SqlException.position(selectTextPosition + nonConstantAlignmentPosition)
+                        .put("SAMPLE BY in a materialized view requires a constant offset and time zone");
+            }
+        }
+
+        public void clear() {
+            nestedBucketings.clear();
+            bucketIndex = -1;
+            floor = null;
+            floorIndex = 0;
+            floorLevel = null;
+            interval = 0;
+            intervalPosition = 0;
+            nonConstantAlignmentPosition = -1;
+            root = null;
+            sampleBy = null;
+            timeZone = null;
+            timeZoneOffset = ZERO_OFFSET;
+            timeZoneOffsetPosition = 0;
+            timeZonePosition = 0;
+            unit = 0;
+        }
+
+        /**
+         * Finds the grid of the query whose bound plan {@code root} is, without reading it: the first SAMPLE BY, plain
+         * select levels down from the root, whose bucket a root column copies, or else the first timestamp_floor() that
+         * spells a visible column of such a level, unless it is the key of a SAMPLE BY whose bucket no root column
+         * copies. A refresh recomputes the view's rows by the buckets of its designated timestamp, so with
+         * {@code timestampName}, the root column that is to be that timestamp, a bucket or a timestamp_floor() that the
+         * column copies comes first; the view's timestamp must read through the grid, see {@link #isBucketedByGrid}.
+         * Returns false when the query has neither.
+         *
+         * @param timestampName the view's designated timestamp when the statement names it, or null to find the grid
+         *                      that names it, see {@link #getTimestampColumnName}
+         */
+        public boolean find(LogicalPlan root, @Nullable CharSequence timestampName) {
+            final int timestampIndex = timestampName != null ? root.getOutput().getColumnIndexQuiet(timestampName) : -1;
+            return timestampIndex > -1 && find(root, timestampIndex) || find(root, -1);
+        }
+
+        public long getInterval() {
+            return interval;
+        }
+
+        public int getIntervalPosition() {
+            return intervalPosition;
+        }
+
+        /**
+         * The name of the column that CREATE MATERIALIZED VIEW without a TIMESTAMP clause makes the view's designated
+         * timestamp in place of the query's own: the root column that copies the SAMPLE BY bucket, or else the column
+         * the timestamp_floor() spells; null when the query takes its own, or has no grid.
+         */
+        public @Nullable String getTimestampColumnName() {
+            if (sampleBy != null) {
+                return bucketIndex >= 0 ? Chars.toString(root.getOutput().getColumnName(bucketIndex)) : null;
+            }
+            return floor != null ? Chars.toString(floorLevel.getOutput().getColumnName(floorIndex)) : null;
+        }
+
+        public @Nullable String getTimeZone() {
+            return timeZone;
+        }
+
+        public String getTimeZoneOffset() {
+            return timeZoneOffset;
+        }
+
+        public int getTimeZoneOffsetPosition() {
+            return timeZoneOffsetPosition;
+        }
+
+        public int getTimeZonePosition() {
+            return timeZonePosition;
+        }
+
+        public char getUnit() {
+            return unit;
+        }
+
+        /**
+         * Returns false when a TIME ZONE or WITH OFFSET of the grid, or of a nested SAMPLE BY it fits, is not a
+         * constant, once {@link #read} read the grid: its time zone and offset are then unknown.
+         */
+        public boolean hasConstantAlignment() {
+            return nonConstantAlignmentPosition < 0;
+        }
+
+        /**
+         * Whether column {@code columnId} of the root reads through the grid {@link #find} found before any other
+         * bucketing, see {@link ColumnTrace#of}. A refresh recomputes the view's rows by the grid's buckets, so the
+         * view's designated timestamp must take its buckets from the grid, which fits those beneath it, see
+         * {@link #read}; a timestamp bucketed otherwise, or not at all, would leave rows of a recomputed bucket behind.
+         */
+        public boolean isBucketedByGrid(int columnId) {
+            try {
+                trace.of(root, columnId, nestedBucketings, true);
+                if (nestedBucketings.size() == 0) {
+                    return false;
                 }
+                // the trace meets a SAMPLE BY by its bucket, which a grid floor found as the SAMPLE BY's key is
+                final GroupingPlan first = nestedBucketings.sampleByAt(0);
+                if (first != null) {
+                    return first == sampleBy || floor != null && bucketKey(first) == floor;
+                }
+                return nestedBucketings.floorAt(0) == floor;
+            } finally {
+                nestedBucketings.clear();
+            }
+        }
+
+        /**
+         * Reads the interval, time zone and offset of the grid {@link #find} found, and fits them to the nested
+         * bucketings, see {@link #fitNestedBucketings}. Raises for a timestamp_floor() whose grid the view's definition
+         * cannot carry, see {@link #readTimestampFloorAlignment}, and for a nested bucketing that does not fit.
+         *
+         * @param selectTextPosition the position of the query's text in the statement, for errors
+         */
+        public void read(SqlExecutionContext executionContext, TableToken baseTableToken, int selectTextPosition) throws SqlException {
+            assert sampleBy != null || floor != null;
+            if (floor != null) {
+                final CharSequence text = floorInterval(floor);
+                interval = TimestampSamplerFactory.parsePeriodStride(text, selectTextPosition + intervalPosition);
+                unit = text.charAt(TimestampSamplerFactory.periodUnitIndex(text));
+                final LogicalPlan floorInput = floor == floorLevel.getExpressions().getQuick(floorIndex)
+                        ? floorLevel.getChild()
+                        : groupingBelow(floorLevel).getChild();
+                final int flooredColumnId = readTimestampFloorAlignment(executionContext, floorInput, baseTableToken, selectTextPosition);
+                fitNestedBucketings(floorInput, flooredColumnId, selectTextPosition);
+            } else {
+                interval = sampleBy.getStride();
+                unit = sampleBy.getPeriodUnit();
+                readSampleByAlignment(sampleBy);
+                fitNestedBucketings(sampleBy.getChild(), sampleBy.getTimestampColumnId(), selectTextPosition);
+            }
+        }
+
+        /**
+         * Finds the grid as {@link #find(LogicalPlan, CharSequence)} does, among the bucketings that root column
+         * {@code timestampIndex} copies, or among all of them when it is -1.
+         */
+        private boolean find(LogicalPlan root, int timestampIndex) {
+            clear();
+            this.root = root;
+            final int timestampId = timestampIndex > -1 ? root.getOutput().getColumnId(timestampIndex) : -1;
+            sampleBy = findSampleBy(root);
+            if (sampleBy != null) {
+                if (timestampIndex < 0) {
+                    bucketIndex = copyingColumnIndex(root, sampleBy, bucketColumnId(sampleBy));
+                } else if (copiesColumn(root, timestampId, sampleBy, bucketColumnId(sampleBy))) {
+                    bucketIndex = timestampIndex;
+                }
+            }
+            if (bucketIndex < 0) {
+                for (LogicalPlan level = root; level != null && floor == null; level = nextLevel(level)) {
+                    if (level instanceof ProjectPlan project) {
+                        for (int i = 0, n = project.getExpressions().size(); i < n && floor == null; i++) {
+                            if (timestampIndex < 0 || copiesColumn(root, timestampId, project, project.getOutput().getColumnId(i))) {
+                                floor = timestampFloorCall(project, i);
+                                floorLevel = project;
+                                floorIndex = i;
+                            }
+                        }
+                    }
+                }
+                if (sampleBy != null && floor != null && floor == bucketKey(sampleBy)) {
+                    floor = null;
+                } else if (floor != null || timestampIndex > -1) {
+                    sampleBy = null;
+                }
+            }
+            if (sampleBy != null) {
+                intervalPosition = sampleBy.getPeriodPosition();
+            } else if (floor != null) {
+                intervalPosition = floor.argumentAt(0).getPosition();
+            }
+            timeZonePosition = intervalPosition;
+            timeZoneOffsetPosition = intervalPosition;
+            return sampleBy != null || floor != null;
+        }
+
+        /**
+         * Fits the grid to a nested bucketing: each of its buckets must lie within a grid bucket, as a refresh
+         * recomputes whole grid buckets, see {@link #fits}, or else it becomes the grid, when each of its buckets holds
+         * whole grid buckets, as the bucketing above it then keeps its bucket starts. Raises for a nested bucketing
+         * whose buckets do neither, and for an offset that is not one.
+         *
+         * @param kind the nested bucketing's name for the error: SAMPLE BY, or the timestamp_floor() call's
+         */
+        private void fitNested(
+                CharSequence kind,
+                long stride,
+                char nestedUnit,
+                @Nullable String zone,
+                @Nullable String offsetText,
+                int periodPosition,
+                int zonePosition,
+                int offsetPosition,
+                TimestampDriver driver,
+                int selectTextPosition
+        ) throws SqlException {
+            final long nestedOffset = offsetText != null ? Dates.parseOffset(offsetText) : 0;
+            final long gridOffset = Dates.parseOffset(timeZoneOffset);
+            if (nestedOffset != Numbers.LONG_NULL && gridOffset != Numbers.LONG_NULL) {
+                final int nestedMinutes = Numbers.decodeLowInt(nestedOffset);
+                final int gridMinutes = Numbers.decodeLowInt(gridOffset);
+                if (fits(stride, nestedUnit, zone, nestedMinutes, interval, unit, timeZone, gridMinutes, driver)) {
+                    return;
+                }
+                if (fits(interval, unit, timeZone, gridMinutes, stride, nestedUnit, zone, nestedMinutes, driver)) {
+                    interval = stride;
+                    unit = nestedUnit;
+                    timeZone = zone;
+                    timeZoneOffset = offsetText != null ? offsetText : ZERO_OFFSET;
+                    intervalPosition = periodPosition;
+                    timeZonePosition = zonePosition;
+                    timeZoneOffsetPosition = offsetPosition;
+                    return;
+                }
+            }
+            throw SqlException.position(selectTextPosition + periodPosition)
+                    .put("the materialized view's sampling interval and a nested ").put(kind)
+                    .put(" interval must have aligned buckets, one evenly dividing the other");
+        }
+
+        /**
+         * Fits the grid to the bucketings whose bucket column {@code timestampId} of {@code input}, the view's
+         * timestamp, reads through, see {@link ColumnTrace#of}: nested SAMPLE BYs and timestamp_floor() calls, each
+         * by {@link #fitNested}. Raises for a nested timestamp_floor() whose grid a view's definition cannot carry, as
+         * {@link #readTimestampFloorAlignment} does for the grid's own. Fits nothing once a time zone or offset of the
+         * grid or of a nested SAMPLE BY is not a constant, see {@link #sampleByAlignmentText}, and for a
+         * timestamp_floor() that does not floor the base table's designated timestamp, see
+         * {@link #readTimestampFloorAlignment}.
+         */
+        private void fitNestedBucketings(LogicalPlan input, int timestampId, int selectTextPosition) throws SqlException {
+            if (nonConstantAlignmentPosition > -1 || timestampId < 0) {
                 return;
             }
-            TimestampDriver timestampDriver = ColumnType.getTimestampDriver(timestampType);
-            final TimestampSampler timestampSampler = TimestampSamplerFactory.getInstance(
-                    timestampDriver,
-                    samplingInterval,
-                    samplingIntervalUnit,
-                    0
-            );
-            final long approxBucket = timestampSampler.getApproxBucketSize();
-            final int partitionBy = approxBucket > timestampDriver.fromHours(1) ? PartitionBy.YEAR
-                    : approxBucket > timestampDriver.fromMinutes(1) ? PartitionBy.MONTH
-                      : PartitionBy.DAY;
-            createTableOperation.setPartitionBy(partitionBy);
-            final int ttlHoursOrMonths = createTableOperation.getTtlHoursOrMonths();
-            if (ttlHoursOrMonths != 0) {
-                // Don't forget to validate TTL against PARTITION BY. Negative values are
-                // months-based TTL; validateTtlGranularity handles both signs.
-                PartitionBy.validateTtlGranularity(partitionBy, ttlHoursOrMonths, createTableOperation.getTtlPosition());
+            try {
+                trace.of(input, timestampId, nestedBucketings, true);
+                for (int i = 0, n = nestedBucketings.size(); i < n; i++) {
+                    final GroupingPlan nestedSampleBy = nestedBucketings.sampleByAt(i);
+                    if (nestedSampleBy != null) {
+                        final String offsetText = sampleByAlignmentText(nestedSampleBy.getOffset());
+                        final String zone = sampleByAlignmentText(nestedSampleBy.getTimezone());
+                        if (nonConstantAlignmentPosition > -1) {
+                            return;
+                        }
+                        final int periodPosition = nestedSampleBy.getPeriodPosition();
+                        fitNested(
+                                "SAMPLE BY",
+                                nestedSampleBy.getStride(),
+                                nestedSampleBy.getPeriodUnit(),
+                                zone,
+                                offsetText,
+                                periodPosition,
+                                alignmentPosition(nestedSampleBy.getTimezone(), periodPosition),
+                                alignmentPosition(nestedSampleBy.getOffset(), periodPosition),
+                                ColumnType.getTimestampDriver(nestedSampleBy.getOutput().getColumnType(nestedSampleBy.getBucketKeyIndex())),
+                                selectTextPosition
+                        );
+                    } else {
+                        final FunctionExpression nestedFloor = nestedBucketings.floorAt(i);
+                        assert nestedFloor != null;
+                        checkFloorOrigin(nestedFloor, selectTextPosition);
+                        final String offsetText = floorOffset(nestedFloor, selectTextPosition);
+                        final String zone = floorTimeZone(nestedFloor, selectTextPosition);
+                        final CharSequence period = floorInterval(nestedFloor);
+                        final int periodPosition = nestedFloor.argumentAt(0).getPosition();
+                        fitNested(
+                                nestedFloor.getName() + "()",
+                                TimestampSamplerFactory.parsePeriodStride(period, selectTextPosition + periodPosition),
+                                period.charAt(TimestampSamplerFactory.periodUnitIndex(period)),
+                                zone,
+                                offsetText,
+                                periodPosition,
+                                floorArgumentPosition(nestedFloor, 4, periodPosition),
+                                floorArgumentPosition(nestedFloor, 3, periodPosition),
+                                ColumnType.getTimestampDriver(nestedFloor.getDataType()),
+                                selectTextPosition
+                        );
+                    }
+                }
+            } finally {
+                nestedBucketings.clear();
             }
+        }
+
+        /**
+         * Reads the TIME ZONE and WITH OFFSET of the SAMPLE BY the view samples by into the grid's time zone and offset.
+         */
+        private void readSampleByAlignment(GroupingPlan sampleBy) {
+            final String offsetText = sampleByAlignmentText(sampleBy.getOffset());
+            if (offsetText != null) {
+                timeZoneOffset = offsetText;
+            }
+            timeZone = sampleByAlignmentText(sampleBy.getTimezone());
+            timeZonePosition = alignmentPosition(sampleBy.getTimezone(), intervalPosition);
+            timeZoneOffsetPosition = alignmentPosition(sampleBy.getOffset(), intervalPosition);
+        }
+
+        /**
+         * Reads the bucket grid of the timestamp_floor call, whose arguments read {@code floorInput}, into the grid's
+         * time zone and offset, the way SAMPLE BY carries TIME ZONE and WITH OFFSET, and returns the id of the column of
+         * {@code floorInput} it floors: the base table's designated timestamp, read as itself, see
+         * {@link #flooredTimestamp}, or through the nested bucketings {@link #fitNestedBucketings} fits. Returns -1 for a call that floors anything else, which the view's timestamp then
+         * does not bucket, see {@link #isBaseTimestampColumn}: CREATE MATERIALIZED VIEW and ALTER MATERIALIZED VIEW ...
+         * AS refuse it with {@link #AGGREGATING_TIMESTAMP_ERROR} once they know the query's designated timestamp. Raises
+         * for a grid the definition cannot carry: a from origin other than the epoch, which every timestamp before it
+         * floors to; an offset or time zone that is not a constant; or a time zone other than UTC on timestamp_floor,
+         * which floors to local time.
+         */
+        private int readTimestampFloorAlignment(
+                SqlExecutionContext sqlExecutionContext,
+                LogicalPlan floorInput,
+                TableToken baseTableToken,
+                int selectTextPosition
+        ) throws SqlException {
+            final int readId = flooredColumnId(floor);
+            final ScanPlan scan = readId > -1 ? trace.of(floorInput, readId, null, true) : null;
+            final boolean isBaseTimestamp = scan != null && scan.getTableToken().equals(baseTableToken)
+                    && Chars.equalsIgnoreCase(scan.getOutput().getColumnName(trace.scanColumnIndex(scan)), baseTimestampName(sqlExecutionContext, baseTableToken));
+            if (isBaseTimestamp) {
+                checkFloorOrigin(floor, selectTextPosition);
+            }
+            final String offset = floorOffset(floor, selectTextPosition);
+            if (offset != null) {
+                timeZoneOffset = offset;
+            }
+            timeZone = floorTimeZone(floor, selectTextPosition);
+            timeZoneOffsetPosition = floorArgumentPosition(floor, 3, intervalPosition);
+            timeZonePosition = floorArgumentPosition(floor, 4, intervalPosition);
+            return isBaseTimestamp ? readId : -1;
+        }
+
+        /**
+         * The text of the constant TIME ZONE or WITH OFFSET {@code value} of a SAMPLE BY, the grid's or a nested one;
+         * null for none or NULL. The first value that is not a constant leaves its position in
+         * {@link #nonConstantAlignmentPosition}, which CREATE MATERIALIZED VIEW and ALTER MATERIALIZED VIEW ... AS reject
+         * once the compiler has rejected a non-deterministic one, see {@link #checkConstantAlignment}.
+         */
+        private String sampleByAlignmentText(BoundExpression value) {
+            if (value instanceof ConstantExpression constant) {
+                return Chars.toString(constant.getChars());
+            }
+            if (value != null && nonConstantAlignmentPosition < 0) {
+                nonConstantAlignmentPosition = value.getPosition();
+            }
+            return null;
         }
     }
 }

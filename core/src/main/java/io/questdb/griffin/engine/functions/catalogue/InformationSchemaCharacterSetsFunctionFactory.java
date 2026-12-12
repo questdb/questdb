@@ -52,6 +52,11 @@ public class InformationSchemaCharacterSetsFunctionFactory implements FunctionFa
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
         return true;
     }
@@ -64,7 +69,7 @@ public class InformationSchemaCharacterSetsFunctionFactory implements FunctionFa
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new CursorFunction(new CharSetsCursorFactory());
+        return new CursorFunction(new CharSetsCursorFactory(), true);
     }
 
     private static class CharSetsCursorFactory extends AbstractRecordCursorFactory {

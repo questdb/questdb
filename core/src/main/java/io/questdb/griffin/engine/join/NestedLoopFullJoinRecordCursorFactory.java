@@ -27,7 +27,8 @@ package io.questdb.griffin.engine.join;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.RecordIdSink;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.SingleColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
@@ -66,14 +67,13 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
     ) {
         super(metadata, null, masterFactory, slaveFactory);
         this.filter = filter;
-        Map matchIdsMap = null;
         try {
-            matchIdsMap = MapFactory.createUnorderedMap(configuration, RecordIdSink.RECORD_ID_COLUMN_TYPE, ArrayColumnTypes.EMPTY, false, false);
-            this.cursor = new NestedLoopFullRecordCursor(columnSplit, filter, matchIdsMap, masterNullRecord, slaveNullRecord);
-        } catch (Throwable e) {
-            Misc.free(matchIdsMap);
-            close();
-            throw e;
+            // the map allocates nothing until the cursor's of() reopens it with the query's memory tracker
+            final Map matchedSlaveRows = MapFactory.createUnorderedMap(configuration, new SingleColumnType(ColumnType.LONG), ArrayColumnTypes.EMPTY, false, false);
+            this.cursor = new NestedLoopFullRecordCursor(columnSplit, filter, matchedSlaveRows, masterNullRecord, slaveNullRecord);
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
         }
     }
 
@@ -94,7 +94,7 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
         } catch (Throwable ex) {
             Misc.free(masterCursor);
             Misc.free(slaveCursor);
-            // of() reopens the match-ids map before it assigns the master/slave cursors, so a
+            // of() reopens the matched-row map before it assigns the master/slave cursors, so a
             // breach there leaves them unset; close() frees the map and resets isOpen for reuse.
             Misc.free(cursor);
             throw ex;
@@ -137,41 +137,61 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    /**
+     * Replays the slave from the top for every master row, so the position of a slave row within a pass identifies
+     * it; a map of those positions records the slave rows a master row matched, and grows with the matches only.
+     */
     private static class NestedLoopFullRecordCursor extends AbstractJoinCursor {
         private final Function filter;
         private final JoinSymbolTableSource filterSymbolTableSource;
-        private final Map matchIdsMap;
+        private final Map matchedSlaveRows;
         private final FullOuterJoinRecord record;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean isMasterHasNextPending;
         private boolean isMatch;
         private boolean isOpen;
         private boolean masterHasNext;
-        private Record slaveRecord;
+        private long slaveRowIndex;
 
-        public NestedLoopFullRecordCursor(int columnSplit, Function filter, Map matchIdsMap, Record masterNullRecord, Record slaveNullRecord) {
+        public NestedLoopFullRecordCursor(int columnSplit, Function filter, Map matchedSlaveRows, Record masterNullRecord, Record slaveNullRecord) {
             super(columnSplit);
+            this.matchedSlaveRows = matchedSlaveRows;
             this.record = new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
             this.filter = filter;
             this.filterSymbolTableSource = new JoinSymbolTableSource(columnSplit);
             this.isMatch = false;
-            this.matchIdsMap = matchIdsMap;
             isOpen = false;
         }
 
         @Override
         public void close() {
+            Throwable failure = null;
             if (isOpen) {
-                super.close();
-                Misc.free(matchIdsMap);
                 isOpen = false;
+                try {
+                    super.close();
+                } catch (Throwable th) {
+                    failure = th;
+                }
+                failure = Misc.freeBestEffort(failure, matchedSlaveRows);
+                failure = Function.cursorClosedBestEffort(failure, filter);
             }
-            filter.cursorClosed();
+            CairoException.rethrowCleanupFailure(failure);
         }
 
         @Override
         public Record getRecord() {
             return record;
+        }
+
+        @Override
+        protected boolean isMasterNullExtended() {
+            return true;
+        }
+
+        @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
         }
 
         @Override
@@ -186,9 +206,7 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
                 if (!masterHasNext) {
                     while (slaveCursor.hasNext()) {
                         circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                        MapKey keys = matchIdsMap.withKey();
-                        keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
-                        if (keys.findValue() == null) {
+                        if (!isMatched(slaveRowIndex++)) {
                             record.hasMaster(false);
                             return true;
                         }
@@ -198,10 +216,9 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
 
                 while (slaveCursor.hasNext()) {
                     circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                    final long slaveRow = slaveRowIndex++;
                     if (filter.getBool(record)) {
-                        MapKey keys = matchIdsMap.withKey();
-                        keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
-                        keys.createValue();
+                        markMatched(slaveRow);
                         isMatch = true;
                         return true;
                     }
@@ -215,6 +232,7 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
 
                 isMatch = false;
                 slaveCursor.toTop();
+                slaveRowIndex = 0;
                 record.hasSlave(true);
                 isMasterHasNextPending = true;
             }
@@ -238,25 +256,40 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
             isMatch = false;
             isMasterHasNextPending = true;
             record.hasMaster(true);
-            matchIdsMap.clear();
+            record.hasSlave(true);
+            matchedSlaveRows.clear();
+            slaveRowIndex = 0;
         }
 
         void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext executionContext) throws SqlException {
             if (!isOpen) {
                 isOpen = true;
-                matchIdsMap.setMemoryTracker(executionContext.getMemoryTracker());
-                matchIdsMap.reopen();
+                matchedSlaveRows.setMemoryTracker(executionContext.getMemoryTracker());
+                matchedSlaveRows.reopen();
             }
             // filter.init() resolves symbols through a source over the master/slave cursors. Adopt the
             // cursors last so an init() throw above leaves them unset for the getCursor() catch.
             filterSymbolTableSource.of(masterCursor, slaveCursor);
             filter.init(filterSymbolTableSource, executionContext);
-            this.slaveRecord = slaveCursor.getRecord();
-            record.of(masterCursor.getRecord(), this.slaveRecord);
+            record.of(masterCursor.getRecord(), slaveCursor.getRecord());
             isMasterHasNextPending = true;
+            isMatch = false;
+            slaveRowIndex = 0;
             circuitBreaker = executionContext.getCircuitBreaker();
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;
+        }
+
+        private boolean isMatched(long slaveRow) {
+            final MapKey key = matchedSlaveRows.withKey();
+            key.putLong(slaveRow);
+            return key.findValue() != null;
+        }
+
+        private void markMatched(long slaveRow) {
+            final MapKey key = matchedSlaveRows.withKey();
+            key.putLong(slaveRow);
+            key.createValue();
         }
     }
 }

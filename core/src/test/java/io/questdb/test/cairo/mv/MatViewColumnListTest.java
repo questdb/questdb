@@ -1424,7 +1424,7 @@ public class MatViewColumnListTest extends AbstractCairoTest {
             execute(create);
         } catch (SqlException e) {
             createError = e.getFlyweightMessage().toString();
-            Assert.assertEquals(create, create.indexOf("vc"), e.getPosition());
+            Assert.assertEquals(create, create.lastIndexOf(clause) + (clause.startsWith("WHEN ") ? 5 : 0), e.getPosition());
         }
         drainWalAndMatViewQueues();
         Assert.assertEquals("ALTER: " + clause, expectedError, alterError);

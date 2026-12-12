@@ -35,6 +35,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.lt.CompareDecimal128Function;
 import io.questdb.griffin.engine.functions.lt.CompareDecimal256Function;
 import io.questdb.griffin.engine.functions.lt.CompareDecimal64Function;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
@@ -43,6 +45,14 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
 public class EqDecimalFunctionFactory implements FunctionFactory {
+
+    /**
+     * NULL equals NULL and no other value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.equality(argValues);
+    }
 
     @Override
     public String getSignature() {
@@ -112,23 +122,13 @@ public class EqDecimalFunctionFactory implements FunctionFactory {
             super(left, right);
         }
 
-        /**
-         * Equality treats NULL = NULL as true and NULL = value as false, matching
-         * the {@code UnscaledDecimal128Func} fast path. {@link Decimal128#compareTo}
-         * already returns 0 for two NULLs and a non-zero ordering when only one
-         * side is NULL, so we skip the SQL-standard NULL guard from the base class.
-         */
         @Override
         public boolean getBool(Record rec) {
-            left.getDecimal128(rec, decimalLeft);
-            decimalLeft.setScale(leftScale);
-            right.getDecimal128(rec, decimalRight);
-            decimalRight.setScale(rightScale);
-            return negated != exec();
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             sink.val(left);
             if (negated) {
                 sink.val('!');
@@ -139,6 +139,20 @@ public class EqDecimalFunctionFactory implements FunctionFactory {
         @Override
         protected boolean exec() {
             return decimalLeft.compareTo(decimalRight) == 0;
+        }
+
+        /**
+         * Equality treats NULL = NULL as true and NULL = value as false, matching
+         * the {@code UnscaledDecimal128Func} fast path. {@link Decimal128#compareTo}
+         * already returns 0 for two NULLs and a non-zero ordering when only one
+         * side is NULL, so we skip the SQL-standard NULL guard from the base class.
+         */
+        private boolean isMatch(Record rec) {
+            left.getDecimal128(rec, decimalLeft);
+            decimalLeft.setScale(leftScale);
+            right.getDecimal128(rec, decimalRight);
+            decimalRight.setScale(rightScale);
+            return negated != exec();
         }
     }
 
@@ -148,22 +162,13 @@ public class EqDecimalFunctionFactory implements FunctionFactory {
             super(left, right);
         }
 
-        /**
-         * Equality treats NULL = NULL as true and NULL = value as false, matching
-         * the {@code UnscaledDecimal256Func} fast path. See {@link Decimal128Func}
-         * for the rationale; the same reasoning applies via {@link Decimal256#compareTo}.
-         */
         @Override
         public boolean getBool(Record rec) {
-            left.getDecimal256(rec, decimalLeft);
-            decimalLeft.setScale(leftScale);
-            right.getDecimal256(rec, decimalRight);
-            decimalRight.setScale(rightScale);
-            return negated != exec();
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             sink.val(left);
             if (negated) {
                 sink.val('!');
@@ -174,6 +179,19 @@ public class EqDecimalFunctionFactory implements FunctionFactory {
         @Override
         protected boolean exec() {
             return decimalLeft.compareTo(decimalRight) == 0;
+        }
+
+        /**
+         * Equality treats NULL = NULL as true and NULL = value as false, matching
+         * the {@code UnscaledDecimal256Func} fast path. See {@link Decimal128Func}
+         * for the rationale; the same reasoning applies via {@link Decimal256#compareTo}.
+         */
+        private boolean isMatch(Record rec) {
+            left.getDecimal256(rec, decimalLeft);
+            decimalLeft.setScale(leftScale);
+            right.getDecimal256(rec, decimalRight);
+            decimalRight.setScale(rightScale);
+            return negated != exec();
         }
     }
 
@@ -183,22 +201,13 @@ public class EqDecimalFunctionFactory implements FunctionFactory {
             super(left, right);
         }
 
-        /**
-         * Equality treats NULL = NULL as true and NULL = value as false, matching
-         * the {@code UnscaledDecimal64Func} fast path. See {@link Decimal128Func}
-         * for the rationale; {@link Decimal64#compareTo} returns 0 for two NULLs.
-         */
         @Override
         public boolean getBool(Record rec) {
-            decimalLeft.ofRaw(left.getDecimal64(rec));
-            decimalLeft.setScale(leftScale);
-            decimalRight.ofRaw(right.getDecimal64(rec));
-            decimalRight.setScale(rightScale);
-            return negated != exec();
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             sink.val(left);
             if (negated) {
                 sink.val('!');
@@ -209,6 +218,19 @@ public class EqDecimalFunctionFactory implements FunctionFactory {
         @Override
         protected boolean exec() {
             return decimalLeft.compareTo(decimalRight) == 0;
+        }
+
+        /**
+         * Equality treats NULL = NULL as true and NULL = value as false, matching
+         * the {@code UnscaledDecimal64Func} fast path. See {@link Decimal128Func}
+         * for the rationale; {@link Decimal64#compareTo} returns 0 for two NULLs.
+         */
+        private boolean isMatch(Record rec) {
+            decimalLeft.ofRaw(left.getDecimal64(rec));
+            decimalLeft.setScale(leftScale);
+            decimalRight.ofRaw(right.getDecimal64(rec));
+            decimalRight.setScale(rightScale);
+            return negated != exec();
         }
     }
 

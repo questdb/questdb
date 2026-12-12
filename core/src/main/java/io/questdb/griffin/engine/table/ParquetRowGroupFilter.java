@@ -26,16 +26,19 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.vm.MemoryCARWImpl;
+import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.table.parquet.ParquetRowGroupSkipper;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -57,6 +60,9 @@ public final class ParquetRowGroupFilter {
     public static final int FILTER_BUFFER_MAX_PAGES = 1_048_576; // 128MB with 128-byte pages
     public static final long FILTER_BUFFER_PAGE_SIZE = 128;
     public static final int LONGS_PER_FILTER = 3;
+    // Set in a filter's op when NULL rows satisfy the filter as well, as they do a negated range comparison. The
+    // native pruner then lets the filter prune only a row group whose statistics prove it holds no SQL NULL.
+    public static final int NULL_MATCHING_OP_FLAG = 0x80;
     // The compiled filter's f32 tolerance (jit/impl/consts.h FLOAT_EPSILON). It is
     // (float) DOUBLE_TOLERANCE, i.e. 1.0000000133514320e-10 - slightly LARGER than the double one,
     // and the f32 arm applies it to a difference computed at f32 as well.
@@ -205,7 +211,7 @@ public final class ParquetRowGroupFilter {
                     continue;
                 }
 
-                if (valueCount == 0) {
+                if (valueCount == 0 || condition.isNullMatching() && hasNullValue(valueFunctions)) {
                     continue;
                 }
 
@@ -380,16 +386,15 @@ public final class ParquetRowGroupFilter {
                                 }
                             }
 
-                            TimestampDriver driver = ColumnType.getTimestampDriver(columnType);
+                            final TimestampDriver driver = ColumnType.getTimestampDriver(columnType);
+                            if (condition.getTemporalReading() == TemporalReading.SYMMETRIC && putSymmetricBounds(filterValues, valueFunctions, driver)) {
+                                break;
+                            }
                             for (int j = 0; j < valueCount; j++) {
                                 Function f = valueFunctions.getQuick(j);
                                 int vType = f.getType();
                                 if (ColumnType.isTimestamp(vType) || vType == ColumnType.DATE) {
-                                    if (columnType == vType) {
-                                        filterValues.putLong(f.getTimestamp(null));
-                                    } else {
-                                        filterValues.putLong(driver.from(f.getTimestamp(null), ColumnType.getTimestampType(vType)));
-                                    }
+                                    filterValues.putLong(temporalBound(f, driver, condition.getTemporalReading()));
                                 } else if (vType == ColumnType.FLOAT || vType == ColumnType.DOUBLE) {
                                     // getLong() throws on a FLOAT/DOUBLE function, and the row-level filter
                                     // compares this column at double width, so the bound takes the same
@@ -398,6 +403,12 @@ public final class ParquetRowGroupFilter {
                                         supported = false;
                                         break;
                                     }
+                                } else if (ColumnType.isSymbolOrStringOrVarchar(vType)) {
+                                    // Text reads as an instant or as intervals by the rule of the function that reads
+                                    // it, which getLong() does not share: it reads '2024' as 2024, where an IN searches
+                                    // the year.
+                                    supported = false;
+                                    break;
                                 } else {
                                     filterValues.putLong(f.getLong(null));
                                 }
@@ -418,11 +429,15 @@ public final class ParquetRowGroupFilter {
                             }
                             break;
                         case ColumnType.DATE:
+                            if (condition.getTemporalReading() == TemporalReading.SYMMETRIC
+                                    && putSymmetricBounds(filterValues, valueFunctions, MillisTimestampDriver.INSTANCE)) {
+                                break;
+                            }
                             for (int j = 0; j < valueCount; j++) {
                                 Function f = valueFunctions.getQuick(j);
                                 int vType = f.getType();
-                                if (ColumnType.isTimestamp(vType)) {
-                                    filterValues.putLong(f.getDate(null));
+                                if (ColumnType.isTimestamp(vType) || vType == ColumnType.DATE) {
+                                    filterValues.putLong(temporalBound(f, MillisTimestampDriver.INSTANCE, condition.getTemporalReading()));
                                 } else if (vType == ColumnType.FLOAT || vType == ColumnType.DOUBLE) {
                                     // Same as the TIMESTAMP arm: getLong() throws on a FLOAT/DOUBLE
                                     // function, and the row-level filter compares at double width.
@@ -430,6 +445,10 @@ public final class ParquetRowGroupFilter {
                                         supported = false;
                                         break;
                                     }
+                                } else if (ColumnType.isSymbolOrStringOrVarchar(vType)) {
+                                    // Same as the TIMESTAMP arm: text reads by the rule of its function.
+                                    supported = false;
+                                    break;
                                 } else {
                                     filterValues.putLong(f.getLong(null));
                                 }
@@ -594,7 +613,11 @@ public final class ParquetRowGroupFilter {
                     continue;
                 }
 
-                filterList.add(encodeColumnCountAndOp(columnIndex, effectiveCount, effectiveOp));
+                filterList.add(encodeColumnCountAndOp(
+                        columnIndex,
+                        effectiveCount,
+                        condition.isNullMatching() ? effectiveOp | NULL_MATCHING_OP_FLAG : effectiveOp
+                ));
                 filterList.add(valuesOffset);
                 filterList.add(columnType);
             }
@@ -637,6 +660,45 @@ public final class ParquetRowGroupFilter {
         return (int) v;
     }
 
+    /**
+     * Writes the two bounds of a BETWEEN over a TIMESTAMP or DATE column of {@code driver}'s precision, which BETWEEN
+     * takes in either order: the first value not before the lower bound and the last one not after the upper bound, each
+     * read from its ceiling to its value, see {@link TimestampDriver#ceilOf}. False, writing nothing, when a value is
+     * of another type.
+     */
+    private static boolean putSymmetricBounds(MemoryCARWImpl filterValues, ObjList<Function> valueFunctions, TimestampDriver driver) {
+        long lo = Long.MAX_VALUE;
+        long hi = Long.MIN_VALUE;
+        for (int j = 0, n = valueFunctions.size(); j < n; j++) {
+            final Function f = valueFunctions.getQuick(j);
+            final int vType = f.getType();
+            if (!ColumnType.isTimestamp(vType) && vType != ColumnType.DATE) {
+                return false;
+            }
+            final int valueType = ColumnType.getTimestampType(vType);
+            final long value = f.getTimestamp(null);
+            if (value == Numbers.LONG_NULL) {
+                return false;
+            }
+            lo = Math.min(lo, driver.ceilOf(f, value, valueType));
+            hi = Math.max(hi, driver.floorFrom(value, valueType));
+        }
+        filterValues.putLong(lo);
+        filterValues.putLong(hi);
+        return true;
+    }
+
+    /**
+     * The bound a TIMESTAMP or DATE value is at {@code driver}'s precision, the column's, as the comparison reads it, see
+     * {@link TemporalReading}: the first value not before it for a {@link TemporalReading#CEIL} reading, otherwise the
+     * last one not after it. A value finer than the column rounds to the side that keeps every row the comparison keeps.
+     */
+    private static long temporalBound(Function value, TimestampDriver driver, TemporalReading reading) {
+        final int valueType = ColumnType.getTimestampType(value.getType());
+        final long timestamp = value.getTimestamp(null);
+        return reading == TemporalReading.CEIL ? driver.ceilOf(value, timestamp, valueType) : driver.floorFrom(timestamp, valueType);
+    }
+
     private static long encodeColumnCountAndOp(int columnIndex, int count, int op) {
         return (columnIndex & 0xFFFFFFFFL) | ((long) (count & 0x00FFFFFF) << 32) | ((long) (op & 0xFF) << 56);
     }
@@ -670,6 +732,15 @@ public final class ParquetRowGroupFilter {
             default: // OP_GE
                 return Math.nextDown(bound);
         }
+    }
+
+    private static boolean hasNullValue(ObjList<Function> valueFunctions) {
+        for (int i = 0, n = valueFunctions.size(); i < n; i++) {
+            if (isNullValue(valueFunctions.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -773,6 +844,39 @@ public final class ParquetRowGroupFilter {
     // for why the model carries both.
     private static boolean isFloatEqStrictAtSinglePrecision(float l, float bound) {
         return FLOAT_TOLERANCE > Math.abs(l - bound);
+    }
+
+    // A type without a NULL check here reads as NULL, which only costs the pruning of a null-matching condition.
+    private static boolean isNullValue(Function value) {
+        return switch (ColumnType.tagOf(value.getType())) {
+            case ColumnType.BYTE, ColumnType.SHORT -> false;
+            case ColumnType.CHAR -> value.getChar(null) == Numbers.CHAR_NULL;
+            case ColumnType.INT -> value.getInt(null) == Numbers.INT_NULL;
+            case ColumnType.IPv4 -> value.getIPv4(null) == Numbers.IPv4_NULL;
+            case ColumnType.LONG -> value.getLong(null) == Numbers.LONG_NULL;
+            case ColumnType.DATE -> value.getDate(null) == Numbers.LONG_NULL;
+            case ColumnType.TIMESTAMP -> value.getTimestamp(null) == Numbers.LONG_NULL;
+            case ColumnType.FLOAT -> Numbers.isNull(value.getFloat(null));
+            case ColumnType.DOUBLE -> Numbers.isNull(value.getDouble(null));
+            case ColumnType.STRING, ColumnType.SYMBOL -> value.getStrA(null) == null;
+            case ColumnType.VARCHAR -> value.getVarcharA(null) == null;
+            case ColumnType.UUID -> Uuid.isNull(value.getLong128Lo(null), value.getLong128Hi(null));
+            case ColumnType.DECIMAL8 -> value.getDecimal8(null) == Decimals.DECIMAL8_NULL;
+            case ColumnType.DECIMAL16 -> value.getDecimal16(null) == Decimals.DECIMAL16_NULL;
+            case ColumnType.DECIMAL32 -> value.getDecimal32(null) == Decimals.DECIMAL32_NULL;
+            case ColumnType.DECIMAL64 -> value.getDecimal64(null) == Decimals.DECIMAL64_NULL;
+            case ColumnType.DECIMAL128 -> {
+                final Decimal128 d = Misc.getThreadLocalDecimal128();
+                value.getDecimal128(null, d);
+                yield d.isNull();
+            }
+            case ColumnType.DECIMAL256 -> {
+                final Decimal256 d = Misc.getThreadLocalDecimal256();
+                value.getDecimal256(null, d);
+                yield d.isNull();
+            }
+            default -> true;
+        };
     }
 
     /**

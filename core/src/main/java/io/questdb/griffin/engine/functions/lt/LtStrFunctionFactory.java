@@ -31,14 +31,34 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.ComparisonFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class LtStrFunctionFactory implements FunctionFactory {
+
+    /**
+     * NULL is greater or less than, or equal to, NULL alone.
+     */
+    @Override
+    public int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.negatedOrdering(argValues);
+    }
+
+    /**
+     * No NULL is less or greater than another value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.ordering(argValues);
+    }
 
     @Override
     public String getSignature() {
@@ -81,7 +101,7 @@ public class LtStrFunctionFactory implements FunctionFactory {
         return new Func(a, b);
     }
 
-    static class ConstOnLeftFunc extends NegatableBooleanFunction implements UnaryFunction {
+    static class ConstOnLeftFunc extends ComparisonFunction implements UnaryFunction {
         private final CharSequence constant;
         private final Function right;
 
@@ -97,11 +117,7 @@ public class LtStrFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return Chars.lessThan(
-                    constant,
-                    right.getStrB(rec),
-                    negated
-            );
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
@@ -114,7 +130,7 @@ public class LtStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             sink.val('\'').val(constant).val('\'');
             if (negated) {
                 sink.val(">=");
@@ -123,9 +139,17 @@ public class LtStrFunctionFactory implements FunctionFactory {
             }
             sink.val(right);
         }
+
+        private boolean isMatch(Record rec) {
+            return Chars.lessThan(
+                    constant,
+                    right.getStrB(rec),
+                    negated
+            );
+        }
     }
 
-    static class ConstOnRightFunc extends NegatableBooleanFunction implements UnaryFunction {
+    static class ConstOnRightFunc extends ComparisonFunction implements UnaryFunction {
         private final CharSequence constant;
         private final Function left;
 
@@ -141,11 +165,7 @@ public class LtStrFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return Chars.lessThan(
-                    left.getStrB(rec),
-                    constant,
-                    negated
-            );
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
@@ -158,7 +178,7 @@ public class LtStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             sink.val(left);
             if (negated) {
                 sink.val(">=");
@@ -167,9 +187,17 @@ public class LtStrFunctionFactory implements FunctionFactory {
             }
             sink.val('\'').val(constant).val('\'');
         }
+
+        private boolean isMatch(Record rec) {
+            return Chars.lessThan(
+                    left.getStrB(rec),
+                    constant,
+                    negated
+            );
+        }
     }
 
-    static class Func extends NegatableBooleanFunction implements BinaryFunction {
+    static class Func extends ComparisonFunction implements BinaryFunction {
         private final Function left;
         private final Function right;
 
@@ -180,14 +208,7 @@ public class LtStrFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            // important to compare A and B strings in case
-            // these are columns of the same record
-            // records have re-usable character sequences
-            return Chars.lessThan(
-                    left.getStrA(rec),
-                    right.getStrB(rec),
-                    negated
-            );
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
@@ -210,7 +231,7 @@ public class LtStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             sink.val(left);
             if (negated) {
                 sink.val(">=");
@@ -218,6 +239,17 @@ public class LtStrFunctionFactory implements FunctionFactory {
                 sink.val('<');
             }
             sink.val(right);
+        }
+
+        private boolean isMatch(Record rec) {
+            // important to compare A and B strings in case
+            // these are columns of the same record
+            // records have re-usable character sequences
+            return Chars.lessThan(
+                    left.getStrA(rec),
+                    right.getStrB(rec),
+                    negated
+            );
         }
     }
 
@@ -234,7 +266,7 @@ public class LtStrFunctionFactory implements FunctionFactory {
      * when the runtime side is also null (QuestDB's {@code NULL = NULL -> true}
      * convention).
      */
-    static final class StrNullSideFunc extends NegatableBooleanFunction implements UnaryFunction {
+    static final class StrNullSideFunc extends ComparisonFunction implements UnaryFunction {
         private final Function arg;
         private final boolean nullOnLeft;
 
@@ -250,7 +282,7 @@ public class LtStrFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return negated && arg.getStrA(rec) == null;
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
@@ -263,12 +295,16 @@ public class LtStrFunctionFactory implements FunctionFactory {
         // sets nullOnLeft=true and negated=true, so EXPLAIN reads `null >= s`.
         // The expression is mathematically equivalent.
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             if (nullOnLeft) {
                 sink.val("null").val(getName()).val(arg);
             } else {
                 sink.val(arg).val(getName()).val("null");
             }
+        }
+
+        private boolean isMatch(Record rec) {
+            return negated && arg.getStrA(rec) == null;
         }
     }
 }

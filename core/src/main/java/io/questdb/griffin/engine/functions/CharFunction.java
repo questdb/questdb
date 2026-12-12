@@ -25,12 +25,12 @@
 package io.questdb.griffin.engine.functions;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -291,11 +291,6 @@ public abstract class CharFunction implements Function {
     }
 
     private byte castCharToNumber(Record rec, int toType) {
-        char c = getChar(rec);
-        final int v = c - '0';
-        if (v > -1 && v < 10) {
-            return (byte) v;
-        }
-        throw ImplicitCastException.inconvertibleValue(c, ColumnType.CHAR, toType);
+        return SqlUtil.implicitCastCharAsType(getChar(rec), toType);
     }
 }

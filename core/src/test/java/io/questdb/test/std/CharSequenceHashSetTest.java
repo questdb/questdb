@@ -36,6 +36,39 @@ import java.util.HashSet;
 public class CharSequenceHashSetTest {
 
     @Test
+    public void testClearAndTrim() {
+        final CharSequenceHashSet set = new CharSequenceHashSet();
+        Assert.assertEquals(16, set.capacity());
+        for (int i = 0; i < 1_000; i++) {
+            set.add("k" + i);
+        }
+        set.addNull();
+        final int capacity = set.capacity();
+        Assert.assertTrue(capacity >= 1_000);
+        set.clearAndTrim(capacity);
+        Assert.assertEquals(0, set.size());
+        Assert.assertEquals(capacity, set.capacity());
+        Assert.assertTrue(set.excludes("k5"));
+        Assert.assertTrue(set.excludes(null));
+        for (int i = 0; i < 1_000; i++) {
+            set.add("k" + i);
+        }
+        set.addNull();
+        set.clearAndTrim(capacity - 1);
+        Assert.assertEquals(0, set.size());
+        Assert.assertEquals(16, set.capacity());
+        Assert.assertTrue(set.excludes("k5"));
+        Assert.assertTrue(set.excludes(null));
+        for (int i = 0; i < 100; i++) {
+            Assert.assertTrue(set.add("v" + i));
+        }
+        Assert.assertEquals(100, set.size());
+        Assert.assertEquals("v99", set.get(99));
+        Assert.assertTrue(set.contains("v50"));
+        Assert.assertFalse(set.contains("k50"));
+    }
+
+    @Test
     public void testNullBeforeRehash() {
         for (int nullPosition : new int[]{0, 15, 16}) {
             for (int mode = 0; mode < 2; mode++) {
@@ -105,6 +138,22 @@ public class CharSequenceHashSetTest {
         Assert.assertEquals(n, set.size());
         Assert.assertEquals(set.remove(null), -1);
         Assert.assertEquals(n, set.size());
+    }
+
+    @Test
+    public void testNullThenRehash() {
+        final CharSequenceHashSet set = new CharSequenceHashSet();
+        Assert.assertTrue(set.add((CharSequence) null));
+        final int n = 1000;
+        for (int i = 0; i < n; i++) {
+            Assert.assertTrue(set.add("k" + i));
+        }
+        Assert.assertEquals(n + 1, set.size());
+        Assert.assertTrue(set.contains(null));
+        for (int i = 0; i < n; i++) {
+            Assert.assertTrue(set.contains("k" + i));
+        }
+        Assert.assertFalse(set.contains("k" + n));
     }
 
     @Test

@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.date;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
@@ -38,6 +39,11 @@ public class GenerateSeriesLongDefaultFunctionFactory implements FunctionFactory
     @Override
     public String getSignature() {
         return "generate_series(LL)";
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
     }
 
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {

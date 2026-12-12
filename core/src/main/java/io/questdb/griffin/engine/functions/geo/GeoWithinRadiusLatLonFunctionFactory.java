@@ -29,16 +29,21 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Returns true if point (lat, lon) is within radius_meters of (center_lat, center_lon).
@@ -63,6 +68,35 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
     private static final long INF_BITS = 0x7FF0000000000000L;
     // Approximate meters per degree of latitude (constant everywhere on Earth)
     private static final double METERS_PER_DEG_LAT = 111_320.0;
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(2) instanceof ConstantExpression centerLatExpr
+                && args.getQuick(3) instanceof ConstantExpression centerLonExpr
+                && args.getQuick(4) instanceof ConstantExpression radiusExpr) {
+            final double centerLat = centerLatExpr.getDouble();
+            final double centerLon = centerLonExpr.getDouble();
+            final double radius = radiusExpr.getDouble();
+            if (Numbers.isNull(centerLat) || Numbers.isNull(centerLon) || Numbers.isNull(radius) || radius < 0) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            if (centerLat < -90.0 || centerLat > 90.0) {
+                throw SqlException.position(argPositions.getQuick(2))
+                        .put("latitude must be between -90 and 90 [value=").put(centerLat).put(']');
+            }
+            if (centerLon < -180.0 || centerLon > 180.0) {
+                throw SqlException.position(argPositions.getQuick(3))
+                        .put("longitude must be between -180 and 180 [value=").put(centerLon).put(']');
+            }
+        }
+        return null;
+    }
 
     @Override
     public String getSignature() {
@@ -203,8 +237,7 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            Misc.free(latFunc);
-            Misc.free(lonFunc);
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, latFunc), lonFunc));
         }
 
         @Override
@@ -250,21 +283,6 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isEquivalentTo(Function other) {
-            if (this == other) {
-                return true;
-            }
-            if (other instanceof ConstCenterGeoWithinRadiusLatLonFunction that) {
-                return centerLat == that.centerLat
-                        && centerLon == that.centerLon
-                        && radius == that.radius
-                        && latFunc.isEquivalentTo(that.latFunc)
-                        && lonFunc.isEquivalentTo(that.lonFunc);
-            }
-            return false;
-        }
-
-        @Override
         public boolean isNonDeterministic() {
             return latFunc.isNonDeterministic() || lonFunc.isNonDeterministic();
         }
@@ -281,8 +299,21 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isStableWithinExecution() {
+            return latFunc.isStableWithinExecution() && lonFunc.isStableWithinExecution();
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return latFunc.isThreadSafe() && lonFunc.isThreadSafe();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof ConstCenterGeoWithinRadiusLatLonFunction other) {
+                latFunc.offerStateTo(other.latFunc);
+                lonFunc.offerStateTo(other.lonFunc);
+            }
         }
 
         @Override
@@ -352,11 +383,10 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            Misc.free(latFunc);
-            Misc.free(lonFunc);
-            Misc.free(centerLatFunc);
-            Misc.free(centerLonFunc);
-            Misc.free(radiusFunc);
+            Throwable failure = Misc.freeBestEffort(Misc.freeBestEffort(null, latFunc), lonFunc);
+            failure = Misc.freeBestEffort(failure, centerLatFunc);
+            failure = Misc.freeBestEffort(failure, centerLonFunc);
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, radiusFunc));
         }
 
         @Override
@@ -435,21 +465,6 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isEquivalentTo(Function other) {
-            if (this == other) {
-                return true;
-            }
-            if (other instanceof GeoWithinRadiusLatLonFunction that) {
-                return latFunc.isEquivalentTo(that.latFunc)
-                        && lonFunc.isEquivalentTo(that.lonFunc)
-                        && centerLatFunc.isEquivalentTo(that.centerLatFunc)
-                        && centerLonFunc.isEquivalentTo(that.centerLonFunc)
-                        && radiusFunc.isEquivalentTo(that.radiusFunc);
-            }
-            return false;
-        }
-
-        @Override
         public boolean isNonDeterministic() {
             return latFunc.isNonDeterministic()
                     || lonFunc.isNonDeterministic()
@@ -477,12 +492,32 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isStableWithinExecution() {
+            return latFunc.isStableWithinExecution()
+                    && lonFunc.isStableWithinExecution()
+                    && centerLatFunc.isStableWithinExecution()
+                    && centerLonFunc.isStableWithinExecution()
+                    && radiusFunc.isStableWithinExecution();
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return latFunc.isThreadSafe()
                     && lonFunc.isThreadSafe()
                     && centerLatFunc.isThreadSafe()
                     && centerLonFunc.isThreadSafe()
                     && radiusFunc.isThreadSafe();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            if (that instanceof GeoWithinRadiusLatLonFunction other) {
+                centerLatFunc.offerStateTo(other.centerLatFunc);
+                centerLonFunc.offerStateTo(other.centerLonFunc);
+                latFunc.offerStateTo(other.latFunc);
+                lonFunc.offerStateTo(other.lonFunc);
+                radiusFunc.offerStateTo(other.radiusFunc);
+            }
         }
 
         @Override

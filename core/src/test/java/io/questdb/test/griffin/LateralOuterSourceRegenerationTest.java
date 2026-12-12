@@ -198,8 +198,8 @@ public class LateralOuterSourceRegenerationTest extends AbstractCairoTest {
             createTables();
             String query = lateral("(SELECT ts, max(x) AS x FROM t WHERE x IN (1, 101, 200) GROUP BY ts)");
             assertQuery(query + " ORDER BY o.x").returns(SELECTED_RESULT);
-            assertQuery(query).assertsPlanContaining("(Shared)");
-            assertSourceSelection(query, "x in [1,101,200]", 2);
+            assertQuery(query).assertsPlanContaining("(Shared)", "source: o");
+            assertSourceSelection(query, "x in [1,101,200]", 1);
         });
     }
 
@@ -230,6 +230,43 @@ public class LateralOuterSourceRegenerationTest extends AbstractCairoTest {
                     + "SELECT ts, x FROM t WHERE x IN (101, 200) UNION ALL "
                     + "SELECT ts, x FROM t WHERE x = 150) ORDER BY ts LIMIT 1)");
             assertQuery(query + " ORDER BY o.x").returns(LIMITED_RESULT);
+        });
+    }
+
+    @Test
+    public void testUnionOrderedBranchAggregateOuterLimit() throws Exception {
+        // The LIMIT keeps the first groups of the later UNION branch, whose ORDER BY its first branch keeps; the
+        // domain reads a copy of the source, which a serial GROUP BY lets source read inlining make, and the copy
+        // must keep that ORDER BY too.
+        assertMemoryLeak(() -> {
+            sqlExecutionContext.setParallelGroupByEnabled(false);
+            execute("CREATE TABLE s (k STRING, n LONG, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO s VALUES
+                    ('a', 1, 1::TIMESTAMP), ('b', 2, 2::TIMESTAMP), ('b', 3, 3::TIMESTAMP), ('c', 4, 4::TIMESTAMP),
+                    ('c', 5, 5::TIMESTAMP), ('c', 6, 6::TIMESTAMP), ('d', 7, 7::TIMESTAMP), ('d', 8, 8::TIMESTAMP),
+                    ('d', 9, 9::TIMESTAMP), ('d', 10, 10::TIMESTAMP)
+                    """);
+            String source = """
+                    (SELECT k, c FROM (
+                        SELECT 'z' k, x - 1 c, x::TIMESTAMP f FROM long_sequence(1)
+                        UNION ALL
+                        SELECT k, count() c, first(ts) f FROM (SELECT * FROM s ORDER BY k DESC)
+                    ) LIMIT 3)""";
+            assertQuery(source).noRandomAccess().returns("""
+                    k\tc
+                    z\t0
+                    d\t4
+                    c\t3
+                    """);
+            String query = "SELECT o.k, o.c, l.m FROM " + source
+                    + " o JOIN LATERAL (SELECT count() m FROM s WHERE s.n <= o.c) l ON true";
+            assertQuery(query + " ORDER BY o.c").returns("""
+                    k\tc\tm
+                    z\t0\t0
+                    c\t3\t3
+                    d\t4\t4
+                    """);
         });
     }
 

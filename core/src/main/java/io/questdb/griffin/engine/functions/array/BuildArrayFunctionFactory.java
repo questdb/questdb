@@ -33,19 +33,35 @@ import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.vm.api.MemoryA;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class BuildArrayFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        validateAndResolveType(position, args, argPositions);
+        return null;
+    }
 
     @Override
     public String getSignature() {
@@ -137,6 +153,78 @@ public class BuildArrayFunctionFactory implements FunctionFactory {
         );
     }
 
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return validateAndResolveType(position, args, argPositions);
+    }
+
+    private static int validateAndResolveType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions
+    ) throws SqlException {
+        final int argCount = args == null ? 0 : args.size();
+        if (argCount < 3) {
+            throw SqlException.$(position, "array_build requires at least 3 arguments: nArrays, size, filler(s)");
+        }
+
+        final BoundExpression nArraysArg = args.getQuick(0);
+        final int nArraysPos = argPositions.getQuick(0);
+        final int nArraysType = nArraysArg.getDataType();
+        if (!ColumnType.isSameOrBuiltInWideningCast(nArraysType, ColumnType.LONG)) {
+            throw SqlException.$(nArraysPos, "nArrays must be an integer");
+        }
+        if (!(nArraysArg instanceof ConstantExpression nArraysConst)) {
+            throw SqlException.$(nArraysPos, "nArrays must be a constant");
+        }
+        final long nArraysLong = nArraysConst.getLong();
+        if (nArraysLong < 1 || nArraysLong > ArrayView.DIM_MAX_LEN) {
+            throw SqlException.$(nArraysPos, "nArrays out of range [nArrays=").put(nArraysLong)
+                    .put(", max=").put(ArrayView.DIM_MAX_LEN).put(']');
+        }
+        final int nArrays = (int) nArraysLong;
+
+        final int expectedArgCount = 2 + nArrays;
+        if (argCount != expectedArgCount) {
+            throw SqlException.$(position, "array_build with nArrays=").put(nArrays)
+                    .put(" requires ").put(expectedArgCount)
+                    .put(" arguments, got ").put(argCount);
+        }
+
+        final int sizePos = argPositions.getQuick(1);
+        final int sizeType = args.getQuick(1).getDataType();
+        if (ColumnType.isArray(sizeType)) {
+            final int sizeDims = ColumnType.decodeWeakArrayDimensionality(sizeType);
+            if (sizeDims != 1 || ColumnType.decodeArrayElementType(sizeType) != ColumnType.DOUBLE) {
+                throw SqlException.$(sizePos, "size array argument must be DOUBLE[]");
+            }
+        } else if (!ColumnType.isSameOrBuiltInWideningCast(sizeType, ColumnType.LONG)) {
+            throw SqlException.$(sizePos, "size must be an integer or a DOUBLE[] array");
+        }
+
+        for (int i = 0; i < nArrays; i++) {
+            final int argIndex = 2 + i;
+            final int fillerPos = argPositions.getQuick(argIndex);
+            final int fillerType = args.getQuick(argIndex).getDataType();
+            if (ColumnType.isArray(fillerType)) {
+                final int fillerDims = ColumnType.decodeWeakArrayDimensionality(fillerType);
+                if (fillerDims != 1 || ColumnType.decodeArrayElementType(fillerType) != ColumnType.DOUBLE) {
+                    throw SqlException.$(fillerPos, "filler array argument must be DOUBLE[]");
+                }
+            } else if (!ColumnType.isSameOrBuiltInWideningCast(fillerType, ColumnType.DOUBLE)) {
+                throw SqlException.$(fillerPos, "filler must be a numeric value or a DOUBLE[] array");
+            }
+        }
+
+        return ColumnType.encodeArrayType(ColumnType.DOUBLE, nArrays == 1 ? 1 : 2);
+    }
+
     private static class BuildArrayFunc extends ArrayFunction implements MultiArgFunction {
         private final @NotNull IntList argPositions;
         private final @NotNull ObjList<Function> args;
@@ -179,8 +267,8 @@ public class BuildArrayFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            MultiArgFunction.super.close();
             array = Misc.free(array);
+            MultiArgFunction.super.close();
         }
 
         @Override

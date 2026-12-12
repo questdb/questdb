@@ -260,6 +260,24 @@ public class LiveViewCheckpointAnchorPlanTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAnchorExpressionFloorWithoutAStridePlansSingleUnitSegments() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseAndView("ANCHOR EXPRESSION timestamp_floor('h', ts)");
+            final LiveViewCheckpointAnchorPlan plan = refreshAndGetPlan();
+            Assert.assertNotNull(plan);
+            Assert.assertEquals('h', plan.getUnit());
+            Assert.assertEquals(1, plan.getStride());
+            Assert.assertEquals(0, plan.getSegmentOffset());
+
+            final long inBucket = ts("2026-08-01T05:17:00.000000Z");
+            Assert.assertEquals(ts("2026-08-01T05:00:00.000000Z"), plan.getSegmentStart(inBucket));
+            Assert.assertEquals(ts("2026-08-01T06:00:00.000000Z"), plan.getSegmentEndExclusive(inBucket));
+
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
     public void testCalendarUnitSegmentBoundaries() {
         // A month is not a fixed number of microseconds, but its boundaries are still
         // exact: the plan's self-check accepts them because adding one month to a bucket

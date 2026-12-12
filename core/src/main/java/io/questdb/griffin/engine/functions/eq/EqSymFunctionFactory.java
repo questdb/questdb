@@ -35,6 +35,8 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.DirectIntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -45,6 +47,14 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 public class EqSymFunctionFactory implements FunctionFactory {
+
+    /**
+     * NULL equals NULL and no other value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.equality(argValues);
+    }
 
     @Override
     public String getSignature() {
@@ -92,9 +102,9 @@ public class EqSymFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            super.close();
             Misc.free(lookupCache);
             leftView = Misc.freeIfCloseable(leftView);
+            super.close();
         }
 
         @Override

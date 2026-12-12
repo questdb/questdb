@@ -1,0 +1,190 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.bind;
+
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.OuterColumnExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
+import io.questdb.griffin.plan.logical.PlanVisitor;
+import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SetOperationPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.std.IntIntHashMap;
+import io.questdb.std.LongList;
+import io.questdb.std.Mutable;
+import io.questdb.std.RetainedCapacity;
+import org.jetbrains.annotations.TestOnly;
+
+/**
+ * Records on the scans of a bound query level the columns its text references, with the text position of the first
+ * reference, which selecting from a table requires the permission on whatever the optimiser later prunes or binding
+ * folds away. Every expression and column id a node reads references its columns, except in an implied projection,
+ * whose column is referenced when a reference of its output column is; a set operation passes the references of its
+ * output columns on to its inputs. A sub-query binds and marks its own scans, so its plan is not visited, and a scan
+ * that reads a table through a view records none: the view's own text references its columns, and the view's
+ * permission covers them.
+ */
+final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisitor, Mutable {
+    // references what an output column reads at the position of the reference of the output column
+    private final PlanExpressionVisitor passedColumnReads = new PlanExpressionVisitor() {
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            reference(columnId, passedPosition);
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            if (expression instanceof ColumnExpression column) {
+                reference(column.getColumnId(), passedPosition);
+            } else {
+                expression.walk(ReferencedColumns.this);
+            }
+            return expression;
+        }
+    };
+    private final PlanVisitor passedReads = this::passReferences;
+    private final IntIntHashMap positions = new IntIntHashMap();
+    private final RetainedCapacity retainedCapacity = new RetainedCapacity(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final PlanVisitor scans = this::markScan;
+    private final PlanVisitor statedReads = this::collect;
+    private int passedPosition;
+    private int peakSize;
+
+    @Override
+    public void clear() {
+        reset();
+        final int retained = retainedCapacity.endUse(peakSize);
+        peakSize = 0;
+        final int maxCapacity = retained > OutputSchema.MAX_RETAINED_CAPACITY
+                ? retained * 2 : OutputSchema.MAX_RETAINED_CAPACITY;
+        if (positions.capacity() > maxCapacity) {
+            positions.restoreInitialCapacity();
+        }
+    }
+
+    @TestOnly
+    int getCapacity() {
+        return positions.capacity();
+    }
+
+    void reset() {
+        final int used = positions.size();
+        peakSize = Math.max(peakSize, used);
+        if (used > 0) {
+            positions.clear();
+        }
+        passedPosition = 0;
+    }
+
+    /**
+     * The id of the column {@code expression} references, a column of its own query level or of an outer one, or -1
+     * when it is no column reference.
+     */
+    static int referencedColumnId(BoundExpression expression) {
+        return switch (expression) {
+            case ColumnExpression column -> column.getColumnId();
+            case OuterColumnExpression outer -> outer.getColumnId();
+            default -> -1;
+        };
+    }
+
+    @Override
+    public TreeWalk visit(BoundExpression expression) {
+        final int columnId = referencedColumnId(expression);
+        if (columnId > -1) {
+            reference(columnId, expression.getPosition());
+        }
+        return TreeWalk.CONTINUE;
+    }
+
+    @Override
+    public int visitColumnId(int columnId, int position) {
+        reference(columnId, position < 0 ? Integer.MAX_VALUE : position);
+        return columnId;
+    }
+
+    @Override
+    public BoundExpression visitExpression(BoundExpression expression) {
+        expression.walk(this);
+        return expression;
+    }
+
+    private TreeWalk collect(LogicalPlan plan) {
+        if (!(plan instanceof ProjectPlan project && project.isImplied())) {
+            plan.visitReads(this);
+        }
+        return TreeWalk.CONTINUE;
+    }
+
+    private TreeWalk markScan(LogicalPlan plan) {
+        if (plan instanceof ScanPlan scan && scan.getViewRead() == null) {
+            scan.markReferencedColumns(positions);
+        }
+        return TreeWalk.CONTINUE;
+    }
+
+    private TreeWalk passReferences(LogicalPlan plan) {
+        if (plan instanceof ProjectPlan project && project.isImplied() || plan instanceof SetOperationPlan) {
+            final OutputSchema output = plan.getOutput();
+            for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+                final int index = positions.keyIndex(output.getColumnId(i));
+                if (index < 0) {
+                    passedPosition = positions.valueAt(index);
+                    plan.visitOutputReads(i, passedColumnReads);
+                }
+            }
+        }
+        return TreeWalk.CONTINUE;
+    }
+
+    private void reference(int columnId, int position) {
+        final int index = positions.keyIndex(columnId);
+        if (index > -1 || position < positions.valueAt(index)) {
+            positions.putAt(index, columnId, position);
+        }
+    }
+
+    /**
+     * Records the references of a bound query level on its scans, before any pass prunes their columns, together with
+     * the references that binding folded away, each {@code columnId << 32 | position}.
+     */
+    void mark(LogicalPlan plan, LongList foldedReferences) {
+        peakSize = Math.max(peakSize, positions.size());
+        positions.clear();
+        for (int i = 0, n = foldedReferences.size(); i < n; i++) {
+            final long reference = foldedReferences.getQuick(i);
+            visitColumnId((int) (reference >>> 32), (int) reference);
+        }
+        plan.walkTopDown(statedReads);
+        plan.walkTopDown(passedReads);
+        plan.walkTopDown(scans);
+    }
+}

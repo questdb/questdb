@@ -35,6 +35,24 @@ import java.nio.charset.StandardCharsets;
 public class StringSinkTest {
 
     @Test
+    public void testClearAndTrim() {
+        final StringSink sink = new StringSink(8);
+        Assert.assertEquals(8, sink.capacity());
+        sink.repeat("ab", 500);
+        final int capacity = sink.capacity();
+        Assert.assertTrue(capacity >= 1_000);
+        sink.clearAndTrim(capacity);
+        Assert.assertEquals(0, sink.length());
+        Assert.assertEquals(capacity, sink.capacity());
+        sink.repeat("ab", 500);
+        sink.clearAndTrim(capacity - 1);
+        Assert.assertEquals(0, sink.length());
+        Assert.assertEquals(8, sink.capacity());
+        sink.put("questdb").put('-').put(42);
+        TestUtils.assertEquals("questdb-42", sink);
+    }
+
+    @Test
     public void testIndexOf() {
         StringSink ss = new StringSink();
         StringBuilder sb = new StringBuilder();

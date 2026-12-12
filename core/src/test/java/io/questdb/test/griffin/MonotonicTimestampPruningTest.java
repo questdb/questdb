@@ -326,6 +326,21 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCastToLongIn() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            assertQuery("SELECT * FROM trades WHERE timestamp::long IN (1_641_211_200_000_000)")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: trades")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            200.0\t2022-01-03T12:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testCastToLongRuntimeDoubleBoundFallsBack() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
@@ -642,11 +657,15 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     "(1, '2024-06-15T12:00:00.000000000Z')," +
                     "(2, '2261-12-31T08:00:00.000000000Z');");
             // the '2262-04-11' bound sits within one day of the nano domain max (2262-04-11T23:47:16Z),
-            // so rounding it up to the next day overflows; both rows satisfy the predicate, so a
-            // wrapped interval must not drop them
+            // so the next day starts past the max and every timestamp floors to the bound or below
             assertQuery("SELECT * FROM tn WHERE date_trunc('day', ts) <= '2262-04-11'")
                     .timestamp("ts")
-                    .withPlanContaining("Frame forward scan on: tn")
+                    .withPlan("""
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: tn
+                                  intervals: [("MIN","MAX")]
+                            """)
                     .returns("""
                             price\tts
                             1.0\t2024-06-15T12:00:00.000000000Z
@@ -659,11 +678,12 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     public void testDateTruncDayOverflowLower() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
-            // a bound a hair below the type maximum overflows the floor inverse; it must fall
-            // back to a row filter rather than prune with a wrapped interval
+            // no day starts between a bound a hair below the type maximum and the maximum
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) >= 9223372036854775806")
                     .timestamp("timestamp")
-                    .withPlanContaining("Frame forward scan on: trades")
+                    .withPlan("""
+                            Empty table
+                            """)
                     .returns("price\ttimestamp\n");
         });
     }
@@ -672,10 +692,15 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     public void testDateTruncDayOverflowUpper() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
-            // the predicate is true for every row; a wrapped inverse must not silently drop them
+            // every day starts below a bound a hair below the type maximum
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) < 9223372036854775806")
                     .timestamp("timestamp")
-                    .withPlanContaining("Frame forward scan on: trades")
+                    .withPlan("""
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: trades
+                                  intervals: [("MIN","MAX")]
+                            """)
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -692,7 +717,12 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             createTrades();
             assertQuery("SELECT * FROM trades WHERE date_trunc('month', timestamp) < 9223372036854775806")
                     .timestamp("timestamp")
-                    .withPlanContaining("Frame forward scan on: trades")
+                    .withPlan("""
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: trades
+                                  intervals: [("MIN","MAX")]
+                            """)
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -774,6 +804,133 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testExtractYearBetween() throws Exception {
+        assertMemoryLeak(() -> {
+            createYears();
+            assertQuery("SELECT * FROM y WHERE extract(year FROM timestamp) BETWEEN 2023 AND 2022")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: y")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            2.0\t2022-06-01T00:00:00.000000Z
+                            3.0\t2023-06-01T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testExtractYearComparison() throws Exception {
+        assertMemoryLeak(() -> {
+            createYears();
+            assertQuery("SELECT * FROM y WHERE extract(year FROM timestamp) > 5")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: y")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            1.0\t2021-06-01T00:00:00.000000Z
+                            2.0\t2022-06-01T00:00:00.000000Z
+                            3.0\t2023-06-01T00:00:00.000000Z
+                            4.0\t2024-06-01T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT * FROM y WHERE 2022 < extract(year FROM timestamp)")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: y")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            3.0\t2023-06-01T00:00:00.000000Z
+                            4.0\t2024-06-01T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT * FROM y WHERE NOT (extract(year FROM timestamp) < 2023)")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: y")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            3.0\t2023-06-01T00:00:00.000000Z
+                            4.0\t2024-06-01T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT * FROM y WHERE extract(month FROM timestamp) > 5")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Frame forward scan on: y")
+                    .returns("""
+                            price\ttimestamp
+                            1.0\t2021-06-01T00:00:00.000000Z
+                            2.0\t2022-06-01T00:00:00.000000Z
+                            3.0\t2023-06-01T00:00:00.000000Z
+                            4.0\t2024-06-01T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testExtractYearEquals() throws Exception {
+        assertMemoryLeak(() -> {
+            createYears();
+            assertQuery("SELECT * FROM y WHERE extract(year FROM timestamp) = 2023")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: y")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            3.0\t2023-06-01T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT * FROM y WHERE extract(year FROM timestamp) = 300_001")
+                    .timestamp("timestamp")
+                    .returns("price\ttimestamp\n");
+        });
+    }
+
+    @Test
+    public void testExtractYearNano() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE yn (price DOUBLE, timestamp TIMESTAMP_NS) TIMESTAMP(timestamp) PARTITION BY YEAR;");
+            execute("""
+                    INSERT INTO yn VALUES
+                    (1, '2021-12-31T23:59:59.999999999Z'),
+                    (2, '2022-01-01T00:00:00.000000000Z'),
+                    (3, '2023-06-01T00:00:00.000000001Z')
+                    """);
+            assertQuery("SELECT * FROM yn WHERE extract(year FROM timestamp) <= 2022")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: yn")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            1.0\t2021-12-31T23:59:59.999999999Z
+                            2.0\t2022-01-01T00:00:00.000000000Z
+                            """);
+            assertQuery("SELECT * FROM yn WHERE extract(year FROM timestamp) < 1676")
+                    .timestamp("timestamp")
+                    .returns("price\ttimestamp\n");
+        });
+    }
+
+    @Test
+    public void testExtractYearOverMonotonicChain() throws Exception {
+        assertMemoryLeak(() -> {
+            createYears();
+            assertQuery("SELECT * FROM y WHERE extract(year FROM timestamp_floor('M', timestamp)) >= 2024")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: y")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            4.0\t2024-06-01T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT * FROM y WHERE extract(year FROM dateadd('M', 7, timestamp)) = 2022")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: y")
+                    .returns("""
+                            price\ttimestamp
+                            1.0\t2021-06-01T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testFloorMicrosecondBoundary() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
@@ -801,6 +958,32 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
                             """);
+        });
+    }
+
+    @Test
+    public void testFloorEpochOriginInLocalTime() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, '1970-01-01T00:00:00Z'), (2, '1970-01-01T05:59:59.999999Z'), (3, '1970-01-01T06:00:00Z')
+                    """);
+            // New York was five hours behind UTC. The first local time precedes the origin, so
+            // both the midnight UTC row and the one just before 06:00 UTC floor to local midnight.
+            for (String zone : java.util.List.of("-05:00", "America/New_York")) {
+                assertQuery("SELECT id FROM t WHERE timestamp_floor('h', ts, '1970-01-01', '00:00', '" + zone + "') = '1970-01-01'")
+                        .noLeakCheck().returns("id\n1\n2\n");
+                assertQuery("SELECT id FROM t WHERE timestamp_floor_utc('h', ts, '1970-01-01', '00:00', '" + zone + "') = '1970-01-01T05:00:00Z'")
+                        .noLeakCheck().returns("id\n1\n2\n");
+                bindVariableService.setStr("zone", zone);
+                assertQuery("SELECT id FROM t WHERE timestamp_floor('h', ts, '1970-01-01', '00:00', :zone) = '1970-01-01'")
+                        .noLeakCheck().returns("id\n1\n2\n");
+            }
+            assertQuery("SELECT id FROM t WHERE timestamp_floor('h', ts, null, '00:00', '-05:00') = '1970-01-01'")
+                    .noLeakCheck().returns("id\n2\n");
+            assertQuery("SELECT id FROM t WHERE timestamp_floor('h', ts, '1970-01-01') = '1970-01-01'")
+                    .noLeakCheck().withPlanContaining("Interval forward scan on: t").returns("id\n1\n");
         });
     }
 
@@ -839,6 +1022,44 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                             1.0\t2024-06-15T12:00:00.000000000Z
                             2.0\t2261-12-31T10:00:00.000000000Z
                             """);
+        });
+    }
+
+    @Test
+    public void testFloorTimezoneNamedMicrosecond() throws Exception {
+        assertMemoryLeak(() -> {
+            createTzSummer();
+            // British Summer Time moves the 12:30 UTC row to 13:30 local.
+            assertQuery("SELECT price FROM tz WHERE timestamp_floor('U', timestamp, null, '00:00', 'Europe/London') = '2022-07-15T13:30:00Z'")
+                    .withPlanContaining("Interval forward scan on: tz")
+                    .withPlanNotContaining("filter:")
+                    .returns("price\n2.0\n");
+        });
+    }
+
+    @Test
+    public void testFloorTimezoneNamedNanoNearMaxOverflow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tn (id INT, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tn VALUES (1, '2261-12-31T10:00:00Z')");
+            // The next 10-hour boundary falls outside the nanosecond range.
+            assertQuery("SELECT id FROM tn WHERE timestamp_floor('10h', ts, null, '00:00', 'Europe/London') <= '2262-04-11T20:00:00Z'")
+                    .withPlanContaining("filter:")
+                    .returns("id\n1\n");
+        });
+    }
+
+    @Test
+    public void testFloorTimezoneRuntimeEpochOrigin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('1970-01-01T04:59:00Z')");
+            bindVariableService.setStr("zone", "America/New_York");
+            // Local time precedes the epoch. A seven-minute stride needs daylight saving gap checks.
+            assertQuery("SELECT timestamp_floor('7m', ts, '1970-01-01', '00:00', :zone) bucket FROM t")
+                    .expectSize()
+                    .withPlanContaining("timestamp_floor('7m',ts,'1970-01-01T00:00:00.000Z','00:00',:zone::string)")
+                    .returns("bucket\n1970-01-01T00:00:00.000000Z\n");
         });
     }
 
@@ -1086,6 +1307,63 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIdentityDateTrunc() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            assertQuery("SELECT * FROM trades WHERE date_trunc('microsecond', timestamp) IN ('2022-01-02T12:00:00.000000Z', '2022-01-04T12:00:00.000000Z')")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: trades")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            150.0\t2022-01-02T12:00:00.000000Z
+                            250.0\t2022-01-04T12:00:00.000000Z
+                            """);
+            assertQuery("SELECT * FROM trades WHERE date_trunc('microsecond', timestamp) IN ('2022-01-03T12:00:00.000000Z'::timestamp)")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: trades")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            200.0\t2022-01-03T12:00:00.000000Z
+                            """);
+            assertQuery("SELECT * FROM trades WHERE date_trunc('microsecond', timestamp) < (SELECT '2022-01-03'::timestamp)")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: trades")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            100.0\t2022-01-01T12:00:00.000000Z
+                            150.0\t2022-01-02T12:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testIdentityDateTruncNano() throws Exception {
+        assertMemoryLeak(() -> {
+            createNanoTrades();
+            assertQuery("SELECT * FROM tn WHERE date_trunc('nanosecond', timestamp) IN ('2022-01-01T12:00:00.000000000Z', '2022-01-03T12:00:00.000000000Z')")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: tn")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            100.0\t2022-01-01T12:00:00.000000000Z
+                            200.0\t2022-01-03T12:00:00.000000000Z
+                            """);
+            assertQuery("SELECT * FROM tn WHERE date_trunc('nanosecond', timestamp) IN ('2022-01-04T12:00:00.000000Z'::timestamp)")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: tn")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            250.0\t2022-01-04T12:00:00.000000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testNanoColumnRuntimeMicroBound() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tn (price DOUBLE, timestamp TIMESTAMP_NS) TIMESTAMP(timestamp) PARTITION BY DAY;");
@@ -1224,6 +1502,56 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     .returns("""
                             price\ttimestamp
                             200.0\t2022-01-03T12:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testNoopCastNanoRuntimeBound() throws Exception {
+        assertMemoryLeak(() -> {
+            createNanoTrades();
+            bindVariableService.clear();
+            bindVariableService.setTimestampWithType(0, ColumnType.TIMESTAMP_MICRO, 1_641_168_000_000_000L); // 2022-01-03T00:00:00Z
+            assertQuery("SELECT * FROM tn WHERE timestamp::timestamp_ns >= $1")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: tn")
+                    .returns("""
+                            price\ttimestamp
+                            200.0\t2022-01-03T12:00:00.000000000Z
+                            250.0\t2022-01-04T12:00:00.000000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testNoopCastSubqueryBound() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createNanoTrades();
+            assertQuery("SELECT * FROM trades WHERE timestamp::timestamp < (SELECT '2022-01-03'::timestamp)")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: trades")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            100.0\t2022-01-01T12:00:00.000000Z
+                            150.0\t2022-01-02T12:00:00.000000Z
+                            """);
+            assertQuery("SELECT * FROM trades WHERE cast(timestamp AS timestamp) = (SELECT max(timestamp) FROM trades)")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: trades")
+                    .returns("""
+                            price\ttimestamp
+                            250.0\t2022-01-04T12:00:00.000000Z
+                            """);
+            assertQuery("SELECT * FROM tn WHERE timestamp::timestamp_ns >= (SELECT '2022-01-03'::timestamp)")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: tn")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            200.0\t2022-01-03T12:00:00.000000000Z
+                            250.0\t2022-01-04T12:00:00.000000000Z
                             """);
         });
     }
@@ -1453,12 +1781,16 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     public void testTimestampCeilNearMaxBound() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
-            // ceil rounds the top partial bucket past the domain max, wrapping to a low value that an
-            // open lower bound would match, so the predicate cannot prune and stays a row filter
+            // the ceiling of the top partial bucket saturates at the domain max, above the bound, so the
+            // interval stops below that bucket and the predicate leaves no row filter
             assertQuery("SELECT * FROM trades WHERE timestamp_ceil('d', timestamp) <= 9223372036854775806")
                     .timestamp("timestamp")
-                    .withPlanContaining("Frame forward scan on: trades")
-                    .withPlanContaining("filter:")
+                    .withPlan("""
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: trades
+                                  intervals: [("MIN","294247-01-09T23:59:59.999999Z")]
+                            """)
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -1819,6 +2151,29 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testYearIn() throws Exception {
+        assertMemoryLeak(() -> {
+            createYears();
+            assertQuery("SELECT * FROM y WHERE year(timestamp) IN (2023)")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: y")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            3.0\t2023-06-01T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT * FROM y WHERE extract(year FROM timestamp) IN (2022)")
+                    .timestamp("timestamp")
+                    .withPlanContaining("Interval forward scan on: y")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            price\ttimestamp
+                            2.0\t2022-06-01T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testYearRuntimeBoundOutOfRange() throws Exception {
         assertMemoryLeak(() -> {
             setCurrentMicros(1_641_168_000_000_000L); // 2022-01-03T00:00:00Z
@@ -1918,6 +2273,17 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
         }
         execute(insert.toString());
         return data;
+    }
+
+    private static void createNanoTrades() throws Exception {
+        execute("CREATE TABLE tn (price DOUBLE, timestamp TIMESTAMP_NS) TIMESTAMP(timestamp) PARTITION BY DAY;");
+        execute("""
+                INSERT INTO tn VALUES
+                (100, '2022-01-01T12:00:00.000000000Z'),
+                (150, '2022-01-02T12:00:00.000000000Z'),
+                (200, '2022-01-03T12:00:00.000000000Z'),
+                (250, '2022-01-04T12:00:00.000000000Z')
+                """);
     }
 
     private static void createTrades() throws Exception {

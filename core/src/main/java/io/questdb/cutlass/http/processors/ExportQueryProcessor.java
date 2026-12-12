@@ -173,7 +173,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                     circuitBreaker.of(context.getFd())
             );
             sqlExecutionContext.initNow();
-            state.recordCursorFactory = context.getSelectCache().poll(state.getSelectCacheKey(sqlExecutionContext.getSecurityContext()));
+            state.recordCursorFactory = context.getSelectCache().poll(state.getSelectCacheKey(sqlExecutionContext));
             if (state.recordCursorFactory == null) {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     CompiledQuery cc = compile(compiler, state, sqlExecutionContext);
@@ -405,18 +405,22 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         }
     }
 
-    // compiles the query with the variables the client declared, see QueryVariablesParameter
+    // compiles the query with the variables the client declared, see QueryVariablesParameter, and qualifies the
+    // state's select cache key by it
     private static CompiledQuery compile(
             SqlCompiler compiler,
             ExportQueryProcessorState state,
             SqlExecutionContextImpl sqlExecutionContext
     ) throws SqlException {
         sqlExecutionContext.setQueryVariables(state.getQueryVariables(), state.sqlText);
+        final CompiledQuery cq;
         try {
-            return compiler.compile(state.sqlText, sqlExecutionContext);
+            cq = compiler.compile(state.sqlText, sqlExecutionContext);
         } finally {
             sqlExecutionContext.setQueryVariables(null, null);
         }
+        state.ofCompiled(cq);
+        return cq;
     }
 
     private static boolean hasControlChar(CharSequence text) {
@@ -896,7 +900,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                             sendException(response, e.getPosition(), e.getFlyweightMessage(), state);
                             break OUT;
                         } catch (Throwable e) {
-                            sendException(response, 0, e.getMessage(), state);
+                            sendException(response, 0, Misc.getMessageOrClassName(e), state);
                             break OUT;
                         }
                         state.queryState = QUERY_PARQUET_SEND_HEADER;
@@ -942,7 +946,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         } catch (PeerIsSlowToReadException | PeerDisconnectedException e) {
                             throw e;
                         } catch (Throwable e) {
-                            sendException(response, 0, e.getMessage(), state);
+                            sendException(response, 0, Misc.getMessageOrClassName(e), state);
                             break OUT;
                         }
                         state.queryState = QUERY_PARQUET_FILE_SEND_COMPLETE;
@@ -1467,10 +1471,10 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             CharSequence errorMessage,
             ExportQueryProcessorState state
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        if (state.parquetFileOffset > 0) {
+        if (state.parquetFileOffset > 0 || state.getHttpConnectionContext().getLastRequestBytesSent() > 0) {
             // We already sent a partial response to the client.
             // Give up and close the connection.
-            LOG.error().$("partial parquet response sent, closing connection on error [fd=").$(state.getFd())
+            LOG.error().$("partial response sent, closing connection on error [fd=").$(state.getFd())
                     .$(", parquetFileOffset=").$(state.parquetFileOffset)
                     .$(", errorMessage=").$safe(errorMessage)
                     .I$();

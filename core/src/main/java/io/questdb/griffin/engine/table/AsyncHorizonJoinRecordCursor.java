@@ -122,11 +122,8 @@ class AsyncHorizonJoinRecordCursor implements RecordCursor {
                 mapCursor = Misc.free(mapCursor);
                 slaveFrameCursor = Misc.free(slaveFrameCursor);
                 Misc.free(slaveTimeFrameState);
+                Function.cursorClosed(nonGroupByFunctions);
                 isOpen = false;
-                // a failed constructor calls close() before it assigns the functions
-                if (nonGroupByFunctions != null) {
-                    Function.cursorClosed(nonGroupByFunctions);
-                }
             }
         }
     }

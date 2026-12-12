@@ -40,12 +40,27 @@ public class NowNanoFunctionFactory implements FunctionFactory {
     private static final String SIGNATURE = "now_ns()";
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.TIMESTAMP_NANO;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
+        return true;
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
         return true;
     }
 

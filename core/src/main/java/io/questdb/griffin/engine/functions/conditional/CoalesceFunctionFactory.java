@@ -26,17 +26,25 @@ package io.questdb.griffin.engine.functions.conditional;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.DateFunction;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.FloatFunction;
+import io.questdb.griffin.engine.functions.GeoByteFunction;
+import io.questdb.griffin.engine.functions.GeoIntFunction;
+import io.questdb.griffin.engine.functions.GeoLongFunction;
+import io.questdb.griffin.engine.functions.GeoShortFunction;
 import io.questdb.griffin.engine.functions.IPv4Function;
 import io.questdb.griffin.engine.functions.IntFunction;
+import io.questdb.griffin.engine.functions.IntervalFunction;
 import io.questdb.griffin.engine.functions.Long256Function;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
@@ -50,10 +58,12 @@ import io.questdb.griffin.engine.functions.decimal.Decimal256Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal32Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal64Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal8Function;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
+import io.questdb.std.Interval;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Misc;
@@ -62,10 +72,48 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.ColumnType.*;
 
 public class CoalesceFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int returnType = validateAndResolveCommonType(position, args, argPositions, bindContext);
+        for (int i = 0, n = args.size(); i < n; i++) {
+            CaseCommon.validateBoundCast(args.getQuick(i), argPositions.getQuick(i), returnType);
+        }
+        checkSupportedType(position, returnType);
+        return switch (tagOf(returnType)) {
+            case BOOLEAN, SHORT, BYTE, CHAR -> {
+                final BoundExpression first = args.getQuick(0);
+                yield isNull(first.getDataType()) ? bindContext.nullConstant(returnType, position) : first;
+            }
+            default -> null;
+        };
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        final long fold = checkValueTypes(foldValueTypes(argTypes), argTypes);
+        if (CaseCommon.getFoldFailureIndex(fold) >= 0) {
+            return ColumnType.UNDEFINED;
+        }
+        final int returnType = CaseCommon.getFoldCommonType(fold);
+        return switch (tagOf(returnType)) {
+            case STRING, SYMBOL -> STRING;
+            case BOOLEAN, SHORT, BYTE, CHAR -> isNull(argTypes.getQuick(0)) ? returnType : argTypes.getQuick(0);
+            default -> returnType;
+        };
+    }
 
     @Override
     public String getSignature() {
@@ -84,23 +132,19 @@ public class CoalesceFunctionFactory implements FunctionFactory {
             throw SqlException.$(position, "coalesce can be used with 2 or more arguments");
         }
 
-        // Similar to CASE function.
-        // compute return type in this loop
         final int argsSize = args.size();
-        int returnType = -1;
-        for (int i = 0; i < argsSize; i++) {
-            returnType = CaseCommon.getCommonType(
-                    returnType,
-                    args.getQuick(i).getType(),
-                    argPositions.getQuick(i),
-                    "coalesce cannot be used with bind variables"
-            );
+        final IntList argTypes = ResultTypes.argTypes(args);
+        final long fold = checkValueTypes(foldValueTypes(argTypes), argTypes);
+        final int failureIndex = CaseCommon.getFoldFailureIndex(fold);
+        if (failureIndex >= 0) {
+            throw CaseCommon.foldError(fold, args.getQuick(failureIndex).getType(), argPositions.getQuick(failureIndex), "coalesce cannot be used with bind variables");
         }
+        final int returnType = CaseCommon.getFoldCommonType(fold);
 
         // A cast can close the argument it replaces, so it replaces the argument in args: when this
         // method throws, the caller closes the casts, not the arguments they replaced.
         for (int i = 0; i < argsSize; i++) {
-            args.setQuick(i, CaseCommon.getCastToCommonTypeFunction(args.getQuick(i), argPositions.getQuick(i), returnType, configuration, sqlExecutionContext));
+            args.setQuick(i, CaseCommon.getCastFunction(args.getQuick(i), argPositions.getQuick(i), returnType, configuration, sqlExecutionContext));
         }
         if (argsSize > 2) {
             // copy, args collection will be reused by sql parser
@@ -135,6 +179,11 @@ public class CoalesceFunctionFactory implements FunctionFactory {
             case VARCHAR ->
                     argsSize == 2 ? new TwoVarcharCoalesceFunction(args) : new VarcharCoalesceFunction(args, argsSize);
             case UUID -> argsSize == 2 ? new TwoUuidCoalesceFunction(args) : new UuidCoalesceFunction(args, argsSize);
+            case GEOBYTE -> new GeoByteCoalesceFunction(returnType, ownArgs(args), argsSize);
+            case GEOSHORT -> new GeoShortCoalesceFunction(returnType, ownArgs(args), argsSize);
+            case GEOINT -> new GeoIntCoalesceFunction(returnType, ownArgs(args), argsSize);
+            case GEOLONG -> new GeoLongCoalesceFunction(returnType, ownArgs(args), argsSize);
+            case INTERVAL -> new IntervalCoalesceFunction(returnType, ownArgs(args), argsSize);
             case BOOLEAN, SHORT, BYTE, CHAR -> {
                 // coalesce() supports no NULL for these types and returns the first argument; close
                 // the others, which nothing reads
@@ -166,12 +215,97 @@ public class CoalesceFunctionFactory implements FunctionFactory {
         throw SqlException.$(sqlPos, "coalesce cannot be used with bind variables");
     }
 
+    @Override
+    public int resolvePreferredVariadicTypeBound(int sqlPos, int argPos, @Transient ObjList<BoundExpression> args) throws SqlException {
+        throw SqlException.$(sqlPos, "coalesce cannot be used with bind variables");
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int returnType = validateAndResolveCommonType(position, args, argPositions, bindContext);
+        checkSupportedType(position, returnType);
+        final int arg0Type = args.getQuick(0).getDataType();
+        return switch (tagOf(returnType)) {
+            case STRING, SYMBOL -> STRING;
+            case BOOLEAN, SHORT, BYTE, CHAR -> isNull(arg0Type) ? returnType : arg0Type;
+            default -> returnType;
+        };
+    }
+
+    private static void checkSupportedType(int position, int returnType) throws SqlException {
+        switch (tagOf(returnType)) {
+            case DOUBLE, DATE, TIMESTAMP, LONG, LONG256, INT, IPv4, FLOAT, STRING, SYMBOL, VARCHAR, UUID,
+                 GEOBYTE, GEOSHORT, GEOINT, GEOLONG, INTERVAL, BOOLEAN, SHORT, BYTE, CHAR,
+                 DECIMAL8, DECIMAL16, DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256 -> {
+            }
+            default -> throw SqlException.$(position, "coalesce cannot be used with ")
+                    .put(nameOf(returnType))
+                    .put(" data type");
+        }
+    }
+
+    private static int validateAndResolveCommonType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args == null || args.size() < 2) {
+            throw SqlException.$(position, "coalesce can be used with 2 or more arguments");
+        }
+        final IntList argTypes = bindContext.getScratchArgTypes();
+        argTypes.clear();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            argTypes.add(args.getQuick(i).getDataType());
+        }
+        final long fold = checkValueTypes(foldValueTypes(argTypes), argTypes);
+        final int failureIndex = CaseCommon.getFoldFailureIndex(fold);
+        if (failureIndex >= 0) {
+            throw CaseCommon.foldError(fold, argTypes.getQuick(failureIndex), argPositions.getQuick(failureIndex), "coalesce cannot be used with bind variables");
+        }
+        return CaseCommon.getFoldCommonType(fold);
+    }
+
+    /**
+     * Checks the arguments in order, see {@link CaseCommon#checkValueType}.
+     */
+    private static long checkValueTypes(long fold, IntList argTypes) {
+        for (int i = 0, n = argTypes.size(); i < n; i++) {
+            fold = CaseCommon.checkValueType(fold, argTypes.getQuick(i), i);
+        }
+        return fold;
+    }
+
+    /**
+     * Folds the arguments in order, see {@link CaseCommon#foldValueType}.
+     */
+    private static long foldValueTypes(IntList argTypes) {
+        long fold = CaseCommon.EMPTY_FOLD;
+        for (int i = 0, n = argTypes.size(); i < n; i++) {
+            fold = CaseCommon.foldValueType(fold, argTypes.getQuick(i), i);
+        }
+        return fold;
+    }
+
     private static boolean isNotNull(Long256 value) {
         return value != null &&
                 value != Long256Impl.NULL_LONG256 && (value.getLong0() != Numbers.LONG_NULL ||
                 value.getLong1() != Numbers.LONG_NULL ||
                 value.getLong2() != Numbers.LONG_NULL ||
                 value.getLong3() != Numbers.LONG_NULL);
+    }
+
+    /**
+     * The arguments as a list the function may keep: the parser reuses a list of two.
+     */
+    private static ObjList<Function> ownArgs(ObjList<Function> args) {
+        return args.size() > 2 ? args : new ObjList<>(args);
     }
 
     private interface BinaryCoalesceFunction extends BinaryFunction {
@@ -430,6 +564,114 @@ public class CoalesceFunctionFactory implements FunctionFactory {
         }
     }
 
+    private static class GeoByteCoalesceFunction extends GeoByteFunction implements MultiArgCoalesceFunction {
+        private final ObjList<Function> args;
+        private final int size;
+
+        public GeoByteCoalesceFunction(int type, ObjList<Function> args, int size) {
+            super(type);
+            this.args = args;
+            this.size = size;
+        }
+
+        @Override
+        public ObjList<Function> args() {
+            return args;
+        }
+
+        @Override
+        public byte getGeoByte(Record rec) {
+            for (int i = 0; i < size; i++) {
+                final byte value = args.getQuick(i).getGeoByte(rec);
+                if (value != GeoHashes.BYTE_NULL) {
+                    return value;
+                }
+            }
+            return GeoHashes.BYTE_NULL;
+        }
+    }
+
+    private static class GeoIntCoalesceFunction extends GeoIntFunction implements MultiArgCoalesceFunction {
+        private final ObjList<Function> args;
+        private final int size;
+
+        public GeoIntCoalesceFunction(int type, ObjList<Function> args, int size) {
+            super(type);
+            this.args = args;
+            this.size = size;
+        }
+
+        @Override
+        public ObjList<Function> args() {
+            return args;
+        }
+
+        @Override
+        public int getGeoInt(Record rec) {
+            for (int i = 0; i < size; i++) {
+                final int value = args.getQuick(i).getGeoInt(rec);
+                if (value != GeoHashes.INT_NULL) {
+                    return value;
+                }
+            }
+            return GeoHashes.INT_NULL;
+        }
+    }
+
+    private static class GeoLongCoalesceFunction extends GeoLongFunction implements MultiArgCoalesceFunction {
+        private final ObjList<Function> args;
+        private final int size;
+
+        public GeoLongCoalesceFunction(int type, ObjList<Function> args, int size) {
+            super(type);
+            this.args = args;
+            this.size = size;
+        }
+
+        @Override
+        public ObjList<Function> args() {
+            return args;
+        }
+
+        @Override
+        public long getGeoLong(Record rec) {
+            for (int i = 0; i < size; i++) {
+                final long value = args.getQuick(i).getGeoLong(rec);
+                if (value != GeoHashes.NULL) {
+                    return value;
+                }
+            }
+            return GeoHashes.NULL;
+        }
+    }
+
+    private static class GeoShortCoalesceFunction extends GeoShortFunction implements MultiArgCoalesceFunction {
+        private final ObjList<Function> args;
+        private final int size;
+
+        public GeoShortCoalesceFunction(int type, ObjList<Function> args, int size) {
+            super(type);
+            this.args = args;
+            this.size = size;
+        }
+
+        @Override
+        public ObjList<Function> args() {
+            return args;
+        }
+
+        @Override
+        public short getGeoShort(Record rec) {
+            for (int i = 0; i < size; i++) {
+                final short value = args.getQuick(i).getGeoShort(rec);
+                if (value != GeoHashes.SHORT_NULL) {
+                    return value;
+                }
+            }
+            return GeoHashes.SHORT_NULL;
+        }
+    }
+
     private static class IPv4CoalesceFunction extends IPv4Function implements MultiArgCoalesceFunction {
         private final ObjList<Function> args;
         private final int size;
@@ -481,6 +723,33 @@ public class CoalesceFunctionFactory implements FunctionFactory {
                 }
             }
             return Numbers.INT_NULL;
+        }
+    }
+
+    private static class IntervalCoalesceFunction extends IntervalFunction implements MultiArgCoalesceFunction {
+        private final ObjList<Function> args;
+        private final int size;
+
+        public IntervalCoalesceFunction(int type, ObjList<Function> args, int size) {
+            super(type);
+            this.args = args;
+            this.size = size;
+        }
+
+        @Override
+        public ObjList<Function> args() {
+            return args;
+        }
+
+        @Override
+        public @NotNull Interval getInterval(Record rec) {
+            for (int i = 0; i < size; i++) {
+                final Interval value = args.getQuick(i).getInterval(rec);
+                if (value.getLo() != Numbers.LONG_NULL) {
+                    return value;
+                }
+            }
+            return Interval.NULL;
         }
     }
 

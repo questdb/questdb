@@ -25,8 +25,11 @@
 package io.questdb.griffin.engine.functions.regex;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -37,17 +40,42 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.eq.EqVarcharFunctionFactory;
 import io.questdb.griffin.engine.functions.str.StartsWithVarcharFunctionFactory;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.*;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.regex.Pattern;
 
+import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.bindLikeCall;
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.countChar;
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.escapeSpecialChars;
+import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.isMatchingPattern;
 
 public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return bindLikeCall(position, args, argPositions, bindContext);
+    }
+
+    @Override
+    public PatternMatch getPatternMatch() {
+        return PatternMatch.LIKE;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
 
     @Override
     public Function newInstance(
@@ -60,98 +88,95 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         final Function value = args.getQuick(0);
         final Function pattern = args.getQuick(1);
 
-        if (pattern.isConstant()) {
-            final CharSequence likeSeq = pattern.getStrA(null);
-            int len;
-            if (likeSeq != null && (len = likeSeq.length()) > 0) {
-                if (countChar(likeSeq, '_') == 0 && countChar(likeSeq, '\\') == 0) {
-                    final int anyCount = countChar(likeSeq, '%');
-                    if (anyCount == 1) {
-                        if (len == 1) {
-                            // LIKE '%' case
-                            final NegatableBooleanFunction notNullFunc = new EqVarcharFunctionFactory.NullCheckFunc(value);
-                            notNullFunc.setNegated();
-                            Misc.free(pattern);
-                            return notNullFunc;
-                        } else if (likeSeq.charAt(0) == '%') {
-                            // LIKE/ILIKE '%abc' case
-                            final CharSequence subPattern = likeSeq.subSequence(1, len);
-                            Misc.free(pattern);
-                            if (isCaseInsensitive()) {
-                                if (Chars.isAscii(subPattern)) {
-                                    return new ConstIEndsWithAsciiFunction(value, subPattern);
-                                } else {
-                                    return new AbstractLikeStrFunctionFactory.ConstIEndsWithStrFunction(value, subPattern.toString());
-                                }
-                            } else {
-                                return new ConstEndsWithVarcharFunction(value, subPattern);
-                            }
-                        } else if (likeSeq.charAt(len - 1) == '%') {
-                            // LIKE/ILIKE 'abc%' case
-                            final CharSequence subPattern = likeSeq.subSequence(0, len - 1);
-                            Misc.free(pattern);
-                            if (isCaseInsensitive()) {
-                                if (Chars.isAscii(subPattern)) {
-                                    return new ConstIStartsWithAsciiFunction(value, subPattern);
-                                } else {
-                                    return new AbstractLikeStrFunctionFactory.ConstIStartsWithStrFunction(value, subPattern.toString());
-                                }
-                            } else {
-                                return new ConstStartsWithVarcharFunction(value, subPattern);
-                            }
-                        }
-                    } else if (anyCount == 2) {
-                        if (len == 2) {
-                            // LIKE '%%' case
-                            final NegatableBooleanFunction notNullFunc = new EqVarcharFunctionFactory.NullCheckFunc(value);
-                            notNullFunc.setNegated();
-                            Misc.free(pattern);
-                            return notNullFunc;
-                        } else if (likeSeq.charAt(0) == '%' && likeSeq.charAt(len - 1) == '%') {
-                            // LIKE/ILIKE '%abc%' case
-                            final CharSequence subPattern = likeSeq.subSequence(1, len - 1);
-                            Misc.free(pattern);
-                            if (isCaseInsensitive()) {
-                                if (Chars.isAscii(subPattern)) {
-                                    return new ConstIContainsAsciiFunction(value, subPattern);
-                                } else {
-                                    return new AbstractLikeStrFunctionFactory.ConstIContainsStrFunction(value, subPattern.toString());
-                                }
-                            } else {
-                                Utf8String u8subPattern = new Utf8String(subPattern);
-                                if (u8subPattern.size() <= ConstContainsSwarVarcharFunction.MAX_SIZE) {
-                                    return new ConstContainsSwarVarcharFunction(value, u8subPattern);
-                                }
-                                return new ConstContainsVarcharFunction(value, u8subPattern);
-                            }
-                        }
-                    }
-                }
-
-                String p = escapeSpecialChars(likeSeq, null);
-                assert p != null;
-                int flags = Pattern.DOTALL;
-                if (isCaseInsensitive()) {
-                    flags |= Pattern.CASE_INSENSITIVE;
-                    p = p.toLowerCase();
-                }
-                final Function result = new AbstractLikeStrFunctionFactory.ConstLikeStrFunction(
-                        value,
-                        Pattern.compile(p, flags).matcher("")
-                );
-                Misc.free(pattern);
-                return result;
-            }
-            Misc.freeObjList(args);
+        if (!isMatchingPattern(pattern, argPositions)) {
+            CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
             return BooleanConstant.FALSE;
         }
 
-        if (pattern.isRuntimeConstant()) {
-            // bind variable
-            return new AbstractLikeStrFunctionFactory.BindLikeStrFunction(value, pattern, isCaseInsensitive());
+        if (pattern.isConstant()) {
+            final CharSequence likeSeq = pattern.getStrA(null);
+            final int len = likeSeq.length();
+            if (countChar(likeSeq, '_') == 0 && countChar(likeSeq, '\\') == 0) {
+                final int anyCount = countChar(likeSeq, '%');
+                if (anyCount == 1) {
+                    if (len == 1) {
+                        // LIKE '%' case
+                        final NegatableBooleanFunction notNullFunc = new EqVarcharFunctionFactory.NullCheckFunc(value);
+                        notNullFunc.setNegated();
+                        Misc.free(pattern);
+                        return notNullFunc;
+                    } else if (likeSeq.charAt(0) == '%') {
+                        // LIKE/ILIKE '%abc' case
+                        final CharSequence subPattern = likeSeq.subSequence(1, len);
+                        Misc.free(pattern);
+                        if (isCaseInsensitive()) {
+                            if (Chars.isAscii(subPattern)) {
+                                return new ConstIEndsWithAsciiFunction(value, subPattern);
+                            } else {
+                                return new AbstractLikeStrFunctionFactory.ConstIEndsWithStrFunction(value, subPattern.toString());
+                            }
+                        } else {
+                            return new ConstEndsWithVarcharFunction(value, subPattern);
+                        }
+                    } else if (likeSeq.charAt(len - 1) == '%') {
+                        // LIKE/ILIKE 'abc%' case
+                        final CharSequence subPattern = likeSeq.subSequence(0, len - 1);
+                        Misc.free(pattern);
+                        if (isCaseInsensitive()) {
+                            if (Chars.isAscii(subPattern)) {
+                                return new ConstIStartsWithAsciiFunction(value, subPattern);
+                            } else {
+                                return new AbstractLikeStrFunctionFactory.ConstIStartsWithStrFunction(value, subPattern.toString());
+                            }
+                        } else {
+                            return new ConstStartsWithVarcharFunction(value, subPattern);
+                        }
+                    }
+                } else if (anyCount == 2) {
+                    if (len == 2) {
+                        // LIKE '%%' case
+                        final NegatableBooleanFunction notNullFunc = new EqVarcharFunctionFactory.NullCheckFunc(value);
+                        notNullFunc.setNegated();
+                        Misc.free(pattern);
+                        return notNullFunc;
+                    } else if (likeSeq.charAt(0) == '%' && likeSeq.charAt(len - 1) == '%') {
+                        // LIKE/ILIKE '%abc%' case
+                        final CharSequence subPattern = likeSeq.subSequence(1, len - 1);
+                        Misc.free(pattern);
+                        if (isCaseInsensitive()) {
+                            if (Chars.isAscii(subPattern)) {
+                                return new ConstIContainsAsciiFunction(value, subPattern);
+                            } else {
+                                return new AbstractLikeStrFunctionFactory.ConstIContainsStrFunction(value, subPattern.toString());
+                            }
+                        } else {
+                            Utf8String u8subPattern = new Utf8String(subPattern);
+                            if (u8subPattern.size() <= ConstContainsSwarVarcharFunction.MAX_SIZE) {
+                                return new ConstContainsSwarVarcharFunction(value, u8subPattern);
+                            }
+                            return new ConstContainsVarcharFunction(value, u8subPattern);
+                        }
+                    }
+                }
+            }
+
+            String p = escapeSpecialChars(likeSeq, null);
+            assert p != null;
+            int flags = Pattern.DOTALL;
+            if (isCaseInsensitive()) {
+                flags |= Pattern.CASE_INSENSITIVE;
+                p = p.toLowerCase();
+            }
+            final Function result = new AbstractLikeStrFunctionFactory.ConstLikeStrFunction(
+                    value,
+                    Pattern.compile(p, flags).matcher("")
+            );
+            Misc.free(pattern);
+            return result;
         }
 
-        throw SqlException.$(argPositions.getQuick(1), "use constant or bind variable");
+        // bind variable
+        return new AbstractLikeStrFunctionFactory.BindLikeStrFunction(value, pattern, isCaseInsensitive());
     }
 
     protected abstract boolean isCaseInsensitive();

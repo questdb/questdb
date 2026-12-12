@@ -28,6 +28,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.engine.window.LiveViewCheckpointFunctionCompiler;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -199,26 +200,25 @@ public final class LiveViewSegmentRepairEnvelope {
      * Whether a replay of one closed segment could follow the affected keys' rows rather
      * than every row of the segment, read off the compiled factory alone.
      * <p>
-     * {@code partitionColumnNames} are the anchored window's PARTITION BY columns, which
-     * resolve against {@link LiveViewCompiledPlan#getWindowInputMetadata()}; null is the
+     * {@code partitionColumnIndexes} are the anchored window's PARTITION BY columns, as
+     * indexes into {@link LiveViewCompiledPlan#getWindowInputMetadata()}; null is the
      * unanchored view, which has no segment to replay.
      */
     public static int keyedScanGate(
             @Nullable LiveViewCompiledPlan plan,
-            @Nullable ObjList<String> partitionColumnNames,
+            @Nullable IntList partitionColumnIndexes,
             @Nullable ObjList<WindowFunction> windowFunctions
     ) {
-        if (plan == null || partitionColumnNames == null) {
+        if (plan == null || partitionColumnIndexes == null) {
             return GATE_NO_ANCHOR_PLAN;
         }
-        if (partitionColumnNames.size() != 1) {
+        if (partitionColumnIndexes.size() != 1) {
             return GATE_COMPOUND_KEY;
         }
         if (!hasOnePartitionIdentity(windowFunctions)) {
             return GATE_MIXED_PARTITION_KEYS;
         }
-        final int windowKeyIndex = plan.getWindowInputMetadata()
-                .getColumnIndexQuiet(partitionColumnNames.getQuick(0));
+        final int windowKeyIndex = partitionColumnIndexes.getQuick(0);
         final int baseKeyIndex = plan.traceWindowInputColumnToBaseScan(windowKeyIndex);
         if (baseKeyIndex < 0) {
             return GATE_EXPRESSION_KEY;

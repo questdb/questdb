@@ -304,10 +304,14 @@ public class CreateDropViewTest extends AbstractViewTest {
                             1970-01-01T00:00:00.000000Z\t6.5
                             """,
                     VIEW4,
+                    null,
+                    false,
+                    false,
                     """
                             QUERY PLAN
-                            GroupBy vectorized: false
+                            Stream Group By
                               keys: [date_trunc]
+                              keyFunctions: [timestamp_floor('hour',ts)]
                               values: [avg(v_max)]
                                 Async Stream Group By workers: 1
                                   segmentKey: ts
@@ -332,8 +336,8 @@ public class CreateDropViewTest extends AbstractViewTest {
             // iv gains a PIVOT IN sub-query as CREATE VIEW generates the plan of its SELECT: after the compile that
             // records the values of the PIVOT IN sub-queries, none, and before the compile of the SELECT as a query of
             // its own for the metadata of the view, which takes the values from it. That compile finds iv out of date,
-            // so CREATE VIEW compiles both again: the second attempt runs the sub-query once, and the view has the
-            // columns iv has now.
+            // so CREATE VIEW compiles both again: the second attempt runs the sub-query once, checking the read of cats
+            // as it compiles the sub-query and as binding opens its cursor, and the view has the columns iv has now.
             final AtomicInteger generationCount = new AtomicInteger();
             final AtomicBoolean isAltering = new AtomicBoolean();
             SqlCompilerImpl.setViewFactoryGenerationBarrier(() -> {
@@ -356,7 +360,7 @@ public class CreateDropViewTest extends AbstractViewTest {
                 SqlCompilerImpl.setViewFactoryGenerationBarrier(null);
             }
             assertEquals(2, generationCount.get());
-            assertEquals(1, securityContext.takeReadCount());
+            assertEquals(2, securityContext.takeReadCount());
             drainViewQueue();
             assertViewState("v");
             assertQuery("SELECT * FROM v ORDER BY grp")
@@ -384,16 +388,16 @@ public class CreateDropViewTest extends AbstractViewTest {
     }
 
     @Test
-    public void testCreateViewFailsWhenItsSelectStopsCompiling() throws Exception {
+    public void testCreateViewCompilesSelectOnceBesideWindowFunction() throws Exception {
         assertMemoryLeak(() -> {
             createPivotBase();
-            // The window function makes CREATE VIEW compile the SELECT once more, as a query of its own, for the
-            // metadata of the view, which compiles the PIVOT IN sub-query again, and takes its values from the first
-            // compile. A DROP TABLE between the two compiles fails the second one, and CREATE VIEW reports where the
-            // statement names the table.
+            // CREATE VIEW compiles the SELECT of a window function once, as a query of its own, whose metadata the
+            // view records, and so runs its PIVOT IN sub-query once: a DROP TABLE after that compile changes nothing
+            // CREATE VIEW reads.
             final String sql = "CREATE VIEW v AS (" + WINDOW_OVER_PIVOT + ")";
-            dropCatsAsPlanGenerates(() -> assertExceptionNoLeakCheck(sql, sql.indexOf("cats"), "table does not exist [table=cats]"));
-            assertNull(engine.getTableTokenIfExists("v"));
+            dropCatsAsPlanGenerates(() -> execute(sql));
+            assertNotNull(engine.getTableTokenIfExists("v"));
+            execute("DROP VIEW v");
 
             execute("CREATE TABLE cats (c SYMBOL)");
             execute("INSERT INTO cats VALUES ('c1'), ('c2')");
@@ -413,9 +417,9 @@ public class CreateDropViewTest extends AbstractViewTest {
 
     @Test
     public void testCreateViewRecordsDesignatedTimestampOfViewCompile() throws Exception {
-        // The plan CREATE VIEW generates keeps the order a reader of the view inherits, such as the ORDER BY of a
-        // sub-query under a window function, which the SELECT as a query of its own drops. The view records the
-        // metadata of the latter, as the view compile that follows CREATE VIEW does, so the catalog stays as it is.
+        // CREATE VIEW records the metadata of the plan of the SELECT as a query of its own, as the view compile that
+        // follows CREATE VIEW does, so the catalog stays as it is. The new planner keeps the order of a sub-query under
+        // a window function, the ORDER BY a below, so such a plan has no designated timestamp.
         assertMemoryLeak(() -> {
             for (String wal : new String[]{"WAL", "BYPASS WAL"}) {
                 execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a LONG) TIMESTAMP(ts) PARTITION BY DAY " + wal);
@@ -425,20 +429,18 @@ public class CreateDropViewTest extends AbstractViewTest {
                 drainViewQueue();
                 // the SELECT of a view and the designated timestamp of its plan as a query of its own
                 final String[][] views = {
-                        {"SELECT ts, k, sum(a) OVER () s FROM (SELECT * FROM x ORDER BY a)", "ts"},
-                        {"SELECT ts, k, avg(a) OVER () s FROM (SELECT * FROM x ORDER BY a)", "ts"},
-                        {"SELECT ts, k, count() OVER () s FROM (SELECT * FROM x ORDER BY a)", "ts"},
-                        {"SELECT ts, k, max(a) OVER () s FROM (SELECT * FROM x ORDER BY a)", "ts"},
-                        {"SELECT ts, k, sum(a) OVER (ORDER BY ts) s FROM (SELECT * FROM x ORDER BY a)", "ts"},
-                        {"SELECT ts, k, sum(a) OVER () s FROM (SELECT * FROM x ORDER BY a) WHERE k = 'k1'", "ts"},
-                        {"WITH o AS (SELECT * FROM x ORDER BY a) SELECT ts, k, sum(a) OVER () s FROM o", "ts"},
-                        {WINDOW_OVER_ORDERED_VIEW, "ts"},
-                        // the order a reader inherits changes no plan of these
+                        {"SELECT ts, k, sum(a) OVER () s FROM (SELECT * FROM x ORDER BY a)", null},
+                        {"SELECT ts, k, avg(a) OVER () s FROM (SELECT * FROM x ORDER BY a)", null},
+                        {"SELECT ts, k, count() OVER () s FROM (SELECT * FROM x ORDER BY a)", null},
+                        {"SELECT ts, k, max(a) OVER () s FROM (SELECT * FROM x ORDER BY a)", null},
+                        {"SELECT ts, k, sum(a) OVER (ORDER BY ts) s FROM (SELECT * FROM x ORDER BY a)", null},
+                        {"SELECT ts, k, sum(a) OVER () s FROM (SELECT * FROM x ORDER BY a) WHERE k = 'k1'", null},
+                        {"WITH o AS (SELECT * FROM x ORDER BY a) SELECT ts, k, sum(a) OVER () s FROM o", null},
+                        {WINDOW_OVER_ORDERED_VIEW, null},
                         {"SELECT * FROM x", "ts"},
                         {"SELECT ts, k, sum(a) OVER () s FROM (SELECT * FROM x ORDER BY a) ORDER BY ts", "ts"},
                         {"SELECT ts, k, row_number() OVER () n FROM (SELECT * FROM x ORDER BY a)", null},
                         {"SELECT * FROM (SELECT * FROM x ORDER BY a)", null},
-                        // the order a reader inherits changes the plan, though not its timestamp
                         {"SELECT k, sum(a) s FROM x", null},
                 };
                 for (String[] view : views) {
@@ -498,6 +500,31 @@ public class CreateDropViewTest extends AbstractViewTest {
                             g2\tnull\t3\t2
                             """
             );
+        });
+    }
+
+    @Test
+    public void testCreateViewOverShowStatement() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src (k SYMBOL, v LONG)");
+            execute("CREATE VIEW columns_view AS (SHOW COLUMNS FROM src)");
+            execute("CREATE VIEW tables_view AS (SHOW TABLES)");
+            drainWalAndViewQueues();
+            assertQuery("SELECT \"column\", type FROM columns_view")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            column\ttype
+                            k\tSYMBOL
+                            v\tLONG
+                            """);
+            assertQuery("SELECT table_name FROM tables_view WHERE table_name = 'src'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            table_name
+                            src
+                            """);
         });
     }
 
@@ -616,7 +643,7 @@ public class CreateDropViewTest extends AbstractViewTest {
                     alterInnerViewAsPlanGenerates(generationCount, () -> execute(sql));
                     fail("expected [" + sql + "] to run out of attempts");
                 } catch (SqlException e) {
-                    assertEquals(sql, statement.equals("CREATE VIEW") ? 0 : sql.indexOf('('), e.getPosition());
+                    assertEquals(sql, statement.equals("CREATE VIEW") ? 0 : sql.indexOf("SELECT"), e.getPosition());
                     TestUtils.assertEquals(
                             "cached query plan cannot be used because table schema has changed [table=iv', expectedSeqTxn="
                                     + seqTxn + ", actualSeqTxn=" + getViewDefinition("iv").getSeqTxn() + ']',
@@ -789,7 +816,8 @@ public class CreateDropViewTest extends AbstractViewTest {
     // view, and asserts that the statement runs the sub-query once, that the view records the metadata of the SELECT
     // as a query of its own, before and after the view compile that follows, and that the view returns the rows,
     // ordered by their first column. Then ALTER VIEW and CREATE OR REPLACE VIEW of the view, which compile the SELECT
-    // for the dependencies of the view only, run the sub-query once too.
+    // for the dependencies of the view only, run the sub-query once too. A statement that runs the sub-query once
+    // checks the read of the table twice: as it compiles the sub-query, and as binding opens its cursor.
     private void assertPivotInSubQueryRunsOnce(String tableName, String viewSql, String expectedRows) throws Exception {
         final String expectedMetadata;
         try (RecordCursorFactory factory = select(viewSql)) {
@@ -800,7 +828,7 @@ public class CreateDropViewTest extends AbstractViewTest {
             for (String statement : new String[]{"CREATE VIEW", "CREATE VIEW IF NOT EXISTS", "CREATE OR REPLACE VIEW"}) {
                 final String sql = statement + " v AS (" + viewSql + ")";
                 execute(sql, context);
-                assertEquals(sql, 1, securityContext.takeReadCount());
+                assertEquals(sql, 2, securityContext.takeReadCount());
                 assertEquals(sql, expectedMetadata, metadataOfView("v"));
                 drainViewQueue();
                 assertViewState("v");
@@ -808,11 +836,12 @@ public class CreateDropViewTest extends AbstractViewTest {
                 assertQuery("SELECT * FROM v ORDER BY 1")
                         .noLeakCheck()
                         .expectSize()
+                        .inferRandomAccess()
                         .returns(expectedRows);
 
                 for (String replacingStatement : new String[]{"ALTER VIEW", "CREATE OR REPLACE VIEW"}) {
                     execute(replacingStatement + " v AS (" + viewSql + ")", context);
-                    assertEquals(replacingStatement + " after " + sql, 1, securityContext.takeReadCount());
+                    assertEquals(replacingStatement + " after " + sql, 2, securityContext.takeReadCount());
                     drainViewQueue();
                     assertViewState("v");
                 }

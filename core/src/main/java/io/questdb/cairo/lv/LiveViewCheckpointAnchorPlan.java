@@ -42,16 +42,15 @@ import org.jetbrains.annotations.Nullable;
  * its state from adjacent runs. For a recognized calendar floor, repair uses the
  * segment start as L and its exclusive end as H, clamped against START FROM.
  * <p>
- * Time-zone bounds use the runtime's own floor and offset primitives, so civil days
- * may span 23 or 25 hours. Both bounds self-check against the runtime floor; an
- * unusable start is open below and an unusable end is EOF. The two checks are
- * independent, and a closed-segment caller must accept neither bound without the other.
+ * Time-zone bounds use the runtime's own grid conversions, so civil days may span 23
+ * or 25 hours. Both bounds self-check against the runtime floor; an unusable start is
+ * open below and an unusable end is EOF. The two checks are independent, and a
+ * closed-segment caller must accept neither bound without the other.
  * <p>
- * A DST fallback can repeat one anchor value in disjoint runs. Transition checks
- * refuse a finite end that excludes a later run, and refuse a start crossed by a
- * run from below. A probe in the upper repeated run may retain bounds spanning a
- * union of complete runs. A skipped civil day can collapse both bounds to one
- * instant, which cannot be a finite segment.
+ * The zone floor never decreases: a DST fall-back keeps the wall clock's highest
+ * reading, and a grid line maps to the first instant that reaches it, so one anchor
+ * value is one run. A skipped civil day can collapse both bounds to one instant, which
+ * cannot be a finite segment.
  * <p>
  * Unrecognized expressions, unresolved zones and unprovable arithmetic widen repair
  * instead of supplying an unsafe bound.
@@ -161,9 +160,8 @@ public final class LiveViewCheckpointAnchorPlan {
      * Returns the exclusive end of the segment that contains {@code timestamp}, or
      * {@link Numbers#LONG_NULL} when the period cannot be advanced exactly - a
      * sub-resolution unit, an addition that leaves the timestamp domain, or a zone
-     * transition the anchor's own wall time straddles - and also when a fall-back above
-     * the end gives the segment a second part the end does not cover, or a zone that skips
-     * a whole civil day converts the segment's start and end back to one instant. The
+     * transition the anchor's own wall time straddles - and also when a zone that skips a
+     * whole civil day converts the segment's start and end back to one instant. The
      * absent answer is the high bound {@code H = EOF}: the caller may not treat it as a
      * timestamp.
      */
@@ -203,9 +201,7 @@ public final class LiveViewCheckpointAnchorPlan {
      * Returns the inclusive start of the segment that contains {@code timestamp}, or
      * {@link Long#MIN_VALUE} when the segment is open below - which happens for a
      * timestamp under a non-zero alignment origin and for one in the first aligned bucket
-     * above it, since every such row carries the origin as its anchor value, and for a zone
-     * floor a transition makes non-monotone - including a fall-back above the start that
-     * hands the rows it repeats an anchor value from below it. A caller that clamps the floor
+     * above it, since every such row carries the origin as its anchor value. A caller that clamps the floor
      * to {@code S} needs no separate branch for it. A caller that instead needs a closed
      * segment to repair on its own must reject it: it is not a floor, and
      * {@link #getSegmentEndExclusive(long)} reports a finite end beside it often enough that
@@ -280,24 +276,25 @@ public final class LiveViewCheckpointAnchorPlan {
     }
 
     /**
-     * The runtime {@code timestamp_floor_utc} floor, primitive for primitive: convert to
-     * local at the offset in force at {@code timestamp}, floor on the local grid, convert
-     * the floored value back to UTC at the offset in force there. Sharing the primitives
-     * is what makes this the anchor value the runtime computes rather than an
+     * The runtime {@code timestamp_floor_utc} floor, primitive for primitive: read the
+     * zone's local grid at {@code timestamp}, floor on it, and convert the grid line back to
+     * UTC, as {@code AbstractTimestampFloorFromOffsetFunctionFactory} does. Sharing the
+     * primitives is what makes this the anchor value the runtime computes rather than an
      * approximation of it.
      */
     private long tzFloor(long timestamp) {
-        final long tzOff = CommonUtils.getFloorUtcTzOffset(tzRules, timestamp, unit);
-        final long flooredLocal = floor.floor(timestamp + tzOff, stride, segmentOffset);
-        return CommonUtils.offsetFlooredUtcResult(flooredLocal, tzOff, 0, tzRules, unit);
+        return CommonUtils.floorLocalToUtc(
+                tzRules,
+                floor.floor(CommonUtils.floorUtcToLocal(tzRules, timestamp, unit), stride, segmentOffset),
+                unit
+        );
     }
 
     private long tzSegmentEndExclusive(long timestamp) {
         if (!isTzRepresentable(timestamp)) {
             return Numbers.LONG_NULL;
         }
-        final long tzOff = CommonUtils.getFloorUtcTzOffset(tzRules, timestamp, unit);
-        final long local = timestamp + tzOff;
+        final long local = CommonUtils.floorUtcToLocal(tzRules, timestamp, unit);
         final long localStart = floor.floor(local, stride, segmentOffset);
         // Every local time below the origin floors to it. So does the whole first aligned
         // bucket above it, so the pair this names for such a probe - an end where that bucket
@@ -306,52 +303,19 @@ public final class LiveViewCheckpointAnchorPlan {
         if (!isTzRepresentable(localEnd)) {
             return Numbers.LONG_NULL;
         }
-        final long start = CommonUtils.offsetFlooredUtcResult(localStart, tzOff, 0, tzRules, unit);
-        final long end = CommonUtils.offsetFlooredUtcResult(localEnd, tzOff, 0, tzRules, unit);
+        final long start = CommonUtils.floorLocalToUtc(tzRules, localStart, unit);
+        final long end = CommonUtils.floorLocalToUtc(tzRules, localEnd, unit);
         // The same self-check the fixed-stride branch runs, against the same floor the
-        // runtime anchor uses. It carries more weight here: the conversion back to UTC
-        // reads the zone table at an approximation of the boundary's own instant, which a
-        // transition sitting on that boundary can resolve to the wrong side. And the end must
-        // lie above the start: a zone that skips a whole civil day converts that day's start
-        // and its end back to ONE instant. Pacific/Apia jumped from UTC-10 to UTC+14 at
-        // 2011-12-30T10:00Z, and under ANCHOR DAILY '00:30' the missing day's start and end
-        // both read 2011-12-30T10:30Z - a value the runtime hands to every row from the jump
-        // up to 2011-12-31T10:30Z, so an end there cuts that run in two while both instant
-        // checks below still pass.
+        // runtime anchor uses. And the end must lie above the start: a zone that skips a
+        // whole civil day can convert that day's start and its end back to ONE instant.
+        // The floor never decreases, so no instant above the end floors back into this
+        // segment, and these checks close it on both sides.
         if (end <= timestamp
                 || end <= start
                 || !isTzRepresentable(end)
                 || tzFloor(end) != end
                 || tzFloor(end - 1) != start) {
             return Numbers.LONG_NULL;
-        }
-        // Those checks prove the segment is closed just BELOW its end. They prove nothing
-        // about the instants further above it, and a fall-back transition puts rows there
-        // that carry this segment's own anchor value: it winds local time back, and while
-        // local time reads below localEnd again the floor lands back on localStart. Under
-        // ANCHOR DAILY '02:30' 'Europe/Berlin' the segment that ends at 2026-10-25T00:30Z
-        // has exactly that second part, [2026-10-25T01:00Z, 2026-10-25T01:30Z) - those rows
-        // read 02:00..02:29 CET, below the day's own 02:30. A repair bounded at the end
-        // would stop below them and leave their output standing, so this reports no finite
-        // end for such a segment and the caller widens to the unbounded rebuild instead.
-        //
-        // A row floors to localStart only while its local time reads below localEnd, and
-        // local time increases strictly with the instant between two transitions. So over
-        // the tail above the end the minimum local time is taken at the end itself or at one
-        // of the transitions above it, and probing those instants covers the whole tail. The
-        // end's own local time already reads at or above localEnd - a lower one would floor
-        // back into this segment, which the tzFloor(end) == end check above rejects - so the
-        // transitions are all that is left to probe. Every instant that reads below localEnd
-        // sits below end + tzGuard: it is below localEnd less its own zone offset, end is
-        // localEnd less another, and tzGuard bounds the difference between any two zone
-        // offsets (see the field's own note). So the walk is finite.
-        for (long transition = tzRules.getNextDST(end - 1);
-             transition != Long.MAX_VALUE && transition < end + tzGuard;
-             transition = tzRules.getNextDST(transition)) {
-            if (!isTzRepresentable(transition)
-                    || transition + CommonUtils.getFloorUtcTzOffset(tzRules, transition, unit) < localEnd) {
-                return Numbers.LONG_NULL;
-            }
         }
         return end;
     }
@@ -364,53 +328,12 @@ public final class LiveViewCheckpointAnchorPlan {
         if (start > timestamp || !isTzRepresentable(start)) {
             return Long.MIN_VALUE;
         }
-        // A zone floor is not monotone through a transition, so a row below this start can
-        // still carry it as its anchor value - and a repair floored at it would leave that
-        // row out. The second check is what catches that: the instant one below a genuine
-        // segment start belongs to the previous segment, and in the non-monotone case it
-        // floors back to this one instead.
+        // The instant one below a genuine segment start belongs to the previous segment.
+        // Under a non-zero origin the floor clamps every local time below the origin to the
+        // origin itself, so the first aligned bucket's start floors back to it instead. The
+        // floor never decreases, so no instant above the start floors below it.
         if (tzFloor(start) != start || tzFloor(start - 1) == start) {
             return Long.MIN_VALUE;
-        }
-        // Those checks prove the segment is closed just BELOW its start. They prove nothing
-        // about the instants above it, and a fall-back puts rows there that floor below the
-        // start: it winds local time back, and while local time reads below the start's own
-        // wall time again the floor lands on the previous day's grid point. Under ANCHOR DAILY
-        // '02:30' 'Europe/Berlin' the segment that starts at 2026-10-25T00:30Z has exactly
-        // those rows above it, [2026-10-25T01:00Z, 2026-10-25T01:30Z) - they read 02:00..02:29
-        // CET and carry 2026-10-24T00:30Z. A key whose run of that earlier value continues
-        // there holds its state straight across the start, and a replay floored at it starts
-        // every key from a reset, so this reports the segment open below instead.
-        //
-        // The offset is fixed between two transitions, so there local time increases with the
-        // instant, its floor never decreases, and converting a later grid point back never
-        // lands below an earlier one - two offsets in force within one period of each other
-        // never differ by more than a whole period, and where they differ by exactly one, as
-        // Pacific/Apia's did in 2011, the later grid point converts back to the same instant
-        // as the earlier one. So
-        // the lowest anchor value over the instants at or above the start is taken at the start
-        // itself or at one of the transitions above it, and probing those covers the whole
-        // tail. The walk is finite: a floor sits less than one period below the local time it
-        // floors, and converting it back moves it by less than tzGuard against the instant's
-        // own offset, so an instant that floors below the start sits below start + period +
-        // tzGuard.
-        final long localStart = floor.floor(
-                timestamp + CommonUtils.getFloorUtcTzOffset(tzRules, timestamp, unit),
-                stride,
-                segmentOffset
-        );
-        final long localEnd = driver.add(localStart, addUnit, stride);
-        if (localEnd <= localStart || !isTzRepresentable(localEnd)) {
-            return Long.MIN_VALUE;
-        }
-        final long reach = localEnd - localStart + tzGuard;
-        final long horizon = start > Long.MAX_VALUE - reach ? Long.MAX_VALUE : start + reach;
-        for (long transition = tzRules.getNextDST(start);
-             transition != Long.MAX_VALUE && transition < horizon;
-             transition = tzRules.getNextDST(transition)) {
-            if (!isTzRepresentable(transition) || tzFloor(transition) < start) {
-                return Long.MIN_VALUE;
-            }
         }
         return start;
     }

@@ -38,7 +38,11 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -57,6 +61,74 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         return true;
     }
 
+    // Validates the standard frame-based window shapes (count/avg/sum/ksum/stddev/var/corr/covar/min/max)
+    // and returns the window flags (MULTI_PASS for whole-partition / whole-result-set frames, 0 otherwise).
+    static int bindStandardFrameWindow(int position, WindowContext windowContext, boolean supportNullsDesc) throws SqlException {
+        windowContext.validate(position, supportNullsDesc);
+        if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
+            return 0;
+        }
+        return bindStandardFrameWindowBody(position, windowContext);
+    }
+
+    // Validates framing mode, designated-timestamp RANGE requirements, and pass count after
+    // windowContext.validate(...) and the empty-frame (rowsHi < rowsLo) short-circuit have run.
+    static int bindStandardFrameWindowBody(int position, WindowContext windowContext) throws SqlException {
+        final int framingMode = windowContext.getFramingMode();
+        final long rowsLo = windowContext.getRowsLo();
+        final long rowsHi = windowContext.getRowsHi();
+        if (windowContext.getPartitionByRecord() != null) {
+            if (framingMode == WindowExpression.FRAMING_RANGE) {
+                if (windowContext.isWholePartitionFrame()) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
+                    return 0;
+                }
+                if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                    throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+                }
+                windowContext.getTimestampIndex();
+                return 0;
+            }
+            if (framingMode == WindowExpression.FRAMING_ROWS) {
+                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                return 0;
+            }
+        } else {
+            if (framingMode == WindowExpression.FRAMING_RANGE) {
+                if (windowContext.isWholePartitionFrame()) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
+                    return 0;
+                }
+                if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                    throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+                }
+                windowContext.getTimestampIndex();
+                return 0;
+            }
+            if (framingMode == WindowExpression.FRAMING_ROWS) {
+                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                    return BoundExpression.MULTI_PASS;
+                }
+                return 0;
+            }
+        }
+        throw SqlException.$(position, "function not implemented for given window parameters");
+    }
+
+    static void checkTimestampArg(String name, BoundExpression arg, int argPosition) throws SqlException {
+        final int argType = arg.getDataType();
+        if (ColumnType.tagOf(argType) == ColumnType.SYMBOL) {
+            throw SqlException.$(argPosition, "there is no matching window function `").put(name)
+                    .put("` with the argument type: ").put(ColumnType.nameOf(argType));
+        }
+    }
+
     // Reject SYMBOL arguments that the parser routes to these TIMESTAMP factories via implicit casting.
     // These functions preserve the argument's type for timestamp precision, so a SYMBOL argument
     // would produce a column that advertises SYMBOL but stores a long without a symbol table.
@@ -66,6 +138,23 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
             throw SqlException.$(argPosition, "there is no matching window function `").put(name)
                     .put("` with the argument type: ").put(ColumnType.nameOf(arg.getType()));
         }
+    }
+
+    static boolean isNullConstant(BoundExpression expr) {
+        return expr instanceof ConstantExpression constant && constant.isNull();
+    }
+
+    // Mirrors coerceRuntimeConstantType for bound expressions: treats an UNDEFINED bind variable
+    // as targeting `type`, otherwise requires a constant or runtime-constant convertible to `type`.
+    static int validateRuntimeConstantType(BoundExpression arg, int type, CharSequence message, int pos) throws SqlException {
+        final int argType = arg.getDataType();
+        if (ColumnType.isUndefined(argType)) {
+            return type;
+        }
+        if (!arg.isConstantOrRuntimeConstant() || !ColumnType.isConvertibleFrom(argType, type)) {
+            throw SqlException.$(pos, message);
+        }
+        return argType;
     }
 
     // Snapshots the partition key types. The code generator hands out a reusable buffer it clears and
@@ -189,7 +278,7 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
             return;
         }
         for (int i = 0, n = orderByDirections.size(); i < n; i++) {
-            if (orderByDirections.getQuick(i) == IQueryModel.ORDER_DIRECTION_DESCENDING) {
+            if (orderByDirections.getQuick(i) == QueryModel.ORDER_DIRECTION_DESCENDING) {
                 throw SqlException.$(position, name).put("() requires ascending ORDER BY");
             }
         }

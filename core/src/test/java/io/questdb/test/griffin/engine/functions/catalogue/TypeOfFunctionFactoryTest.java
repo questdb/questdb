@@ -122,6 +122,34 @@ public class TypeOfFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTypeOfArray() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE arr (a1 DOUBLE[], a2 DOUBLE[][])");
+            execute("INSERT INTO arr VALUES (ARRAY[1.0, 2.0], ARRAY[[1.0], [2.0]]), (NULL, NULL)");
+            assertQuery("SELECT typeOf(a1) t1, typeOf(a2) t2 FROM arr")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            t1\tt2
+                            DOUBLE[]\tDOUBLE[][]
+                            DOUBLE[]\tDOUBLE[][]
+                            """);
+            assertQuery("SELECT typeOf(ARRAY[[1.0, 2.0]]) t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("t\nDOUBLE[][]\n");
+            // every dimensionality, the ones whose bits overlap the geohash flag included
+            for (int nDims = 1; nDims <= ColumnType.ARRAY_NDIMS_LIMIT; nDims++) {
+                final String type = "DOUBLE" + "[]".repeat(nDims);
+                assertQuery("SELECT typeOf(CAST(NULL AS " + type + ")) t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("t\n" + type + "\n");
+            }
+        });
+    }
+
+    @Test
     public void testTypeOfDecimal() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table dec (d8 decimal(2,1), d16 decimal(4,0), d32 decimal(9,3), d64 decimal(18,2), d128 decimal(38,10), d256 decimal(76,20))");

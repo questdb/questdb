@@ -63,6 +63,36 @@ public class IntHashSetTest {
     }
 
     @Test
+    public void testClearAndTrim() {
+        final IntHashSet set = new IntHashSet(16);
+        for (int i = 0; i < 1_000; i++) {
+            set.add(i);
+        }
+        final int capacity = set.capacity();
+        Assert.assertTrue(capacity >= 1_000);
+        set.clearAndTrim(capacity);
+        Assert.assertEquals(0, set.size());
+        Assert.assertEquals(capacity, set.capacity());
+        Assert.assertTrue(set.excludes(5));
+        for (int i = 0; i < 1_000; i++) {
+            set.add(i);
+        }
+        set.clearAndTrim(capacity - 1);
+        Assert.assertEquals(0, set.size());
+        Assert.assertEquals(16, set.capacity());
+        for (int i = 0; i < 1_000; i++) {
+            Assert.assertTrue(set.excludes(i));
+        }
+        for (int i = 0; i < 100; i++) {
+            Assert.assertTrue(set.add(i * 3));
+        }
+        Assert.assertEquals(100, set.size());
+        Assert.assertEquals(297, set.get(99));
+        Assert.assertTrue(set.contains(150));
+        Assert.assertFalse(set.contains(151));
+    }
+
+    @Test
     public void testRemove() {
         Rnd rnd = new Rnd();
         IntHashSet set = new IntHashSet();

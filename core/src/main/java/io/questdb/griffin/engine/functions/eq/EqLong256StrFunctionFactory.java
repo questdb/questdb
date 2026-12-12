@@ -25,9 +25,11 @@
 package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -35,6 +37,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256;
@@ -43,10 +47,35 @@ import io.questdb.std.Long256FromCharSequenceDecoder;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class EqLong256StrFunctionFactory implements FunctionFactory {
     private static final FiberLocal<Long256ConstDecoder> DECODER = new FiberLocal<>(Long256ConstDecoder::new);
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression strExpr = args.getQuick(1);
+        if (strExpr instanceof ConstantExpression constant) {
+            final CharSequence value = ColumnType.tagOf(constant.getDataType()) == ColumnType.CHAR
+                    ? (constant.getCharValue() != 0 ? constant.getChars() : null)
+                    : constant.getStr();
+            if (value != null) {
+                DECODER.get().decode(value);
+            }
+            return null;
+        }
+        if (strExpr.isRuntimeConstant()) {
+            return null;
+        }
+        throw SqlException.$(argPositions.getQuick(1), "STRING constant expected");
+    }
 
     @Override
     public String getSignature() {
@@ -69,18 +98,32 @@ public class EqLong256StrFunctionFactory implements FunctionFactory {
         Function long256Func = args.getQuick(0);
         int strFuncPosition = argPositions.getQuick(1);
         Function strFunc = args.getQuick(1);
+        final Long256ConstDecoder decoder = constantValue(strFunc, strFuncPosition);
         if (strFunc.isConstant()) {
-            CharSequence value = strFunc.getStrA(null);
-            if (value == null) {
-                Misc.free(strFunc);
-                return new ConstStrFunc(long256Func);
-            }
-            Long256ConstDecoder decoder = DECODER.get();
-            decoder.decode(value);
             Misc.free(strFunc);
-            return new ConstStrFunc(long256Func, decoder.long0, decoder.long1, decoder.long2, decoder.long3);
-        } else if (strFunc.isRuntimeConstant()) {
-            return new RuntimeConstStrFunc(long256Func, strFunc);
+            return decoder == null
+                    ? new ConstStrFunc(long256Func)
+                    : new ConstStrFunc(long256Func, decoder.long0, decoder.long1, decoder.long2, decoder.long3);
+        }
+        return new RuntimeConstStrFunc(long256Func, strFunc);
+    }
+
+    /**
+     * The value a constant text operand spells, in this fiber's decoder; null for NULL text and for a bind variable.
+     * Raises the errors for text that is no LONG256 and for an operand that is neither.
+     */
+    private static @Nullable Long256ConstDecoder constantValue(Function strFunc, int strFuncPosition) throws SqlException {
+        if (strFunc.isConstant()) {
+            final CharSequence value = strFunc.getStrA(null);
+            if (value == null) {
+                return null;
+            }
+            final Long256ConstDecoder decoder = DECODER.get();
+            decoder.decode(value);
+            return decoder;
+        }
+        if (strFunc.isRuntimeConstant()) {
+            return null;
         }
         throw SqlException.$(strFuncPosition, "STRING constant expected");
     }

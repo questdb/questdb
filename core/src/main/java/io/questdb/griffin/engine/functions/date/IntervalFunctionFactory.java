@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.FunctionExtension;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -39,15 +40,55 @@ import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.IntervalFunction;
 import io.questdb.griffin.engine.functions.constants.IntervalConstant;
 import io.questdb.griffin.model.IntervalUtils;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 
 public class IntervalFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args.getQuick(0) instanceof ConstantExpression loConst && args.getQuick(1) instanceof ConstantExpression hiConst) {
+            final int leftTimestampType = ColumnType.getTimestampType(loConst.getDataType());
+            final int rightTimestampType = ColumnType.getTimestampType(hiConst.getDataType());
+            final int timestampType = ColumnType.getImplicitTimestampType(loConst.getDataType(), hiConst.getDataType());
+            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+            final int intervalType = IntervalUtils.getIntervalType(timestampType);
+            final long lo = toTimestamp(loConst, driver, leftTimestampType);
+            final long hi = toTimestamp(hiConst, driver, rightTimestampType);
+            if (lo == Numbers.LONG_NULL || hi == Numbers.LONG_NULL) {
+                return bindContext.nullConstant(intervalType, position);
+            }
+            if (lo > hi) {
+                throw SqlException.position(position).put("invalid interval boundaries");
+            }
+            return bindContext.nextConstant().ofInterval(lo, hi, intervalType, position);
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return IntervalUtils.getIntervalType(ColumnType.getImplicitTimestampType(argTypes.getQuick(0), argTypes.getQuick(1)));
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.ARGUMENTS;
+    }
 
     @Override
     public String getSignature() {
@@ -66,8 +107,7 @@ public class IntervalFunctionFactory implements FunctionFactory {
         final Function hiFunc = args.getQuick(1);
         int leftTimestampType = ColumnType.getTimestampType(loFunc.getType());
         int rightTimestampType = ColumnType.getTimestampType(hiFunc.getType());
-        int timestampType = ColumnType.getHigherPrecisionTimestampType(leftTimestampType, rightTimestampType);
-        timestampType = ColumnType.getHigherPrecisionTimestampType(timestampType, ColumnType.TIMESTAMP_MICRO);
+        int timestampType = ColumnType.getImplicitTimestampType(loFunc.getType(), hiFunc.getType());
         TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
         int intervalType = IntervalUtils.getIntervalType(timestampType);
         if (loFunc.isConstant() && hiFunc.isConstant()) {
@@ -96,6 +136,16 @@ public class IntervalFunctionFactory implements FunctionFactory {
         } else {
             return new RightConvert(loFunc, hiFunc, intervalType, driver, rightTimestampType);
         }
+    }
+
+    private static long toTimestamp(ConstantExpression constant, TimestampDriver driver, int timestampType) {
+        if (constant.isNull()) {
+            return Numbers.LONG_NULL;
+        }
+        final long value = constant.getLongValue();
+        return ColumnType.tagOf(constant.getDataType()) == ColumnType.DATE
+                ? driver.fromDate(value)
+                : driver.from(value, timestampType);
     }
 
     private static class Func extends IntervalFunction implements BinaryFunction, FunctionExtension {
@@ -300,11 +350,11 @@ public class IntervalFunctionFactory implements FunctionFactory {
             long hi = timestampDriver.from(hiFunc.getTimestamp(null), rightFunctionType);
             if (lo == Numbers.LONG_NULL || hi == Numbers.LONG_NULL) {
                 interval.of(Interval.NULL.getLo(), Interval.NULL.getHi());
-            }
-            if (lo > hi) {
+            } else if (lo > hi) {
                 throw SqlException.position(position).put("invalid interval boundaries");
+            } else {
+                interval.of(lo, hi);
             }
-            interval.of(lo, hi);
         }
 
         @Override

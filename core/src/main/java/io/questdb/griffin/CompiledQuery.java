@@ -144,6 +144,14 @@ public interface CompiledQuery {
     boolean isCacheable();
 
     /**
+     * Whether the compiler of the logical-plan planner compiled this query. A compiled query that any other code
+     * creates, such as a compiler of the {@link LegacyPlanner}, reports false. The select and insert caches keep a
+     * statement under the key of the planner that compiled it, so a reload of the planner switch never serves it to
+     * the other planner.
+     */
+    boolean isCompiledByLogicalPlanner();
+
+    /**
      * Returns and move ownership of the current insertion operation.
      * After invocation, the lifecycle management becomes the caller's responsibility.
      * The internal reference will be cleared to prevent double free.

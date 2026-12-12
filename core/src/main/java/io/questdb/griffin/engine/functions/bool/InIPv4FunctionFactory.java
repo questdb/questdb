@@ -30,6 +30,7 @@ import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -39,18 +40,91 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.LongHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public final class InIPv4FunctionFactory implements FunctionFactory {
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int n = args.size();
+        if (n == 1) {
+            return bindContext.nextConstant().ofBoolean(false, position);
+        }
+        int constCount = 0;
+        for (int i = 1; i < n; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            final int type = arg.getDataType();
+            switch (ColumnType.tagOf(type)) {
+                case ColumnType.NULL:
+                case ColumnType.STRING:
+                case ColumnType.VARCHAR:
+                case ColumnType.SYMBOL:
+                case ColumnType.IPv4:
+                case ColumnType.UNDEFINED:
+                    break;
+                default:
+                    throw SqlException.position(argPositions.getQuick(i))
+                            .put("cannot compare IPv4 with type ")
+                            .put(ColumnType.nameOf(type));
+            }
+            if (arg instanceof ConstantExpression) {
+                constCount++;
+            }
+        }
+        if (constCount == n - 1) {
+            for (int i = 1; i < n; i++) {
+                final ConstantExpression constant = (ConstantExpression) args.getQuick(i);
+                try {
+                    switch (ColumnType.tagOf(constant.getDataType())) {
+                        case ColumnType.STRING, ColumnType.SYMBOL -> SqlUtil.implicitCastStrAsIPv4(constant.getText());
+                        case ColumnType.VARCHAR -> SqlUtil.implicitCastStrAsIPv4(constant.getVarcharValue());
+                        default -> {
+                        }
+                    }
+                } catch (ImplicitCastException e) {
+                    throw SqlException.$(argPositions.getQuick(i), e.getFlyweightMessage());
+                }
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    /**
+     * NULL is in a list that holds NULL, and in no other list.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.membership(args, argValues, ColumnType.IPv4);
+    }
+
+    @Override
     public String getSignature() {
         return "in(Xv)";
+    }
+
+    @Override
+    public boolean isMembershipTest() {
+        return true;
     }
 
     @Override
@@ -125,9 +199,7 @@ public final class InIPv4FunctionFactory implements FunctionFactory {
                     break;
                 case ColumnType.STRING:
                 case ColumnType.SYMBOL:
-                    // SymbolFunction.getIPv4 is final and throws UnsupportedOperationException,
-                    // so SYMBOL elements must go through the type-agnostic string getter.
-                    set.add(SqlUtil.implicitCastStrAsIPv4(func.getStrA(null)));
+                    set.add(func.getIPv4(null));
                     break;
                 case ColumnType.VARCHAR:
                     set.add(SqlUtil.implicitCastStrAsIPv4(func.getVarcharA(null)));

@@ -216,6 +216,9 @@ public class LiveViewWindow implements QuietCloseable {
     private final byte[] checkpointKeySchema;
     private final byte[] checkpointWindowNameUtf8;
     private final RecordSink partitionKeySink;
+    // The anchored window's PARTITION BY columns, as indexes into the projected metadata; empty for a window not
+    // built by build().
+    private final IntList partitionColumnIndexes = new IntList();
     private final String windowName;
     // The key sink and key-tail start index of whichever value layout anchorMap
     // currently carries. Everything that reads a key off the anchor map's own record -
@@ -497,19 +500,18 @@ public class LiveViewWindow implements QuietCloseable {
     /**
      * Constructs a {@code LiveViewWindow} bound to {@code projectedMetadata} —
      * the record shape produced by the live view's source-side cursor (the leaf
-     * page-frame factory in the compiled SELECT). The {@code partitionColumnNames}
-     * come from the persisted {@link LiveViewDefinition.LvAnchorSpec}.
+     * page-frame factory in the compiled SELECT). The {@code partitionColumnIndexes}
+     * are the anchored window's PARTITION BY columns in {@code projectedMetadata}.
      * <p>
      * Throws {@link CairoException} when:
      * <ul>
-     *     <li>{@code partitionColumnNames} is empty (an anchored WINDOW requires at
+     *     <li>{@code partitionColumnIndexes} is empty (an anchored WINDOW requires at
      *     least one partition column).</li>
-     *     <li>any partition column is not present in {@code projectedMetadata}.</li>
      *     <li>the anchor expression's return type is not TIMESTAMP, LONG, or INT.</li>
      * </ul>
      * <p>
-     * {@code isAnchorMonotone} is the caller's determination (see
-     * {@code LiveViewRefreshJob.isAnchorMonotoneWithBaseOrder}) that the anchor
+     * {@code isAnchorMonotone} is the compiler's determination (see
+     * {@code LiveViewCheckpointFunctionCompiler.isAnchorMonotone}) that the anchor
      * derives solely from the base's designated timestamp, and so advances
      * monotonically with the incremental-refresh scan order. It gates frontier
      * compaction: only a monotone anchor may evict behind-frontier partitions.
@@ -524,7 +526,7 @@ public class LiveViewWindow implements QuietCloseable {
             @NotNull BytecodeAssembler asm,
             @NotNull String windowName,
             @NotNull RecordMetadata projectedMetadata,
-            @NotNull ObjList<String> partitionColumnNames,
+            @NotNull IntList partitionColumnIndexes,
             @NotNull Function anchorExpression,
             @NotNull ObjList<WindowFunction> functions,
             boolean isAnchorMonotone,
@@ -532,7 +534,7 @@ public class LiveViewWindow implements QuietCloseable {
             @Nullable LiveViewWindowStatePlan windowStatePlan,
             @Nullable MemoryTracker memoryTracker
     ) {
-        int n = partitionColumnNames.size();
+        int n = partitionColumnIndexes.size();
         if (n == 0) {
             throw CairoException.nonCritical()
                     .put("anchored live-view window requires PARTITION BY columns");
@@ -552,12 +554,7 @@ public class LiveViewWindow implements QuietCloseable {
         ArrayColumnTypes mapKeyTypes = new ArrayColumnTypes();
         BitSet writeSymbolAsString = null;
         for (int i = 0; i < n; i++) {
-            String name = partitionColumnNames.getQuick(i);
-            int idx = projectedMetadata.getColumnIndexQuiet(name);
-            if (idx < 0) {
-                throw CairoException.nonCritical()
-                        .put("partition column not found in projected metadata [column=").put(name).put(']');
-            }
+            int idx = partitionColumnIndexes.getQuick(i);
             columnFilter.add(idx + 1);
             int columnType = projectedMetadata.getColumnType(idx);
             if (ColumnType.isSymbol(columnType)) {
@@ -617,16 +614,15 @@ public class LiveViewWindow implements QuietCloseable {
         int tag = ColumnType.tagOf(returnType);
         if (tag != ColumnType.TIMESTAMP && tag != ColumnType.LONG && tag != ColumnType.INT) {
             Misc.free(map);
-            // Same wording as the CREATE-time check in
-            // CairoEngine.validateAnchorReturnType. CREATE validates this, but
-            // restart re-compiles the persisted anchor SQL without re-running
-            // CREATE validation, so this guards a return type that changed
+            // Same wording as the binder's check, which every new-planner
+            // compile runs. A legacy-planner restart re-compiles the persisted
+            // anchor SQL without it, so this guards a return type that changed
             // across releases (e.g. a function whose result type was widened).
             throw CairoException.nonCritical()
                     .put("ANCHOR EXPRESSION must return TIMESTAMP, LONG, or INT; got ")
                     .put(ColumnType.nameOf(returnType));
         }
-        return new LiveViewWindow(
+        final LiveViewWindow window = new LiveViewWindow(
                 configuration,
                 windowName,
                 anchorExpression,
@@ -644,6 +640,8 @@ public class LiveViewWindow implements QuietCloseable {
                 checkpointAnchorPlan,
                 memoryTracker
         );
+        window.partitionColumnIndexes.addAll(partitionColumnIndexes);
+        return window;
     }
 
     /**
@@ -1488,6 +1486,10 @@ public class LiveViewWindow implements QuietCloseable {
      */
     public long getLastCompactionMapSize() {
         return lastCompactionMapSize;
+    }
+
+    public IntList getPartitionColumnIndexes() {
+        return partitionColumnIndexes;
     }
 
     /**

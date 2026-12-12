@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.functions.window;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.map.Map;
@@ -39,15 +40,18 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.LongFunction;
+import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -68,6 +72,48 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
     // LONG signature so both INT literals (auto-widened) and LONG literals resolve; the value is
     // validated to fit in a positive int below.
     private static final String SIGNATURE = NAME + "(L)";
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (windowContext.isEmpty()) {
+            throw SqlException.emptyWindowContext(position);
+        }
+        if (windowContext.getNullsDescPos() > 0) {
+            throw SqlException.$(windowContext.getNullsDescPos(), "RESPECT/IGNORE NULLS is not supported for current window function");
+        }
+        if (windowContext.getExclusionKind() != WindowExpression.EXCLUDE_NO_OTHERS) {
+            throw SqlException.$(windowContext.getExclusionKindPos(), "ntile() does not support EXCLUDE clause");
+        }
+        if (!windowContext.isDefaultFrame()) {
+            throw SqlException.$(windowContext.getRowsLoKindPos(), "ntile() does not support framing; remove the frame clause");
+        }
+
+        final BoundExpression bucketCountArg = args.getQuick(0);
+        if (!bucketCountArg.isConstant()) {
+            throw SqlException.$(argPositions.getQuick(0), "ntile() bucket count must be a constant");
+        }
+        final ConstantExpression bucketCountConst = (ConstantExpression) bucketCountArg;
+        final long bucketCountLong = bucketCountConst.getLong();
+        if (bucketCountConst.isNull() || bucketCountLong == Numbers.LONG_NULL || bucketCountLong == Numbers.INT_NULL) {
+            throw SqlException.$(argPositions.getQuick(0), "ntile() bucket count cannot be NULL");
+        }
+        if (bucketCountLong <= 0 || bucketCountLong > Integer.MAX_VALUE) {
+            throw SqlException.$(argPositions.getQuick(0), "ntile() bucket count must be a positive integer");
+        }
+        return BoundExpression.MULTI_PASS;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.LONG;
+    }
 
     @Override
     public String getSignature() {
@@ -170,7 +216,7 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
         private final int bucketCount;
         private int columnIndex;
         private long count = 1;
-        private ObjList<ExpressionNode> orderBy;
+        private ObjList<CharSequence> orderBy;
         private long totalRows;
 
         public NtileFunction(int bucketCount) {
@@ -188,11 +234,14 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
         }
 
         @Override
-        public void initRecordComparator(SqlCodeGenerator sqlGenerator,
+        public void initRecordComparator(BytecodeAssembler asm,
+                                         RecordComparatorCompiler comparatorCompiler,
+                                         ListColumnFilter columnFilter,
                                          RecordMetadata metadata,
                                          ArrayColumnTypes chainTypes,
                                          IntList orderIndices,
-                                         ObjList<ExpressionNode> orderBy,
+                                         IntList orderPositions,
+                                         ObjList<CharSequence> orderBy,
                                          IntList orderByDirection) throws SqlException {
             this.orderBy = orderBy;
         }
@@ -261,7 +310,7 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
         private final VirtualRecord partitionByRecord;
         private final RecordSink partitionBySink;
         private int columnIndex;
-        private ObjList<ExpressionNode> orderBy;
+        private ObjList<CharSequence> orderBy;
 
         public NtileOverPartitionFunction(
                 int bucketCount,
@@ -309,11 +358,14 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
         }
 
         @Override
-        public void initRecordComparator(SqlCodeGenerator sqlGenerator,
+        public void initRecordComparator(BytecodeAssembler asm,
+                                         RecordComparatorCompiler comparatorCompiler,
+                                         ListColumnFilter columnFilter,
                                          RecordMetadata metadata,
                                          ArrayColumnTypes chainTypes,
                                          IntList orderIndices,
-                                         ObjList<ExpressionNode> orderBy,
+                                         IntList orderPositions,
+                                         ObjList<CharSequence> orderBy,
                                          IntList orderByDirection) throws SqlException {
             this.orderBy = orderBy;
         }

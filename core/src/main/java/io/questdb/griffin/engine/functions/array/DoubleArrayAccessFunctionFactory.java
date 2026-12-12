@@ -32,8 +32,10 @@ import io.questdb.cairo.arr.DerivedArrayView;
 import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
@@ -41,14 +43,83 @@ import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.functions.constants.DoubleConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int resultType = validateBoundAndResolveType(args, argPositions, bindContext);
+        if (ColumnType.isArray(resultType)) {
+            return null;
+        }
+        boolean hasNullIndex = false;
+        for (int i = 1, n = args.size(); i < n; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            if (isIndexArg(arg.getDataType())) {
+                if (!(arg instanceof ConstantExpression constant)) {
+                    return null;
+                }
+                if (constant.getLong() == Numbers.LONG_NULL) {
+                    hasNullIndex = true;
+                }
+            }
+        }
+        BoundExpression arrayExpr = args.getQuick(0);
+        while (arrayExpr instanceof FunctionExpression inner
+                && inner.getOverload() != null
+                && inner.getOverload().getFactory() instanceof DoubleArrayAccessFunctionFactory
+                && canInlineSlice(inner)) {
+            for (int i = 1, n = inner.getArgumentCount(); i < n; i++) {
+                final BoundExpression arg = inner.argumentAt(i);
+                if (isIndexArg(arg.getDataType())) {
+                    if (!(arg instanceof ConstantExpression constant)) {
+                        return null;
+                    }
+                    if (constant.getLong() == Numbers.LONG_NULL) {
+                        hasNullIndex = true;
+                    }
+                }
+            }
+            arrayExpr = inner.argumentAt(0);
+        }
+        if (hasNullIndex) {
+            return bindContext.nullConstant(ColumnType.DOUBLE, position);
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        int resultNDims = ColumnType.decodeWeakArrayDimensionality(argTypes.getQuick(0));
+        if (resultNDims == -1) {
+            return ColumnType.UNDEFINED;
+        }
+        for (int i = 1, n = argTypes.size(); i < n; i++) {
+            if (isIndexArg(argTypes.getQuick(i))) {
+                resultNDims--;
+            }
+        }
+        if (resultNDims < 0) {
+            return ColumnType.UNDEFINED;
+        }
+        return resultNDims == 0 ? ColumnType.DOUBLE : ColumnType.encodeArrayType(ColumnType.DOUBLE, resultNDims);
+    }
 
     @Override
     public String getSignature() {
@@ -103,26 +174,23 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
         }
         final int nArgs = argsCopy.size() - 1;
         if (nArgs > nDims) {
+            final int offendingArg = Math.min(nDims, argPositions.size() - 1);
             throw SqlException
-                    .position(argPositions.get(nDims))
+                    .position(argPositions.get(offendingArg))
                     .put("too many array access arguments [nDims=").put(nDims)
                     .put(", nArgs=").put(nArgs)
                     .put(']');
         }
-        int resultNDims = nDims;
         boolean indexArgsAreConstant = true;
         for (int i = 1, n = argsCopy.size(); i < n; i++) {
-            Function arg = argsCopy.getQuick(i);
-            final int argType = arg.getType();
-            if (isIndexArg(argType)) {
-                resultNDims--;
-                if (!arg.isConstant()) {
-                    indexArgsAreConstant = false;
-                }
+            final Function arg = argsCopy.getQuick(i);
+            if (isIndexArg(arg.getType()) && !arg.isConstant()) {
+                indexArgsAreConstant = false;
             }
         }
-        if (resultNDims != 0) {
-            return new SliceDoubleArrayFunction(arrayArg, resultNDims, argsCopy, argPositionsCopy);
+        final int type = getResultType(ResultTypes.argTypes(argsCopy));
+        if (ColumnType.isArray(type)) {
+            return new SliceDoubleArrayFunction(arrayArg, type, argsCopy, argPositionsCopy);
         }
         if (!indexArgsAreConstant) {
             return new AccessDoubleArrayFunction(arrayArg, argsCopy, argPositionsCopy);
@@ -155,6 +223,99 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
         }
         argPositionsCopy.removeIndex(0); // remove arrayArg's position
         return new AccessDoubleArrayConstantIndexFunction(arrayArg, indexArgs, argPositionsCopy);
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return validateBoundAndResolveType(args, argPositions, bindContext);
+    }
+
+    private static void validateBoundIndexArgs(ObjList<BoundExpression> args, IntList argPositions) throws SqlException {
+        for (int i = 1, n = args.size(); i < n; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            final int argType = arg.getDataType();
+            if (!isIndexArg(argType) && argType != ColumnType.INTERVAL_RAW) {
+                throw SqlException.position(argPositions.get(i))
+                        .put("invalid type for array access [type=").put(ColumnType.nameOf(argType)).put(']');
+            }
+            if (!(arg instanceof ConstantExpression constant)) {
+                continue;
+            }
+            if (ColumnType.isInterval(argType)) {
+                final long lo = constant.getLongValue();
+                final long hi = constant.getIntervalHi();
+                if (lo == 0 || hi == 0) {
+                    throw SqlException.position(argPositions.getQuick(i))
+                            .put("array slice bounds must be non-zero [dim=").put(i)
+                            .put(", lowerBound=").put(lo)
+                            .put(", upperBound=").put(hi)
+                            .put(']');
+                }
+            } else {
+                final long indexLong = constant.getLong();
+                if (indexLong == Numbers.LONG_NULL) {
+                    continue;
+                }
+                final int index = (int) indexLong;
+                if (index != indexLong) {
+                    throw SqlException.position(argPositions.getQuick(i))
+                            .put("int overflow on array index [dim=").put(i)
+                            .put(", index=").put(indexLong)
+                            .put(']');
+                }
+            }
+        }
+    }
+
+    private int validateBoundAndResolveType(
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            BindCallContext bindContext
+    ) throws SqlException {
+        validateBoundIndexArgs(args, argPositions);
+        BoundExpression arrayExpr = args.getQuick(0);
+        int extraArgs = 0;
+        while (arrayExpr instanceof FunctionExpression inner
+                && inner.getOverload() != null
+                && inner.getOverload().getFactory() instanceof DoubleArrayAccessFunctionFactory
+                && canInlineSlice(inner)) {
+            extraArgs += inner.getArgumentCount() - 1;
+            arrayExpr = inner.argumentAt(0);
+        }
+        final int nDims = ColumnType.decodeWeakArrayDimensionality(arrayExpr.getDataType());
+        if (nDims == -1) {
+            throw SqlException.position(argPositions.get(0)).put("array bind variable access is not supported");
+        }
+        final int nArgs = extraArgs + args.size() - 1;
+        if (nArgs > nDims) {
+            final int offendingArg = Math.min(nDims, argPositions.size() - 1);
+            throw SqlException
+                    .position(argPositions.get(offendingArg))
+                    .put("too many array access arguments [nDims=").put(nDims)
+                    .put(", nArgs=").put(nArgs)
+                    .put(']');
+        }
+        final IntList argTypes = bindContext.getScratchArgTypes();
+        argTypes.clear();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            argTypes.add(args.getQuick(i).getDataType());
+        }
+        return getResultType(argTypes);
+    }
+
+    private static boolean canInlineSlice(FunctionExpression inner) {
+        for (int i = 1, n = inner.getArgumentCount(); i < n; i++) {
+            if (ColumnType.isInterval(inner.argumentAt(i).getDataType())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean allPositive(IntList indices) {
@@ -190,7 +351,7 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
         for (int i = 1, n = args.size(); i < n; i++) {
             Function arg = args.getQuick(i);
             int argType = arg.getType();
-            if (!isIndexArg(argType) && !ColumnType.isInterval(argType)) {
+            if (!isIndexArg(argType) && argType != ColumnType.INTERVAL_RAW) {
                 throw SqlException.position(argPositions.get(i))
                         .put("invalid type for array access [type=").put(ColumnType.nameOf(argType)).put(']');
             }
@@ -419,11 +580,11 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
         private final Function arrayArg;
         private final DerivedArrayView derivedArray = new DerivedArrayView();
 
-        public SliceDoubleArrayFunction(Function arrayArg, int resultNDims, ObjList<Function> allArgs, IntList allArgPositions) {
+        public SliceDoubleArrayFunction(Function arrayArg, int type, ObjList<Function> allArgs, IntList allArgPositions) {
             this.arrayArg = arrayArg;
             this.allArgs = allArgs;
             this.allArgPositions = allArgPositions;
-            this.type = ColumnType.encodeArrayType(ColumnType.DOUBLE, resultNDims);
+            this.type = type;
         }
 
         @Override
@@ -447,7 +608,7 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
                     Interval range = rangeFn.getInterval(rec);
                     long loLong = range.getLo();
                     long hiLong = range.getHi();
-                    if (loLong == Numbers.INT_NULL || hiLong == Numbers.INT_NULL) {
+                    if (loLong == Numbers.LONG_NULL || hiLong == Numbers.LONG_NULL) {
                         derivedArray.ofNull();
                         return derivedArray;
                     }

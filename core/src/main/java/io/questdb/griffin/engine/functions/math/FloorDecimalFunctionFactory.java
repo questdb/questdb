@@ -26,14 +26,29 @@ package io.questdb.griffin.engine.functions.math;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 import java.math.RoundingMode;
 
 public class FloorDecimalFunctionFactory implements FunctionFactory {
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return RoundDecimalFunctionFactory.bindCall(position, args, bindContext);
+    }
+
     @Override
     public String getSignature() {
         return "floor(ΞI)";
@@ -41,6 +56,17 @@ public class FloorDecimalFunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
-        return RoundDecimalFunctionFactory.newInstance(args.getQuick(0), args.getQuick(1), RoundingMode.FLOOR);
+        return RoundDecimalFunctionFactory.newInstance(position, args.getQuick(0), args.getQuick(1), RoundingMode.FLOOR);
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        return RoundDecimalFunctionFactory.resolveResultType(args, RoundingMode.FLOOR);
     }
 }

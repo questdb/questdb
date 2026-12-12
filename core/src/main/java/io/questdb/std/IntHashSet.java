@@ -98,6 +98,21 @@ public class IntHashSet extends AbstractIntHashSet implements Sinkable {
         list.clear();
     }
 
+    /**
+     * Empties the set, and gives it back its initial capacity when it has room for more than
+     * {@code maxRetainedCapacity} keys, so that a set one large use grew does not keep that memory.
+     */
+    public void clearAndTrim(int maxRetainedCapacity) {
+        if (capacity > maxRetainedCapacity) {
+            capacity = initialCapacity;
+            final int len = Numbers.ceilPow2((int) (capacity / loadFactor));
+            keys = new int[len];
+            mask = len - 1;
+            list.restoreInitialCapacity();
+        }
+        clear();
+    }
+
     public boolean contains(int key) {
         return keyIndex(key) < 0;
     }

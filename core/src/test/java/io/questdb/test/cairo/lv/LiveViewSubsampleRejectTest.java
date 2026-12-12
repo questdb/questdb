@@ -141,7 +141,7 @@ public class LiveViewSubsampleRejectTest extends AbstractLiveViewTest {
             assertException(
                     CREATE_PREFIX + SELECT_PREFIX + "sdt(ts, v, 0.5) OVER w AS keep FROM base " +
                             "WINDOW w AS (PARTITION BY k ORDER BY ts ANCHOR EXPRESSION timestamp_floor('1d', ts))",
-                    17,
+                    (CREATE_PREFIX + SELECT_PREFIX).length(),
                     "live view select may only use window functions that support incremental refresh; " +
                             "this query requires caching or multi-pass evaluation"
             );
@@ -222,7 +222,7 @@ public class LiveViewSubsampleRejectTest extends AbstractLiveViewTest {
                 final String method = ALL_SUBSAMPLE_METHODS.getQuick(methodIndex);
                 assertException(
                         CREATE_PREFIX + "SELECT ts, v FROM base SUBSAMPLE " + method,
-                        17,
+                        (CREATE_PREFIX + "SELECT ts, v FROM base SUBSAMPLE ").length(),
                         "live view select must be a plain windowed scan of the base table; " +
                                 "this query shape is not supported yet"
                 );
@@ -240,18 +240,12 @@ public class LiveViewSubsampleRejectTest extends AbstractLiveViewTest {
             execute("CREATE TABLE base (v DOUBLE, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             for (int formIndex = 0; formIndex < ALL_WINDOW_FORMS.size(); formIndex++) {
                 final ObjList<String> form = ALL_WINDOW_FORMS.getQuick(formIndex);
-                assertException(
-                        CREATE_PREFIX + "SELECT ts, v FROM (" + SELECT_PREFIX + form.getQuick(0) +
-                                " OVER (ORDER BY ts) AS keep FROM base) WHERE keep",
-                        53,
-                        "live view requires a single base table in FROM clause"
-                );
-                assertException(
-                        CREATE_PREFIX + "WITH d AS (" + SELECT_PREFIX + form.getQuick(0) +
-                                " OVER (ORDER BY ts) AS keep FROM base) SELECT ts, v FROM d WHERE keep",
-                        53,
-                        "live view requires a single base table in FROM clause"
-                );
+                final String subquery = CREATE_PREFIX + "SELECT ts, v FROM (" + SELECT_PREFIX + form.getQuick(0) +
+                        " OVER (ORDER BY ts) AS keep FROM base) WHERE keep";
+                assertException(subquery, subquery.indexOf("("), "live view requires a single base table in FROM clause");
+                final String cte = CREATE_PREFIX + "WITH d AS (" + SELECT_PREFIX + form.getQuick(0) +
+                        " OVER (ORDER BY ts) AS keep FROM base) SELECT ts, v FROM d WHERE keep";
+                assertException(cte, cte.indexOf("d WHERE"), "live view requires a single base table in FROM clause");
             }
         });
     }

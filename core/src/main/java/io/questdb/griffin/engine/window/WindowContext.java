@@ -28,6 +28,7 @@ import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.model.WindowExpression;
 
 public interface WindowContext {
 
@@ -72,6 +73,12 @@ public interface WindowContext {
 
     boolean isDefaultFrame();
 
+    /**
+     * Whether a window function factory read {@link #getTimestampIndex()} or {@link #isOrderedByDesignatedTimestamp()}
+     * since the context was configured: the function it built relies on the designated timestamp of its input.
+     */
+    boolean isDesignatedTimestampRead();
+
     boolean isEmpty();
 
     boolean isIgnoreNulls();
@@ -85,6 +92,29 @@ public interface WindowContext {
     boolean isOrdered();
 
     boolean isOrderedByDesignatedTimestamp();
+
+    /**
+     * Whether the window's PARTITION BY has keys, so the function computes one window per key. Binding configures a
+     * partitioned window without the partition record and sink, which only generation builds.
+     */
+    boolean isPartitioned();
+
+    /**
+     * Whether a window function factory read {@link #isOrderedByDesignatedTimestamp()} since the context was
+     * configured: the function it built requires its input in the order of the window.
+     */
+    boolean isTimestampOrderRead();
+
+    /**
+     * Whether the frame holds every row of the partition, so a function can compute one value per partition: the frame
+     * runs from the partition's first row to its last, or it is a RANGE frame without ORDER BY that ends at the
+     * current row, whose peers are every row of the partition.
+     */
+    default boolean isWholePartitionFrame() {
+        return getRowsLo() == Long.MIN_VALUE
+                && (getRowsHi() == Long.MAX_VALUE
+                || getFramingMode() == WindowExpression.FRAMING_RANGE && getRowsHi() == 0 && !isOrdered());
+    }
 
     void validate(int position, boolean supportTNullsDesc) throws SqlException;
 }

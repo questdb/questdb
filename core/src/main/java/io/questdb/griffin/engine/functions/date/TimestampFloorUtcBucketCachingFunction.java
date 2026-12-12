@@ -32,6 +32,8 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.TimeZoneRules;
+import io.questdb.std.str.CharSink;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Base for timestamp_floor_utc() and timestamp_floor() with a constant named time zone.
@@ -64,6 +66,10 @@ import io.questdb.std.datetime.TimeZoneRules;
 abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
     // zero when the function does not cache buckets
     protected final long bucketWidth;
+    // The cache adds time zone offsets and bucket widths without overflow checks, so timestamps
+    // outside (cacheableLo, cacheableHi) floor the uncached way.
+    private final long cacheableHi;
+    private final long cacheableLo;
     // Two consecutive misses closer than this to each other tell that several rows are likely
     // to share a bucket. Storing a bucket makes the next range check wait for this row's
     // division, which slows down sparse and unordered timestamps, so only then it pays off.
@@ -83,7 +89,7 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
         super(timestampType);
         long width = 0;
         if (isBucketCached) {
-            final TimestampDriver.TimestampFloorWithOffsetMethod floor = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
+            final TimestampDriver.TimestampFloorWithOffsetMethod floor = timestampDriver.getTimestampFloorFromOriginMethod(unit);
             width = computeFixedBucketWidth(timestampDriver, floor, unit, stride, effectiveOffset);
         }
         this.nearMissDistance = width / 8;
@@ -93,7 +99,10 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
         // Zeroing the width also rules out the one bucket that a zero distance would still let
         // the function store: isNearLastMiss() takes a first miss at timestamp 0 for a near
         // one, because the distance to the initial lastMissTimestamp overflows.
-        this.bucketWidth = nearMissDistance > 0 ? width : 0;
+        this.bucketWidth = nearMissDistance > 0 && width <= Long.MAX_VALUE / 8 ? width : 0;
+        final long margin = 2 * (bucketWidth + timestampDriver.fromDays(1));
+        this.cacheableLo = bucketWidth > 0 ? Long.MIN_VALUE + margin : Long.MAX_VALUE;
+        this.cacheableHi = bucketWidth > 0 ? Long.MAX_VALUE - margin : Long.MIN_VALUE;
     }
 
     @Override
@@ -104,14 +113,14 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
 
     /**
      * Floors the timestamp the way timestamp_floor_utc() does for a named time zone and caches
-     * the bucket. The caller must check that {@link #bucketWidth} is positive.
+     * the bucket. The caller must check that {@link #isCacheable(long)} holds.
      */
     protected final long floorUtcAndCache(long timestamp, TimeZoneRules tzRules, long effectiveOffset, char unit) {
         final boolean isNearLastMiss = isNearLastMiss(timestamp);
         if (CommonUtils.isSubDayUnit(unit)) {
             // Sub-day buckets convert with the standard offset, which never changes, so the
             // bucket is the local bucket [floored, floored + bucketWidth) shifted back to UTC.
-            final long tzOff = CommonUtils.getFloorUtcTzOffset(tzRules, timestamp, unit);
+            final long tzOff = tzRules.getStandardOffset();
             final long lo = floorFixedWidth(timestamp + tzOff, effectiveOffset) - tzOff;
             cacheBucket(isNearLastMiss, timestamp, lo, lo + bucketWidth, lo);
             return lo;
@@ -120,15 +129,22 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
         // Day buckets convert with the offset in effect at the timestamp. That offset stays the
         // same until the next transition, so the lookup runs once per such tz segment.
         if (timestamp < tzSegmentLo || timestamp >= tzSegmentHi) {
+            final long local = CommonUtils.floorUtcToLocal(tzRules, timestamp, unit);
             if (!isNearLastMiss) {
                 // A segment looked up for sparse or unordered timestamps is unlikely to serve
                 // the next row, so floor the timestamp without touching the caches.
                 clearBucket();
-                final long tzOff = CommonUtils.getFloorUtcTzOffset(tzRules, timestamp, unit);
-                final long floored = floorFixedWidth(timestamp + tzOff, effectiveOffset);
-                return CommonUtils.offsetFlooredUtcResult(floored, tzOff, 0, tzRules, unit);
+                return CommonUtils.floorLocalToUtc(tzRules, floorFixedWidth(local, effectiveOffset), unit);
             }
-            tzSegmentOffset = CommonUtils.getFloorUtcTzOffset(tzRules, timestamp, unit);
+            final long tzOff = tzRules.getOffset(timestamp);
+            if (local != timestamp + tzOff) {
+                // A fall-back repeats the wall clock until it reads past local again, and the
+                // whole repeat floors to the bucket the reading before the transition is in.
+                final long result = CommonUtils.floorLocalToUtc(tzRules, floorFixedWidth(local, effectiveOffset), unit);
+                cacheBucket(isNearLastMiss, timestamp, timestamp, local + 1 - tzOff, result);
+                return result;
+            }
+            tzSegmentOffset = tzOff;
             tzSegmentLo = timestamp;
             tzSegmentHi = tzRules.getNextDST(timestamp);
         }
@@ -140,9 +156,10 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
             // the bucket starts in the segment, so the same tz offset converts its start to UTC
             result = lo;
         } else {
-            result = CommonUtils.offsetFlooredUtcResult(floored, tzOff, 0, tzRules, unit);
-            if (isNearLastMiss && lo < tzSegmentLo && tzRules.getNextDST(lo) == tzSegmentHi) {
-                // no transition between the bucket start and the segment: extend the segment
+            result = CommonUtils.floorLocalToUtc(tzRules, floored, unit);
+            if (isNearLastMiss && result == lo && tzRules.getNextDST(lo) == tzSegmentHi) {
+                // the bucket starts at its grid line before the segment with no transition in
+                // between: extend the segment
                 tzSegmentLo = lo;
             }
         }
@@ -195,12 +212,22 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
     // methods do for the fixed-width units. Unlike them, it involves neither a per-unit call
     // nor a multiplication.
     private long floorFixedWidth(long timestamp, long effectiveOffset) {
-        if (effectiveOffset != 0 && timestamp < effectiveOffset) {
-            // the floor clamps timestamps below a non-epoch origin to the origin
+        if (effectiveOffset == Numbers.LONG_NULL) {
+            return timestamp - CommonUtils.gridRemainder(timestamp, bucketWidth, 0);
+        }
+        if (timestamp < effectiveOffset) {
+            // the floor clamps timestamps below the origin to the origin
             return effectiveOffset;
         }
-        final long remainder = (timestamp - effectiveOffset) % bucketWidth;
-        return timestamp - (remainder < 0 ? remainder + bucketWidth : remainder);
+        return timestamp - CommonUtils.gridRemainder(timestamp, bucketWidth, effectiveOffset);
+    }
+
+    /**
+     * Whether {@link #floorUtcAndCache} floors the timestamp: the function caches buckets and
+     * the timestamp lies far enough from the ends of the long range.
+     */
+    protected final boolean isCacheable(long timestamp) {
+        return timestamp > cacheableLo && timestamp < cacheableHi;
     }
 
     private boolean isNearLastMiss(long timestamp) {
@@ -209,4 +236,11 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
         // a single comparison: the sign of the distance is a coin toss for unordered timestamps
         return Math.abs(distance) < nearMissDistance;
     }
+
+    @TestOnly
+    void toCacheState(CharSink<?> sink) {
+        sink.put(cachedLo).put(';').put(cachedHi).put(';').put(cachedResult).put(';').put(lastMissTimestamp).put(';')
+                .put(tzSegmentLo).put(';').put(tzSegmentHi).put(';').put(tzSegmentOffset);
+    }
+
 }

@@ -52,6 +52,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
@@ -64,7 +65,8 @@ import io.questdb.griffin.engine.ops.CreateViewOperationBuilder;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.ExecutionModel;
-import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
@@ -75,6 +77,7 @@ import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
@@ -84,17 +87,8 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.QueryAssertion;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
-import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
-import org.junit.AfterClass;
-import org.junit.Assert;
-import org.junit.Assume;
-import org.junit.Before;
-import org.junit.BeforeClass;
-import org.junit.Test;
 
 import java.io.File;
 import java.util.Arrays;
@@ -103,6 +97,15 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+import org.junit.AfterClass;
+import org.junit.Assert;
+import org.junit.Assume;
+import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Test;
 
 import static io.questdb.griffin.CompiledQuery.*;
 
@@ -3199,6 +3202,280 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewRetriesOutOfDateTableFromScratch() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (k SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base VALUES ('a', 1, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+
+            // Passthrough wildcard view: a concurrent ALTER TABLE between bind and codegen
+            // must propagate to executeCreateMatView() so wildcard capture and plan metadata
+            // validation re-run against the updated base schema.
+            final AtomicInteger passAttempts = new AtomicInteger();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine) {
+                @Override
+                protected RecordCursorFactory generateSelectOneShot(
+                        QueryModel selectQueryModel,
+                        @Nullable Subquery subquery,
+                        SqlExecutionContext executionContext,
+                        boolean generateProgressLogger
+                ) throws SqlException {
+                    if (subquery == null && passAttempts.incrementAndGet() == 1) {
+                        engine.execute("ALTER TABLE base ADD COLUMN extra INT", executionContext);
+                        drainWalQueue();
+                    }
+                    return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
+                }
+            }) {
+                final CompiledQuery cq = compiler.compile("CREATE MATERIALIZED VIEW mv_pass AS (SELECT * FROM base)", sqlExecutionContext);
+                Assert.assertEquals(CREATE_MAT_VIEW, cq.getType());
+                try (Operation op = cq.getOperation()) {
+                    Assert.assertTrue(compiler.execute(op, sqlExecutionContext));
+                }
+                Assert.assertEquals(2, passAttempts.get());
+            }
+
+            // Aggregating view with PERIOD (SAMPLE BY INTERVAL): resetDerivedMetadata() restores
+            // declared period and timestamp state before the retry re-validates the plan.
+            final AtomicInteger periodAttempts = new AtomicInteger();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine) {
+                @Override
+                protected RecordCursorFactory generateSelectOneShot(
+                        QueryModel selectQueryModel,
+                        @Nullable Subquery subquery,
+                        SqlExecutionContext executionContext,
+                        boolean generateProgressLogger
+                ) throws SqlException {
+                    if (subquery == null && periodAttempts.incrementAndGet() == 1) {
+                        engine.execute("ALTER TABLE base ADD COLUMN extra2 INT", executionContext);
+                        drainWalQueue();
+                    }
+                    return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
+                }
+            }) {
+                final CompiledQuery cq = compiler.compile(
+                        "CREATE MATERIALIZED VIEW mv_period REFRESH PERIOD (SAMPLE BY INTERVAL) AS (SELECT ts, count() c FROM base SAMPLE BY 1h) PARTITION BY DAY",
+                        sqlExecutionContext
+                );
+                Assert.assertEquals(CREATE_MAT_VIEW, cq.getType());
+                try (Operation op = cq.getOperation()) {
+                    Assert.assertTrue(compiler.execute(op, sqlExecutionContext));
+                }
+                Assert.assertEquals(2, periodAttempts.get());
+            }
+
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT * FROM mv_pass")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            k\tv\tts\textra
+                            a\t1\t2024-01-01T00:00:00.000000Z\tnull
+                            """);
+            assertQuery("SELECT * FROM mv_period")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tc
+                            2024-01-01T00:00:00.000000Z\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testExplainAndUpdateRetryOutOfDateTableDuringCodegen() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE u (k SYMBOL, w LONG)");
+            execute("INSERT INTO t VALUES ('a', 1, '2024-01-01T00:00:00.000000Z'), ('b', 2, '2024-01-01T00:00:01.000000Z')");
+            execute("INSERT INTO u VALUES ('a', 10)");
+
+            // EXPLAIN SELECT retries when a referenced table changes before codegen.
+            try (SchemaChangingCompiler compiler = new SchemaChangingCompiler(engine, 1, "ALTER TABLE t ADD COLUMN extra1 INT")) {
+                final CompiledQuery cq = compiler.compile("EXPLAIN SELECT * FROM t", sqlExecutionContext);
+                Assert.assertEquals(EXPLAIN, cq.getType());
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                }
+                Assert.assertEquals(2, compiler.generationCount);
+            }
+
+            // EXPLAIN UPDATE retries when the target table changes before codegen.
+            try (SchemaChangingCompiler compiler = new SchemaChangingCompiler(engine, 1, "ALTER TABLE t ADD COLUMN extra2 INT")) {
+                final CompiledQuery cq = compiler.compile("EXPLAIN UPDATE t SET v = v + 1", sqlExecutionContext);
+                Assert.assertEquals(EXPLAIN, cq.getType());
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory(); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                }
+                Assert.assertEquals(2, compiler.generationCount);
+            }
+
+            // Non-WAL UPDATE retries when a joined/referenced table changes before codegen.
+            try (SchemaChangingCompiler compiler = new SchemaChangingCompiler(engine, 1, "ALTER TABLE u ADD COLUMN extra INT")) {
+                final CompiledQuery cq = compiler.compile("UPDATE t SET v = v + 10 WHERE k IN (SELECT k FROM u)", sqlExecutionContext);
+                Assert.assertEquals(UPDATE, cq.getType());
+                try (OperationFuture future = cq.execute(null)) {
+                    future.await();
+                }
+                Assert.assertEquals(2, compiler.generationCount);
+            }
+            assertQuery("SELECT k, v FROM t ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tv
+                            a\t11
+                            b\t2
+                            """);
+
+            // WAL UPDATE retries when the target table changes before codegen.
+            execute("CREATE TABLE tw (k SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO tw VALUES ('a', 5, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+            final AtomicInteger walAttempts = new AtomicInteger();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine) {
+                @Override
+                protected RecordCursorFactory generateSelectOneShot(
+                        QueryModel selectQueryModel,
+                        @Nullable Subquery subquery,
+                        SqlExecutionContext executionContext,
+                        boolean generateProgressLogger
+                ) throws SqlException {
+                    if (subquery == null && walAttempts.incrementAndGet() == 1) {
+                        engine.execute("ALTER TABLE tw ADD COLUMN extra INT", executionContext);
+                        drainWalQueue();
+                    }
+                    return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
+                }
+            }) {
+                final CompiledQuery cq = compiler.compile("UPDATE tw SET v = v + 7", sqlExecutionContext);
+                Assert.assertEquals(UPDATE, cq.getType());
+                try (OperationFuture future = cq.execute(null)) {
+                    future.await();
+                }
+                Assert.assertEquals(2, walAttempts.get());
+            }
+            drainWalQueue();
+            assertQuery("SELECT k, v FROM tw")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tv
+                            a\t12
+                            """);
+
+            // Exhausting recompile attempts fails cleanly with too many retries for both EXPLAIN and UPDATE.
+            final AtomicInteger colCounter = new AtomicInteger();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine) {
+                @Override
+                protected RecordCursorFactory generateSelectOneShot(
+                        QueryModel selectQueryModel,
+                        @Nullable Subquery subquery,
+                        SqlExecutionContext executionContext,
+                        boolean generateProgressLogger
+                ) throws SqlException {
+                    if (subquery == null) {
+                        engine.execute("ALTER TABLE u ADD COLUMN c" + colCounter.incrementAndGet() + " INT", executionContext);
+                    }
+                    return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
+                }
+            }) {
+                try {
+                    compiler.compile("EXPLAIN SELECT * FROM u", sqlExecutionContext);
+                    Assert.fail("expected retry exhaustion for EXPLAIN");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "too many ");
+                }
+                try {
+                    compiler.compile("UPDATE t SET v = v + 1 WHERE k IN (SELECT k FROM u)", sqlExecutionContext);
+                    Assert.fail("expected retry exhaustion for UPDATE");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "too many ");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSelectCacheableReflectsFinalModelAfterRetry() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE data (cat SYMBOL, val LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE names (cat SYMBOL)");
+            execute("INSERT INTO data VALUES ('a', 1, '2024-01-01T00:00:00.000000Z'), ('b', 2, '2024-01-01T00:00:01.000000Z')");
+            execute("INSERT INTO names VALUES ('a'), ('b')");
+            execute("CREATE VIEW v AS (SELECT cat, val FROM data)");
+
+            // Cacheable -> non-cacheable: view changes to a dynamic PIVOT IN (subquery) during retry.
+            final AtomicInteger toNonCacheableAttempts = new AtomicInteger();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine) {
+                @Override
+                protected RecordCursorFactory generateSelectOneShot(
+                        QueryModel selectQueryModel,
+                        @Nullable Subquery subquery,
+                        SqlExecutionContext executionContext,
+                        boolean generateProgressLogger
+                ) throws SqlException {
+                    if (subquery == null && toNonCacheableAttempts.incrementAndGet() == 1) {
+                        engine.execute("ALTER VIEW v AS (SELECT * FROM data PIVOT (SUM(val) FOR cat IN (SELECT cat FROM names ORDER BY cat)))", executionContext);
+                        engine.execute("ALTER TABLE data ADD COLUMN extra1 INT", executionContext);
+                    }
+                    return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
+                }
+            }) {
+                final CompiledQuery cq = compiler.compile("SELECT * FROM v", sqlExecutionContext);
+                Assert.assertEquals(SELECT, cq.getType());
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
+                    Assert.assertFalse("retried dynamic PIVOT view query must not be marked cacheable", cq.isCacheable());
+                    Assert.assertEquals(2, toNonCacheableAttempts.get());
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    a\tb
+                                    1\t2
+                                    """);
+                }
+            }
+
+            // Non-cacheable -> cacheable: dynamic PIVOT view changes back to a plain SELECT during retry.
+            final AtomicInteger toCacheableAttempts = new AtomicInteger();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine) {
+                @Override
+                protected RecordCursorFactory generateSelectOneShot(
+                        QueryModel selectQueryModel,
+                        @Nullable Subquery subquery,
+                        SqlExecutionContext executionContext,
+                        boolean generateProgressLogger
+                ) throws SqlException {
+                    if (subquery == null && toCacheableAttempts.incrementAndGet() == 1) {
+                        engine.execute("ALTER VIEW v AS (SELECT cat, val FROM data)", executionContext);
+                        engine.execute("ALTER TABLE data ADD COLUMN extra2 INT", executionContext);
+                    }
+                    return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
+                }
+            }) {
+                final CompiledQuery cq = compiler.compile("SELECT * FROM v", sqlExecutionContext);
+                Assert.assertEquals(SELECT, cq.getType());
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
+                    Assert.assertTrue("retried plain view query must be marked cacheable", cq.isCacheable());
+                    Assert.assertEquals(2, toCacheableAttempts.get());
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .expectSize()
+                            .returns("""
+                                    cat\tval
+                                    a\t1
+                                    b\t2
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCompileBatchPostCompileRetryReparsesSameStatement() throws Exception {
         // t changes after the third statement compiled and before it runs, so the callback's
         // cursor open throws TableReferenceOutOfDateException. compileBatch() must recompile the
@@ -3234,6 +3511,48 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                         """, callback.preCompileLog);
                 Assert.assertEquals(4, compiler.generationCount);
             }
+        });
+    }
+
+    @Test
+    public void testCompileBatchRetriesStaleTableFromStatementStart() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT)");
+            execute("INSERT INTO t VALUES (42)");
+            final ObjList<String> results = new ObjList<>();
+            try (
+                    StaleOnceContext context = new StaleOnceContext();
+                    SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                compiler.compileBatch("SELECT 1 a; SELECT * FROM t", context, new BatchCallback() {
+                    @Override
+                    public void postCompile(SqlCompiler compiler, CompiledQuery cq, CharSequence queryText) throws Exception {
+                        final StringSink rows = new StringSink();
+                        rows.put(queryText).put(" -> ");
+                        try (
+                                RecordCursorFactory factory = cq.getRecordCursorFactory();
+                                RecordCursor cursor = factory.getCursor(context)
+                        ) {
+                            final RecordMetadata metadata = factory.getMetadata();
+                            CursorPrinter.println(metadata, rows);
+                            final Record record = cursor.getRecord();
+                            while (cursor.hasNext()) {
+                                TestUtils.println(record, metadata, rows);
+                            }
+                        }
+                        results.add(rows.toString());
+                    }
+
+                    @Override
+                    public boolean preCompile(SqlCompiler compiler, CharSequence sqlText) {
+                        return true;
+                    }
+                });
+                Assert.assertTrue("must inject a stale table reference while binding", context.hasInjected);
+            }
+            Assert.assertEquals(2, results.size());
+            TestUtils.assertEquals("SELECT 1 a; -> a\n1\n", results.getQuick(0));
+            TestUtils.assertEquals("SELECT * FROM t -> x\n42\n", results.getQuick(1));
         });
     }
 
@@ -3786,6 +4105,24 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                 .inferRandomAccess()
                 .sizeMayVary()
                 .returns("\n");
+    }
+
+    @Test
+    public void testCreateAsSelectGeoHashBitsLiteralWithoutBits() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery("SELECT ##")
+                    .noLeakCheck()
+                    .fails(7, "invalid constant: ##");
+            assertQuery("SELECT ## + 1")
+                    .noLeakCheck()
+                    .fails(7, "invalid constant: ##");
+            assertQuery("SELECT 1 FROM long_sequence(1) WHERE ## = ##1")
+                    .noLeakCheck()
+                    .fails(37, "invalid constant: ##");
+            assertQuery("SELECT #")
+                    .noLeakCheck()
+                    .fails(7, "invalid constant: #");
+        });
     }
 
     @Test
@@ -4585,6 +4922,30 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCursorFunctionCannotBeUsedAsColumnBesideWindowFunction() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            final String[] windows = {
+                    "sum(x) OVER ()",
+                    "sum(x) OVER (PARTITION BY sym)",
+                    "sum(x) OVER (PARTITION BY sym ORDER BY ts ROWS 10 PRECEDING)",
+                    "row_number() OVER (ORDER BY ts)"
+            };
+            for (String window : windows) {
+                assertQuery("SELECT ts, long_sequence(1) c, " + window + " w FROM t")
+                        .noLeakCheck()
+                        .fails(11, "cursor function cannot be used as a column [column=c]");
+                assertQuery("SELECT ts, " + window + " w, pg_attrdef() AS c FROM t")
+                        .noLeakCheck()
+                        .fails(15 + window.length(), "cursor function cannot be used as a column [column=c]");
+            }
+            assertQuery("SELECT ts, c FROM (SELECT ts, long_sequence(1) c, sum(x) OVER () w FROM t)")
+                    .noLeakCheck()
+                    .fails(30, "cursor function cannot be used as a column [column=c]");
+        });
+    }
+
+    @Test
     public void testCursorFunctionCannotBeUsedAsColumnFreesParsedFunction() throws Exception {
         assertQuery("SELECT pg_attrdef() AS c FROM long_sequence(1)")
                 .fails(7, "cursor function cannot be used as a column [column=c]");
@@ -4645,23 +5006,36 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDistinctDependencyColumnsThrowError() throws Exception {
+    public void testDistinctDependencyColumns() throws Exception {
         assertMemoryLeak(() -> {
             execute(
                     """
-                            create table tab (
-                              x1 int,
+                            CREATE TABLE tab (
+                              x1 INT,
                               ts TIMESTAMP
-                            ) timestamp(ts);
+                            ) TIMESTAMP(ts);
                             """
             );
+            execute("INSERT INTO tab VALUES (1, 0), (1, 1), (3, 2), (NULL, 3), (NULL, 4)");
 
-            assertQuery("select distinct x1 as a, a from tab")
+            assertQuery("SELECT DISTINCT x1 AS a, a FROM tab ORDER BY a")
                     .noLeakCheck()
-                    .fails(25, "Invalid column: a");
-            assertQuery("select distinct x1 - 1 as a, a + 1 from tab")
+                    .expectSize()
+                    .returns("""
+                            a\ta1
+                            null\tnull
+                            1\t1
+                            3\t3
+                            """);
+            assertQuery("SELECT DISTINCT x1 - 1 AS a, a + 1 FROM tab ORDER BY a")
                     .noLeakCheck()
-                    .fails(29, "Invalid column: a");
+                    .expectSize()
+                    .returns("""
+                            a\tcolumn
+                            null\tnull
+                            0\t1
+                            2\t3
+                            """);
         });
     }
 
@@ -4693,7 +5067,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
     public void testEvaluateNullArithmeticColumnExpression() throws Exception {
         // Regression: AddIntFunc.isConstant() used to claim true when one operand was a null
         // constant, even if the other operand was a column reference. This made
-        // FunctionParser.functionToConstant() try to evaluate the expression at compile time
+        // FunctionResolver.functionToConstant() try to evaluate the expression at compile time
         // with a null record, which NPEd on the column's getInt(null). The fuzzer surfaced
         // this via filter and projection expressions like `WHERE c6 >= ((null + c6) + ...)`.
         //
@@ -4994,7 +5368,6 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
             }
             assertQuery("SELECT max(ts) FROM tab")
                     .noLeakCheck()
-                    .timestampDesc("max")
                     .expectSize()
                     .returns("max\n" + FIRST_LAST_TIMESTAMP_MAX + '\n');
         });
@@ -5381,6 +5754,12 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
         assertMemoryLeak(() -> {
             try (CairoEngine engine = new CairoEngine(configuration) {
+                @Override
+                public TableReader getReader(TableToken tableToken, ResourcePoolSupervisor<TableReader> readerPoolSupervisor) {
+                    fiddler.run(this);
+                    return super.getReader(tableToken, readerPoolSupervisor);
+                }
+
                 @Override
                 public TableReader getReader(TableToken tableToken, long metadataVersion, ResourcePoolSupervisor<TableReader> readerPoolSupervisor) {
                     fiddler.run(this);
@@ -7769,13 +8148,14 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: (null=T2.created or 0<T2.created::long)
-                                    Nested Loop Right Join
-                                      filter: T1.created<T2.created
-                                        Limit value: -1 skip-rows: 2 take-rows: 1
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: tab
+                                Nested Loop Right Join
+                                  filter: T1.created<T2.created
+                                    Limit value: -1 skip-rows: 2 take-rows: 1
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
+                                    Async Filter workers: 1
+                                      filter: (null=created or 0<created::long)
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: tab
@@ -7921,25 +8301,25 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: null=T4.created
-                                    Nested Loop Right Join
-                                      filter: T3.created<T4.created
-                                        Hash Right Outer Join Light
-                                          condition: T3.created=T2.created
-                                            Nested Loop Right Join
-                                              filter: T1.created<T2.created
-                                                Limit value: 2 skip-rows: 0 take-rows: 2
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: tab
+                                Nested Loop Right Join
+                                  filter: T3.created<T4.created
+                                    Hash Right Outer Join Light
+                                      condition: T3.created=T2.created
+                                        Nested Loop Right Join
+                                          filter: T1.created<T2.created
+                                            Limit value: 2 skip-rows: 0 take-rows: 2
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: tab
-                                            Hash
-                                                Limit value: 3 skip-rows: 0 take-rows: 3
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: tab
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tab
+                                        Hash
+                                            Limit value: 3 skip-rows: 0 take-rows: 3
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                    Filter filter: null=created
                                         Limit value: 4 skip-rows: 0 take-rows: 3
                                             PageFrame
                                                 Row forward scan
@@ -8375,7 +8755,6 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                         ")")
                 .returns("""
                         x\tts
-                        2\t2019-10-17T00:00:00.200000Z
                         3\t2019-10-17T00:00:00.700000Z
                         4\t2019-10-17T00:00:00.800000Z
                         """);
@@ -8927,6 +9306,12 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
         try (CairoEngine engine = new CairoEngine(configuration) {
             @Override
+            public TableReader getReader(TableToken tableToken, ResourcePoolSupervisor<TableReader> readerPoolSupervisor) {
+                fiddler.run(this);
+                return super.getReader(tableToken, readerPoolSupervisor);
+            }
+
+            @Override
             public TableReader getReader(TableToken tableToken, long metadataVersion, ResourcePoolSupervisor<TableReader> readerPoolSupervisor) {
                 fiddler.run(this);
                 return super.getReader(tableToken, metadataVersion, readerPoolSupervisor);
@@ -8969,14 +9354,9 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
             assertFirstLastTimestampPlanOutOfDate(factory);
         }
         final String column = query.substring(7, query.indexOf('('));
-        final QueryAssertion assertion = assertQuery(query).noLeakCheck();
-        if (column.equals("max") || column.equals("last")) {
-            assertion.timestampDesc(column);
-        } else {
-            assertion.timestamp(column);
-        }
-        assertion
-                .expectSize(!query.contains("WHERE"))
+        assertQuery(query)
+                .noLeakCheck()
+                .expectSize()
                 .returns(column + '\n' + expectedTs + '\n');
         execute("DROP TABLE tab");
     }
@@ -9166,8 +9546,8 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
     }
 
     // Runs the given DDL just before the given code generation of a SELECT plan, as a concurrent
-    // client would between the optimiser recording a table's metadata version and the generation
-    // opening a reader at that version.
+    // client would between binding recording a table's metadata version and the generation
+    // checking the table's reader against that version.
     private static class SchemaChangingCompiler extends SqlCompilerImpl {
         private final int schemaChangeGeneration;
         private final String schemaChangeSql;
@@ -9181,14 +9561,15 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
         @Override
         protected RecordCursorFactory generateSelectOneShot(
-                IQueryModel selectQueryModel,
+                QueryModel selectQueryModel,
+                @Nullable Subquery subquery,
                 SqlExecutionContext executionContext,
                 boolean generateProgressLogger
         ) throws SqlException {
             if (++generationCount == schemaChangeGeneration) {
                 engine.execute(schemaChangeSql, executionContext);
             }
-            return super.generateSelectOneShot(selectQueryModel, executionContext, generateProgressLogger);
+            return super.generateSelectOneShot(selectQueryModel, subquery, executionContext, generateProgressLogger);
         }
     }
 
@@ -9333,7 +9714,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
         }
 
         @Override
-        public int parseShowSql(GenericLexer lexer, IQueryModel model, CharSequence tok, ObjectPool<ExpressionNode> expressionNodePool) throws SqlException {
+        public int parseShowSql(GenericLexer lexer, QueryModel model, CharSequence tok, ObjectPool<ExpressionNode> expressionNodePool) throws SqlException {
             parseShowSqlCalled = true;
             return super.parseShowSql(lexer, model, tok, expressionNodePool);
         }
@@ -9359,6 +9740,24 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
         protected void compileDropOther(@NotNull SqlExecutionContext executionContext, @NotNull CharSequence tok, int position) throws SqlException {
             compileDropOtherCalled = true;
             super.compileDropOther(executionContext, tok, position);
+        }
+    }
+
+    private static class StaleOnceContext extends SqlExecutionContextImpl {
+        private boolean hasInjected;
+
+        private StaleOnceContext() {
+            super(engine, 1);
+            with(AllowAllSecurityContext.INSTANCE);
+        }
+
+        @Override
+        public TableReader getReader(TableToken token) {
+            if (!hasInjected && token.getTableName().equals("t")) {
+                hasInjected = true;
+                throw TableReferenceOutOfDateException.of(token);
+            }
+            return super.getReader(token);
         }
     }
 }

@@ -31,6 +31,7 @@ import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -40,13 +41,55 @@ import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class ArrayDimLengthFunctionFactory implements FunctionFactory {
     private static final String FUNCTION_NAME = "dim_length";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression arrayArg = args.getQuick(0);
+        final BoundExpression dimArg = args.getQuick(1);
+        final int dimArgPos = argPositions.getQuick(1);
+        if (dimArg instanceof ConstantExpression dimConst) {
+            final int dim = dimConst.getInt();
+            if (dim == Numbers.INT_NULL) {
+                return bindContext.nullConstant(ColumnType.INT, position);
+            }
+            if (dim < 1 || dim > ColumnType.ARRAY_NDIMS_LIMIT) {
+                throw SqlException.position(dimArgPos).put("array dimension out of bounds [dim=").put(dim).put(']');
+            }
+            if (arrayArg.isConstant()) {
+                final int dims = ColumnType.decodeArrayDimensionality(arrayArg.getDataType());
+                if (dim > dims) {
+                    throw SqlException.position(dimArgPos)
+                            .put("array dimension out of bounds [dim=")
+                            .put(dim)
+                            .put(", dims=")
+                            .put(dims)
+                            .put(']');
+                }
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.INT;
+    }
 
     @Override
     public String getSignature() {

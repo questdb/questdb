@@ -142,6 +142,8 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             {"Australia/Lord_Howe", "2023-09-30T15:30:00.000000Z", "121", "149"}
     };
     // Two hours of fuzz data that NOT BETWEEN reads and view queries exclude.
+    // a timestamp_floor() origin other than the epoch's, see generateAggregatingSql()
+    private static final String FLOOR_ORIGIN = "'2024-01-01T00:00:00.000000Z'";
     private static final String NOT_BETWEEN_HI = "'2022-02-24T20:00:00.000000Z'";
     private static final String NOT_BETWEEN_LO = "'2022-02-24T18:00:00.000000Z'";
     // The days of testViewAndBaseOperations: 2024-01-01 and the five after it.
@@ -247,12 +249,20 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final int[][] refusedCounts = new int[3][3];
         final int[] wrapperCounts = new int[3];
         final int[] refusedKindCounts = new int[3];
+        int originRefusals = 0;
         int timestampClauses = 0;
         for (int i = 0; i < 600; i++) {
             generateAggregatingSql(rnd, sql);
             final String text = sql.sql.toString();
             final int kind = sql.inner.kind;
-            if (kind == PassthroughSql.PASSED_THROUGH) {
+            if (sql.originPosition > -1) {
+                // the inner SQL passes the base's timestamp through, and the floor takes an origin other than the epoch's
+                Assert.assertEquals(text, PassthroughSql.PASSED_THROUGH, kind);
+                Assert.assertEquals(text, AggregatingSql.FLOOR_FROM, sql.bucketing);
+                Assert.assertTrue(text, text.startsWith(FLOOR_ORIGIN + ") AS ts", sql.originPosition));
+                refusedCounts[sql.source][sql.bucketing]++;
+                originRefusals++;
+            } else if (kind == PassthroughSql.PASSED_THROUGH) {
                 Assert.assertFalse(text, text.contains("dateadd") || text.contains("TIMESTAMP(ts2)") || text.contains("ts2 AS"));
                 takenCounts[sql.source][sql.bucketing]++;
             } else {
@@ -272,8 +282,10 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                         Assert.assertTrue(text, text.contains(" SAMPLE BY 1h") && !text.contains("timestamp_floor"));
                 case AggregatingSql.FLOOR ->
                         Assert.assertTrue(text, text.contains("timestamp_floor('1h', ") && !text.contains("SAMPLE BY"));
-                default ->
-                        Assert.assertTrue(text, text.contains("ts, '2024-01-01T00:00:00.000000Z') AS ts") && !text.contains("SAMPLE BY"));
+                default -> Assert.assertTrue(
+                        text,
+                        (text.contains("ts, " + FLOOR_ORIGIN + ") AS ts") || text.contains("ts, NULL) AS ts")) && !text.contains("SAMPLE BY")
+                );
             }
             switch (sql.source) {
                 case AggregatingSql.CTE ->
@@ -304,6 +316,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         Assert.assertTrue("too few SQL shifting the timestamp", refusedKindCounts[PassthroughSql.SHIFTED] > 75);
         Assert.assertTrue("too few SQL taking ts2 as the timestamp", refusedKindCounts[PassthroughSql.OTHER_COLUMN] > 75);
         Assert.assertTrue("too few TIMESTAMP clauses", timestampClauses > 150);
+        Assert.assertTrue("too few SQL flooring from an origin other than the epoch's", originRefusals > 20);
     }
 
     @Test
@@ -311,7 +324,8 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         // ALTER MATERIALIZED VIEW ... AS on an aggregating view, mixed with ingestion in and out of order, WAL apply and
         // refresh job runs at random points, FULL refreshes and restarts of the view states. Half of the new SQLs bucket
         // the base table's designated timestamp, taken as it is through a random chain of aliases, subqueries, a CTE
-        // or the master of a join, which the statement takes; the others bucket ts2 or a shifted timestamp, which the
+        // or the master of a join, which the statement takes unless timestamp_floor() floors it from an origin other
+        // than the epoch's, which it refuses at the origin; the others bucket ts2 or a shifted timestamp, which the
         // statement refuses with the aggregating timestamp rule, at the outermost timestamp column, and no view
         // transaction, see generateAggregatingSql(). The oracle is the view's SQL run on the base: at each check, the
         // view holds exactly its rows.
@@ -3548,15 +3562,16 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 .put(hours < 10 ? "0" : "").put(hours).put(':').put(minutes < 10 ? "0" : "").put(minutes).put('\'');
     }
 
-    // The SQL of an ALTER ... AS of testAggregatingViewAlterAs(): the sums, maximums or minimums of price and qty of each
-    // symbol by the hour over the rows of a SQL of generatePassthroughSql(), the inner SQL, whose designated timestamp passes the base's
-    // through, or is shifted or taken from ts2. The aggregating SELECT buckets its timestamp ts by SAMPLE BY, or by
-    // timestamp_floor() with or without its origin argument, and reads the inner SQL as a subquery, a CTE or the master
-    // of a join with the table other. A TIMESTAMP(ts) clause on the inner SQL restores the designated timestamp that a
-    // shift loses, and appears at random elsewhere. One more SELECT may wrap the aggregating one, naming its columns
-    // or selecting all. ALTER ... AS takes the SQL when the inner SQL passes the base's timestamp through, and
-    // otherwise refuses it with the aggregating timestamp rule, at the outermost timestamp column, or at the SQL's
-    // start under a wildcard.
+    // The SQL of an ALTER ... AS of testAggregatingViewAlterAs(): the sums, maximums or minimums of price and qty of
+    // each symbol by the hour over the rows of a SQL of generatePassthroughSql(), the inner SQL, whose designated
+    // timestamp passes the base's through, or is shifted or taken from ts2. The aggregating SELECT buckets its
+    // timestamp ts by SAMPLE BY, or by timestamp_floor() without or with its origin argument, NULL or FLOOR_ORIGIN, and
+    // reads the inner SQL as a subquery, a CTE or the master of a join with the table other. A TIMESTAMP(ts) clause on
+    // the inner SQL restores the designated timestamp that a shift loses, and appears at random elsewhere. One more
+    // SELECT may wrap the aggregating one, naming its columns or selecting all. ALTER ... AS takes the SQL when the
+    // inner SQL passes the base's timestamp through, unless timestamp_floor() takes FLOOR_ORIGIN, which it refuses at
+    // the origin, and otherwise refuses it with the aggregating timestamp rule, at the outermost timestamp column, or
+    // at the SQL's start under a wildcard.
     private static void generateAggregatingSql(Rnd rnd, AggregatingSql out) {
         generatePassthroughSql(rnd, out.inner);
         final String inner = out.inner.sql.toString();
@@ -3589,8 +3604,12 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             case AggregatingSql.SAMPLE_BY -> prefix + "ts";
             case AggregatingSql.FLOOR -> "timestamp_floor('1h', " + prefix + "ts) AS ts";
             // FLOOR_FROM
-            default -> "timestamp_floor('1h', " + prefix + "ts, '2024-01-01T00:00:00.000000Z') AS ts";
+            default ->
+                    "timestamp_floor('1h', " + prefix + "ts, " + (rnd.nextInt(3) == 0 ? FLOOR_ORIGIN : "NULL") + ") AS ts";
         };
+        // timestamp_floor() floors every timestamp before its origin to the origin, so ALTER ... AS refuses an origin
+        // other than the epoch's on a floor of the base's designated timestamp
+        final int originOffset = out.inner.kind == PassthroughSql.PASSED_THROUGH ? timestampColumn.indexOf(FLOOR_ORIGIN) : -1;
         out.aggregate = AGGREGATES[rnd.nextInt(AGGREGATES.length)];
         final String[] columns = {timestampColumn, prefix + "sym", out.aggregate + "(" + prefix + "price) AS price", out.aggregate + "(" + prefix + "qty) AS qty"};
         final int rotation = rnd.nextInt(4);
@@ -3608,24 +3627,32 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         }
         sb.append(" FROM ").append(from).append(out.bucketing == AggregatingSql.SAMPLE_BY ? " SAMPLE BY 1h" : " ORDER BY ts");
         out.sql.clear();
+        // the offset of the aggregating SELECT in the SQL
+        final int selectOffset;
         switch (out.wrapper) {
             case AggregatingSql.WILDCARD -> {
-                out.sql.put("SELECT * FROM (").put(sb).put(')');
+                out.sql.put("SELECT * FROM (");
+                selectOffset = out.sql.length();
+                out.sql.put(sb).put(')');
                 out.timestampPosition = 0;
                 out.topTimestampColumn = null;
             }
             case AggregatingSql.NAMED -> {
-                out.sql.put("SELECT sym, ts, price, qty FROM (").put(sb).put(')');
+                out.sql.put("SELECT sym, ts, price, qty FROM (");
+                selectOffset = out.sql.length();
+                out.sql.put(sb).put(')');
                 out.timestampPosition = "SELECT sym, ".length();
                 out.topTimestampColumn = "ts";
             }
             default -> {
                 // NO_WRAPPER
+                selectOffset = 0;
                 out.sql.put(sb);
                 out.timestampPosition = timestampOffset;
                 out.topTimestampColumn = timestampColumn;
             }
         }
+        out.originPosition = originOffset < 0 ? -1 : selectOffset + timestampOffset + originOffset;
     }
 
     // The SQL of an ALTER ... AS of testPassthroughViewAlterAs(): the columns ts, sym, price and qty of the base's rows
@@ -3879,25 +3906,29 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     String sql;
                     int kind;
                     int timestampPosition;
+                    int originPosition;
                     do {
                         if (isAggregating) {
                             generateAggregatingSql(rnd, aggregatingAlter);
                             sql = aggregatingAlter.sql.toString();
                             kind = aggregatingAlter.inner.kind;
                             timestampPosition = aggregatingAlter.timestampPosition;
+                            originPosition = aggregatingAlter.originPosition;
                         } else {
                             generatePassthroughSql(rnd, passthroughAlter);
                             sql = passthroughAlter.sql.toString();
                             kind = passthroughAlter.kind;
                             timestampPosition = passthroughAlter.timestampPosition;
+                            originPosition = -1;
                         }
-                    } while (isWindow && kind != PassthroughSql.PASSED_THROUGH);
+                    } while (isWindow && (kind != PassthroughSql.PASSED_THROUGH || originPosition > -1));
+                    final boolean isTaken = kind == PassthroughSql.PASSED_THROUGH && originPosition == -1;
                     LOG.info().$("fuzz: step ").$(step).$(" ALTER AS ").$(sql).$(" [kind=").$(kind).I$();
                     final long viewSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
                     try {
                         executeViewAlter(alterHead + sql + ')', new AtomicBoolean());
-                        Assert.assertEquals("ALTER ... AS must refuse a designated timestamp that is not the base's as it is: " + sql,
-                                PassthroughSql.PASSED_THROUGH, kind);
+                        Assert.assertTrue("ALTER ... AS must refuse a designated timestamp that is not the base's as it is, "
+                                + "or a timestamp_floor() origin other than the epoch's: " + sql, isTaken);
                         // one definition event
                         Assert.assertEquals(viewSeqTxn + 1, engine.getTableSequencerAPI().lastTxn(viewToken));
                         viewSql = sql;
@@ -3914,17 +3945,22 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                         isFullQueued = false;
                         isFullSinceAlter = false;
                     } catch (SqlException e) {
-                        if (kind == PassthroughSql.PASSED_THROUGH) {
+                        if (isTaken) {
                             throw e;
                         }
-                        TestUtils.assertEquals(
-                                sql,
-                                isAggregating
-                                        ? "aggregating materialized view timestamp must bucket the base table designated timestamp without transformation"
-                                        : "passthrough materialized view timestamp must reference the base table designated timestamp without transformation",
-                                e.getFlyweightMessage()
-                        );
-                        Assert.assertEquals(sql, alterHead.length() + timestampPosition, e.getPosition());
+                        if (kind == PassthroughSql.PASSED_THROUGH) {
+                            TestUtils.assertEquals(sql, "timestamp_floor() in a materialized view does not support a from origin, use the offset argument", e.getFlyweightMessage());
+                            Assert.assertEquals(sql, alterHead.length() + originPosition, e.getPosition());
+                        } else {
+                            TestUtils.assertEquals(
+                                    sql,
+                                    isAggregating
+                                            ? "aggregating materialized view timestamp must bucket the base table designated timestamp without transformation"
+                                            : "passthrough materialized view timestamp must reference the base table designated timestamp without transformation",
+                                    e.getFlyweightMessage()
+                            );
+                            Assert.assertEquals(sql, alterHead.length() + timestampPosition, e.getPosition());
+                        }
                         Assert.assertEquals("a refused ALTER ... AS wrote to the view's WAL: " + sql, viewSeqTxn, engine.getTableSequencerAPI().lastTxn(viewToken));
                     }
                     if (isWindow) {
@@ -4734,6 +4770,8 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final StringSink sql = new StringSink();
         // the aggregate of price and qty: sum, max or min, so that a bucket of several rows tells the SQLs apart
         String aggregate;
+        // the offset in the SQL of the timestamp_floor() origin that ALTER ... AS refuses, or -1
+        int originPosition;
         int bucketing;
         int source;
         // the offset in the SQL of the outermost SELECT's timestamp column, where a refusal points, or 0 under a

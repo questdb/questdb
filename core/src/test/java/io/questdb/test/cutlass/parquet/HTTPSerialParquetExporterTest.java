@@ -372,7 +372,8 @@ public class HTTPSerialParquetExporterTest extends AbstractCairoTest {
             createOp.setTableKind(TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT);
             createOp.validateAndUpdateMetadataFromSelect(
                     selectFactory.getMetadata(),
-                    selectFactory.getScanDirection()
+                    selectFactory.getScanDirection(),
+                    configuration.getMaxFileNameLength()
             );
             task.of(
                     entry,

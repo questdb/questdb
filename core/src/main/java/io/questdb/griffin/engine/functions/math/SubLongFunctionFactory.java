@@ -25,20 +25,51 @@
 package io.questdb.griffin.engine.functions.math;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
-public class SubLongFunctionFactory implements FunctionFactory {
+public class SubLongFunctionFactory implements FunctionFactory, ArithmeticFunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if ((args.getQuick(0) instanceof ConstantExpression left && left.isNull())
+                || (args.getQuick(1) instanceof ConstantExpression right && right.isNull())) {
+            return bindContext.nullConstant(ColumnType.LONG, position);
+        }
+        return null;
+    }
+
+    @Override
+    public Operation getArithmeticOperation() {
+        return Operation.SUBTRACT;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.LONG;
+    }
 
     @Override
     public String getSignature() {
@@ -57,7 +88,7 @@ public class SubLongFunctionFactory implements FunctionFactory {
         final Function right = args.getQuick(1);
         // null - x and x - null always evaluate to null. Fold at construction time so the
         // non-null operand (potentially a column reference) is never evaluated with a null
-        // record via FunctionParser.functionToConstant().
+        // record via FunctionResolver.functionToConstant().
         if (left.isNullConstant() || right.isNullConstant()) {
             Misc.freeObjList(args);
             return LongConstant.NULL;

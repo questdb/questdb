@@ -43,7 +43,13 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.TextStyle;
 import java.time.temporal.ChronoUnit;
+import java.time.temporal.IsoFields;
+import java.util.Locale;
 
 import static io.questdb.std.datetime.DateLocaleFactory.EN_LOCALE;
 import static io.questdb.std.datetime.TimeZoneRuleFactory.RESOLUTION_NANOS;
@@ -257,6 +263,67 @@ public class NanosTest {
                         NanosFormatUtils.parseNanos("2017-07-24T23:45:51.045Z")
                 )
         );
+    }
+
+    @Test
+    public void testFirstYearOfRange() throws NumericException {
+        final DateFormat fields = new NanosFormatCompiler().compile("yyyy-MM-dd HH:mm:ss.SSSUUUNNN EE D ww YYYY");
+        final StringSink sink = new StringSink();
+        final long first = Long.MIN_VALUE + 1;
+        final long firstDayEnd = first + Nanos.DAY_NANOS - 1 - Math.floorMod(first, Nanos.DAY_NANOS);
+        int dayCount = 0;
+        for (long dayEnd = firstDayEnd; ldt(dayEnd).getYear() == 1677; dayEnd += Nanos.DAY_NANOS) {
+            final long dayStart = dayEnd - Nanos.DAY_NANOS + 1;
+            final long[] values = dayEnd == firstDayEnd
+                    ? new long[]{first, first + 1, dayEnd}
+                    : new long[]{dayStart, dayStart + 47_849_123_456_789L / 1, dayEnd};
+            for (long value : values) {
+                final LocalDateTime expected = ldt(value);
+                final int year = expected.getYear();
+                final boolean leap = CommonUtils.isLeapYear(year);
+                final String message = expected.toString();
+                Assert.assertEquals(message, 1677, year);
+                Assert.assertEquals(message, year, Nanos.getYear(value));
+                Assert.assertEquals(message, expected.getMonthValue(), Nanos.getMonthOfYear(value));
+                Assert.assertEquals(message, expected.getMonthValue(), Nanos.getMonthOfYear(value, year, leap));
+                Assert.assertEquals(message, expected.getDayOfMonth(), Nanos.getDayOfMonth(value, year, expected.getMonthValue(), leap));
+                Assert.assertEquals(message, expected.getDayOfYear(), Nanos.getDayOfYear(value));
+                Assert.assertEquals(message, expected.getDayOfYear(), Nanos.getDoy(value));
+                Assert.assertEquals(message, expected.getDayOfWeek().getValue(), Nanos.getDayOfWeek(value));
+                Assert.assertEquals(message, expected.getDayOfWeek().getValue() % 7 + 1, Nanos.getDayOfWeekSundayFirst(value));
+                Assert.assertEquals(message, expected.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR), Nanos.getWeek(value));
+                Assert.assertEquals(message, expected.get(IsoFields.WEEK_BASED_YEAR), Nanos.getIsoYear(value));
+                Assert.assertEquals(message, value, Nanos.toNanos(year, leap, expected.getDayOfMonth(), expected.getMonthValue(), expected.getHour(),
+                        expected.getMinute(), expected.getSecond(), expected.getNano() / 1_000_000, expected.getNano() / 1000 % 1000, expected.getNano() % 1000));
+                sink.clear();
+                fields.format(value, EN_LOCALE, "Z", sink);
+                TestUtils.assertEquals(String.format("%d-%02d-%02d %02d:%02d:%02d.%09d %s %d %02d %d", year, expected.getMonthValue(),
+                        expected.getDayOfMonth(), expected.getHour(), expected.getMinute(), expected.getSecond(), expected.getNano() / 1,
+                        expected.getDayOfWeek().getDisplayName(TextStyle.FULL, Locale.ENGLISH), expected.getDayOfYear(),
+                        expected.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR), expected.get(IsoFields.WEEK_BASED_YEAR)), sink);
+                sink.clear();
+                NanosFormatUtils.appendDateTimeNSec(sink, value);
+                TestUtils.assertEquals(String.format("%d-%02d-%02dT%02d:%02d:%02d.%09dZ", year, expected.getMonthValue(), expected.getDayOfMonth(),
+                        expected.getHour(), expected.getMinute(), expected.getSecond(), expected.getNano() / 1), sink);
+            }
+            dayCount++;
+        }
+        Assert.assertEquals(102, dayCount);
+        Assert.assertEquals(first, Nanos.toNanos(1677, CommonUtils.isLeapYear(1677), 21, 9, 0, 12, 43, 145, 224, 193));
+        final LocalDateTime firstTime = ldt(Long.MIN_VALUE + 1);
+        final boolean isFirstLeap = CommonUtils.isLeapYear(firstTime.getYear());
+        final long firstPosition = (firstTime.getDayOfYear() - 1) * Nanos.DAY_NANOS + firstTime.toLocalTime().toNanoOfDay() / 1;
+        Assert.assertEquals(Long.MIN_VALUE + 1, Nanos.atYearPosition(firstTime.getYear(), isFirstLeap, firstPosition));
+        Assert.assertEquals(Numbers.LONG_NULL, Nanos.atYearPosition(firstTime.getYear(), isFirstLeap, firstPosition - 1));
+        Assert.assertEquals(Numbers.LONG_NULL, Nanos.atYearPosition(firstTime.getYear(), isFirstLeap, 0));
+        Assert.assertEquals(Numbers.LONG_NULL, Nanos.atYearPosition(firstTime.getYear() - 1, CommonUtils.isLeapYear(firstTime.getYear() - 1), 0));
+        final LocalDateTime last = ldt(Long.MAX_VALUE);
+        final boolean isLastLeap = CommonUtils.isLeapYear(last.getYear());
+        final long lastPosition = (last.getDayOfYear() - 1) * Nanos.DAY_NANOS + last.toLocalTime().toNanoOfDay() / 1;
+        Assert.assertEquals(Long.MAX_VALUE - 1, Nanos.atYearPosition(last.getYear(), isLastLeap, lastPosition - 1));
+        Assert.assertEquals(Long.MAX_VALUE, Nanos.atYearPosition(last.getYear(), isLastLeap, lastPosition));
+        Assert.assertEquals(Long.MAX_VALUE, Nanos.atYearPosition(last.getYear(), isLastLeap, lastPosition + 1));
+        Assert.assertEquals(Long.MAX_VALUE, Nanos.atYearPosition(last.getYear() + 1, CommonUtils.isLeapYear(last.getYear() + 1), 0));
     }
 
     @Test
@@ -589,6 +656,17 @@ public class NanosTest {
         Assert.assertEquals(1, Nanos.getWeek(parseNSecUTC("2021-01-04T13:32:12.531246813Z")));
         Assert.assertEquals(1, Nanos.getWeek(parseNSecUTC("2022-01-09T13:32:12.531135792Z")));
         Assert.assertEquals(2, Nanos.getWeek(parseNSecUTC("2022-01-10T13:32:12.531864209Z")));
+    }
+
+    @Test
+    public void testGetYearAtEveryYearStart() {
+        for (int year = 1678; year <= 2262; year++) {
+            final long start = LocalDate.of(year, 1, 1).toEpochDay() * Nanos.DAY_NANOS;
+            Assert.assertEquals(year, Nanos.getYear(start));
+            Assert.assertEquals(year - 1, Nanos.getYear(start - 1));
+            Assert.assertEquals(year - 1, Nanos.getYear(start - Nanos.DAY_NANOS / 2));
+        }
+        Assert.assertEquals(2262, Nanos.getYear(Long.MAX_VALUE));
     }
 
     @Test
@@ -1165,5 +1243,9 @@ public class NanosTest {
                 expected,
                 Nanos.floorYYYY(parseNSecUTC(timestamp), 1, 0)
         );
+    }
+
+    private static LocalDateTime ldt(long value) {
+        return LocalDateTime.ofEpochSecond(Math.floorDiv(value, Nanos.SECOND_NANOS), (int) (Math.floorMod(value, Nanos.SECOND_NANOS) * 1), ZoneOffset.UTC);
     }
 }

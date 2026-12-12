@@ -52,7 +52,7 @@ use parquet_format_safe::{
     Statistics, Type,
 };
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
-use qdb_parquet_meta::convert::resolve_column_id;
+use qdb_parquet_meta::convert::{is_written_by_questdb, resolve_column_id};
 use rapidhash::RapidHashMap;
 use std::collections::HashSet;
 use std::fs::File;
@@ -204,7 +204,7 @@ pub struct ParquetUpdater {
     displaced_row_groups: HashSet<usize>,
 }
 
-fn publish_parquet_meta_with_sync<S>(
+pub(crate) fn publish_parquet_meta_with_sync<S>(
     parquet_meta_file: &mut File,
     new_file_size: u64,
     sync: bool,
@@ -2020,6 +2020,7 @@ impl ParquetUpdater {
                     bloom_bitsets,
                     self.result_unused_bytes,
                     self.seq_txn,
+                    is_written_by_questdb(self.file_metadata.created_by.as_deref()),
                     self.is_index_row_map_dropped,
                     &dedup_sorts,
                     is_kept_header_ascii_checked,
@@ -2065,6 +2066,7 @@ impl ParquetUpdater {
                         self.result_unused_bytes,
                         qdb_meta.squash_tracker,
                         self.seq_txn,
+                        is_written_by_questdb(self.file_metadata.created_by.as_deref()),
                         &dedup_sorts,
                         &is_chunk_ascii,
                     )?;

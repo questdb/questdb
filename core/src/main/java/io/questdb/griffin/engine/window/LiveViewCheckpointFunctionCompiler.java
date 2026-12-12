@@ -43,20 +43,22 @@ import io.questdb.cairo.lv.LiveViewCheckpointFunctionIdentity;
 import io.questdb.cairo.lv.LiveViewCheckpointKeyProjector;
 import io.questdb.cairo.lv.LiveViewCheckpointRangePlan;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
-import io.questdb.cairo.lv.LiveViewDefinition;
 import io.questdb.cairo.lv.LiveViewWindowStatePlan;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.date.TimestampFloorFromOffsetUtcFunctionFactory;
 import io.questdb.griffin.engine.functions.date.TimestampFloorFunctionFactory;
-import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
-import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.SortDirection;
+import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.BitSet;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
@@ -65,7 +67,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
-import io.questdb.std.str.StringSink;
+import io.questdb.std.datetime.CommonUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -74,17 +76,14 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class LiveViewCheckpointFunctionCompiler {
     private static final String STATE_PAGE_CODEC_FAMILY = "live-view-state-page";
-    // The UTC offset desugarDailyAnchor emits beside the zone name; any other value is a
-    // hand-written anchor this does not describe.
-    private static final String UTC_ZERO_OFFSET = "+00:00";
 
     private LiveViewCheckpointFunctionCompiler() {
     }
 
     /**
      * Builds the fixed segment boundary an anchored live view resets on, or null when the anchor
-     * has none or does not govern the whole view. It reads the anchor expression rather than any
-     * frame and recognizes a calendar-period floor of the designated timestamp in three forms:
+     * has none or does not govern the whole view. It reads the bound anchor rather than any frame
+     * and recognizes a calendar-period floor of the designated timestamp in three forms:
      * <ul>
      *     <li>{@code timestamp_floor('<stride><unit>', ts)} - a hand-written
      *     {@code ANCHOR EXPRESSION}, or {@code ANCHOR DAILY} at UTC midnight, on epoch-aligned
@@ -92,108 +91,118 @@ public final class LiveViewCheckpointFunctionCompiler {
      *     <li>{@code timestamp_floor('1d', ts, <origin>)} - {@code ANCHOR DAILY} at any other time
      *     of day;</li>
      *     <li>{@code timestamp_floor_utc('1d', ts, <origin>, '+00:00', '<zone>')} -
-     *     {@code ANCHOR DAILY} with an IANA time zone, whose buckets
+     *     {@code ANCHOR DAILY} with a time zone, whose buckets
      *     {@link LiveViewCheckpointAnchorPlan#ofTimeZone} follows across DST transitions.</li>
      * </ul>
-     * The last two carry their origin as a cast expression, so it is read from the definition's
-     * {@code anchorDailyTimeUs} instead, which is why they are accepted only for a DAILY anchor.
-     * Everything else declines, which costs the view only its localized repair path.
+     * The last two are the calls an ANCHOR DAILY binds as, so they are accepted for a DAILY anchor
+     * only, with the origin and the zone the clause names. Everything else declines, which costs
+     * the view only its localized repair path.
      * <p>
      * The plan is withheld unless {@link #isAnchorSegmentLocal} confirms the anchor resets every
      * anchored window function. A bounded ROWS/RANGE window beside the anchored one is
      * {@link #rowsPlan}'s or {@link #rangePlan}'s to bound, and {@link #isDependencyComplete}
      * proves the plans between them cover the factory.
      *
-     * @param anchorNode                the parsed anchor expression, already desugared for a
-     *                                  DAILY anchor
-     * @param projectedMetadata         the metadata the runtime anchor function is compiled
-     *                                  against
+     * @param spec                      the anchored window
+     * @param input                     the input of the window, which the anchor reads
+     * @param timestampType             the type of the designated timestamp of the input
      * @param anchorableWindowFunctions the subset the anchor dispatches {@code resetPartition} to
      */
     public static @Nullable LiveViewCheckpointAnchorPlan anchorPlan(
-            @NotNull LiveViewDefinition.LvAnchorSpec spec,
-            @Nullable ExpressionNode anchorNode,
-            @NotNull RecordMetadata projectedMetadata,
+            @NotNull WindowSpec spec,
+            @NotNull OutputSchema input,
+            int timestampType,
             @NotNull ObjList<WindowFunction> windowFunctions,
             @Nullable ObjList<WindowFunction> anchorableWindowFunctions
     ) {
-        final int timestampIndex = projectedMetadata.getTimestampIndex();
-        if (timestampIndex == -1 || anchorNode == null || anchorNode.type != ExpressionNode.FUNCTION
-                || anchorNode.token == null
+        if (input.getTimestampIndex() < 0 || !(spec.getAnchor() instanceof FunctionExpression call)
                 || !isAnchorSegmentLocal(windowFunctions, anchorableWindowFunctions)) {
             return null;
         }
-        final boolean isZonedFloor =
-                Chars.equalsIgnoreCase(anchorNode.token, TimestampFloorFromOffsetUtcFunctionFactory.NAME);
-        if (!isZonedFloor && !Chars.equalsIgnoreCase(anchorNode.token, TimestampFloorFunctionFactory.NAME)) {
+        final boolean isZonedFloor = Chars.equalsIgnoreCase(call.getName(), TimestampFloorFromOffsetUtcFunctionFactory.NAME);
+        if (!isZonedFloor && !Chars.equalsIgnoreCase(call.getName(), TimestampFloorFunctionFactory.NAME)) {
             return null;
         }
-        final ExpressionNode unitNode;
-        final ExpressionNode timestampNode;
+        final boolean isDaily = spec.getAnchorKind() == WindowExpression.ANCHOR_KIND_DAILY;
+        final int argumentCount = call.getArgumentCount();
         final long segmentOffset;
         final CharSequence timeZone;
-        final int timestampType = projectedMetadata.getTimestampType();
-        if (!isZonedFloor && anchorNode.paramCount == 2) {
-            // Two children live in lhs/rhs, in the order they were written.
-            unitNode = anchorNode.lhs;
-            timestampNode = anchorNode.rhs;
+        if (!isZonedFloor && argumentCount == 2) {
             segmentOffset = 0;
             timeZone = null;
-        } else if (!isZonedFloor && anchorNode.paramCount == 3 && anchorNode.args.size() == 3
-                && spec.anchorKind == WindowExpression.ANCHOR_KIND_DAILY) {
-            // Three or more children live in args, inverted, so the first written
-            // argument is the last entry.
-            unitNode = anchorNode.args.getQuick(2);
-            timestampNode = anchorNode.args.getQuick(1);
-            if (!ColumnType.isTimestamp(timestampType)) {
-                return null;
-            }
-            segmentOffset = dailyAnchorOrigin(spec, timestampType);
-            timeZone = null;
-        } else if (isZonedFloor && anchorNode.paramCount == 5 && anchorNode.args.size() == 5
-                && spec.anchorKind == WindowExpression.ANCHOR_KIND_DAILY
-                && spec.anchorDailyTimeZone != null) {
-            // The same inverted args, two entries deeper: unit, ts, origin, offset, zone.
-            unitNode = anchorNode.args.getQuick(4);
-            timestampNode = anchorNode.args.getQuick(3);
-            // A hand-written ANCHOR EXPRESSION could name another zone or offset, and a plan
-            // ignoring them would describe a grid the runtime does not use.
-            if (!ColumnType.isTimestamp(timestampType)
-                    || !isQuotedConstant(anchorNode.args.getQuick(1), UTC_ZERO_OFFSET)
-                    || !isQuotedConstant(anchorNode.args.getQuick(0), spec.anchorDailyTimeZone)) {
-                return null;
-            }
-            segmentOffset = dailyAnchorOrigin(spec, timestampType);
-            timeZone = spec.anchorDailyTimeZone;
+        } else if (isDaily && ColumnType.isTimestamp(timestampType)
+                && (!isZonedFloor && argumentCount == 3 || isZonedFloor && argumentCount == 5 && spec.getAnchorDailyTimeZone() != null)) {
+            segmentOffset = dailyAnchorOrigin(spec.getAnchorDailyTimeUs(), timestampType);
+            timeZone = spec.getAnchorDailyTimeZone();
         } else {
             return null;
         }
-        if (timestampNode == null || timestampNode.type != ExpressionNode.LITERAL
-                || timestampNode.token == null
-                || SqlUtil.getColumnIndexQuiet(projectedMetadata, timestampNode.token) != timestampIndex) {
+        if (!isTimestampColumn(call.argumentAt(1), input) || !(call.argumentAt(0) instanceof ConstantExpression unit)
+                || !unit.isQuotedLiteral()) {
             return null;
         }
-        return segmentPlan(unitNode, segmentOffset, timestampType, timeZone);
+        final CharSequence text = unit.getChars();
+        return text == null ? null : segmentPlan(text, 0, text.length(), segmentOffset, timestampType, timeZone);
     }
 
+    /**
+     * Whether the anchor is provably monotone non-decreasing in the ascending designated
+     * timestamp of the window input, which enables frontier-gated anchor-map compaction (see
+     * {@link io.questdb.cairo.lv.LiveViewWindow}). During an incremental refresh an anchor that
+     * never dips below a value it has already produced advances with the stream, and the sweep
+     * may evict partitions two buckets behind the frontier. An anchor that can dip back - into an
+     * already-evicted bucket - resets the accumulator and silently undercounts.
+     * <p>
+     * The check is an allowlist of forms, each composable over another:
+     * <ul>
+     *     <li>the designated timestamp column itself;</li>
+     *     <li>a two-argument {@code timestamp_floor} / {@code date_trunc}, the plain UTC floor,
+     *     whose unit is constant;</li>
+     *     <li>a three-argument {@code dateadd} whose stride is constant and whose period is a
+     *     constant fixed-duration unit. A calendar period ({@code 'M'} / {@code 'y'}) clamps the
+     *     day of the month, which makes it non-monotone by up to one unit.</li>
+     * </ul>
+     * It is deliberately conservative because the failure modes are asymmetric: a false negative
+     * only forgoes compaction, whereas a false positive drops live state a later row revisits. So
+     * it inspects the wrapping calls, not merely the columns: {@code dateadd('d', hour(ts), ts)}
+     * reads only the timestamp yet dips at each midnight. The from-offset and time-zone floors are
+     * monotone but left out, and {@code MonotonicTimestampFunction} is no sound gate either:
+     * {@code to_timezone} implements it despite its DST dip. The runtime latch in
+     * {@link io.questdb.cairo.lv.LiveViewWindow} remains a backstop for an anchor whose values
+     * decrease at runtime.
+     */
+    public static boolean isAnchorMonotone(@NotNull BoundExpression anchor, @NotNull OutputSchema input) {
+        return input.getTimestampIndex() >= 0 && isMonotone(anchor, input);
+    }
+
+    /**
+     * Gives the function the identity and dependency contract of its live-view checkpoint state.
+     *
+     * @param window          the window of the function's call, which carries the window part of the identity
+     * @param isPrefixCount   whether the factory of the call declares {@link FunctionFactory#isPrefixCount()}
+     * @param isFrameEndValue whether the factory of the call declares {@link FunctionFactory#isFrameEndValue()}
+     * @param position        the position of the call, where a frame the checkpoint cannot describe is refused
+     */
     public static void configure(
             @NotNull WindowFunction function,
-            @NotNull WindowExpression window,
+            @NotNull WindowSpec window,
             @NotNull CharSequence factorySignature,
+            boolean isPrefixCount,
+            boolean isFrameEndValue,
             int outputPosition,
-            @NotNull RecordMetadata baseMetadata
+            @NotNull RecordMetadata baseMetadata,
+            int position
     ) throws SqlException {
         final int timestampType = baseMetadata.getTimestampType();
-        final String partitionSignature = expressionListSignature(window.getPartitionBy(), null);
-        final String orderSignature = expressionListSignature(window.getOrderBy(), window.getOrderByDirection());
-        final boolean anchored = window.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE
-                || window.isResolvedWindowAnchored();
+        final String partitionSignature = window.getPartitionSignature();
+        final String orderSignature = window.getOrderSignature();
+        final boolean anchored = window.isAnchored();
         // A stateless function's kind follows the function rather than the frame, which it does not
         // read.
         final boolean isStateless = function.isCheckpointStateless();
         final DependencyKind kind = isStateless
                 ? DependencyKind.STATELESS_CURRENT_ROW
-                : dependencyKind(function.getName(), window);
+                : dependencyKind(isPrefixCount, isFrameEndValue, window);
         final boolean keyed = function.getCheckpointKeyColumnTypes() != null;
         // validateRange() has already ensured a RANGE frame is ordered by the designated timestamp
         // ascending, so its width reads as a timestamp offset.
@@ -219,16 +228,16 @@ public final class LiveViewCheckpointFunctionCompiler {
             stateExtentLo = rowsStateExtentOverride;
         } else {
             frameLo = isRange
-                    ? rangeFrameLo(function.getName(), window, timestampType)
+                    ? rangeFrameLo(function.getName(), window, timestampType, position)
                     : window.getRowsLo();
             // Both RANGE bounds convert from the user's unit so they stay commensurable; ROWS
             // bounds count rows and stay as recorded.
             frameHi = isRange
-                    ? rangeFrameHi(function.getName(), window, timestampType)
+                    ? rangeFrameHi(function.getName(), window, timestampType, position)
                     : effectiveRowsHi(window);
             // An accumulator's extent is the frame's low bound; last_value reads only the row its
             // high bound names, so its extent is that lag.
-            stateExtentLo = hasHighBoundStateExtent(function.getName(), window, frameHi)
+            stateExtentLo = hasHighBoundStateExtent(isFrameEndValue, window, frameHi)
                     ? frameHi
                     : frameLo;
         }
@@ -250,9 +259,7 @@ public final class LiveViewCheckpointFunctionCompiler {
                 StructuralConvergence.EXACT,
                 numericConvergence(function)
         );
-        final String canonicalWindowName = window.getResolvedWindowName() == null
-                ? ""
-                : Chars.toLowerCaseAscii(window.getResolvedWindowName());
+        final String canonicalWindowName = window.getCheckpointWindowName();
         final String codecIdentity = STATE_PAGE_CODEC_FAMILY
                 + "/" + factorySignature
                 + "/v" + function.checkpointStateFormatVersion();
@@ -320,7 +327,7 @@ public final class LiveViewCheckpointFunctionCompiler {
     @Nullable
     public static LiveViewCheckpointRangePlan rangePlan(
             @NotNull ObjList<Function> functions,
-            @NotNull ObjList<QueryColumn> columns
+            @NotNull IntList positions
     ) throws SqlException {
         LiveViewCheckpointDependency firstRange = null;
         LiveViewCheckpointDependency firstStateless = null;
@@ -359,7 +366,7 @@ public final class LiveViewCheckpointFunctionCompiler {
                     || !firstRange.getOrderSignature().equals(dependency.getOrderSignature())
                     || firstRange.getTimestampType() != dependency.getTimestampType()) {
                 throw SqlException.$(
-                                columns.getQuick(i).getAst().position,
+                                positions.getQuick(i),
                                 "live view RANGE window functions must use the same PARTITION BY and ORDER BY domain"
                         )
                         .put(" [first=").put(functionLabel(firstIdentity))
@@ -400,28 +407,33 @@ public final class LiveViewCheckpointFunctionCompiler {
      * {@link Function#isNonDeterministic() non-deterministic}. Other expression keys project
      * through compiled functions; see {@link #keyProjector}.
      *
+     * @param baseMetadata    the base factory's metadata, which the key projector's columns, its
+     *                        key functions and the designated timestamp are resolved against
      * @param sharedProjector the view's shared key projector, used when it matches the ROWS
      *                        partition signature; otherwise the plan compiles and owns its own
-     * @param functionParser  compiles an expression key into the plan's own function, separate
+     * @param configuration   for the projector's codegen
+     * @param asm             the compiler's bytecode assembler
+     * @param keyCompiler     compiles an expression key into the plan's own function, separate
      *                        from the copy the window runtime partitions by
      */
     @Nullable
     public static LiveViewCheckpointRowsPlan rowsPlan(
             @NotNull ObjList<Function> functions,
-            @NotNull ObjList<QueryColumn> columns,
+            @NotNull ObjList<WindowSpec> windows,
+            @NotNull OutputSchema input,
             @NotNull RecordMetadata baseMetadata,
             @Nullable LiveViewCheckpointKeyProjector sharedProjector,
             @NotNull CairoConfiguration configuration,
             @NotNull BytecodeAssembler asm,
-            @NotNull FunctionParser functionParser,
-            @NotNull SqlExecutionContext executionContext
+            @NotNull PartitionKeyCompiler keyCompiler
     ) throws SqlException {
         final int timestampIndex = baseMetadata.getTimestampIndex();
         if (timestampIndex == -1) {
             return null;
         }
         LiveViewCheckpointDependency firstRows = null;
-        ObjList<ExpressionNode> partitionBy = null;
+        WindowSpec partitionBy = null;
+        int partitionFunctionIndex = -1;
         int rowsFunctionCount = 0;
         long maxPrecedingRows = 0;
 
@@ -439,13 +451,14 @@ public final class LiveViewCheckpointFunctionCompiler {
             if (!dependency.hasFrameLocalState()) {
                 return null;
             }
-            if (!(columns.getQuick(i) instanceof WindowExpression window)
-                    || !isOrderedByDesignatedTimestampAsc(window, baseMetadata)) {
+            final WindowSpec window = windows.getQuick(i);
+            if (window == null || !isOrderedByDesignatedTimestampAsc(window, input)) {
                 return null;
             }
             if (firstRows == null) {
                 firstRows = dependency;
-                partitionBy = window.getPartitionBy();
+                partitionBy = window;
+                partitionFunctionIndex = i;
             } else if (!firstRows.getPartitionSignature().equals(dependency.getPartitionSignature())
                     || !firstRows.getOrderSignature().equals(dependency.getOrderSignature())
                     || firstRows.getTimestampType() != dependency.getTimestampType()) {
@@ -457,7 +470,7 @@ public final class LiveViewCheckpointFunctionCompiler {
 
         // An empty PARTITION BY or a zero-wide frame has nothing to bound; neither reaches here
         // through a checkpoint-capable function today.
-        if (firstRows == null || partitionBy.size() == 0 || maxPrecedingRows < 1) {
+        if (firstRows == null || partitionBy.getPartitionBy().size() == 0 || maxPrecedingRows < 1) {
             return null;
         }
         LiveViewCheckpointKeyProjector projector = sharedProjector;
@@ -466,12 +479,13 @@ public final class LiveViewCheckpointFunctionCompiler {
             // owns its own projector.
             projector = keyProjector(
                     partitionBy,
+                    input,
+                    partitionFunctionIndex,
                     firstRows.getPartitionSignature(),
                     baseMetadata,
                     configuration,
                     asm,
-                    functionParser,
-                    executionContext
+                    keyCompiler
             );
         }
         if (projector == null) {
@@ -498,7 +512,7 @@ public final class LiveViewCheckpointFunctionCompiler {
     }
 
     /**
-     * Compiles the partition identity {@code partitionBy} names into the projector every repair
+     * Compiles the partition identity the window at {@code functionIndex} names into the projector every repair
      * of the view reads its keys through, or returns null when it cannot be projected.
      * <ul>
      *     <li><b>Plain columns</b> project through a sink over their column indexes, which also
@@ -513,42 +527,44 @@ public final class LiveViewCheckpointFunctionCompiler {
      * on the same key.
      */
     public static @Nullable LiveViewCheckpointKeyProjector keyProjector(
-            @NotNull ObjList<ExpressionNode> partitionBy,
+            @NotNull WindowSpec partitionBy,
+            @NotNull OutputSchema input,
+            int functionIndex,
             @NotNull CharSequence partitionSignature,
             @NotNull RecordMetadata baseMetadata,
             @NotNull CairoConfiguration configuration,
             @NotNull BytecodeAssembler asm,
-            @NotNull FunctionParser functionParser,
-            @NotNull SqlExecutionContext executionContext
+            @NotNull PartitionKeyCompiler keyCompiler
     ) throws SqlException {
-        if (partitionBy.size() == 0) {
+        final int partitionByCount = partitionBy.getPartitionBy().size();
+        if (partitionByCount == 0) {
             // A window with no PARTITION BY compiles to a scalar function that carries no
             // per-key state, so there is no identity here to name.
             return null;
         }
-        final IntList partitionByColumnIndexes = new IntList(partitionBy.size());
-        final ListColumnFilter keyColumnFilter = new ListColumnFilter(partitionBy.size());
+        final IntList partitionByColumnIndexes = new IntList(partitionByCount);
+        final ListColumnFilter keyColumnFilter = new ListColumnFilter(partitionByCount);
         final ArrayColumnTypes keyColumnTypes = new ArrayColumnTypes();
         // The checkpoint projector's key types: this list with every SYMBOL resolved to STRING.
         // Null while no key column is a SYMBOL, when the two projectors are the same.
         ArrayColumnTypes checkpointKeyColumnTypes = null;
         BitSet writeSymbolAsString = null;
-        for (int i = 0, n = partitionBy.size(); i < n; i++) {
-            final ExpressionNode node = partitionBy.getQuick(i);
-            final int columnIndex = node.type == ExpressionNode.LITERAL
-                    ? SqlUtil.getColumnIndexQuiet(baseMetadata, node.token)
+        for (int i = 0; i < partitionByCount; i++) {
+            final BoundExpression key = partitionBy.getPartitionBy().getQuick(i);
+            final int columnIndex = key instanceof ColumnExpression column && !column.isCast()
+                    ? input.getColumnIndexById(column.getColumnId())
                     : -1;
             if (columnIndex == -1) {
                 // One non-column term puts every term on a key function, so SYMBOL keys share one
                 // space.
                 return expressionKeyProjector(
-                        partitionBy,
+                        functionIndex,
+                        partitionByCount,
                         partitionSignature,
                         baseMetadata,
                         configuration,
                         asm,
-                        functionParser,
-                        executionContext
+                        keyCompiler
                 );
             }
             final int columnType = baseMetadata.getColumnType(columnIndex);
@@ -596,15 +612,16 @@ public final class LiveViewCheckpointFunctionCompiler {
      */
     public static @Nullable LiveViewCheckpointKeyProjector sharedKeyProjector(
             @NotNull ObjList<Function> functions,
-            @NotNull ObjList<QueryColumn> columns,
+            @NotNull ObjList<WindowSpec> windows,
+            @NotNull OutputSchema input,
             @NotNull RecordMetadata baseMetadata,
             @NotNull CairoConfiguration configuration,
             @NotNull BytecodeAssembler asm,
-            @NotNull FunctionParser functionParser,
-            @NotNull SqlExecutionContext executionContext
+            @NotNull PartitionKeyCompiler keyCompiler
     ) throws SqlException {
         String signature = null;
-        ObjList<ExpressionNode> partitionBy = null;
+        WindowSpec partitionBy = null;
+        int partitionFunctionIndex = -1;
         for (int i = 0, n = functions.size(); i < n; i++) {
             if (!(functions.getQuick(i) instanceof WindowFunction windowFunction)) {
                 continue;
@@ -614,11 +631,12 @@ public final class LiveViewCheckpointFunctionCompiler {
                 return null;
             }
             if (signature == null) {
-                if (!(columns.getQuick(i) instanceof WindowExpression window)) {
+                partitionBy = windows.getQuick(i);
+                if (partitionBy == null) {
                     return null;
                 }
                 signature = dependency.getPartitionSignature();
-                partitionBy = window.getPartitionBy();
+                partitionFunctionIndex = i;
             } else if (!signature.equals(dependency.getPartitionSignature())) {
                 return null;
             }
@@ -626,7 +644,7 @@ public final class LiveViewCheckpointFunctionCompiler {
         if (signature == null) {
             return null;
         }
-        return keyProjector(partitionBy, signature, baseMetadata, configuration, asm, functionParser, executionContext);
+        return keyProjector(partitionBy, input, partitionFunctionIndex, signature, baseMetadata, configuration, asm, keyCompiler);
     }
 
     /**
@@ -694,19 +712,137 @@ public final class LiveViewCheckpointFunctionCompiler {
     }
 
     /**
-     * Rejects at CREATE a {@code RANGE W PRECEDING} frame ending at or below the current row that
-     * is not ordered by the designated timestamp ascending, since its width would not bound a
-     * repair. Other RANGE shapes produce no finite RANGE descriptor and keep their behavior. The
-     * caller runs this before parsing the function, so the error names the frame's position.
+     * Classifies a frame into the dependency kind whose bounds a repair can prove, reading the high
+     * bound the runtime evaluates ({@link #effectiveRowsHi}).
+     * <p>
+     * The eligible kinds admit any high bound at or below the current row: a lagging frame reads a
+     * subset of what the same-width frame ending at the current row reads, so the bounds derived
+     * from the look-behind stay valid, only looser. The look-behind is the state extent's
+     * ({@link #hasFiniteStateLookBehind}) rather than the frame's. A {@code FOLLOWING} high bound
+     * falls through to {@code FOLLOWING_OR_DATA_DEPENDENT}, since a base row then joins the frames
+     * of earlier output.
+     *
+     * @param isPrefixCount   whether the factory of the call declares {@link FunctionFactory#isPrefixCount()}
+     * @param isFrameEndValue whether the factory of the call declares {@link FunctionFactory#isFrameEndValue()}
      */
-    public static void validateRange(
-            @NotNull WindowExpression window,
-            @NotNull CharSequence functionName,
-            @NotNull RecordMetadata baseMetadata
-    ) throws SqlException {
-        if (dependencyKind(functionName, window) == DependencyKind.RANGE_W_PRECEDING_BOUNDED_HI) {
-            validateRangeOrder(functionName, window, baseMetadata);
+    public static DependencyKind dependencyKind(boolean isPrefixCount, boolean isFrameEndValue, WindowSpec window) {
+        if (window.isAnchored()) {
+            return DependencyKind.FIXED_ANCHOR_SEGMENT;
         }
+        final long rowsHi = effectiveRowsHi(window);
+        if (isPrefixCount
+                && window.getRowsLo() == Long.MIN_VALUE
+                && rowsHi == Long.MAX_VALUE) {
+            return DependencyKind.UNANCHORED_RANK;
+        }
+        // Long.MIN_VALUE is the unbounded encoding, which names no finite lag. WindowBinder rejects
+        // a ROWS end wider than Integer.MAX_VALUE, and a RANGE end of Long.MAX_VALUE PRECEDING
+        // negates to Long.MIN_VALUE + 1, so no written frame end reaches it.
+        if (hasFiniteStateLookBehind(isFrameEndValue, window, rowsHi)
+                && rowsHi != Long.MIN_VALUE && rowsHi <= 0
+                && hasSupportedExclusion(window)) {
+            if (window.getFramingMode() == WindowExpression.FRAMING_ROWS) {
+                return DependencyKind.ROWS_N_PRECEDING_BOUNDED_HI;
+            }
+            if (window.getFramingMode() == WindowExpression.FRAMING_RANGE
+                    && window.getRowsLoKind() == WindowExpression.PRECEDING
+                    && (window.getRowsHiKind() == WindowExpression.CURRENT
+                    || window.getRowsHiKind() == WindowExpression.PRECEDING)) {
+                return DependencyKind.RANGE_W_PRECEDING_BOUNDED_HI;
+            }
+        }
+        if (window.getRowsLo() == Long.MIN_VALUE && rowsHi == 0) {
+            return DependencyKind.UNBOUNDED_CUMULATIVE_NO_RESET;
+        }
+        return DependencyKind.FOLLOWING_OR_DATA_DEPENDENT;
+    }
+
+    /**
+     * Whether the window is ordered by the designated timestamp ascending - the order the replay's
+     * cursor produces and both repair bounds are expressed in.
+     */
+    public static boolean isOrderedByDesignatedTimestampAsc(WindowSpec window, OutputSchema input) {
+        return input.getTimestampIndex() >= 0
+                && window.getOrderByColumnIds().size() == 1
+                && window.getOrderByDirections().getQuick(0) == SortDirection.ASCENDING
+                && window.getOrderByColumnIds().getQuick(0) == input.getTimestampColumnId();
+    }
+
+    /**
+     * Whether the anchor's segment determines the state of every anchored window function, so a
+     * repair can rebuild that state by replaying one segment. It is checked both ways: every
+     * anchored function must be in the subset the anchor resets, with key-resettable state, and
+     * every member of that subset must be anchored or checkpoint-stateless, or the anchor resets
+     * state it does not own. A bounded ROWS/RANGE window beside the anchored one is its own frame
+     * plan's to bound. A factory with no anchored function answers false.
+     */
+    static boolean isAnchorSegmentLocal(
+            ObjList<WindowFunction> windowFunctions,
+            ObjList<WindowFunction> anchorableWindowFunctions
+    ) {
+        if (anchorableWindowFunctions == null) {
+            return false;
+        }
+        for (int i = 0, n = anchorableWindowFunctions.size(); i < n; i++) {
+            final WindowFunction function = anchorableWindowFunctions.getQuick(i);
+            if (function.isCheckpointStateless()) {
+                continue;
+            }
+            final LiveViewCheckpointDependency dependency = function.checkpointDependency();
+            if (dependency == null || dependency.getKind() != DependencyKind.FIXED_ANCHOR_SEGMENT) {
+                return false;
+            }
+        }
+        int anchoredCount = 0;
+        for (int i = 0, n = windowFunctions.size(); i < n; i++) {
+            final WindowFunction function = windowFunctions.getQuick(i);
+            final LiveViewCheckpointDependency dependency = function.checkpointDependency();
+            if (dependency == null || dependency.getKind() != DependencyKind.FIXED_ANCHOR_SEGMENT) {
+                continue;
+            }
+            if (!dependency.supportsKeyReset() || anchorableWindowFunctions.indexOf(function) < 0) {
+                return false;
+            }
+            anchoredCount++;
+        }
+        return anchoredCount > 0;
+    }
+
+    /**
+     * Reads a {@code timestamp_floor} period literal - {@code '1d'}, {@code '15m'} - into a segment
+     * plan, split as {@code TimestampFloorFunctionFactory} splits it, on the zone's civil grid when
+     * {@code timeZone} is non-null. The factory refused an empty or unreadable unit when the call
+     * was compiled, before either caller reads it here.
+     */
+    static LiveViewCheckpointAnchorPlan segmentPlan(
+            CharSequence unit,
+            int lo,
+            int hi,
+            long segmentOffset,
+            int timestampType,
+            @Nullable CharSequence timeZone
+    ) {
+        assert hi > lo : "timestamp_floor() compiled with an empty unit";
+        final char unitChar = unit.charAt(hi - 1);
+        int stride = 1;
+        if (hi - lo > 1) {
+            try {
+                stride = Numbers.parseInt(unit, lo, hi - 1);
+            } catch (NumericException e) {
+                throw new AssertionError("timestamp_floor() compiled with a unit whose stride does not parse", e);
+            }
+        }
+        return timeZone == null
+                ? LiveViewCheckpointAnchorPlan.of(unitChar, stride, segmentOffset, timestampType)
+                : LiveViewCheckpointAnchorPlan.ofTimeZone(unitChar, stride, segmentOffset, timestampType, timeZone);
+    }
+
+    /**
+     * The origin a DAILY anchor's buckets align to, in the designated timestamp's units, read off
+     * the definition's captured wall time because the desugared expression carries it as a cast.
+     */
+    static long dailyAnchorOrigin(long anchorDailyTimeUs, int timestampType) {
+        return ColumnType.getTimestampDriver(timestampType).from(anchorDailyTimeUs, ColumnType.TIMESTAMP_MICRO);
     }
 
     /**
@@ -791,51 +927,8 @@ public final class LiveViewCheckpointFunctionCompiler {
      * Points a frame-bound error at the unit token the user wrote, falling back to the window
      * function itself for a bound whose unit position the parser did not record.
      */
-    private static int boundPosition(WindowExpression window, int unitPosition) {
-        return unitPosition > 0 ? unitPosition : window.getAst().position;
-    }
-
-    /**
-     * Classifies a frame into the dependency kind whose bounds a repair can prove, reading the high
-     * bound the runtime evaluates ({@link #effectiveRowsHi}).
-     * <p>
-     * The eligible kinds admit any high bound at or below the current row: a lagging frame reads a
-     * subset of what the same-width frame ending at the current row reads, so the bounds derived
-     * from the look-behind stay valid, only looser. The look-behind is the state extent's
-     * ({@link #hasFiniteStateLookBehind}) rather than the frame's. A {@code FOLLOWING} high bound
-     * falls through to {@code FOLLOWING_OR_DATA_DEPENDENT}, since a base row then joins the frames
-     * of earlier output.
-     */
-    private static DependencyKind dependencyKind(CharSequence functionName, WindowExpression window) {
-        if (window.getAnchorKind() != WindowExpression.ANCHOR_KIND_NONE || window.isResolvedWindowAnchored()) {
-            return DependencyKind.FIXED_ANCHOR_SEGMENT;
-        }
-        final long rowsHi = effectiveRowsHi(window);
-        if (isRanking(functionName)
-                && window.getRowsLo() == Long.MIN_VALUE
-                && rowsHi == Long.MAX_VALUE) {
-            return DependencyKind.UNANCHORED_RANK;
-        }
-        // SqlOptimiser.normalizeWindowFrame() can negate a literal Long.MAX_VALUE PRECEDING high
-        // bound into Long.MIN_VALUE, the unbounded encoding, which names no finite lag. A RANGE end
-        // of that width negates to Long.MIN_VALUE + 1 instead.
-        if (hasFiniteStateLookBehind(functionName, window, rowsHi)
-                && rowsHi != Long.MIN_VALUE && rowsHi <= 0
-                && hasSupportedExclusion(window)) {
-            if (window.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-                return DependencyKind.ROWS_N_PRECEDING_BOUNDED_HI;
-            }
-            if (window.getFramingMode() == WindowExpression.FRAMING_RANGE
-                    && window.getRowsLoKind() == WindowExpression.PRECEDING
-                    && (window.getRowsHiKind() == WindowExpression.CURRENT
-                    || window.getRowsHiKind() == WindowExpression.PRECEDING)) {
-                return DependencyKind.RANGE_W_PRECEDING_BOUNDED_HI;
-            }
-        }
-        if (window.getRowsLo() == Long.MIN_VALUE && rowsHi == 0) {
-            return DependencyKind.UNBOUNDED_CUMULATIVE_NO_RESET;
-        }
-        return DependencyKind.FOLLOWING_OR_DATA_DEPENDENT;
+    private static int boundPosition(int position, int unitPosition) {
+        return unitPosition > 0 ? unitPosition : position;
     }
 
     /**
@@ -846,7 +939,7 @@ public final class LiveViewCheckpointFunctionCompiler {
      * {@link #dependencyKind} treat the exclusion as the smallest lagging bound;
      * {@link #hasSupportedExclusion} keeps the other exclusion modes out.
      */
-    private static long effectiveRowsHi(WindowExpression window) {
+    private static long effectiveRowsHi(WindowSpec window) {
         return effectiveRowsHi(window, window.getRowsHi());
     }
 
@@ -855,7 +948,7 @@ public final class LiveViewCheckpointFunctionCompiler {
      * timestamp's units. That is the runtime's order: the {@code -1} is already normalized, and a
      * later conversion would scale it again.
      */
-    private static long effectiveRowsHi(WindowExpression window, long rowsHi) {
+    private static long effectiveRowsHi(WindowSpec window, long rowsHi) {
         return window.getExclusionKind() == WindowExpression.EXCLUDE_CURRENT_ROW && rowsHi == 0
                 ? -1
                 : rowsHi;
@@ -867,19 +960,19 @@ public final class LiveViewCheckpointFunctionCompiler {
      * path has no index seek. The functions are freed unless the projector takes ownership of them.
      */
     private static @Nullable LiveViewCheckpointKeyProjector expressionKeyProjector(
-            ObjList<ExpressionNode> partitionBy,
+            int functionIndex,
+            int partitionByCount,
             CharSequence partitionSignature,
             RecordMetadata baseMetadata,
             CairoConfiguration configuration,
             BytecodeAssembler asm,
-            FunctionParser functionParser,
-            SqlExecutionContext executionContext
+            PartitionKeyCompiler keyCompiler
     ) throws SqlException {
-        ObjList<Function> keyFunctions = new ObjList<>(partitionBy.size());
+        ObjList<Function> keyFunctions = new ObjList<>(partitionByCount);
         try {
             final ArrayColumnTypes keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, n = partitionBy.size(); i < n; i++) {
-                final Function function = functionParser.parseFunction(partitionBy.getQuick(i), baseMetadata, executionContext);
+            for (int i = 0; i < partitionByCount; i++) {
+                final Function function = keyCompiler.compile(functionIndex, i);
                 keyFunctions.add(function);
                 if (function.isNonDeterministic()) {
                     // The forward pass and the backward search read one base row through two
@@ -915,21 +1008,6 @@ public final class LiveViewCheckpointFunctionCompiler {
         }
     }
 
-    private static String expressionListSignature(ObjList<ExpressionNode> expressions, IntList directions) {
-        final StringSink sink = new StringSink();
-        sink.put(expressions.size()).putAscii(':');
-        for (int i = 0, n = expressions.size(); i < n; i++) {
-            final StringSink expressionSink = new StringSink();
-            expressions.getQuick(i).toSink(expressionSink);
-            sink.put(expressionSink.length()).putAscii(':').put(expressionSink);
-            if (directions != null) {
-                sink.putAscii(':').put(directions.getQuick(i));
-            }
-            sink.putAscii(';');
-        }
-        return sink.toString();
-    }
-
     private static CharSequence functionLabel(LiveViewCheckpointFunctionIdentity identity) {
         if (identity == null) {
             return "unknown";
@@ -943,16 +1021,17 @@ public final class LiveViewCheckpointFunctionCompiler {
      * Whether the frame names a finite look-behind for the function's state: the frame's low bound
      * for an accumulator, or the lag for a function whose state the high bound bounds.
      */
-    private static boolean hasFiniteStateLookBehind(CharSequence functionName, WindowExpression window, long rowsHi) {
-        return hasHighBoundStateExtent(functionName, window, rowsHi)
+    private static boolean hasFiniteStateLookBehind(boolean isFrameEndValue, WindowSpec window, long rowsHi) {
+        return hasHighBoundStateExtent(isFrameEndValue, window, rowsHi)
                 || (window.getRowsLo() != Long.MIN_VALUE && window.getRowsLo() <= 0);
     }
 
     /**
      * Whether the function's state extent is the frame's high bound rather than its low one. It
-     * holds only for {@code last_value} over a ROWS frame ending below the current row without
+     * holds only for a function whose factory declares {@link FunctionFactory#isFrameEndValue()},
+     * as {@code last_value} does, over a ROWS frame ending below the current row without
      * {@code IGNORE NULLS}: it emits the single row its high bound names, so the lag is all a
-     * warm-up replays. The test names the function because an accumulator over the same frame would
+     * warm-up replays. The test asks the factory because an accumulator over the same frame would
      * be under-replayed.
      * <p>
      * {@code IGNORE NULLS} scans back to the frame's start like an accumulator, a high bound at the
@@ -960,11 +1039,11 @@ public final class LiveViewCheckpointFunctionCompiler {
      * whose moved outputs the data rather than the lag bounds. The function's own
      * {@link WindowFunction#hasFrameLocalCheckpointState()} still has to agree.
      */
-    private static boolean hasHighBoundStateExtent(CharSequence functionName, WindowExpression window, long rowsHi) {
-        return rowsHi < 0
+    private static boolean hasHighBoundStateExtent(boolean isFrameEndValue, WindowSpec window, long rowsHi) {
+        return isFrameEndValue
+                && rowsHi < 0
                 && window.getFramingMode() == WindowExpression.FRAMING_ROWS
-                && !window.isIgnoreNulls()
-                && Chars.equalsIgnoreCase(functionName, "last_value");
+                && !window.isIgnoreNulls();
     }
 
     /**
@@ -972,62 +1051,63 @@ public final class LiveViewCheckpointFunctionCompiler {
      * or {@code EXCLUDE CURRENT ROW}, which {@link #effectiveRowsHi} has already folded into the
      * high bound. {@code WindowContextImpl.validate()} rejects the other two.
      */
-    private static boolean hasSupportedExclusion(WindowExpression window) {
+    private static boolean hasSupportedExclusion(WindowSpec window) {
         return window.getExclusionKind() == WindowExpression.EXCLUDE_NO_OTHERS
                 || window.getExclusionKind() == WindowExpression.EXCLUDE_CURRENT_ROW;
     }
 
     /**
-     * Whether the anchor's segment determines the state of every anchored window function, so a
-     * repair can rebuild that state by replaying one segment. It is checked both ways: every
-     * anchored function must be in the subset the anchor resets, with key-resettable state, and
-     * every member of that subset must be anchored or checkpoint-stateless, or the anchor resets
-     * state it does not own. A bounded ROWS/RANGE window beside the anchored one is its own frame
-     * plan's to bound. A factory with no anchored function answers false.
+     * Whether the expression reads no column: its leaves are constants and types.
      */
-    private static boolean isAnchorSegmentLocal(
-            ObjList<WindowFunction> windowFunctions,
-            ObjList<WindowFunction> anchorableWindowFunctions
-    ) {
-        if (anchorableWindowFunctions == null) {
-            return false;
+    private static boolean isColumnFree(BoundExpression expression) {
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!isColumnFree(call.argumentAt(i))) {
+                    return false;
+                }
+            }
+            return true;
         }
-        for (int i = 0, n = anchorableWindowFunctions.size(); i < n; i++) {
-            final WindowFunction function = anchorableWindowFunctions.getQuick(i);
-            if (function.isCheckpointStateless()) {
-                continue;
-            }
-            final LiveViewCheckpointDependency dependency = function.checkpointDependency();
-            if (dependency == null || dependency.getKind() != DependencyKind.FIXED_ANCHOR_SEGMENT) {
-                return false;
-            }
+        return expression instanceof ConstantExpression || expression instanceof TypeExpression;
+    }
+
+    private static boolean isMonotone(BoundExpression expression, OutputSchema input) {
+        if (!(expression instanceof FunctionExpression call)) {
+            return isTimestampColumn(expression, input);
         }
-        int anchoredCount = 0;
-        for (int i = 0, n = windowFunctions.size(); i < n; i++) {
-            final WindowFunction function = windowFunctions.getQuick(i);
-            final LiveViewCheckpointDependency dependency = function.checkpointDependency();
-            if (dependency == null || dependency.getKind() != DependencyKind.FIXED_ANCHOR_SEGMENT) {
-                continue;
+        final String name = call.getName();
+        final int argumentCount = call.getArgumentCount();
+        if (argumentCount == 2 && (Chars.equalsIgnoreCase(name, TimestampFloorFunctionFactory.NAME) || Chars.equalsIgnoreCase(name, "date_trunc"))
+                || argumentCount == 3 && Chars.equalsIgnoreCase(name, "dateadd") && isFixedDurationPeriod(call.argumentAt(0))) {
+            int monotoneCount = 0;
+            for (int i = 0; i < argumentCount; i++) {
+                final BoundExpression argument = call.argumentAt(i);
+                if (isMonotone(argument, input)) {
+                    monotoneCount++;
+                } else if (!isColumnFree(argument)) {
+                    return false;
+                }
             }
-            if (!dependency.supportsKeyReset() || anchorableWindowFunctions.indexOf(function) < 0) {
-                return false;
-            }
-            anchoredCount++;
+            return monotoneCount == 1;
         }
-        return anchoredCount > 0;
+        return false;
     }
 
     /**
-     * Whether the window is ordered by the designated timestamp ascending - the order the replay's
-     * cursor produces and both repair bounds are expressed in.
+     * Whether the period of a {@code dateadd} is a constant unit of fixed duration, which adds
+     * the same amount to every row.
      */
-    private static boolean isOrderedByDesignatedTimestampAsc(WindowExpression window, RecordMetadata baseMetadata) {
-        final ObjList<ExpressionNode> orderBy = window.getOrderBy();
-        final int timestampIndex = baseMetadata.getTimestampIndex();
-        return timestampIndex != -1
-                && orderBy.size() == 1
-                && window.getOrderByDirection().getQuick(0) == IQueryModel.ORDER_DIRECTION_ASCENDING
-                && SqlUtil.getColumnIndexQuiet(baseMetadata, orderBy.getQuick(0).token) == timestampIndex;
+    private static boolean isFixedDurationPeriod(BoundExpression period) {
+        if (!(period instanceof ConstantExpression constant) || !constant.isQuotedLiteral()) {
+            return false;
+        }
+        final CharSequence unit = constant.getChars();
+        return unit != null && unit.length() == 1 && CommonUtils.isFixedDurationUnit(unit.charAt(0));
+    }
+
+    private static boolean isTimestampColumn(BoundExpression expression, OutputSchema input) {
+        return expression instanceof ColumnExpression column && !column.isCast()
+                && column.getColumnId() == input.getTimestampColumnId();
     }
 
     /**
@@ -1082,12 +1162,6 @@ public final class LiveViewCheckpointFunctionCompiler {
             return false;
         }
         return LiveViewCheckpointContracts.isInlineableStateLength(function.checkpointStateFixedLength());
-    }
-
-    private static boolean isRanking(CharSequence name) {
-        return Chars.equalsIgnoreCase(name, "row_number")
-                || Chars.equalsIgnoreCase(name, "rank")
-                || Chars.equalsIgnoreCase(name, "dense_rank");
     }
 
     /**
@@ -1146,7 +1220,7 @@ public final class LiveViewCheckpointFunctionCompiler {
      */
     private static long rangeFrameBound(
             CharSequence functionName,
-            WindowExpression window,
+            int position,
             int timestampType,
             long bound,
             char unit,
@@ -1162,14 +1236,14 @@ public final class LiveViewCheckpointFunctionCompiler {
         // Long.MAX_VALUE, negates onto Long.MIN_VALUE - which negates back onto itself.
         final long width = bound == Long.MIN_VALUE ? Long.MAX_VALUE : Math.abs(bound);
         if (bound < -maxUnitValue || bound > maxUnitValue) {
-            throw SqlException.$(boundPosition(window, unitPosition), "live view RANGE frame ").put(boundName)
+            throw SqlException.$(boundPosition(position, unitPosition), "live view RANGE frame ").put(boundName)
                     .put(" is out of range for the designated timestamp [function=")
                     .put(functionName).put("(), width=").put(width).put(unit)
                     .put(", max=").put(maxUnitValue).put(unit).put(']');
         }
         final long converted = driver.from(bound, unit);
         if (converted == 0 && bound != 0) {
-            throw SqlException.$(boundPosition(window, unitPosition), "live view RANGE frame ").put(boundName)
+            throw SqlException.$(boundPosition(position, unitPosition), "live view RANGE frame ").put(boundName)
                     .put(" is below the designated timestamp resolution [function=")
                     .put(functionName).put("(), width=").put(width).put(unit).put(']');
         }
@@ -1182,12 +1256,13 @@ public final class LiveViewCheckpointFunctionCompiler {
      */
     private static long rangeFrameHi(
             CharSequence functionName,
-            WindowExpression window,
-            int timestampType
+            WindowSpec window,
+            int timestampType,
+            int position
     ) throws SqlException {
         return effectiveRowsHi(window, rangeFrameBound(
                 functionName,
-                window,
+                position,
                 timestampType,
                 window.getRowsHi(),
                 window.getRowsHiExprTimeUnit(),
@@ -1203,12 +1278,13 @@ public final class LiveViewCheckpointFunctionCompiler {
      */
     private static long rangeFrameLo(
             CharSequence functionName,
-            WindowExpression window,
-            int timestampType
+            WindowSpec window,
+            int timestampType,
+            int position
     ) throws SqlException {
         return rangeFrameBound(
                 functionName,
-                window,
+                position,
                 timestampType,
                 window.getRowsLo(),
                 window.getRowsLoExprTimeUnit(),
@@ -1250,69 +1326,10 @@ public final class LiveViewCheckpointFunctionCompiler {
     }
 
     /**
-     * Reads a {@code timestamp_floor} period literal - {@code '1d'}, {@code '15m'} - into a segment
-     * plan, split as {@code TimestampFloorFunctionFactory} splits it, on the zone's civil grid when
-     * {@code timeZone} is non-null. An unreadable token declines rather than throws.
+     * Compiles a PARTITION BY expression of the window at a function index into a key function the plan owns.
      */
-    private static LiveViewCheckpointAnchorPlan segmentPlan(
-            ExpressionNode unitNode,
-            long segmentOffset,
-            int timestampType,
-            @Nullable CharSequence timeZone
-    ) {
-        if (unitNode == null || unitNode.type != ExpressionNode.CONSTANT || unitNode.token == null) {
-            return null;
-        }
-        final CharSequence token = unitNode.token;
-        if (!Chars.isQuoted(token) || token.length() < 3) {
-            return null;
-        }
-        final int lo = 1;
-        final int hi = token.length() - 1;
-        final char unit = token.charAt(hi - 1);
-        int stride = 1;
-        if (hi - lo > 1) {
-            try {
-                stride = Numbers.parseInt(token, lo, hi - 1);
-            } catch (NumericException e) {
-                return null;
-            }
-        }
-        return timeZone == null
-                ? LiveViewCheckpointAnchorPlan.of(unit, stride, segmentOffset, timestampType)
-                : LiveViewCheckpointAnchorPlan.ofTimeZone(unit, stride, segmentOffset, timestampType, timeZone);
-    }
-
-    /**
-     * The origin a DAILY anchor's buckets align to, in the designated timestamp's units, read off
-     * the definition's captured wall time because the desugared expression carries it as a cast.
-     */
-    private static long dailyAnchorOrigin(LiveViewDefinition.LvAnchorSpec spec, int timestampType) {
-        return ColumnType.getTimestampDriver(timestampType).from(spec.anchorDailyTimeUs, ColumnType.TIMESTAMP_MICRO);
-    }
-
-    /**
-     * Whether {@code node} is the quoted string literal {@code expected}.
-     */
-    private static boolean isQuotedConstant(@Nullable ExpressionNode node, @NotNull CharSequence expected) {
-        if (node == null || node.type != ExpressionNode.CONSTANT || node.token == null) {
-            return false;
-        }
-        final CharSequence token = node.token;
-        return Chars.isQuoted(token)
-                && Chars.equals(token, 1, token.length() - 1, expected, 0, expected.length());
-    }
-
-    private static void validateRangeOrder(
-            CharSequence functionName,
-            WindowExpression window,
-            RecordMetadata baseMetadata
-    ) throws SqlException {
-        if (!isOrderedByDesignatedTimestampAsc(window, baseMetadata)) {
-            final ObjList<ExpressionNode> orderBy = window.getOrderBy();
-            final int position = orderBy.size() > 0 ? orderBy.getQuick(0).position : window.getAst().position;
-            throw SqlException.$(position, "live view RANGE window function must ORDER BY the designated timestamp ASC [function=")
-                    .put(functionName).put("()]");
-        }
+    @FunctionalInterface
+    public interface PartitionKeyCompiler {
+        Function compile(int functionIndex, int keyIndex) throws SqlException;
     }
 }

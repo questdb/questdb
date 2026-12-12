@@ -24,6 +24,8 @@
 
 package io.questdb.griffin.engine.groupby;
 
+import io.questdb.std.Numbers;
+import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 
@@ -57,6 +59,10 @@ public class SimpleTimestampSampler implements TimestampSampler {
 
     @Override
     public long nextTimestamp(long timestamp) {
+        // the bucket after the NULL bucket, which starts below the smallest timestamp, starts at the first grid line
+        if (timestamp == Numbers.LONG_NULL) {
+            return round(Long.MIN_VALUE + bucket);
+        }
         try {
             return Math.addExact(timestamp, bucket);
         } catch (ArithmeticException e) {
@@ -66,6 +72,9 @@ public class SimpleTimestampSampler implements TimestampSampler {
 
     @Override
     public long nextTimestamp(long timestamp, long numSteps) {
+        if (timestamp == Numbers.LONG_NULL && numSteps > 0) {
+            return nextTimestamp(nextTimestamp(timestamp), numSteps - 1);
+        }
         try {
             return Math.addExact(timestamp, Math.multiplyExact(numSteps, bucket));
         } catch (ArithmeticException e) {
@@ -75,25 +84,12 @@ public class SimpleTimestampSampler implements TimestampSampler {
 
     @Override
     public long previousTimestamp(long timestamp) {
-        return timestamp - bucket;
+        return CommonUtils.floorWithRemainder(timestamp, bucket);
     }
 
     @Override
     public long round(long value) {
-        long q = (value - start) / bucket;
-        // The division truncates towards zero. Below the grid start, the decrement floors a value that falls between
-        // two grid points. At or above the grid start, the quotient is the floor already, also for a value before
-        // 1970 on a grid with a negative start. A value in [0, start) that falls between two grid points keeps the
-        // grid point above it. AbstractNoRecordSampleByCursor.initTimestamps() can round such values in two cases. When
-        // a positive WITH OFFSET starts a UTC grid after FROM, it rounds FROM and the first row, which can fall between
-        // FROM and the grid start, and raises both results to the grid start, so the round-up does not pick the first
-        // bucket. When an execution samples in the time zone although code generation converted FROM to UTC, it adds
-        // the offset of the execution to FROM. For a zone behind UTC, the round-up then picks the first bucket: the
-        // grid point at or after that shifted FROM.
-        if (value < 0 && value < start && q * bucket != value - start) {
-            q = q - 1;
-        }
-        return start + q * bucket;
+        return CommonUtils.floorToGrid(value, bucket, start);
     }
 
     @Override

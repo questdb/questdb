@@ -45,6 +45,7 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
     private final AsyncGroupByNotKeyedRecordCursor primaryCursor;
     private final VirtualRecord record;
     private boolean isExhausted;
+    private boolean isOpen;
 
     AsyncGroupByNotKeyedSharedCursor(
             AsyncGroupByNotKeyedRecordCursor cursor,
@@ -67,8 +68,16 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
 
     @Override
     public void close() {
-        Misc.clearObjList(groupByFunctions);
-        CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, groupByFunctions));
+        if (!isOpen) {
+            return;
+        }
+        isOpen = false;
+        Throwable failure = Function.cursorClosedBestEffort(null, groupByFunctions);
+        failure = Misc.clearObjListBestEffort(failure, groupByFunctions);
+        if (primaryCursor.getHandover().releaseShared()) {
+            failure = primaryCursor.closeUnderlyingBestEffort(failure);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -112,8 +121,13 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
         GroupByUtils.toTop(groupByFunctions);
     }
 
+    boolean isOpen() {
+        return isOpen;
+    }
+
     void of(SqlExecutionContext executionContext, UnorderedPageFrameSequence<AsyncGroupByNotKeyedAtom> frameSequence) throws SqlException {
         Function.init(groupByFunctions, frameSequence.getSymbolTableSource(), executionContext, null);
         isExhausted = false;
+        isOpen = true;
     }
 }

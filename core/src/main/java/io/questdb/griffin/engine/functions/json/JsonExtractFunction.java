@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.json;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MillisTimestampDriver;
@@ -100,8 +101,7 @@ public class JsonExtractFunction implements Function {
         Misc.free(stateA);
         Misc.free(stateB);
         pointer = Misc.free(pointer);
-        json.close();
-        path.close();
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, json), path));
     }
 
     @Override
@@ -457,13 +457,47 @@ public class JsonExtractFunction implements Function {
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return json.isNonDeterministic() || path.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isRandom() {
+        return json.isRandom() || path.isRandom();
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
-        // 'path' is frozen into 'pointer' at init(), so per-row variability comes only from 'json'.
-        // Derive the report from 'json' (not the init-populated 'pointer') so it is stable from compile
-        // time on: a per-row column reports false, keeping callers that fold/cache the value once via
+        // 'path' is frozen into 'pointer' at init(), so per-row variability comes only from 'json', and the
+        // value is known once init() has run when 'json' is constant or runtime constant, as the factories
+        // declare. Derive the report from 'json' (not the init-populated 'pointer') so it is stable from
+        // compile time on: a per-row column reports false, keeping callers that fold/cache the value once via
         // getXxx(null) - the runtime-const wrapper and the half-runtime-const eq factories - reading it
         // per row instead of dereferencing a null record.
-        return json.isRuntimeConstant();
+        return json.isConstant() || json.isRuntimeConstant();
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return json.isStableWithinExecution() && path.isStableWithinExecution();
+    }
+
+    @Override
+    public boolean supportsParallelism() {
+        return json.supportsParallelism() && path.supportsParallelism();
+    }
+
+    @Override
+    public boolean supportsRandomAccess() {
+        return json.supportsRandomAccess() && path.supportsRandomAccess();
+    }
+
+    @Override
+    public void offerStateTo(Function that) {
+        if (that instanceof JsonExtractFunction other) {
+            json.offerStateTo(other.json);
+            path.offerStateTo(other.path);
+        }
     }
 
     @Override

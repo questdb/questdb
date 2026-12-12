@@ -29,12 +29,18 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Shared cold-path implementation of the {@code double (< | >) (sub-query)} factories: validates
@@ -42,6 +48,34 @@ import io.questdb.std.ObjList;
  * function construction to the concrete factory.
  */
 public abstract class AbstractDoubleCursorFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final OutputSchema output = ((CursorExpression) args.getQuick(1)).getPlan().getOutput();
+        if (output.getColumnCount() != 1) {
+            throw SqlException.$(argPositions.getQuick(1), "select must provide exactly one column");
+        }
+        final int arg0Type = args.getQuick(0).getDataType();
+        final int arg0Tag = ColumnType.tagOf(arg0Type);
+        if (arg0Tag != ColumnType.DOUBLE && arg0Tag != ColumnType.FLOAT && arg0Tag != ColumnType.NULL) {
+            throw ScalarSubQueryUtils.unsupportedOperand(argPositions.getQuick(0), arg0Type);
+        }
+        final int cursorType = output.getColumnType(0);
+        switch (ColumnType.tagOf(cursorType)) {
+            case ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.LONG, ColumnType.INT, ColumnType.SHORT,
+                 ColumnType.BYTE, ColumnType.NULL -> {
+                return null;
+            }
+            default ->
+                    throw SqlException.$(argPositions.getQuick(1), "cannot compare DOUBLE and ").put(ColumnType.nameOf(cursorType));
+        }
+    }
 
     @Override
     public boolean isBoolean() {
@@ -69,8 +103,7 @@ public abstract class AbstractDoubleCursorFunctionFactory implements FunctionFac
         // own (IC/LC) cursor factories and never reach this DOUBLE cursor factory.
         final int arg0Tag = ColumnType.tagOf(arg0.getType());
         if (arg0Tag != ColumnType.DOUBLE && arg0Tag != ColumnType.FLOAT && arg0Tag != ColumnType.NULL) {
-            throw SqlException.$(argPositions.getQuick(0), "left operand must be a DOUBLE or FLOAT, found: ")
-                    .put(ColumnType.nameOf(arg0.getType()));
+            throw ScalarSubQueryUtils.unsupportedOperand(argPositions.getQuick(0), arg0.getType());
         }
         final int cursorTag = ColumnType.tagOf(metadata.getColumnType(0));
         return switch (cursorTag) {

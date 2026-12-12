@@ -34,32 +34,30 @@ import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.griffin.engine.ops.CreateMatViewOperationImpl;
-import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
-import io.questdb.griffin.model.QueryColumn;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
-import io.questdb.std.GenericLexer;
 import io.questdb.std.Numbers;
-import io.questdb.std.ObjList;
-import io.questdb.std.datetime.CommonUtils;
+import io.questdb.std.datetime.millitime.Dates;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * Checks the new SQL of {@code ALTER MATERIALIZED VIEW ... AS} against the view, under the rules of the statement
  * that need the compiled query, past those the parse checks:
  * <ul>
- *     <li>the SAMPLE BY interval and unit of the view's, or, for a non-aggregating passthrough view, a passthrough SQL
- *     without one; the parse checks the time zone and offset;</li>
+ *     <li>the bucket grid of the view's: the interval, unit, time zone and offset that CREATE MATERIALIZED VIEW reads
+ *     from the bound query, see {@link CreateMatViewOperationImpl.SamplingGrid}, or, for a non-aggregating passthrough
+ *     view, a passthrough SQL without one;</li>
  *     <li>the view's designated timestamp produced under its name and type, as the query's designated timestamp;</li>
  *     <li>for a passthrough view, that timestamp taken from the designated timestamp of the new definition's base table
  *     without transformation, through aliases and nested selects, as CREATE MATERIALIZED VIEW requires, see
- *     {@link CreateMatViewOperationImpl#isPassthroughTimestampColumn}: refresh replaces the base table's intervals of
- *     that timestamp in the view;</li>
+ *     {@link CreateMatViewOperationImpl#isBaseTimestampColumn}: refresh replaces the base table's intervals of that
+ *     timestamp in the view;</li>
  *     <li>for an aggregating view, that timestamp bucketing the designated timestamp of the new definition's base table
  *     without other transformation, as CREATE MATERIALIZED VIEW requires, see
- *     {@link CreateMatViewOperationImpl#isBucketedBaseTimestampColumn}: refresh recomputes the buckets of the base
- *     table's intervals of that timestamp;</li>
+ *     {@link CreateMatViewOperationImpl#isBaseTimestampColumn}: refresh recomputes the buckets of the base table's
+ *     intervals of that timestamp;</li>
  *     <li>an implicit cast from every query column to the view column of its name, see
  *     {@link io.questdb.griffin.RecordToRowCopierUtils#isCopierConvertible(int, int)};</li>
  *     <li>no view column replaced by a differently named query column at its position, and, for a SQL that copies by
@@ -70,12 +68,13 @@ import org.jetbrains.annotations.Nullable;
  * the statement. Once the checks pass, {@link #getColumnMappingSummary()} tells what the mapping leaves out.
  */
 final class AlterMatViewQueryValidator implements MatViewQueryValidator {
+    private final CreateMatViewOperationImpl.SamplingGrid grid = new CreateMatViewOperationImpl.SamplingGrid();
     private BytecodeAssembler asm;
     private TableToken baseTableToken;
     private MatViewColumnMapping.Summary columnMappingSummary;
     private CairoEngine engine;
     // whether the query column under the view's timestamp name passes the base table's designated timestamp through,
-    // for a passthrough view, or buckets it, for an aggregating view, which validateModel() tells and
+    // for a passthrough view, or buckets it, for an aggregating view, which validatePlan() tells and
     // validateMetadata() requires
     private boolean isTimestampFromBase;
     private SqlParser.AlterMatViewQuery query;
@@ -83,8 +82,33 @@ final class AlterMatViewQueryValidator implements MatViewQueryValidator {
     private RecordMetadata viewMetadata;
     private TableToken viewToken;
 
+    private static boolean isSameNullableName(@Nullable CharSequence l, @Nullable CharSequence r) {
+        return l == null ? r == null : r != null && Chars.equalsIgnoreCase(l, r);
+    }
+
+    // Offsets compare by the minutes they shift the grid by, as the view's refresh reads them: no offset shifts it by
+    // none, and '+00:15' is '00:15'.
+    private static boolean isSameOffset(@Nullable CharSequence l, @Nullable CharSequence r) {
+        final long minutes = offsetMinutes(l);
+        return minutes != Numbers.LONG_NULL && minutes == offsetMinutes(r);
+    }
+
+    private static CharSequence nullToEmpty(@Nullable CharSequence value) {
+        return value != null ? value : "";
+    }
+
+    private static long offsetMinutes(@Nullable CharSequence offset) {
+        if (offset == null) {
+            return 0;
+        }
+        final long encoded = Dates.parseOffset(offset);
+        return encoded != Numbers.LONG_NULL ? Numbers.decodeLowInt(encoded) : Numbers.LONG_NULL;
+    }
+
     @Override
     public void validateMetadata(RecordMetadata queryMetadata, boolean hasGeneratedColumnNames) throws SqlException {
+        // as CREATE MATERIALIZED VIEW, once the compile has rejected a non-deterministic TIME ZONE or WITH OFFSET
+        grid.checkConstantAlignment(query.sqlPosition);
         final int viewTimestampIndex = viewMetadata.getTimestampIndex();
         final CharSequence viewTimestampName = viewMetadata.getColumnName(viewTimestampIndex);
         final int viewTimestampType = viewMetadata.getColumnType(viewTimestampIndex);
@@ -171,53 +195,72 @@ final class AlterMatViewQueryValidator implements MatViewQueryValidator {
     }
 
     @Override
-    public void validateModel(IQueryModel queryModel, FunctionFactoryCache functionFactoryCache) throws SqlException {
-        final ExpressionNode intervalNode = CreateMatViewOperationImpl.findSamplingIntervalNode(queryModel);
+    public void validatePlan(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException {
+        // the grid buckets the view's timestamp, which ALTER keeps, see checkTimestampFromBase(); a passthrough view takes
+        // no grid at all
+        final boolean hasGrid = grid.find(root, viewDefinition.isPassthrough() ? null : viewMetadata.getColumnName(viewMetadata.getTimestampIndex()));
         if (viewDefinition.isPassthrough()) {
-            if (intervalNode != null) {
-                throw SqlException.$(query.sqlPosition + intervalNode.position, "materialized view without a sampling interval takes no SAMPLE BY or GROUP BY timestamp_floor() [view=")
+            if (hasGrid) {
+                throw SqlException.$(query.sqlPosition + grid.getIntervalPosition(), "materialized view without a sampling interval takes no SAMPLE BY or GROUP BY timestamp_floor() [view=")
                         .put(viewToken.getTableName()).put(']');
             }
-            if (!CreateMatViewOperationImpl.isPassthroughQuery(functionFactoryCache, queryModel)) {
+            if (!CreateMatViewOperationImpl.isPassthroughQuery(root, baseTableToken)) {
                 throw SqlException.$(query.sqlPosition, "non-aggregating materialized view takes only a non-aggregating query over its base table [view=")
                         .put(viewToken.getTableName()).put(']');
             }
-            checkTimestampFromBase(queryModel);
+            checkTimestampFromBase(root);
             return;
         }
-        if (intervalNode == null) {
+        if (!hasGrid) {
             throw SqlException.$(query.sqlPosition, "materialized view query must keep the view's sampling interval, use SAMPLE BY or GROUP BY timestamp_floor() [interval=")
                     .put(viewDefinition.getSamplingInterval()).put(viewDefinition.getSamplingIntervalUnit()).put(']');
         }
-        final int intervalPosition = query.sqlPosition + intervalNode.position;
-        final CharSequence interval = GenericLexer.unquote(intervalNode.token);
-        final int intervalEnd = CommonUtils.findPositiveIntervalEndIndex(interval, intervalPosition, "sample");
-        final long samplingInterval = CommonUtils.parsePositiveInterval(interval, intervalEnd, intervalPosition, "sample", Numbers.INT_NULL, ' ');
-        final char samplingIntervalUnit = interval.charAt(intervalEnd);
-        if (samplingInterval != viewDefinition.getSamplingInterval() || samplingIntervalUnit != viewDefinition.getSamplingIntervalUnit()) {
-            throw SqlException.$(intervalPosition, "materialized view query must keep the view's sampling interval [interval=")
+        grid.read(executionContext, baseTableToken, query.sqlPosition);
+        if (grid.getInterval() != viewDefinition.getSamplingInterval() || grid.getUnit() != viewDefinition.getSamplingIntervalUnit()) {
+            throw SqlException.$(query.sqlPosition + grid.getIntervalPosition(), "materialized view query must keep the view's sampling interval [interval=")
                     .put(viewDefinition.getSamplingInterval()).put(viewDefinition.getSamplingIntervalUnit())
-                    .put(", queryInterval=").put(samplingInterval).put(samplingIntervalUnit)
+                    .put(", queryInterval=").put(grid.getInterval()).put(grid.getUnit())
                     .put(']');
         }
-        checkTimestampFromBase(queryModel);
+        // The grid may come from the outermost SAMPLE BY, a nested one or timestamp_floor(). A TIME ZONE or WITH OFFSET
+        // that is not a constant fails in validateMetadata().
+        if (grid.hasConstantAlignment()) {
+            checkAlignmentKept();
+        }
+        checkTimestampFromBase(root);
+    }
+
+    // Fails unless the grid of the query has the time zone of the view's, ignoring case, and its offset: the grid of an
+    // aggregating view stays across ALTER ... AS. The error points at the time zone, or at the offset when only that
+    // differs.
+    private void checkAlignmentKept() throws SqlException {
+        final boolean isTimeZoneKept = isSameNullableName(grid.getTimeZone(), viewDefinition.getTimeZone());
+        if (!isTimeZoneKept || !isSameOffset(grid.getTimeZoneOffset(), viewDefinition.getTimeZoneOffset())) {
+            final int position = isTimeZoneKept ? grid.getTimeZoneOffsetPosition() : grid.getTimeZonePosition();
+            throw SqlException.$(query.sqlPosition + position, "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=")
+                    .put(nullToEmpty(viewDefinition.getTimeZone()))
+                    .put(", offset=").put(nullToEmpty(viewDefinition.getTimeZoneOffset()))
+                    .put(']');
+        }
     }
 
     // Tells whether the query column under the view's timestamp name takes the base table's designated timestamp, as
     // the view's kind requires. validateMetadata() requires the query's designated timestamp under that name, and the
-    // columns of a select model have unique names, so the column of that name is the one to check.
-    private void checkTimestampFromBase(IQueryModel queryModel) {
+    // columns of a query have unique names, so the column of that name is the one to check.
+    private void checkTimestampFromBase(LogicalPlan root) {
         final CharSequence viewTimestampName = viewMetadata.getColumnName(viewMetadata.getTimestampIndex());
-        final ObjList<QueryColumn> columns = queryModel.getBottomUpColumns();
-        try (TableMetadata baseTableMetadata = engine.getTableMetadata(baseTableToken)) {
-            for (int i = 0, n = columns.size(); i < n; i++) {
-                final QueryColumn column = columns.getQuick(i);
-                if (Chars.equalsIgnoreCase(SqlUtil.toColumnName(column.getName()), viewTimestampName)) {
-                    isTimestampFromBase = viewDefinition.isPassthrough()
-                            ? CreateMatViewOperationImpl.isPassthroughTimestampColumn(queryModel, column, baseTableToken.getTableName(), baseTableMetadata)
-                            : CreateMatViewOperationImpl.isBucketedBaseTimestampColumn(queryModel, column, baseTableToken.getTableName(), baseTableMetadata);
-                    break;
-                }
+        final OutputSchema columns = root.getOutput();
+        final int index = columns.getColumnIndexQuiet(viewTimestampName);
+        if (index > -1) {
+            try (TableMetadata baseTableMetadata = engine.getTableMetadata(baseTableToken)) {
+                final int columnId = columns.getColumnId(index);
+                isTimestampFromBase = CreateMatViewOperationImpl.isBaseTimestampColumn(
+                        root,
+                        columnId,
+                        baseTableToken,
+                        baseTableMetadata,
+                        viewDefinition.isPassthrough()
+                ) && (viewDefinition.isPassthrough() || grid.isBucketedByGrid(columnId));
             }
         }
     }

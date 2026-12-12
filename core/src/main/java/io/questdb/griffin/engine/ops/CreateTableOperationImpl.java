@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.griffin.CopyDataProgressReporter;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.model.CreateTableColumnModel;
 import io.questdb.mp.SCSequence;
@@ -87,6 +88,7 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     private int defaultSymbolCapacity = -1;
     private long expiryCleanupIntervalMicros;
     private String expiryPredicate;
+    private int expiryPredicatePosition;
     private boolean ignoreIfExists;
     private String likeTableName;
     // position of the "like" table name in the SQL text, for error reporting
@@ -348,10 +350,6 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         return future;
     }
 
-    public LowerCaseCharSequenceObjHashMap<TableColumnMetadata> getAugmentedColumnMetadata() {
-        return augmentedColumnMetadata;
-    }
-
     @Override
     public long getBatchO3MaxLag() {
         return batchO3MaxLag;
@@ -382,6 +380,10 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         return reporter;
     }
 
+    public LowerCaseCharSequenceObjHashMap<TableColumnMetadata> getAugmentedColumnMetadata() {
+        return augmentedColumnMetadata;
+    }
+
     @Override
     public IntList getCoveringColumnIndices(int index) {
         if (index < coveringColumnIndicesList.size()) {
@@ -403,6 +405,11 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     @Override
     public String getExpiryPredicate() {
         return expiryPredicate;
+    }
+
+    @Override
+    public int getExpiryPredicatePosition() {
+        return expiryPredicatePosition;
     }
 
     @Override
@@ -605,6 +612,11 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     }
 
     @Override
+    public boolean isTimestampRequired() {
+        return timestampColumnName == null && (tableKind != TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT || partitionBy != PartitionBy.NONE);
+    }
+
+    @Override
     public boolean isWalEnabled() {
         return walEnabled;
     }
@@ -621,6 +633,10 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     @Override
     public void setCopyDataProgressReporter(CopyDataProgressReporter reporter) {
         this.reporter = reporter;
+    }
+
+    public void setExpiryPredicatePosition(int expiryPredicatePosition) {
+        this.expiryPredicatePosition = expiryPredicatePosition;
     }
 
     public void setPartitionBy(int partitionBy) {
@@ -699,11 +715,29 @@ public class CreateTableOperationImpl implements CreateTableOperation {
      */
     @Override
     public void updateOperationFutureTableToken(TableToken tableToken) {
-        future.tableToken = tableToken;
+        future.setTableToken(tableToken);
     }
 
     @Override
     public void validateAndUpdateMetadataFromSelect(RecordMetadata metadata, int scanDirection) throws SqlException {
+        validateAndUpdateMetadataFromSelect(metadata, scanDirection, TableUtils.MAX_SELECT_COLUMN_NAME_LENGTH);
+    }
+
+    @Override
+    public void validateAndUpdateMetadataFromSelect(
+            RecordMetadata metadata,
+            int scanDirection,
+            int maxColumnNameLength
+    ) throws SqlException {
+        validateAndUpdateMetadataFromSelect(metadata, scanDirection, maxColumnNameLength, false);
+    }
+
+    void validateAndUpdateMetadataFromSelect(
+            RecordMetadata metadata,
+            int scanDirection,
+            int maxColumnNameLength,
+            boolean isView
+    ) throws SqlException {
         // This method must only be called in case of "create-as-select".
         // Here we remap data keyed on column names (from cast maps) to
         // data keyed on column index. We assume that "columnBits" are free to use
@@ -768,7 +802,7 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             final String columnName = metadata.getColumnName(i);
             final TableColumnMetadata augMeta = this.augmentedColumnMetadata.get(columnName);
-            if (!TableUtils.isValidColumnName(columnName, 255)) {
+            if (!TableUtils.isValidColumnName(columnName, maxColumnNameLength)) {
                 throw SqlException.position(this.tableNamePosition)
                         .put("invalid column name [name=")
                         .put(columnName)
@@ -801,16 +835,6 @@ public class CreateTableOperationImpl implements CreateTableOperation {
                 parquetEncodingConfig = augMeta.getParquetEncodingConfig();
             } else {
                 columnType = metadata.getColumnType(i);
-                if (ColumnType.isNull(columnType) && tableKind == TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT) {
-                    // A Parquet export writes a bare NULL as a STRING column of NULLs, as its other
-                    // modes do, see HybridColumnMaterializer. The row copier leaves the column out,
-                    // and the writer fills it with NULL.
-                    columnType = ColumnType.STRING;
-                } else if (ColumnType.isNull(columnType)) {
-                    throw SqlException
-                            .$(0, "cannot create NULL-type column, please use type cast, e.g. ")
-                            .put(columnName).put("::").put("type");
-                }
                 symbolCapacity = this.defaultSymbolCapacity;
                 symbolCacheFlag = true;
                 indexType = IndexType.NONE;
@@ -822,6 +846,35 @@ public class CreateTableOperationImpl implements CreateTableOperation {
                 parquetEncodingConfig = tableKind == TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT
                         ? metadata.getColumnMetadata(i).getParquetEncodingConfig()
                         : 0;
+            }
+
+            if (ColumnType.isNull(columnType)) {
+                if (tableKind == TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT) {
+                    // A Parquet export writes a bare NULL as a STRING column of NULLs, as its other
+                    // modes do, see HybridColumnMaterializer. The row copier leaves the column out,
+                    // and the writer fills it with NULL.
+                    columnType = ColumnType.STRING;
+                } else if (!isView) {
+                    throw SqlException
+                            .$(0, "cannot create NULL-type column, please use type cast, e.g. ")
+                            .put(columnName).put("::").put("type");
+                }
+            }
+
+            if (ColumnType.isUndefinedArray(columnType)) {
+                final int nDims = Math.max(ColumnType.decodeWeakArrayDimensionality(columnType), 1);
+                throw SqlException
+                        .$(0, "cannot create untyped array column, please use type cast, e.g. ")
+                        .put(columnName).put("::").put(ColumnType.nameOf(ColumnType.encodeArrayType(ColumnType.DOUBLE, nDims)));
+            }
+
+            if (isView ? ColumnType.sizeOf(columnType) < 0 : !ColumnType.isPersisted(ColumnType.tagOf(columnType))) {
+                throw SqlException
+                        .$(0, "cannot create ")
+                        .put(ColumnType.nameOf(columnType))
+                        .put("-type column [column=")
+                        .put(columnName)
+                        .put(']');
             }
 
             if (!ColumnType.isSymbol(columnType) && IndexType.isIndexed(indexType)) {
@@ -1000,15 +1053,58 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         }
     }
 
-    String getTimestampColumnName() {
-        return timestampColumnName;
-    }
-
     int getTimestampColumnNamePosition() {
         return timestampColumnNamePosition;
     }
 
+    String getTimestampColumnName() {
+        return timestampColumnName;
+    }
+
     int getTimestampType() {
         return timestampType;
+    }
+
+    /**
+     * Fills {@code createColumnModelMap} with a model per column of {@code columns}, the view's output named at
+     * {@code positions}: typed by the SELECT the statement generates later, indexed as the statement's INDEX
+     * clauses in {@code declaredColumnMetadata} say. Returns the model of the TIMESTAMP clause's column, which must be
+     * one of them, or null without the clause.
+     */
+    CreateTableColumnModel initColumnModels(
+            LowerCaseCharSequenceObjHashMap<CreateTableColumnModel> createColumnModelMap,
+            @Transient OutputSchema columns,
+            @Transient IntList positions,
+            LowerCaseCharSequenceObjHashMap<TableColumnMetadata> declaredColumnMetadata
+    ) throws SqlException {
+        createColumnModelMap.clear();
+        for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
+            final String columnName = Chars.toString(columns.getColumnName(i));
+            final int position = positions.getQuick(i);
+            final CreateTableColumnModel model = CreateTableColumnModel.FACTORY.newInstance();
+            model.setColumnNamePos(position);
+            model.setColumnType(ColumnType.UNDEFINED);
+            final TableColumnMetadata declaredMetadata = declaredColumnMetadata.get(columnName);
+            if (declaredMetadata != null && declaredMetadata.isIndexed()) {
+                model.setIndexType(declaredMetadata.getIndexType(), position, declaredMetadata.getIndexValueBlockCapacity());
+            }
+            createColumnModelMap.put(columnName, model);
+        }
+        if (timestampColumnName == null) {
+            return null;
+        }
+        final CreateTableColumnModel timestampModel = createColumnModelMap.get(timestampColumnName);
+        if (timestampModel == null) {
+            throw SqlException.position(timestampColumnNamePosition)
+                    .put("TIMESTAMP column does not exist [name=")
+                    .put(timestampColumnName).put(']');
+        }
+        final int timestampType = timestampModel.getColumnType();
+        if (!ColumnType.isTimestamp(timestampType) && timestampType != ColumnType.UNDEFINED) {
+            throw SqlException.position(timestampColumnNamePosition)
+                    .put("TIMESTAMP column expected [actual=")
+                    .put(ColumnType.nameOf(timestampType)).put(']');
+        }
+        return timestampModel;
     }
 }

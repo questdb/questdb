@@ -25,6 +25,8 @@
 package io.questdb.griffin.engine.groupby;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.std.Numbers;
+import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
@@ -32,6 +34,7 @@ import org.jetbrains.annotations.NotNull;
 public class WeekTimestampNanosSampler implements TimestampSampler {
     private final long bucket;
     private final int stepWeeks;
+    private boolean hasOrigin;
     private long start;
 
     public WeekTimestampNanosSampler(int stepWeeks) {
@@ -56,6 +59,10 @@ public class WeekTimestampNanosSampler implements TimestampSampler {
 
     @Override
     public long nextTimestamp(long timestamp) {
+        // the bucket after the NULL bucket, which starts below the smallest timestamp, starts at the first grid line
+        if (timestamp == Numbers.LONG_NULL) {
+            return round(Long.MIN_VALUE + bucket);
+        }
         try {
             return Math.addExact(timestamp, bucket);
         } catch (ArithmeticException e) {
@@ -65,6 +72,9 @@ public class WeekTimestampNanosSampler implements TimestampSampler {
 
     @Override
     public long nextTimestamp(long timestamp, long numSteps) {
+        if (timestamp == Numbers.LONG_NULL && numSteps > 0) {
+            return nextTimestamp(nextTimestamp(timestamp), numSteps - 1);
+        }
         try {
             return Math.addExact(timestamp, Math.multiplyExact(numSteps, bucket));
         } catch (ArithmeticException e) {
@@ -74,22 +84,32 @@ public class WeekTimestampNanosSampler implements TimestampSampler {
 
     @Override
     public long previousTimestamp(long timestamp) {
-        return timestamp - bucket;
+        return CommonUtils.floorWithRemainder(timestamp, bucket);
     }
 
     @Override
     public long round(long value) {
-        return Nanos.floorWW(value, stepWeeks, start);
+        if (start != 0 || !hasOrigin) {
+            return Nanos.floorWW(value, stepWeeks, start);
+        }
+        // weeks from an origin at the epoch start on its Thursday, not on the calendar's Monday
+        return value < 0 ? 0 : value - value % bucket;
     }
 
+    /**
+     * Aligns the weeks to the calendar offset: a zero offset keeps the calendar's Monday, and any other anchors the
+     * weeks at the epoch shifted by the offset.
+     */
     @Override
     public void setOffset(long timestamp) {
         this.start = timestamp;
+        this.hasOrigin = false;
     }
 
     @Override
     public void setStart(long timestamp) {
         this.start = timestamp;
+        this.hasOrigin = true;
     }
 
     @Override

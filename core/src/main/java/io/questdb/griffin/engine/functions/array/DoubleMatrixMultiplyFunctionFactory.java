@@ -35,17 +35,38 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.api.MemoryA;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class DoubleMatrixMultiplyFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        validateDimensionality(args.getQuick(0).getDataType(), argPositions.getQuick(0), "left");
+        validateDimensionality(args.getQuick(1).getDataType(), argPositions.getQuick(1), "right");
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.encodeArrayType(ColumnType.DOUBLE, 2);
+    }
 
     @Override
     public String getSignature() {
@@ -60,13 +81,24 @@ public class DoubleMatrixMultiplyFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        return new Func(
-                configuration,
-                args.getQuick(0),
-                args.getQuick(1),
-                argPositions.getQuick(0),
-                argPositions.getQuick(1)
-        );
+        final Function leftArg = args.getQuick(0);
+        final Function rightArg = args.getQuick(1);
+        final int leftArgPos = argPositions.getQuick(0);
+        final int rightArgPos = argPositions.getQuick(1);
+        validateDimensionality(leftArg, leftArgPos, "left");
+        validateDimensionality(rightArg, rightArgPos, "right");
+        return new Func(configuration, leftArg, rightArg, leftArgPos, rightArgPos);
+    }
+
+    // A bind variable, or a column that carries one, has no known dimensionality; getArray() checks each row's array.
+    private static void validateDimensionality(Function arg, int argPos, String side) throws SqlException {
+        validateDimensionality(arg.getType(), argPos, side);
+    }
+
+    private static void validateDimensionality(int type, int argPos, String side) throws SqlException {
+        if (ColumnType.decodeKnownArrayDimensionality(type) > 2) {
+            throw SqlException.position(argPos).put(side).put(" array is not one or two-dimensional");
+        }
     }
 
     private static class Func extends ArrayFunction implements BinaryFunction {
@@ -100,8 +132,8 @@ public class DoubleMatrixMultiplyFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            BinaryFunction.super.close();
             Misc.free(arrayOut);
+            BinaryFunction.super.close();
         }
 
         @Override
@@ -178,15 +210,8 @@ public class DoubleMatrixMultiplyFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             BinaryFunction.super.init(symbolTableSource, executionContext);
-
-            // left/right argument may be a bind var, i.e. have weak dimensionality,
-            // so that the number of dimensions is only available at init() time
-            if (ColumnType.decodeKnownArrayDimensionality(leftArg.getType()) > 2) {
-                throw SqlException.position(leftArgPos).put("left array is not one or two-dimensional");
-            }
-            if (ColumnType.decodeKnownArrayDimensionality(rightArg.getType()) > 2) {
-                throw SqlException.position(rightArgPos).put("right array is not one or two-dimensional");
-            }
+            validateDimensionality(leftArg, leftArgPos, "left");
+            validateDimensionality(rightArg, rightArgPos, "right");
         }
 
         @Override

@@ -31,12 +31,31 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
-import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
+import io.questdb.griffin.engine.functions.ComparisonFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class LtDoubleVVFunctionFactory implements FunctionFactory {
+    /**
+     * NULL is greater or less than, or equal to, NULL alone.
+     */
+    @Override
+    public int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.negatedOrdering(argValues);
+    }
+
+    /**
+     * No NULL is less or greater than another value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.ordering(argValues);
+    }
+
     @Override
     public String getSignature() {
         return "<(DD)";
@@ -52,7 +71,7 @@ public class LtDoubleVVFunctionFactory implements FunctionFactory {
         return new FuncVV(args.getQuick(0), args.getQuick(1));
     }
 
-    private static class FuncVV extends NegatableBooleanFunction implements BinaryFunction {
+    private static class FuncVV extends ComparisonFunction implements BinaryFunction {
         private final Function left;
         private final Function right;
 
@@ -63,10 +82,7 @@ public class LtDoubleVVFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            final double l = left.getDouble(rec);
-            final double r = right.getDouble(rec);
-            final boolean eq = Numbers.equals(l, r);
-            return negated ? (eq || l > r) : (!eq && l < r);
+            return isComplemented ? !isMatch(rec) : isMatch(rec);
         }
 
         @Override
@@ -80,7 +96,7 @@ public class LtDoubleVVFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
+        protected void toComparisonPlan(PlanSink sink) {
             sink.val(left);
             if (negated) {
                 sink.val(">=");
@@ -88,6 +104,13 @@ public class LtDoubleVVFunctionFactory implements FunctionFactory {
                 sink.val('<');
             }
             sink.val(right);
+        }
+
+        private boolean isMatch(Record rec) {
+            final double l = left.getDouble(rec);
+            final double r = right.getDouble(rec);
+            final boolean eq = Numbers.equals(l, r);
+            return negated ? (eq || l > r) : (!eq && l < r);
         }
     }
 }

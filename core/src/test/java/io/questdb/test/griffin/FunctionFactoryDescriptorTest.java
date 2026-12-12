@@ -28,19 +28,383 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionFactoryCache;
+import io.questdb.griffin.FunctionFactoryCacheBuilder;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TemporalReading;
+import io.questdb.griffin.engine.functions.PolicyTextFunctionFactory;
+import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.ModeBooleanGroupByFunctionFactory;
+import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.List;
+import java.util.TreeMap;
+import java.util.TreeSet;
+
 public class FunctionFactoryDescriptorTest {
 
     private static final StringSink sink = new StringSink();
+
+    @Test
+    public void testAggregateOrderDependence() throws SqlException {
+        final TreeSet<String> tableOrder = new TreeSet<>();
+        final TreeSet<String> inputOrder = new TreeSet<>();
+        final TreeSet<String> independent = new TreeSet<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+            if (factory.isGroupBy()) {
+                switch (descriptor.getOrderDependence()) {
+                    case TABLE_ORDER -> tableOrder.add(descriptor.getName());
+                    case INPUT_ORDER -> inputOrder.add(descriptor.getName());
+                    case NONE -> independent.add(descriptor.getName());
+                }
+            } else {
+                Assert.assertEquals(factory.getSignature(), FunctionFactory.OrderDependence.NONE, descriptor.getOrderDependence());
+            }
+        }
+        Assert.assertEquals("[array_agg, first, first_not_null, last, last_not_null, sparkline, twap]", tableOrder.toString());
+        Assert.assertEquals("[arg_max, arg_min, haversine_dist_deg, isOrdered, mode, string_agg, string_distinct_agg]", inputOrder.toString());
+        Assert.assertEquals("[approx_count_distinct, approx_median, approx_percentile, array_elem_avg, array_elem_max, array_elem_min, "
+                + "array_elem_sum, avg, bit_and, bit_or, bit_xor, bool_and, bool_or, corr, count, count_distinct, covar_pop, covar_samp, "
+                + "geomean, grouping, grouping_id, ksum, kurtosis, kurtosis_pop, kurtosis_samp, max, min, mode, nsum, percentile_cont, percentile_disc, "
+                + "quantile_cont, quantile_disc, regr_intercept, regr_r2, regr_slope, skewness, skewness_pop, skewness_samp, stddev, "
+                + "stddev_pop, stddev_samp, sum, sum_t, sumx, var_pop, var_samp, variance, vwap, weighted_avg, weighted_stddev, "
+                + "weighted_stddev_freq, weighted_stddev_rel]", independent.toString());
+        Assert.assertEquals(FunctionFactory.OrderDependence.NONE, new FunctionFactoryDescriptor(new ModeBooleanGroupByFunctionFactory()).getOrderDependence());
+    }
+
+    @Test
+    public void testArrayTraitDeclarations() throws SqlException {
+        final TreeSet<String> elementWise = new TreeSet<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+            Assert.assertEquals(factory.isArrayElementWiseScalar(), descriptor.isArrayElementWiseScalar());
+            if (factory.isArrayElementWiseScalar()) {
+                Assert.assertFalse(factory.getSignature(), factory.isGroupBy());
+                elementWise.add(factory.getSignature());
+            }
+        }
+        Assert.assertEquals("[array_elem_avg(D[]V), array_elem_max(D[]V), array_elem_min(D[]V), array_elem_sum(D[]V)]", elementWise.toString());
+    }
+
+    @Test
+    public void testControlSymbolsAndQuotesAreInvalidFunctionNames() throws Exception {
+        // The rejected names and characters must not depend on which classes initialized first: a new JVM validates
+        // them before any SQL parser class initialized, and this one validates them again.
+        final StringBuilder expected = new StringBuilder();
+        for (String name : FunctionNameValidationMain.INVALID_NAMES) {
+            expected.append("0: invalid function name character: ").append(name).append("(I)\n");
+        }
+        for (char c : FunctionNameValidationMain.INVALID_CHARS) {
+            expected.append("0: invalid character: ").append(c).append('\n');
+        }
+        TestUtils.assertEquals(expected, TestUtils.runMainInNewJvm(FunctionNameValidationMain.class));
+        TestUtils.assertEquals(expected, FunctionNameValidationMain.validateInvalidNames());
+    }
+
+    @Test
+    public void testComparisonCastAndMembershipOverloads() {
+        final FunctionFactoryCache cache = new FunctionFactoryCache(
+                new DefaultTestCairoConfiguration("."),
+                new FunctionFactoryCacheBuilder().scan(null).build()
+        );
+        final TreeSet<String> comparisons = new TreeSet<>();
+        final ObjList<CharSequence> names = cache.getFactories().keys();
+        for (int i = 0, n = names.size(); i < n; i++) {
+            final ObjList<FunctionFactoryDescriptor> overloads = cache.getFactories().get(names.getQuick(i));
+            for (int k = 0, m = overloads.size(); k < m; k++) {
+                final FunctionFactoryDescriptor overload = overloads.getQuick(k);
+                final ComparisonOperator operator = overload.getComparisonOperator();
+                if (operator != null) {
+                    Assert.assertEquals(overload.getFactory().getSignature(), 2, overload.getSigArgCount());
+                    comparisons.add(operator + " " + overload.getName());
+                }
+                Assert.assertEquals(operator == ComparisonOperator.EQUAL, overload.isEquality());
+                Assert.assertEquals(overload.getFactory().getSignature(), "cast".equals(overload.getName()), overload.isCast());
+                Assert.assertEquals(overload.getFactory().getSignature(), "in".equals(overload.getName()), overload.getFactory().isMembershipTest());
+            }
+        }
+        Assert.assertEquals(
+                "[EQUAL =, GREATER >, GREATER_OR_EQUAL >=, LESS <, LESS_OR_EQUAL <=, NOT_EQUAL !=, NOT_EQUAL <>]",
+                comparisons.toString()
+        );
+    }
+
+    @Test
+    public void testDeclarativeContractsAcrossRegistry() throws SqlException {
+        final IntList argTypes = new IntList();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+            if (factory.isCursor()) {
+                Assert.assertFalse(factory.getSignature(), factory.isGroupBy());
+                Assert.assertFalse(factory.getSignature(), factory.isWindow());
+                continue;
+            }
+            argTypes.clear();
+            for (int i = 0, n = descriptor.getSigArgCount(); i < n; i++) {
+                final int argWithFlags = descriptor.getArgTypeWithFlags(i);
+                final int tag = FunctionFactoryDescriptor.toTypeTag(argWithFlags);
+                if (tag == ColumnType.VAR_ARG) {
+                    continue;
+                }
+                final int type;
+                if (FunctionFactoryDescriptor.isArray(argWithFlags)) {
+                    type = tag == ColumnType.DOUBLE || tag == ColumnType.LONG
+                            ? ColumnType.encodeArrayType((short) tag, 1)
+                            : ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+                } else {
+                    type = switch (tag) {
+                        case ColumnType.ARRAY -> ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+                        case ColumnType.DECIMAL -> ColumnType.getDecimalType(10, 2);
+                        case ColumnType.GEOHASH -> ColumnType.getGeoHashTypeWithBits(20);
+                        case ColumnType.TIMESTAMP -> ColumnType.TIMESTAMP_MICRO;
+                        default -> tag;
+                    };
+                }
+                argTypes.add(type);
+            }
+            final int resultType = factory.getResultType(argTypes);
+            if (ColumnType.isCursor(resultType)) {
+                Assert.assertFalse(factory.getSignature(), factory.isGroupBy());
+                Assert.assertFalse(factory.getSignature(), factory.isWindow());
+            }
+            if (factory.isRandom()) {
+                Assert.assertTrue(
+                        "random factory must also be non-deterministic: " + factory.getSignature(),
+                        factory.isNonDeterministic()
+                );
+            }
+        }
+    }
+
+    @Test
+    public void testFrameAggregateDeclarations() throws SqlException {
+        final ObjList<FunctionFactory> factories = new ObjList<>();
+        final TreeSet<String> groupByNames = new TreeSet<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            factories.add(factory);
+            if (factory.isGroupBy()) {
+                groupByNames.add(new FunctionFactoryDescriptor(factory).getName());
+            }
+        }
+        final TreeSet<String> frameAggregates = new TreeSet<>();
+        final TreeSet<String> orderReadingNamesakes = new TreeSet<>();
+        for (int i = 0, n = factories.size(); i < n; i++) {
+            final FunctionFactory factory = factories.getQuick(i);
+            final String name = new FunctionFactoryDescriptor(factory).getName();
+            if (!factory.isWindow()) {
+                Assert.assertFalse(factory.getSignature(), factory.isFrameAggregate());
+            } else if (factory.isFrameAggregate()) {
+                Assert.assertTrue(factory.getSignature(), groupByNames.contains(name));
+                frameAggregates.add(name);
+            } else if (groupByNames.contains(name)) {
+                orderReadingNamesakes.add(factory.getSignature());
+            }
+        }
+        Assert.assertEquals("[avg, corr, count, covar_pop, covar_samp, ksum, max, min, percentile_cont, percentile_disc, quantile_cont, "
+                + "quantile_disc, stddev, stddev_pop, stddev_samp, sum, var_pop, var_samp, variance]", frameAggregates.toString());
+        // EMA and VWEMA, which require ORDER BY
+        Assert.assertEquals("[avg(DSD), avg(DSDD)]", orderReadingNamesakes.toString());
+    }
+
+    @Test
+    public void testGroupingSetIndicatorDeclarations() throws SqlException {
+        final TreeSet<String> indicators = new TreeSet<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            if (factory.isGroupingSetIndicator()) {
+                Assert.assertTrue(factory.getSignature(), factory.isGroupBy());
+                indicators.add(factory.getSignature());
+            }
+        }
+        Assert.assertEquals("[grouping(V), grouping_id(V)]", indicators.toString());
+    }
+
+    @Test
+    public void testLiveViewWindowTraitDeclarations() throws SqlException {
+        final TreeSet<String> frameEndValues = new TreeSet<>();
+        final TreeSet<String> lookingAhead = new TreeSet<>();
+        final TreeSet<String> frameEndValueGaps = new TreeSet<>();
+        final TreeSet<String> lookingAheadGaps = new TreeSet<>();
+        final TreeSet<String> prefixCounts = new TreeSet<>();
+        final TreeSet<String> prefixCountGaps = new TreeSet<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            final String name = new FunctionFactoryDescriptor(factory).getName();
+            if (factory.isFrameEndValue()) {
+                Assert.assertTrue(factory.getSignature(), factory.isWindow());
+                frameEndValues.add(name);
+            } else {
+                frameEndValueGaps.add(name);
+            }
+            if (factory.isLookingAhead()) {
+                Assert.assertTrue(factory.getSignature(), factory.isWindow());
+                lookingAhead.add(name);
+            } else {
+                lookingAheadGaps.add(name);
+            }
+            if (factory.isPrefixCount()) {
+                Assert.assertTrue(factory.getSignature(), factory.isWindow());
+                prefixCounts.add(name);
+            } else {
+                prefixCountGaps.add(name);
+            }
+        }
+        Assert.assertEquals("[last_value]", frameEndValues.toString());
+        Assert.assertEquals("[lead]", lookingAhead.toString());
+        Assert.assertEquals("[dense_rank, rank, row_number]", prefixCounts.toString());
+        // every overload of a name declares the traits of the name, which the cache reads by name
+        frameEndValues.retainAll(frameEndValueGaps);
+        Assert.assertEquals("[]", frameEndValues.toString());
+        lookingAhead.retainAll(lookingAheadGaps);
+        Assert.assertEquals("[]", lookingAhead.toString());
+        prefixCounts.retainAll(prefixCountGaps);
+        Assert.assertEquals("[]", prefixCounts.toString());
+        final FunctionFactoryCache cache = new FunctionFactoryCache(
+                new DefaultTestCairoConfiguration("."),
+                new FunctionFactoryCacheBuilder().scan(null).build()
+        );
+        Assert.assertTrue(cache.isFrameEndValue("Last_Value"));
+        Assert.assertFalse(cache.isFrameEndValue("first_value"));
+        Assert.assertFalse(cache.isFrameEndValue(null));
+        Assert.assertTrue(cache.isLookingAhead("LEAD"));
+        Assert.assertFalse(cache.isLookingAhead("lag"));
+        Assert.assertFalse(cache.isLookingAhead(null));
+        Assert.assertTrue(cache.isPrefixCount("Row_Number"));
+        Assert.assertTrue(cache.isPrefixCount("DENSE_RANK"));
+        Assert.assertFalse(cache.isPrefixCount("percent_rank"));
+        Assert.assertFalse(cache.isPrefixCount(null));
+    }
+
+    @Test
+    public void testLiveViewWindowTraitsOfMixedOverloads() {
+        // A name takes the frame-end value, which admits frames, only where every overload declares it, and looks
+        // ahead or counts the rows up to the current row, which reject them, where any overload does, an aggregate
+        // that is a window function as well included.
+        final FunctionFactoryCache cache = new FunctionFactoryCache(
+                new DefaultTestCairoConfiguration("."),
+                List.of(
+                        windowFactory("every_end(D)", false, true, false, false),
+                        windowFactory("every_end(L)", false, true, false, false),
+                        windowFactory("mixed_end(D)", false, true, false, false),
+                        windowFactory("mixed_end(L)", false, false, false, false),
+                        windowFactory("mixed_ahead(D)", false, false, false, false),
+                        windowFactory("mixed_ahead(L)", false, false, true, false),
+                        windowFactory("mixed_count(D)", false, false, false, false),
+                        windowFactory("mixed_count(L)", false, false, false, true),
+                        windowFactory("grouped_end(D)", true, true, false, false),
+                        windowFactory("grouped_ahead(D)", true, false, true, false),
+                        windowFactory("grouped_count(D)", true, false, false, true)
+                )
+        );
+        Assert.assertTrue(cache.isFrameEndValue("every_end"));
+        Assert.assertFalse(cache.isFrameEndValue("mixed_end"));
+        Assert.assertTrue(cache.isLookingAhead("mixed_ahead"));
+        Assert.assertTrue(cache.isFrameEndValue("grouped_end"));
+        Assert.assertFalse(cache.isLookingAhead("grouped_end"));
+        Assert.assertTrue(cache.isLookingAhead("grouped_ahead"));
+        Assert.assertFalse(cache.isFrameEndValue("grouped_ahead"));
+        Assert.assertTrue(cache.isPrefixCount("mixed_count"));
+        Assert.assertFalse(cache.isLookingAhead("mixed_count"));
+        Assert.assertTrue(cache.isPrefixCount("grouped_count"));
+        Assert.assertFalse(cache.isPrefixCount("every_end"));
+        Assert.assertFalse(cache.isPrefixCount("mixed_ahead"));
+    }
+
+    @Test
+    public void testNullPropagatingDeclarations() throws SqlException {
+        final TreeSet<String> propagating = new TreeSet<>();
+        final TreeSet<String> nonPropagatingArithmetic = new TreeSet<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            final String name = new FunctionFactoryDescriptor(factory).getName();
+            if (factory.isNullPropagating()) {
+                propagating.add(name);
+            } else if (name.length() == 1 && "+-*/%".indexOf(name.charAt(0)) > -1) {
+                nonPropagatingArithmetic.add(factory.getSignature());
+            }
+        }
+        Assert.assertEquals("[%, *, +, -, /]", propagating.toString());
+        // an array combined with a NULL scalar yields an array of NULL elements, not a NULL array
+        Assert.assertEquals("[*(D[]D), +(D[]D), -(DD[]), -(D[]D), /(DD[]), /(D[]D)]", nonPropagatingArithmetic.toString());
+    }
+
+    @Test
+    public void testPatternMatchDeclarations() throws SqlException {
+        final TreeMap<FunctionFactory.PatternMatch, TreeSet<String>> matches = new TreeMap<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+            final String name = descriptor.getName();
+            final FunctionFactory.PatternMatch match = factory.getPatternMatch();
+            if (match != FunctionFactory.PatternMatch.NONE) {
+                matches.computeIfAbsent(match, k -> new TreeSet<>()).add(name);
+            }
+            final FunctionFactory.PatternMatch expected = switch (name) {
+                case "like", "ilike" -> FunctionFactory.PatternMatch.LIKE;
+                case "~" ->
+                        descriptor.getSigArgCount() == 2 ? FunctionFactory.PatternMatch.REGEX : FunctionFactory.PatternMatch.NONE;
+                case "!~" -> FunctionFactory.PatternMatch.NOT_REGEX;
+                case "within" -> FunctionFactory.PatternMatch.GEOHASH_PREFIX;
+                default -> FunctionFactory.PatternMatch.NONE;
+            };
+            Assert.assertEquals(factory.getSignature(), expected, match);
+        }
+        Assert.assertEquals("{LIKE=[ilike, like], REGEX=[~], NOT_REGEX=[!~], GEOHASH_PREFIX=[within]}", matches.toString());
+    }
+
+    @Test
+    public void testPolicyVariants() throws SqlException {
+        // Only the factories whose functions parse the text of an argument themselves have a policy variant; it
+        // keeps the signature, and the variant of a variant is the variant itself.
+        final TreeSet<String> variants = new TreeSet<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+            final FunctionFactoryDescriptor variant = descriptor.getPolicyVariant();
+            if (variant != descriptor) {
+                variants.add(factory.getClass().getSimpleName() + ' ' + factory.getSignature());
+                Assert.assertNotSame(factory, variant.getFactory());
+                Assert.assertSame(factory.getClass(), variant.getFactory().getClass());
+                Assert.assertEquals(factory.getSignature(), variant.getFactory().getSignature());
+                Assert.assertSame(variant, variant.getPolicyVariant());
+                Assert.assertSame(variant.getFactory(), variant.getFactory().getPolicyVariant());
+            }
+        }
+        Assert.assertEquals("[CastStrToDecimalFunctionFactory cast(Sξ), CastVarcharToDecimalFunctionFactory cast(Øξ), "
+                + "EqSymTimestampFunctionFactory =(KN), InTimestampTimestampFunctionFactory in(NV)]", variants.toString());
+        // of the conversions the binder records, those of runtime-constant temporal text have a variant, and the
+        // conversion a policy records for other text is a variant of its own
+        final TreeSet<String> signatures = new TreeSet<>();
+        for (int textType : new int[]{ColumnType.STRING, ColumnType.VARCHAR}) {
+            for (int type : new int[]{ColumnType.DATE, ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+                for (int i = -1; i < TemporalReading.values().length; i++) {
+                    final FunctionFactoryDescriptor conversion = TemporalTextFunctionFactory.of(textType, type, i < 0 ? null : TemporalReading.values()[i]);
+                    signatures.add(conversion.getFactory().getSignature());
+                    Assert.assertEquals(textType, FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(0)));
+                    Assert.assertEquals(ColumnType.tagOf(type), FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(1)));
+                    final FunctionFactoryDescriptor variant = conversion.getPolicyVariant();
+                    Assert.assertNotSame(conversion, variant);
+                    Assert.assertEquals(conversion.getFactory().getSignature(), variant.getFactory().getSignature());
+                    Assert.assertSame(variant, variant.getPolicyVariant());
+                }
+            }
+        }
+        Assert.assertEquals("[date_text(Sm), date_text(Øm), date_text_ceil(Sm), date_text_ceil(Øm), date_text_exact(Sm), "
+                + "date_text_exact(Øm), date_text_floor(Sm), date_text_floor(Øm), date_text_symmetric(Sm), date_text_symmetric(Øm), "
+                + "timestamp_text(Sn), timestamp_text(Øn), timestamp_text_ceil(Sn), timestamp_text_ceil(Øn), timestamp_text_exact(Sn), "
+                + "timestamp_text_exact(Øn), timestamp_text_floor(Sn), timestamp_text_floor(Øn), timestamp_text_symmetric(Sn), "
+                + "timestamp_text_symmetric(Øn)]", signatures.toString());
+        for (int textType : new int[]{ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL}) {
+            final FunctionFactoryDescriptor conversion = PolicyTextFunctionFactory.of(textType);
+            Assert.assertEquals(textType, FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(0)));
+            Assert.assertSame(conversion, conversion.getPolicyVariant());
+        }
+    }
 
     @Test
     public void testSignatureWithArrayAsAFirstArgument() throws SqlException {
@@ -151,5 +515,50 @@ public class FunctionFactoryDescriptorTest {
 
     private static boolean isConstant(FunctionFactoryDescriptor descriptor, int argIndex) {
         return FunctionFactoryDescriptor.isConstant(descriptor.getArgTypeWithFlags(argIndex));
+    }
+
+    private static FunctionFactory windowFactory(
+            String signature,
+            boolean isGroupBy,
+            boolean isFrameEndValue,
+            boolean isLookingAhead,
+            boolean isPrefixCount
+    ) {
+        return new FunctionFactory() {
+            @Override
+            public String getSignature() {
+                return signature;
+            }
+
+            @Override
+            public boolean isFrameEndValue() {
+                return isFrameEndValue;
+            }
+
+            @Override
+            public boolean isGroupBy() {
+                return isGroupBy;
+            }
+
+            @Override
+            public boolean isLookingAhead() {
+                return isLookingAhead;
+            }
+
+            @Override
+            public boolean isPrefixCount() {
+                return isPrefixCount;
+            }
+
+            @Override
+            public boolean isWindow() {
+                return true;
+            }
+
+            @Override
+            public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+                throw new UnsupportedOperationException();
+            }
+        };
     }
 }

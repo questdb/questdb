@@ -23,6 +23,7 @@
  ******************************************************************************/
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
@@ -217,6 +218,51 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrderByDescWithFilterOnSubQueryAcrossPartitions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trips (l LONG, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trips SELECT x, CASE x % 3 WHEN 0 THEN 'A' WHEN 1 THEN 'B' ELSE 'C' END,
+                        timestamp_sequence('2022-01-01', 43_200_000_000)
+                    FROM long_sequence(10)
+                    """);
+            execute("CREATE TABLE u (s SYMBOL)");
+            execute("INSERT INTO u VALUES ('A'), ('C')");
+            final String lastRows = """
+                    l\ts\tts
+                    9\tA\t2022-01-05T00:00:00.000000Z
+                    8\tC\t2022-01-04T12:00:00.000000Z
+                    6\tA\t2022-01-03T12:00:00.000000Z
+                    """;
+            assertQuery("SELECT l, s, ts FROM trips WHERE s IN (SELECT s FROM u) ORDER BY ts DESC LIMIT 3")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .expectSize()
+                    .withPlanContaining("Frame forward scan on: trips")
+                    .returns(lastRows);
+            assertQuery("SELECT t.l, t.s, t.ts FROM (trips WHERE s IN (SELECT s FROM u)) t CROSS JOIN long_sequence(1) ORDER BY t.ts DESC LIMIT 3")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .expectSize()
+                    .withPlanContaining("Frame forward scan on: trips")
+                    .returns(lastRows);
+            assertQuery("SELECT l, s, ts FROM trips WHERE s IN (SELECT s FROM u) ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .withPlanContaining("Frame forward scan on: trips")
+                    .returns("""
+                            l\ts\tts
+                            9\tA\t2022-01-05T00:00:00.000000Z
+                            8\tC\t2022-01-04T12:00:00.000000Z
+                            6\tA\t2022-01-03T12:00:00.000000Z
+                            5\tC\t2022-01-03T00:00:00.000000Z
+                            3\tA\t2022-01-02T00:00:00.000000Z
+                            2\tC\t2022-01-01T12:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testOrderByDescWithFilterOnValuesRecordCursorFactory() throws Exception {
         runQueries(
                 "CREATE TABLE trips(l long,s symbol index capacity 5, ts TIMESTAMP) timestamp(ts) partition by month;",
@@ -395,12 +441,11 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                                   keys: [address]
                                     VirtualRecord
                                       functions: [timestamp_floor('minute',ts),concat([address,workspace]),address]
-                                        SelectedRecord
-                                            Async JIT Filter workers: 1
-                                              filter: (workspace='a' and method_id='d')
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: tab
+                                        Async JIT Filter workers: 1
+                                          filter: (workspace='a' and method_id='d')
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tab
                             """)
                     .returns("""
                             month\tuid
@@ -488,21 +533,20 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
                                 Encode sort
                                   keys: [ts desc]
                                     VirtualRecord
-                                      functions: [timestamp_floor('minute',ts),ts1,concat([address,workspace]),ts]
-                                        SelectedRecord
-                                            Hash Join Light
-                                              condition: t2.method_id=t1.method_id and t2.workspace=t1.workspace
+                                      functions: [timestamp_floor('minute',t2.ts),t1.ts,concat([t1.address,t2.workspace]),t2.ts]
+                                        Hash Join Light
+                                          condition: t2.workspace=t1.workspace and t2.method_id=t1.method_id
+                                            Async JIT Filter workers: 1
+                                              filter: (workspace='a' and method_id='d')
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                            Hash
                                                 Async JIT Filter workers: 1
                                                   filter: (workspace='a' and method_id='d')
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: tab
-                                                Hash
-                                                    Async JIT Filter workers: 1
-                                                      filter: (method_id='d' and workspace='a')
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: tab
                             """)
                     .returns("""
                             month\tts1\tuid
@@ -1044,60 +1088,72 @@ public class OrderByWithFilterTest extends AbstractCairoTest {
 
     private void assertSortedSymbolIndex(boolean isCached) throws Exception {
         assertMemoryLeak(() -> {
-            for (int direction = ORDER_ASC; direction <= ORDER_DESC; direction++) {
-                execute("CREATE TABLE sorted_symbols (s SYMBOL " + (isCached ? "CACHE" : "NOCACHE")
-                        + " INDEX, id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-                execute("""
-                        INSERT INTO sorted_symbols VALUES
-                        ('aa', 1, 0), ('', 2, 1), (NULL, 3, 2), ('a', 4, 3),
-                        ('é', 5, 4), ('中', 6, 5), ('\uE000', 7, 6), ('😀', 8, 7), ('a', 9, 8),
-                        ('outside', 10, '1970-01-02')
-                        """);
-                boolean isAscending = direction == ORDER_ASC;
-                String prefix = """
-                        s\tid
-                        \t3
-                        \t2
-                        a\t4
-                        a\t9
-                        aa\t1
-                        """;
-                String suffix = """
-                        é\t5
-                        中\t6
-                        😀\t8
-                        \uE000\t7
-                        """;
-                String descendingPrefix = """
-                        s\tid
-                        \uE000\t7
-                        😀\t8
-                        中\t6
-                        é\t5
-                        """;
-                String descendingSuffix = """
-                        aa\t1
-                        a\t4
-                        a\t9
-                        \t2
-                        """;
-                assertQuery("SELECT s, id FROM sorted_symbols WHERE ts IN '1970-01-01' ORDER BY s "
-                        + (isAscending ? "ASC" : "DESC") + ", ts ASC")
-                        .noLeakCheck()
-                        .withPlanContaining(
-                                "Encode sort light",
-                                "keys: [s" + (isAscending ? "" : " desc") + ", ts]",
-                                "PageFrame",
-                                "Row forward scan",
-                                "Interval forward scan on: sorted_symbols"
-                        )
-                        .mutateWith("INSERT INTO sorted_symbols VALUES ('ab', 11, 10), ('', 12, 11)")
-                        .returns(
-                                isAscending ? prefix + suffix : descendingPrefix + descendingSuffix + "\t3\n",
-                                isAscending ? prefix.replace("\t2\n", "\t2\n\t12\n") + "ab\t11\n" + suffix
-                                        : descendingPrefix + "ab\t11\n" + descendingSuffix + "\t12\n\t3\n"
-                        );
-                execute("DROP TABLE sorted_symbols");
+            // The new planner reads the index in the order of the symbol values; the legacy planner sorts the rows.
+            for (boolean isLegacyPlanner : new boolean[]{false, true}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, String.valueOf(isLegacyPlanner));
+                for (int direction = ORDER_ASC; direction <= ORDER_DESC; direction++) {
+                    execute("CREATE TABLE sorted_symbols (s SYMBOL " + (isCached ? "CACHE" : "NOCACHE")
+                            + " INDEX, id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                    execute("""
+                            INSERT INTO sorted_symbols VALUES
+                            ('aa', 1, 0), ('', 2, 1), (NULL, 3, 2), ('a', 4, 3),
+                            ('é', 5, 4), ('中', 6, 5), ('\uE000', 7, 6), ('😀', 8, 7), ('a', 9, 8),
+                            ('outside', 10, '1970-01-02')
+                            """);
+                    boolean isAscending = direction == ORDER_ASC;
+                    String prefix = """
+                            s\tid
+                            \t3
+                            \t2
+                            a\t4
+                            a\t9
+                            aa\t1
+                            """;
+                    String suffix = """
+                            é\t5
+                            中\t6
+                            😀\t8
+                            \uE000\t7
+                            """;
+                    String descendingPrefix = """
+                            s\tid
+                            \uE000\t7
+                            😀\t8
+                            中\t6
+                            é\t5
+                            """;
+                    String descendingSuffix = """
+                            aa\t1
+                            a\t4
+                            a\t9
+                            \t2
+                            """;
+                    final String[] plan = isLegacyPlanner
+                            ? new String[]{
+                            "Encode sort light",
+                            "keys: [s" + (isAscending ? "" : " desc") + ", ts]",
+                            "PageFrame",
+                            "Row forward scan",
+                            "Interval forward scan on: sorted_symbols"
+                    }
+                            : new String[]{
+                            "SortedSymbolIndex",
+                            "Index forward scan on: s",
+                            "symbolOrder: " + (isAscending ? "asc" : "desc"),
+                            "Interval forward scan on: sorted_symbols"
+                    };
+                    assertQuery("SELECT s, id FROM sorted_symbols WHERE ts IN '1970-01-01' ORDER BY s "
+                            + (isAscending ? "ASC" : "DESC") + ", ts ASC")
+                            .noLeakCheck()
+                            .withPlanContaining(plan)
+                            .mutateWith("INSERT INTO sorted_symbols VALUES ('ab', 11, 10), ('', 12, 11)")
+                            .returns(
+                                    isAscending ? prefix + suffix : descendingPrefix + descendingSuffix + "\t3\n",
+                                    isAscending ? prefix.replace("\t2\n", "\t2\n\t12\n") + "ab\t11\n" + suffix
+                                            : descendingPrefix + "ab\t11\n" + descendingSuffix + "\t12\n\t3\n"
+                            );
+                    execute("DROP TABLE sorted_symbols");
+                }
             }
         });
     }

@@ -41,6 +41,7 @@ import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableStructure;
@@ -60,6 +61,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StatefulAtom;
+import io.questdb.cairo.sql.TableDescriptor;
 import io.questdb.cairo.view.ViewState;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
@@ -150,6 +152,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.URISyntaxException;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -160,6 +163,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
@@ -2610,6 +2614,25 @@ public final class TestUtils {
      * counting failures instead reports them as "expected:&lt;0&gt; but was:&lt;3&gt;" -- no message, no stack
      * trace, no failing value.
      */
+    /**
+     * Rewrites the {@code created_by} QuestDB's parquet writer stamps on every footer of a file into one of the same
+     * length, so the file reads as another writer's.
+     */
+    public static void rewriteParquetCreatedBy(String path) throws IOException {
+        final java.nio.file.Path file = Paths.get(path);
+        final byte[] bytes = java.nio.file.Files.readAllBytes(file);
+        final byte[] createdBy = "QuestDB version 9.0".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        boolean isFound = false;
+        for (int i = 0, n = bytes.length - createdBy.length; i <= n; i++) {
+            if (Arrays.equals(bytes, i, i + createdBy.length, createdBy, 0, createdBy.length)) {
+                bytes[i] = 'X';
+                isFound = true;
+            }
+        }
+        Assert.assertTrue("created_by not found", isFound);
+        java.nio.file.Files.write(file, bytes);
+    }
+
     public static void runConcurrently(int threadCount, IntConsumer worker) throws Exception {
         final CyclicBarrier barrier = new CyclicBarrier(threadCount);
         final AtomicReference<Throwable> firstError = new AtomicReference<>();
@@ -2638,6 +2661,55 @@ public final class TestUtils {
      * network pool split by CPU socket runs on its socket's CPUs. A failure on that thread fails the
      * calling test through {@link #rethrowFirst(AtomicReference)}. Linux only.
      */
+    /**
+     * Runs the {@code main} of {@code mainClass} in a JVM of its own, with assertions enabled as the server runs, on the
+     * test classes and the QuestDB classes, and returns what it printed to its standard output once it exited with 0;
+     * its standard error, where QuestDB prints its startup notices, shows only when it fails. A test runs a main when
+     * the classes the JVM has initialized already, as the test's own JVM has, could hide what it checks.
+     */
+    public static String runMainInNewJvm(Class<?> mainClass, String... args) throws Exception {
+        File javaExecutable = new File(new File(System.getProperty("java.home"), "bin"), "java");
+        if (!javaExecutable.exists()) {
+            javaExecutable = new File(javaExecutable.getPath() + ".exe");
+        }
+        final String classPath = Paths.get(mainClass.getProtectionDomain().getCodeSource().getLocation().toURI())
+                + File.pathSeparator
+                + Paths.get(CairoEngine.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        final ArrayList<String> command = new ArrayList<>(List.of(
+                javaExecutable.getAbsolutePath(),
+                "-ea",
+                "--enable-native-access=ALL-UNNAMED",
+                "--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED",
+                "--add-opens=java.base/java.lang=ALL-UNNAMED",
+                "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                "--sun-misc-unsafe-memory-access=allow",
+                "-cp",
+                classPath,
+                mainClass.getName()
+        ));
+        command.addAll(List.of(args));
+        final File outputFile = File.createTempFile(mainClass.getSimpleName(), ".out");
+        final File errorFile = File.createTempFile(mainClass.getSimpleName(), ".err");
+        try {
+            final Process process = new ProcessBuilder(command).redirectOutput(outputFile).redirectError(errorFile).start();
+            try {
+                process.getOutputStream().close();
+                if (!process.waitFor(120, TimeUnit.SECONDS)) {
+                    Assert.fail(mainClass.getName() + " timed out:\n" + java.nio.file.Files.readString(errorFile.toPath(), StandardCharsets.UTF_8));
+                }
+                Assert.assertEquals(java.nio.file.Files.readString(errorFile.toPath(), StandardCharsets.UTF_8), 0, process.exitValue());
+                return java.nio.file.Files.readString(outputFile.toPath(), StandardCharsets.UTF_8);
+            } finally {
+                if (process.isAlive()) {
+                    process.destroyForcibly().onExit().join();
+                }
+            }
+        } finally {
+            Assert.assertTrue(outputFile.delete());
+            Assert.assertTrue(errorFile.delete());
+        }
+    }
+
     public static void runOnOneCpu(LeakProneCode code) throws Exception {
         final int cpu = getThreadAllowedCpus()[0];
         final AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -2738,6 +2810,20 @@ public final class TestUtils {
     public static void setupWorkerPool(WorkerPool workerPool, CairoEngine cairoEngine) throws SqlException {
         WorkerPoolUtils.setupQueryJobs(workerPool, cairoEngine, true);
         WorkerPoolUtils.setupWriterJobs(workerPool, cairoEngine);
+    }
+
+    /**
+     * The descriptor a partition frame factory keeps for the table whose columns {@code metadata} lists.
+     */
+    public static TableDescriptor tableDescriptor(RecordMetadata metadata) {
+        final ObjList<String> columnNames = new ObjList<>(metadata.getColumnCount());
+        boolean hasConvertedColumns = false;
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            final TableColumnMetadata column = metadata.getColumnMetadata(i);
+            columnNames.add(column.getColumnName());
+            hasConvertedColumns |= column.isTypeConverted();
+        }
+        return new TableDescriptor(columnNames, metadata.getTimestampIndex(), metadata.getTimestampType(), hasConvertedColumns);
     }
 
     /**

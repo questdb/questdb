@@ -24,11 +24,25 @@
 
 package io.questdb.griffin.engine.functions.regex;
 
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+
 /**
  * This is tactical implementation of regex match over varchar column.
  * It exploits the ability of a varchar column to return a CharSequence view of the sequence.
  */
 public class MatchVarcharFunctionFactory extends MatchStrFunctionFactory {
+    /**
+     * No NULL argument satisfies it.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.falseOnNull(argValues);
+    }
+
     @Override
     public String getSignature() {
         return "~(ØS)";
