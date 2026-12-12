@@ -1598,6 +1598,10 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
         assertMemoryLeak(() -> {
             ObjList<FuzzTransaction> transactions = new ObjList<>();
             Rnd rnd = generateRandomAndProps();
+            // Disable WAL lag and multi-transaction WAL apply blocks so the native twin and Parquet table
+            // (which never uses WAL lag) commit the same transaction boundaries and agree on column-top preservation.
+            setProperty(PropertyKey.CAIRO_WAL_MAX_LAG_SIZE, 0);
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 0);
             // A requested conversion needs a native partition to convert.
             final double conversionRequestProb = isParquetForced ? 0 : randomParquetConversionRequestProb(rnd);
             boolean createAsParquet = isParquetForced || (conversionRequestProb == 0 && rnd.nextBoolean());
