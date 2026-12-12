@@ -1,6 +1,7 @@
 package io.questdb.griffin.engine.ops;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.DdlListener;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.griffin.SqlCompiler;
@@ -41,19 +42,20 @@ public class GenericDropOperation implements Operation {
     @Override
     public OperationFuture execute(SqlExecutionContext sqlExecutionContext, @Nullable SCSequence eventSubSeq) throws SqlException {
         final CairoEngine engine = sqlExecutionContext.getCairoEngine();
-        final TableToken tableToken = engine.getTableTokenIfExists(entityName);
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            if (compiler.execute(this, sqlExecutionContext)) {
-                switch (operationCode) {
-                    case DROP_TABLE, DROP_MAT_VIEW, DROP_VIEW, DROP_LIVE_VIEW -> {
-                        if (tableToken != null) {
-                            engine.getDdlListener(entityName).onTableOrViewOrMatViewDropped(tableToken);
-                        }
+        switch (operationCode) {
+            case DROP_TABLE, DROP_MAT_VIEW, DROP_VIEW, DROP_LIVE_VIEW -> {
+                final DdlListener ddlListener = engine.getDdlListener(entityName);
+                ddlListener.onTableOrViewOrMatViewDropStarted(entityName);
+                try {
+                    final TableToken tableToken = engine.getTableTokenIfExists(entityName);
+                    if (executeWithCompiler(engine, sqlExecutionContext) && tableToken != null) {
+                        ddlListener.onTableOrViewOrMatViewDropped(tableToken);
                     }
-                    default -> {
-                    }
+                } finally {
+                    ddlListener.onTableOrViewOrMatViewDropFinished(entityName);
                 }
             }
+            default -> executeWithCompiler(engine, sqlExecutionContext);
         }
         return ImmutableDoneOperationFuture.INSTANCE;
     }
@@ -97,5 +99,11 @@ public class GenericDropOperation implements Operation {
         return operationCode == DROP_TABLE
                 && parquetExportTableNamePrefix != null
                 && Chars.startsWith(entityName, parquetExportTableNamePrefix);
+    }
+
+    private boolean executeWithCompiler(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            return compiler.execute(this, sqlExecutionContext);
+        }
     }
 }
