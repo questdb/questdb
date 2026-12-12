@@ -57,6 +57,7 @@ import io.questdb.std.GenericLexer;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.IntObjHashMap;
+import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -282,6 +283,7 @@ final class AggregateBinder implements Mutable {
         }
         final OutputSchema bindingScope = !(aggregate.getChild() instanceof WindowPlan) && expression.type != ExpressionNode.LITERAL
                 && scope.hasReferenceScopeColumns() ? scope.referenceScope() : groupingScope;
+        final int foldedReferenceCount = ctx.functionBinder.getFoldedReferences().size();
         final BoundExpression bound;
         if (expression.type == ExpressionNode.LITERAL && !ctx.functionBinder.isOuterColumn(expression, bindingScope, sourceAlias(source))) {
             final int index = ctx.bindColumnIndex(expression, bindingScope, source);
@@ -292,7 +294,10 @@ final class AggregateBinder implements Mutable {
                     ? ctx.functionBinder.bindValue(expression, bindingScope, sourceAlias(source), cursor.nodes, cursor.columns, context)
                     : ctx.functionBinder.bindValue(expression, bindingScope, sourceAlias(source), context);
         }
+        // A constant key groups every row into one group, as no key does, except over no rows: a key that reads a column
+        // keeps the GROUP BY keyed, so that it returns no row, even when the key folds to a constant.
         if (aggregateScope.isImplicitAggregation && ((bound.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0
+                && !isFoldedColumnRead(bindingScope, foldedReferenceCount)
                 || bound instanceof FunctionExpression call && LogicalPlans.isStableWithinExecution(call)
                 && LogicalPlans.readsOnlyOuterColumns(call) && LogicalPlans.readsOnly(call, bindingScope))) {
             aggregateScope.projectionExpressions.put(expression, bound);
@@ -1259,6 +1264,21 @@ final class AggregateBinder implements Mutable {
             }
         }
         return true;
+    }
+
+    /**
+     * True when a fold dropped a column of {@code scope} from the expressions bound since the binder recorded
+     * {@code foldedReferenceCount} folded references, see {@link FunctionBinder#getFoldedReferences()}: the expression
+     * reads the column although its plan no longer does.
+     */
+    private boolean isFoldedColumnRead(OutputSchema scope, int foldedReferenceCount) {
+        final LongList references = ctx.functionBinder.getFoldedReferences();
+        for (int i = foldedReferenceCount, n = references.size(); i < n; i++) {
+            if (scope.getColumnIndexById(Numbers.decodeHighInt(references.getQuick(i))) >= 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isGroupingSelect(QueryModel model) {

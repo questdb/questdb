@@ -3447,6 +3447,50 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImplicitGroupByKeyFoldedFromColumnStaysKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE empty_t (c1 INT, k SYMBOL)");
+            execute("CREATE TABLE t (c1 INT, k SYMBOL)");
+            execute("INSERT INTO t VALUES (1, 'a'), (2, NULL), (3, 'a')");
+            assertQuery("SELECT ((c1 * (CASE WHEN k IS NULL THEN NULL END)))::VARCHAR AS e0, count() AS a0 FROM empty_t WHERE false")
+                    .returns("e0\ta0\n");
+            assertQuery("SELECT c1 * NULL x, count() FROM empty_t")
+                    .returns("x\tcount\n");
+            assertQuery("SELECT coalesce(c1 * NULL, 5) x, count() FROM empty_t")
+                    .returns("x\tcount\n");
+            assertQuery("SELECT c1 * NULL x, count() FROM t WHERE c1 > 100")
+                    .returns("x\tcount\n");
+            assertQuery("SELECT c1 * NULL x, count() FROM t")
+                    .expectSize()
+                    .returns("""
+                            x\tcount
+                            null\t3
+                            """);
+            assertQuery("SELECT k, c1 * NULL x, count() FROM t ORDER BY k")
+                    .expectSize()
+                    .returns("""
+                            k\tx\tcount
+                            \tnull\t1
+                            a\tnull\t2
+                            """);
+            assertQuery("SELECT 1 x, count() FROM empty_t")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            x\tcount
+                            1\t0
+                            """);
+            assertQuery("SELECT CASE extract(year FROM '2024-01-09'::TIMESTAMP) WHEN -2 THEN 'a' END x, count() FROM empty_t")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            x\tcount
+                            \t0
+                            """);
+        });
+    }
+
+    @Test
     public void testImplicitSymbolKeyOverJoinAndUnion() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE gt (s SYMBOL, k INT)");
