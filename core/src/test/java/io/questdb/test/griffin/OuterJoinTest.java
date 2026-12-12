@@ -854,6 +854,23 @@ public class OuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImpliedKeyNoNullSentinelTypes() throws Exception {
+        // NULL stores as 0 in these types, in every table alike, and the NULL record reads 0 for them, so each row
+        // keeps the partners it has under INT keys, where NULL equals NULL.
+        assertMemoryLeak(() -> {
+            for (String type : new String[]{"BYTE", "SHORT", "CHAR"}) {
+                createImpliedKeyRows(type, type, type);
+                assertImpliedKeyNullExtension();
+                execute("DROP TABLE ik_a");
+                execute("DROP TABLE ik_a2");
+                execute("DROP TABLE ik_b");
+                execute("DROP TABLE ik_b2");
+                execute("DROP TABLE ik_c");
+            }
+        });
+    }
+
+    @Test
     public void testImpliedKeyNullExtensionInBothHashJoinFactories() throws Exception {
         assertMemoryLeak(() -> {
             createImpliedKeyRows();

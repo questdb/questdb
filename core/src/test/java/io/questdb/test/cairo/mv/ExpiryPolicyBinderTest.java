@@ -245,6 +245,24 @@ public class ExpiryPolicyBinderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInvalidPatternIsRejectedAsAReadRejectsIt() throws Exception {
+        // The policy binds without building its functions, so a pattern a read cannot compile has to fail the bind.
+        assertMemoryLeak(() -> {
+            createTable();
+            try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("t")); SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (String predicate : new String[]{"s ~ '['", "vc ~ '['", "k ~ '['", "s ~ '[' OR i > 1", "NOT (vc ~ '(')"}) {
+                    final SqlException readError = Assert.assertThrows(predicate, SqlException.class,
+                            () -> select("SELECT * FROM t WHERE " + predicate).close());
+                    final String expected = "invalid EXPIRE ROWS predicate: " + readError.getFlyweightMessage();
+                    for (String viewName : new String[]{null, "t"}) {
+                        assertRejected(compiler, metadata, viewName, predicate, expected);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testKeepFilterIsTheParseOfTheReadText() throws Exception {
         // DDL negates the parsed policy where a read parses NOT (<policy>), and the read path pushes either negation
         // down the same way, so both bind the same filter.

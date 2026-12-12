@@ -28,7 +28,6 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.RowExpiryUtil;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.ExpiryPolicyParser;
 import io.questdb.griffin.ExpiryValidationResult;
@@ -52,7 +51,6 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Uuid;
-import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.TestOnly;
 
@@ -194,53 +192,26 @@ public final class ExpiryPolicyBinder implements Mutable {
     /**
      * Fast-path support for the row-expiry cleanup job, see {@link io.questdb.griffin.SqlCompiler#expiryTimestampThreshold}:
      * the threshold {@code T} of {@code <ts> < T}, {@code <ts> <= T}, {@code T > <ts>} or {@code T >= <ts>} on the
-     * designated timestamp, in the unit of that column, when {@code T} references no column, or
-     * {@link Numbers#LONG_NULL} for any other shape. A failure to parse, bind or evaluate the threshold throws, and
-     * the caller reads it as no threshold.
-     * <p>
-     * A partition floor uses the unit of the column, but a {@code now()}-based T is in micros, so
-     * {@link #toTimestampUnit} converts T into the unit of the column. That conversion rounds T DOWN. A smaller T can
-     * only make the set of fully expired partitions smaller, so the job never drops a partition that holds a live row.
-     * A conversion that overflows throws.
+     * designated timestamp, when {@code T} references no column, or null for any other shape. The caller binds and
+     * evaluates the threshold. A failure to parse the predicate throws, and the caller reads it as no threshold.
      */
-    public long timestampThreshold(
+    public ExpressionNode timestampThresholdNode(
             RecordMetadata metadata,
             CharSequence predicate,
             CharSequence timestampColumn,
-            SqlParserCallback parserCallback,
-            SqlExecutionContext executionContext
+            SqlParserCallback parserCallback
     ) throws SqlException {
         if (timestampColumn == null) {
-            return Numbers.LONG_NULL;
+            return null;
         }
         final int tsIndex = metadata.getColumnIndexQuiet(timestampColumn);
-        if (tsIndex < 0) {
-            return Numbers.LONG_NULL;
-        }
-        final int tsType = metadata.getColumnType(tsIndex);
-        if (!ColumnType.isTimestamp(tsType)) {
-            return Numbers.LONG_NULL;
+        if (tsIndex < 0 || !ColumnType.isTimestamp(metadata.getColumnType(tsIndex))) {
+            return null;
         }
         // The threshold is that of the expire-old direction the monotonicity classifier proves, under the same
         // resolution of the timestamp's spelling: the cleanup job takes the bounds fast path for every policy the
         // classifier proves monotonic, rather than fall to the survivor scan with the SKIP generation cache on.
-        final ExpressionNode thresholdNode = thresholdNode(policyParser.parseExpression(predicate, parserCallback), metadata,
-                timestampColumn, true);
-        if (thresholdNode == null) {
-            return Numbers.LONG_NULL;
-        }
-        try (Function f = statementExpressionBinder.bindStatementExpression(thresholdNode, metadata, ColumnType.UNDEFINED, executionContext)) {
-            if (f == null || !ColumnType.isTimestamp(f.getType()) || !(f.isConstant() || f.isRuntimeConstant())) {
-                return Numbers.LONG_NULL;
-            }
-            f.init(null, executionContext);
-            final long threshold = f.getTimestamp(null);
-            if (threshold == Numbers.LONG_NULL) {
-                return Numbers.LONG_NULL; // a NULL T expires no row, and the survivor scan gives the same result
-            }
-            // Math.multiplyExact throws on overflow, and the caller turns that into "no fast path".
-            return toTimestampUnit(threshold, f.getType(), tsType);
-        }
+        return thresholdNode(policyParser.parseExpression(predicate, parserCallback), metadata, timestampColumn, true);
     }
 
     /**
@@ -631,22 +602,6 @@ public final class ExpiryPolicyBinder implements Mutable {
         return hasNode(threshold, IS_ROW_VALUE) ? null : threshold;
     }
 
-    // Converts an expiry threshold from the unit of the expression that produced it into the unit of the
-    // designated timestamp column, so the caller can compare it against a partition floor. Rounds DOWN, so
-    // the result is never above the exact threshold. A smaller threshold can only make the set of fully
-    // expired partitions smaller, so the job never drops a partition that holds a live row. The remainder
-    // that the rounding discards is smaller than one unit of the column, so at most one partition takes the
-    // survivor scan, or waits for a later sweep. Math.multiplyExact throws on overflow, and the caller reads
-    // that as "no fast path".
-    private static long toTimestampUnit(long timestamp, int fromType, int toType) {
-        if (fromType == toType) {
-            return timestamp;
-        }
-        return ColumnType.isTimestampNano(toType)
-                ? Math.multiplyExact(timestamp, Micros.MICRO_NANOS)
-                : Math.floorDiv(timestamp, Micros.MICRO_NANOS);
-    }
-
     /**
      * Parses and binds the strict form of the keep-rows expression, {@link RowExpiryUtil#appendKeepCase}, and refuses
      * the policy when that fails. Its type rules refuse a cross-type equality such as {@code s = 12345} on a
@@ -681,11 +636,7 @@ public final class ExpiryPolicyBinder implements Mutable {
             SqlExecutionContext executionContext
     ) throws SqlException {
         try {
-            try (Function ignored = statementExpressionBinder.bindStatementExpression(
-                    policyParser.parseKeepCase(predicate, parserCallback), metadata, ColumnType.UNDEFINED, executionContext
-            )) {
-                // binding and closing validate the strict form
-            }
+            statementExpressionBinder.bindStatementExpressionType(policyParser.parseKeepCase(predicate, parserCallback), metadata, executionContext);
             // A bare <column> = <constant> has to compare values of one kind. A number compared with a text column
             // reads each value as a number, and every value that spells no number as NULL. Text
             // compared with a numeric, CHAR or UUID column has to be a value of the column: otherwise it matches no
@@ -698,10 +649,7 @@ public final class ExpiryPolicyBinder implements Mutable {
                 final int columnIndex = resolveColumnIndex(metadata, column.token);
                 if (columnIndex > -1) {
                     final int columnType = metadata.getColumnType(columnIndex);
-                    final int constantType;
-                    try (Function f = statementExpressionBinder.bindStatementExpression(constant, metadata, ColumnType.UNDEFINED, executionContext)) {
-                        constantType = f.getType();
-                    }
+                    final int constantType = statementExpressionBinder.bindStatementExpressionType(constant, metadata, executionContext);
                     final boolean isTextConstant = ColumnType.isStringyType(constantType) || ColumnType.isSymbol(constantType) || constantType == ColumnType.CHAR;
                     if (ColumnType.isSymbol(columnType) || ColumnType.isVarcharOrString(columnType)) {
                         if (!isTextConstant && constantType != ColumnType.NULL) {
@@ -743,12 +691,12 @@ public final class ExpiryPolicyBinder implements Mutable {
      * threshold binds on its own rather than being read from the bound predicate, where the comparison may fold
      * a NULL operand away together with the comparison.
      * <p>
-     * Only {@link Function#isConstant()} counts. A runtime constant such as {@code now() - c} evaluates
+     * Only a threshold that binds to a constant counts. A runtime constant such as {@code now() - c} evaluates
      * against whatever clock this DDL happens to see, so a non-NULL answer now says nothing about a read
      * a month later; a NULL there reads as a comparison that holds for no row, so the read keeps every row.
      * <p>
-     * {@link #timestampThreshold} evaluates a threshold too but cannot stand in for this: it
-     * returns {@code LONG_NULL} for a dozen unrelated reasons - no designated timestamp, the opposite
+     * {@link io.questdb.griffin.SqlCompiler#expiryTimestampThreshold} evaluates a threshold too but cannot stand in for
+     * this: it returns {@code LONG_NULL} for a dozen unrelated reasons - no designated timestamp, the opposite
      * comparison direction, a non-timestamp threshold type - so it cannot tell a NULL threshold from a
      * shape it simply does not handle.
      */

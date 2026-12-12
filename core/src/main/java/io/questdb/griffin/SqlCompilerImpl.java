@@ -821,12 +821,17 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     /**
      * Fast-path support for the row-expiry cleanup job: the threshold {@code T} of {@code <ts> < T}, {@code <ts> <= T},
      * {@code T > <ts>} or {@code T >= <ts>} on the designated timestamp, in the unit of that column, when {@code T}
-     * references no column, see {@link ExpiryPolicyBinder#timestampThreshold}. The cleanup then classifies a whole
+     * references no column, see {@link ExpiryPolicyBinder#timestampThresholdNode}. The cleanup then classifies a whole
      * partition from its {@code [floor, nextFloor)} bounds, with no survivor scan: a partition fully below T has only
      * expired rows (DROP), and a partition fully above T has none (SKIP). Returns {@link Numbers#LONG_NULL} for any other
      * shape (custom or compound predicate, a {@code T < ts} / {@code ts > T} "keep-old" shape, non-constant T) or on any
      * parse/bind/eval issue, which makes the caller fall back to the scan, so this is purely an optimisation and never
      * affects correctness.
+     * <p>
+     * A partition floor uses the unit of the column, but a {@code now()}-based T is in micros, so
+     * {@link #toTimestampUnit} converts T into the unit of the column. That conversion rounds T DOWN. A smaller T can
+     * only make the set of fully expired partitions smaller, so the job never drops a partition that holds a live row.
+     * A conversion that overflows reads as no threshold.
      */
     @Override
     public long expiryTimestampThreshold(
@@ -837,7 +842,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     ) {
         try {
             clear();
-            return planner.getExpiryPolicyBinder().timestampThreshold(metadata, predicate, timestampColumn, this, executionContext);
+            final ExpressionNode thresholdNode = planner.getExpiryPolicyBinder().timestampThresholdNode(metadata, predicate, timestampColumn, this);
+            if (thresholdNode == null) {
+                return Numbers.LONG_NULL;
+            }
+            try (Function threshold = planner.bindStatementExpression(thresholdNode, metadata, ColumnType.UNDEFINED, executionContext)) {
+                if (threshold == null || !ColumnType.isTimestamp(threshold.getType()) || !(threshold.isConstant() || threshold.isRuntimeConstant())) {
+                    return Numbers.LONG_NULL;
+                }
+                threshold.init(null, executionContext);
+                final long value = threshold.getTimestamp(null);
+                if (value == Numbers.LONG_NULL) {
+                    return Numbers.LONG_NULL; // a NULL T expires no row, and the survivor scan gives the same result
+                }
+                return toTimestampUnit(value, threshold.getType(), metadata.getColumnType(metadata.getColumnIndexQuiet(timestampColumn)));
+            }
         } catch (Exception e) {
             return Numbers.LONG_NULL; // any issue -> no fast path; the caller scans (still correct)
         }
@@ -1885,6 +1904,22 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     private static SqlException tooManyRetries(int position, TableReferenceOutOfDateException e) {
         return SqlException.position(position).put("too many ").put(e.getFlyweightMessage());
+    }
+
+    // Converts an expiry threshold from the unit of the expression that produced it into the unit of the
+    // designated timestamp column, so the caller can compare it against a partition floor. Rounds DOWN, so
+    // the result is never above the exact threshold. A smaller threshold can only make the set of fully
+    // expired partitions smaller, so the job never drops a partition that holds a live row. The remainder
+    // that the rounding discards is smaller than one unit of the column, so at most one partition takes the
+    // survivor scan, or waits for a later sweep. Math.multiplyExact throws on overflow, and the caller reads
+    // that as "no fast path".
+    private static long toTimestampUnit(long timestamp, int fromType, int toType) {
+        if (fromType == toType) {
+            return timestamp;
+        }
+        return ColumnType.isTimestampNano(toType)
+                ? Math.multiplyExact(timestamp, Micros.MICRO_NANOS)
+                : Math.floorDiv(timestamp, Micros.MICRO_NANOS);
     }
 
     /**

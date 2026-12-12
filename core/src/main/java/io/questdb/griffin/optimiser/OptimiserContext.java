@@ -32,7 +32,6 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TableFunctionSources;
-import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -153,7 +152,7 @@ final class OptimiserContext implements Mutable {
         final ColumnExpression column = column(output, columnId, position);
         final int type = column.getDataType();
         return bindCall("=", position, column, ColumnType.isNoNullSentinelFixedType(type)
-                ? callBinder.constant(Constants.getNullConstant(type), position)
+                ? planNodes.constants.next().ofNullOfType(type, position)
                 : planNodes.constants.next().ofNull(position), output);
     }
 
