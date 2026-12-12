@@ -57,8 +57,10 @@ public class TimestampFloorFunctionFactory implements FunctionFactory, Monotonic
             BindCallContext bindContext
     ) throws SqlException {
         final CharSequence str = ((ConstantExpression) args.getQuick(0)).getStr();
-        final char c = stride(str) > 0 ? unit(str) : 1;
+        final int stride = stride(str);
+        final char c = stride > 0 ? unit(str) : 1;
         unitName(c, str, argPositions.getQuick(0));
+        TimestampFloorFunctions.validateStride(ColumnType.getImplicitTimestampType(args.getQuick(1).getDataType()), stride, c, argPositions.getQuick(0));
         return null;
     }
 

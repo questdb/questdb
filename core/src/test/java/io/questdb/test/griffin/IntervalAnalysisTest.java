@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.IntervalAnalysis;
 import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.model.RuntimeIntervalModel;
@@ -42,6 +43,7 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.std.LongList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -242,6 +244,8 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             "ts IN '2024-01-02' AND ts BETWEEN '2024-01-01' AND '2024-01-03'",
     };
 
+    // a stride whose buckets exceed the timestamp range fails to bind
+    private static final Object REJECTED = new Object();
     private static final Object[][] TIMESTAMP_ORDER = {
             // call, micro, nano; null where binding replaces the call by its argument
             {"timestamp_floor('1h', ts)", true, true},
@@ -252,9 +256,9 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             {"timestamp_floor('1y', ts)", true, true},
             {"timestamp_floor('10n', ts)", false, true},
             {"timestamp_floor('106751d', ts)", true, true},
-            {"timestamp_floor('106752d', ts)", true, false},
-            {"timestamp_floor('106751991d', ts)", true, false},
-            {"timestamp_floor('106751992d', ts)", false, false},
+            {"timestamp_floor('106752d', ts)", true, REJECTED},
+            {"timestamp_floor('106751991d', ts)", true, REJECTED},
+            {"timestamp_floor('106751992d', ts)", REJECTED, REJECTED},
             {"timestamp_floor('1h', ts, '2024-01-01T00:30:00.000000Z')", true, true},
             {"timestamp_floor('1h', ts, '1969-12-31T23:00:00.000000Z')", false, false},
             {"timestamp_floor('1w', ts, '2024-01-01T00:00:00.000000Z')", true, true},
@@ -342,6 +346,16 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
                             bindVariableService.setInt(0, 1);
                         } else {
                             bindVariableService.setStr(0, "+01:00");
+                        }
+                        if (row[i + 1] == REJECTED) {
+                            try {
+                                compiler.compile(sql, sqlExecutionContext);
+                                Assert.fail(sql);
+                            } catch (SqlException e) {
+                                Assert.assertEquals(sql, sql.indexOf('\''), e.getPosition());
+                                TestUtils.assertContains(e.getFlyweightMessage(), "stride is out of range for the timestamp type");
+                            }
+                            continue;
                         }
                         try (RecordCursorFactory ignore = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
                             final FunctionExpression projected = projectedCall(compiler.getPlanForTesting(), "e");

@@ -147,6 +147,16 @@ public class TimestampCeilFloorFunctionFactoryTest extends BaseFunctionFactoryTe
     }
 
     @Test
+    public void testFloorStrideRange() throws Exception {
+        assertStrideRange("TIMESTAMP", 'd', 86_400_000_000L);
+        assertStrideRange("TIMESTAMP", 'w', 604_800_000_000L);
+        assertStrideRange("TIMESTAMP_NS", 'm', 60_000_000_000L);
+        assertStrideRange("TIMESTAMP_NS", 'h', 3_600_000_000_000L);
+        assertStrideRange("TIMESTAMP_NS", 'd', 86_400_000_000_000L);
+        assertStrideRange("TIMESTAMP_NS", 'w', 604_800_000_000_000L);
+    }
+
+    @Test
     public void testSimple() throws Exception {
         assertMemoryLeak(
                 () -> {
@@ -337,6 +347,33 @@ public class TimestampCeilFloorFunctionFactoryTest extends BaseFunctionFactoryTe
         @Override
         public long getTimestamp(int col) {
             return value;
+        }
+    }
+
+    private void assertStrideRange(String type, char unit, long width) throws Exception {
+        final long maxStride = Long.MAX_VALUE / width;
+        final long bucket = maxStride * width;
+        // Monday 1969-12-29, three days before the epoch, starts the calendar weeks and the FROM grid
+        final long monday = -3 * 86_400 * ("TIMESTAMP_NS".equals(type) ? 1_000_000_000L : 1_000_000L);
+        final long calendarOrigin = unit == 'w' ? monday : 0;
+        final String ts = "(-1L)::" + type;
+        assertQuery("SELECT timestamp_floor('" + maxStride + unit + "', " + ts + ")::LONG a, "
+                + "timestamp_floor('" + maxStride + unit + "', " + ts + ", '1969-12-29')::LONG b, "
+                + "timestamp_floor('" + maxStride + unit + "', " + ts + ", null, '00:00', 'UTC')::LONG c")
+                .expectSize()
+                .returns("a\tb\tc\n"
+                        + (calendarOrigin + Math.floorDiv(-1 - calendarOrigin, bucket) * bucket) + '\t'
+                        + (monday + Math.floorDiv(-1 - monday, bucket) * bucket) + '\t'
+                        + (calendarOrigin + Math.floorDiv(-1 - calendarOrigin, bucket) * bucket) + '\n');
+        final String tooLarge = "'" + (maxStride + 1) + unit + "'";
+        final String message = "stride is out of range for the timestamp type [stride=" + (maxStride + 1) + ", max=" + maxStride + ']';
+        for (String sql : new String[]{
+                "SELECT timestamp_floor(" + tooLarge + ", " + ts + ")",
+                "SELECT timestamp_floor(" + tooLarge + ", " + ts + ", '1969-12-29')",
+                "SELECT timestamp_floor(" + tooLarge + ", " + ts + ", null, '00:00', 'UTC')",
+                "SELECT timestamp_floor_utc(" + tooLarge + ", " + ts + ", null, '00:00', 'Europe/Berlin')"
+        }) {
+            assertException(sql, sql.indexOf('\''), message);
         }
     }
 }

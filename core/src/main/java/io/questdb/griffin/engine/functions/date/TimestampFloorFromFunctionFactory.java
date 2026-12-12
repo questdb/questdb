@@ -61,8 +61,9 @@ public class TimestampFloorFromFunctionFactory implements FunctionFactory, Monot
     ) throws SqlException {
         final CharSequence str = ((ConstantExpression) args.getQuick(0)).getStr();
         final int unitPos = argPositions.getQuick(0);
-        CommonUtils.getStrideMultiple(str, unitPos);
-        CommonUtils.getStrideUnit(str, unitPos);
+        final int stride = CommonUtils.getStrideMultiple(str, unitPos);
+        final char unit = CommonUtils.getStrideUnit(str, unitPos);
+        TimestampFloorFunctions.validateStride(ColumnType.getImplicitTimestampType(args.getQuick(1).getDataType()), stride, unit, unitPos);
         return null;
     }
 

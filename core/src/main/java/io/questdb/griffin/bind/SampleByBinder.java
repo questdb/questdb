@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
@@ -292,6 +293,26 @@ final class SampleByBinder {
             throw SqlException.$(expression.getPosition(), message);
         }
         validateConvertible(expression, type, message);
+    }
+
+    /**
+     * Fails a SAMPLE BY period literal whose stride of a fixed-width unit exceeds the timestamp range, as a sample
+     * value, the error the sampler raises with a fill. A literal that does not parse, or names no fixed-width unit, is
+     * left to the bucket's floor, which reports it.
+     */
+    private static void validateSampleByStride(ExpressionNode period, int timestampType) throws SqlException {
+        final long stride;
+        try {
+            stride = TimestampSamplerFactory.parsePeriodStride(period.token, period.position);
+        } catch (SqlException e) {
+            return;
+        }
+        final int unitIndex = TimestampSamplerFactory.periodUnitIndex(period.token);
+        final char unit = period.token.charAt(unitIndex);
+        final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+        if (stride > 0 && driver.getMaxUnitValue(unit) > 0) {
+            TimestampSamplerFactory.getSampleByInstance(driver, stride, unit, period.position + unitIndex);
+        }
     }
 
     /**
@@ -1058,6 +1079,9 @@ final class SampleByBinder {
         assert from == null || from instanceof ConstantExpression : "a FROM other than a constant literal requires the SAMPLE BY cursor";
         final BoundExpression origin = from == null ? ctx.planNodes.constants.next().ofNull(period.position)
                 : isSubDay && timezone != null ? bindSampleByUtc(from, timezone, timestampType, executionContext) : from;
+        // a stride too large for the sampler fails as a sample value, as it does with a fill, before the bucket floors
+        // on it and fails as a stride
+        validateSampleByStride(period, timestampType);
         final ObjList<BoundExpression> arguments = ctx.functionBinder.getCallArguments();
         final int base = arguments.size();
         arguments.add(ctx.planNodes.constants.next().ofString(Chars.toString(period.token), period.position).markLiteral(null));

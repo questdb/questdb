@@ -121,10 +121,12 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
     ) throws SqlException {
         final CharSequence unitStr = ((ConstantExpression) args.getQuick(0)).getStr();
         final int unitPos = argPositions.getQuick(0);
-        CommonUtils.getStrideMultiple(unitStr, unitPos);
+        final int stride = CommonUtils.getStrideMultiple(unitStr, unitPos);
         final char unit = CommonUtils.getStrideUnit(unitStr, unitPos);
         validateUnit(unit, unitPos);
-        final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(ColumnType.getImplicitTimestampType(args.getQuick(1).getDataType()));
+        final int timestampType = ColumnType.getImplicitTimestampType(args.getQuick(1).getDataType());
+        TimestampFloorFunctions.validateStride(timestampType, stride, unit, unitPos);
+        final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(timestampType);
         final BoundExpression offsetArg = args.getQuick(3);
         final int offsetPos = argPositions.getQuick(3);
         if (offsetArg instanceof ConstantExpression offsetConst) {

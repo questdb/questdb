@@ -29,6 +29,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -42,6 +43,19 @@ import io.questdb.std.Numbers;
 final class TimestampFloorFunctions {
 
     private TimestampFloorFunctions() {
+    }
+
+    /**
+     * Rejects a stride whose buckets, the stride times the width of the unit, exceed the long range of the
+     * timestamp type, so that no floor multiplies them into a wrapped width. Calendar units have no fixed width and
+     * take any stride.
+     */
+    static void validateStride(int timestampType, int stride, char unit, int position) throws SqlException {
+        final long maxStride = ColumnType.getTimestampDriver(timestampType).getMaxUnitValue(unit);
+        if (maxStride > 0 && stride > maxStride) {
+            throw SqlException.position(position).put("stride is out of range for the timestamp type [stride=").put(stride)
+                    .put(", max=").put(maxStride).put(']');
+        }
     }
 
     static int invertFloor(Interval io, TimestampDriver timestampDriver, String unit) {
