@@ -105,11 +105,15 @@ final class HashJoinGroupByFactoryGenerator {
 
     /**
      * Gates the input on the runtime constant the ordinary plan evaluates over the join: a false gate serves no page
-     * frames, so the operator aggregates no rows, and an aggregate without keys still returns its row.
+     * frames, so the operator aggregates no rows, and an aggregate without keys still returns its row. The frame owns
+     * the input from {@code mark} on and owns the gated input in its place once this returns; until then it owns both.
      */
-    private RecordCursorFactory gate(BoundExpression gate, RecordCursorFactory input, OutputSchema output,
-                                     SqlExecutionContext executionContext) throws SqlException {
-        return new RuntimeConstGateRecordCursorFactory(input, instantiator.instantiate(gate, output, executionContext));
+    private RecordCursorFactory gate(GenerationFrame frame, int mark, BoundExpression gate, RecordCursorFactory input,
+                                     OutputSchema output, SqlExecutionContext executionContext) throws SqlException {
+        final Function filter = frame.own(instantiator.instantiate(gate, output, executionContext));
+        frame.untrack(mark, filter);
+        frame.untrack(mark, input);
+        return frame.own(new RuntimeConstGateRecordCursorFactory(input, filter));
     }
 
     private AsyncHashJoinGroupByRecordCursorFactory generateOrientation(GenerationFrame frame, HashJoinAggregation hashJoin,
@@ -155,10 +159,8 @@ final class HashJoinGroupByFactoryGenerator {
                 final AsyncFilterContext probeContext = frame.own(filterContext(probeFilter, workers));
                 final AsyncFilterContext buildContext = frame.own(filterContext(buildFilter, workers));
                 if (gate != null) {
-                    frame.untrack(mark, probe);
-                    probe = frame.own(gate(gate, probe, hashJoin.getProbeOutput(), executionContext));
-                    frame.untrack(mark, build);
-                    build = frame.own(gate(gate, build, buildInput, executionContext));
+                    probe = gate(frame, mark, gate, probe, hashJoin.getProbeOutput(), executionContext);
+                    build = gate(frame, mark, gate, build, buildInput, executionContext);
                 }
                 frame.commitResources(mark);
                 factory = new AsyncHashJoinGroupByRecordCursorFactory(executionContext.getCairoEngine(), probe, build,
