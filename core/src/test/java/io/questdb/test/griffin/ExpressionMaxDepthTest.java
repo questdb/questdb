@@ -114,6 +114,11 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
             assertExceptionNoLeakCheck(consumer, consumer.indexOf("l.c"), "expression is too deeply nested [max=6]");
             final String condition = "SELECT a.k, l.c FROM a LEFT JOIN LATERAL (SELECT count(*) c FROM b WHERE b.k = a.k) l ON l.c" + " + 1".repeat(5) + " > 0";
             assertExceptionNoLeakCheck(condition, condition.lastIndexOf('>'), "expression is too deeply nested [max=6]");
+            // over no rows, the count in the expression reads coalesce(c, 0), as deep as the count(*) call it replaces
+            assertRowsOnly(
+                    "SELECT a.k, l.c FROM a LEFT JOIN LATERAL (SELECT count(*)" + " + 1".repeat(5) + " c FROM b WHERE b.k = a.k) l ON true",
+                    "k\tc\n1\t7\n2\t6\n3\t5\n"
+            );
             assertRowsOnly("SELECT a.k, l.c FROM a CROSS JOIN LATERAL (SELECT count(*) c FROM b WHERE b.k = a.k) l", "k\tc\n1\t2\n2\t1\n3\t0\n");
         });
     }
@@ -373,27 +378,6 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testNestedCallsPastLimit() throws Exception {
-        assertMemoryLeak(() -> {
-            createTable();
-            assertExceptionNoLeakCheck("SELECT " + nest("abs(", "x", ")", MAX_DEPTH + 1) + " FROM t", 7, TOO_DEEP);
-            assertExceptionNoLeakCheck("SELECT x FROM t WHERE " + nest("NOT ", "b", "", MAX_DEPTH + 1), 22, TOO_DEEP);
-            assertRowsOnly("SELECT abs(x) y FROM t", "y\n1\n2\n3\n");
-        });
-    }
-
-    @Test
-    public void testMixedChainPastLimit() throws Exception {
-        assertMemoryLeak(() -> {
-            createTable();
-            // AND and OR alternate, so regrouping finds no chain of one operator to flatten
-            final String pastLimit = alternatingChain(MAX_DEPTH + 2);
-            assertExceptionNoLeakCheck("SELECT x FROM t WHERE " + pastLimit, 22 + alternatingOperatorOffset(pastLimit, MAX_DEPTH + 1), TOO_DEEP);
-            runOnWorkerStack(() -> assertRowsOnly("SELECT x FROM t WHERE " + alternatingChain(MAX_DEPTH), "x\n1\n3\n"));
-        });
-    }
-
-    @Test
     public void testLongChainsRegrouped() throws Exception {
         assertMemoryLeak(() -> {
             execute("""
@@ -450,6 +434,27 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMixedChainPastLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            // AND and OR alternate, so regrouping finds no chain of one operator to flatten
+            final String pastLimit = alternatingChain(MAX_DEPTH + 2);
+            assertExceptionNoLeakCheck("SELECT x FROM t WHERE " + pastLimit, 22 + alternatingOperatorOffset(pastLimit, MAX_DEPTH + 1), TOO_DEEP);
+            runOnWorkerStack(() -> assertRowsOnly("SELECT x FROM t WHERE " + alternatingChain(MAX_DEPTH), "x\n1\n3\n"));
+        });
+    }
+
+    @Test
+    public void testNestedCallsPastLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            assertExceptionNoLeakCheck("SELECT " + nest("abs(", "x", ")", MAX_DEPTH + 1) + " FROM t", 7, TOO_DEEP);
+            assertExceptionNoLeakCheck("SELECT x FROM t WHERE " + nest("NOT ", "b", "", MAX_DEPTH + 1), 22, TOO_DEEP);
+            assertRowsOnly("SELECT abs(x) y FROM t", "y\n1\n2\n3\n");
+        });
+    }
+
+    @Test
     public void testParentheses() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
@@ -466,6 +471,33 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
             assertExceptionNoLeakCheck("SELECT " + chain("x", " + ", MAX_DEPTH + 2) + " FROM t", position, TOO_DEEP);
             runOnWorkerStack(() -> assertExceptionNoLeakCheck("SELECT " + chain("x", " + ", 5_000) + " FROM t", position, TOO_DEEP));
             assertRowsOnly("SELECT x + x y FROM t", "y\n2\n-4\n6\n");
+        });
+    }
+
+    @Test
+    public void testWindowCallsPastLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            final String unary = "SELECT x, sum(x) OVER (PARTITION BY " + nest("abs(", "x", ")", MAX_DEPTH + 1) + ") FROM t";
+            assertExceptionNoLeakCheck(unary, unary.indexOf("abs("), TOO_DEEP);
+            final String variadic = "SELECT x, sum(x) OVER (PARTITION BY coalesce(x, x, " + chain("x", " + ", MAX_DEPTH + 1) + ")) FROM t";
+            assertExceptionNoLeakCheck(variadic, variadic.indexOf("coalesce"), TOO_DEEP);
+            final String declared = "DECLARE @a := " + chain("x", " + ", 601) + " SELECT coalesce(x, x, @a + " + chain("x", " + ", MAX_DEPTH - 600) + ") FROM t";
+            assertExceptionNoLeakCheck(declared, declared.indexOf("coalesce"), TOO_DEEP);
+            runOnWorkerStack(() -> {
+                assertRowsOnly(
+                        "SELECT x, sum(x) OVER (PARTITION BY " + nest("abs(", "x", ")", MAX_DEPTH) + ") y FROM t",
+                        "x\ty\n1\t1.0\n-2\t-2.0\n3\t3.0\n"
+                );
+                assertRowsOnly(
+                        "SELECT x, sum(x) OVER (PARTITION BY coalesce(x, x, " + chain("x", " + ", MAX_DEPTH) + ")) y FROM t",
+                        "x\ty\n1\t1.0\n-2\t-2.0\n3\t3.0\n"
+                );
+                assertRowsOnly(
+                        "DECLARE @a := " + chain("x", " + ", 601) + " SELECT coalesce(x, x, @a + " + chain("x", " + ", MAX_DEPTH - 601) + ") y FROM t",
+                        "y\n1\n-2\n3\n"
+                );
+            });
         });
     }
 
