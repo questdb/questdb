@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -102,6 +103,7 @@ public class AsyncFilter implements QuietCloseable {
         ObjList<SelectivityStats> stats = null;
         if (slotCount > 0) {
             try {
+                assert GenerationFault.FILTER_STATS.isClear();
                 stats = new ObjList<>(slotCount);
                 for (int i = 0; i < slotCount; i++) {
                     stats.extendAndSet(i, new SelectivityStats());

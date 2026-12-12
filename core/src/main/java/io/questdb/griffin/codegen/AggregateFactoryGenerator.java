@@ -40,6 +40,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.async.PageFrameReduceTaskFactory;
 import io.questdb.griffin.FunctionInstantiator;
+import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.LimitBounds;
@@ -1256,6 +1257,7 @@ public final class AggregateFactoryGenerator {
                 functions.add(new CountVectorAggregateFunction(keyKind));
             }
             for (int i = 0, n = functions.size(); i < n; i++) {
+                assert GenerationFault.VECTOR_TYPES.isClear();
                 functions.getQuick(i).pushValueTypes(columnTypes);
             }
         } catch (Throwable th) {

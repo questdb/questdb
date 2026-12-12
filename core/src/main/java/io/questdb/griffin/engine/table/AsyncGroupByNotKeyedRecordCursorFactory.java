@@ -43,6 +43,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.async.UnorderedPageFrameReducer;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
+import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -106,6 +107,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
 
             // Compute batch eligibility for each group by function.
             final RecordMetadata baseMetadata = base.getMetadata();
+            assert GenerationFault.GROUP_BY_BATCH.isClear();
             final int[] batchColumnIndexes = new int[groupByFunctions.size()];
             boolean hasBatchFunctions = false;
             for (int i = 0, n = groupByFunctions.size(); i < n; i++) {

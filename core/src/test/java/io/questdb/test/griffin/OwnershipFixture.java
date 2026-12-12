@@ -219,7 +219,7 @@ final class OwnershipFixture implements AutoCloseable {
                 final Throwable thrown = Assert.assertThrows(Throwable.class, () -> compiler.compile(sql, context));
                 if (isLongInstantiationFaultRaised) {
                     if (!(thrown instanceof FlyweightMessageContainer container)
-                            || !Chars.contains(container.getFlyweightMessage(), LONG_INSTANTIATION_FAULT)) {
+                            || !Chars.equals(container.getFlyweightMessage(), "exception in function factory: " + LONG_INSTANTIATION_FAULT)) {
                         throw new AssertionError("injected failure was masked at instantiation " + call, thrown);
                     }
                     assertCloseFailuresSuppressed(thrown);

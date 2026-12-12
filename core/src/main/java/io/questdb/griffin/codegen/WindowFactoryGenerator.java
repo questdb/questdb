@@ -48,6 +48,7 @@ import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionResolver;
+import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.RecordComparator;
@@ -476,6 +477,7 @@ final class WindowFactoryGenerator {
         final boolean isMonotone = LiveViewCheckpointFunctionCompiler.isAnchorMonotone(spec.getAnchor(), input);
         final Function function = functionInstantiator.instantiate(spec.getAnchor(), input, inputMetadata, executionContext);
         try {
+            assert GenerationFault.WINDOW_ANCHOR.isClear();
             return new LiveViewAnchor(Chars.toString(spec.getWindowName()), function, partitionColumnIndexes, isMonotone, checkpointPlan);
         } catch (Throwable th) {
             Misc.free(function, th);

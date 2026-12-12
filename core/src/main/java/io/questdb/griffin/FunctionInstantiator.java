@@ -668,10 +668,14 @@ public final class FunctionInstantiator implements Mutable {
             final Function function = instantiateSubquery(cursor, input, executionContext);
             try {
                 if (cursor.isBoolean()) {
+                    assert GenerationFault.SUBQUERY.isClear();
                     return BooleanSubQueryFunction.maybeWrap(function, cursor.getPosition());
                 }
-                return ColumnType.isTimestamp(cursor.getDataType())
-                        ? new ScalarSubQueryTimestampFunction(function, cursor.getPosition(), cursor.getDataType()) : function;
+                if (ColumnType.isTimestamp(cursor.getDataType())) {
+                    assert GenerationFault.SUBQUERY.isClear();
+                    return new ScalarSubQueryTimestampFunction(function, cursor.getPosition(), cursor.getDataType());
+                }
+                return function;
             } catch (Throwable th) {
                 Misc.free(function, th);
                 throw th;

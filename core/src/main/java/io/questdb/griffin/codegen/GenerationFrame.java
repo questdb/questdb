@@ -35,6 +35,7 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.IntervalExtractor;
 import io.questdb.griffin.ParquetPushdownExtractor;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
@@ -624,6 +625,7 @@ final class GenerationFrame implements Closeable, Mutable {
         final int size = ownedResources.size();
         try {
             ownedResourceKinds.add(kind);
+            assert GenerationFault.TRACK.isClear();
             ownedResources.add(resource);
         } catch (Throwable th) {
             ownedResourceKinds.setPos(size);

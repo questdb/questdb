@@ -37,6 +37,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlException;
@@ -114,6 +115,7 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
             this.ownerGroupByFunctions = ownerGroupByFunctions;
             this.perWorkerGroupByFunctions = perWorkerGroupByFunctions;
             // close() frees what the atom took when an assertion fails
+            assert GenerationFault.KEYED_ATOM.isClear();
             assert filterResources.getPerWorkerFilters() == null || filterResources.getPerWorkerFilters().size() == workerCount;
             assert perWorkerKeyFunctions == null || perWorkerKeyFunctions.size() == workerCount;
             assert perWorkerGroupByFunctions == null || perWorkerGroupByFunctions.size() == workerCount;
