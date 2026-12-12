@@ -112,6 +112,17 @@ public class TimestampFloorFunctionFactory implements FunctionFactory, Monotonic
     }
 
     @Override
+    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) throws SqlException {
+        final CharSequence str = arguments.constant(call.argumentAt(0)).getStrA(null);
+        final int stride = stride(str);
+        final String unit = unitName(stride > 0 ? unit(str) : 1, str, call.argumentAt(0).getPosition());
+        final TimestampDriver driver = ColumnType.getTimestampDriver(call.getDataType());
+        final long lo = stride > 1 ? driver.getTimestampFloorWithStrideMethod(unit).floor(range.getLo(), stride)
+                : driver.getTimestampFloorMethod(unit).floor(range.getLo());
+        return MonotonicTimestampFunctionFactory.mapFloorRange(range, lo);
+    }
+
+    @Override
     public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) throws SqlException {
         if (!(call.argumentAt(0) instanceof ConstantExpression)) {
             return false;

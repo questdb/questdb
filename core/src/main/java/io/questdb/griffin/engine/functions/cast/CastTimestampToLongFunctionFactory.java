@@ -72,6 +72,11 @@ public class CastTimestampToLongFunctionFactory implements FunctionFactory, Mono
     }
 
     @Override
+    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
+        return true;
+    }
+
+    @Override
     public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) {
         return true;
     }

@@ -110,6 +110,11 @@ public class TimestampFloorFromFunctionFactory implements FunctionFactory, Monot
     }
 
     @Override
+    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
+        return MonotonicTimestampFunctionFactory.mapFloorRange(range, Numbers.LONG_NULL);
+    }
+
+    @Override
     public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) throws SqlException {
         if (!(call.argumentAt(0) instanceof ConstantExpression) || !(call.argumentAt(2) instanceof ConstantExpression)) {
             return false;

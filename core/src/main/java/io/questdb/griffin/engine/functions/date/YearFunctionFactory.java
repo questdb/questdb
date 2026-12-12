@@ -77,6 +77,12 @@ public class YearFunctionFactory implements FunctionFactory, MonotonicTimestampF
     }
 
     @Override
+    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
+        range.of(Numbers.LONG_NULL + 1, Long.MAX_VALUE);
+        return true;
+    }
+
+    @Override
     public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) {
         return true;
     }

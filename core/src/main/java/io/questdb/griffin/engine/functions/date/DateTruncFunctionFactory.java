@@ -40,6 +40,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -94,6 +95,11 @@ public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimes
         // the returned function names its unit itself and does not keep the unit argument
         Misc.free(args.getQuick(0));
         return result;
+    }
+
+    @Override
+    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
+        return MonotonicTimestampFunctionFactory.mapFloorRange(range, Numbers.LONG_NULL);
     }
 
     @Override

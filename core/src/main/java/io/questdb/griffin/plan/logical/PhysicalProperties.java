@@ -367,7 +367,7 @@ public final class PhysicalProperties {
      * {@code proof} the steps a proof relies on.
      */
     public static ScanDirection keyOrder(LogicalPlan plan, BoundExpression key, OrderProof proof) {
-        final int index = LogicalPlans.orderSourceIndex(plan.getOutput(), key);
+        final int index = LogicalPlans.orderSourceIndex(plan, key);
         return index < 0 ? ScanDirection.OTHER : orderOf(plan, index, proof);
     }
 

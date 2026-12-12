@@ -28,11 +28,13 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
+import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
+import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -51,6 +53,7 @@ public final class LogicalPlans {
     private static final ExpressionVisitor CURSORS = expression -> expression instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final PlanVisitor EXTERNAL_SOURCES = plan -> plan instanceof FunctionSourcePlan source && source.hasExternalDataSource()
             ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private static final long MIN_NON_NULL = Numbers.LONG_NULL + 1;
     private static final PlanVisitor ONCE_BUILT = plan -> plan instanceof DomainReadPlan
             || plan instanceof SourceReadPlan read && (read.getAlgorithm() != ReadPlan.Algorithm.REGENERATED || read.getSharedHead() != null)
             || plan instanceof AggregatePlan aggregate && aggregate.getReaderCount() > 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
@@ -60,6 +63,7 @@ public final class LogicalPlans {
     private static final int SEQUENCE_STABLE = RESULT_STABLE | ORDER_STABLE;
     private static final PlanVisitor SOURCE_READ_REBUILDS = plan -> plan instanceof SourceReadPlan || plan instanceof DomainReadPlan
             || plan instanceof AggregatePlan aggregate && aggregate.getReaderCount() > 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private static final ThreadLocal<OrderRange> tlOrderRange = ThreadLocal.withInitial(OrderRange::new);
     private static final PlanVisitor UPDATE_SCANS = plan -> plan instanceof ScanPlan scan && scan.isUpdate() ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final ExpressionVisitor VOLATILE_NODES = expression -> !isStableWithinExecution(expression)
             || !(expression instanceof FunctionExpression || expression instanceof ColumnExpression || expression instanceof ConstantExpression
@@ -1153,39 +1157,34 @@ public final class LogicalPlans {
     }
 
     /**
-     * The column whose order the values of the expression keep: the expression itself when it is a column, else the
-     * column under calls each of which keeps the order of an argument, see {@link FunctionExpression#getOrderArgumentIndex};
-     * null for any other expression.
-     */
-    public static ColumnExpression orderSource(BoundExpression expression) {
-        while (expression instanceof FunctionExpression call && call.getOrderArgumentIndex() >= 0) {
-            expression = call.argumentAt(call.getOrderArgumentIndex());
-        }
-        return expression instanceof ColumnExpression column ? column : null;
-    }
-
-    /**
-     * The input column whose order the projection's output column {@code columnId} keeps, see {@link #orderSource},
+     * The input column whose order the projection's output column {@code columnId} keeps, see {@link #orderSourceIndex},
      * read as that column's own type; -1 for none.
      */
     public static int orderSourceColumnId(ProjectPlan project, int columnId) {
         final int index = project.getOutput().getColumnIndexById(columnId);
-        final OutputSchema input = project.getChild().getOutput();
+        final LogicalPlan input = project.getChild();
         final int inputIndex = index < 0 ? -1 : orderSourceIndex(input, project.getExpressions().getQuick(index));
-        return inputIndex < 0 ? -1 : input.getColumnId(inputIndex);
+        return inputIndex < 0 ? -1 : input.getOutput().getColumnId(inputIndex);
     }
 
     /**
-     * The index of the column of {@code input} whose order the expression keeps, see {@link #orderSource}, read as that
-     * column's own type; -1 for none.
+     * The index of the column of {@code input} whose order the values of the expression keep, read as that column's
+     * own type: the expression itself when it is a column, else the column under calls each of which keeps the order
+     * of an argument, see {@link FunctionExpression#getOrderArgumentIndex}, over the values that argument takes, see
+     * {@link #mapOrderRange}; -1 for any other expression.
      */
-    public static int orderSourceIndex(OutputSchema input, BoundExpression expression) {
-        final ColumnExpression source = orderSource(expression);
-        if (source == null) {
+    public static int orderSourceIndex(LogicalPlan input, BoundExpression expression) {
+        BoundExpression source = expression;
+        while (source instanceof FunctionExpression call && call.getOrderArgumentIndex() >= 0) {
+            source = call.argumentAt(call.getOrderArgumentIndex());
+        }
+        if (!(source instanceof ColumnExpression column)) {
             return -1;
         }
-        final int index = input.getColumnIndexById(source.getColumnId());
-        return index >= 0 && source.getDataType() == input.getColumnType(index) ? index : -1;
+        final OutputSchema output = input.getOutput();
+        final int index = output.getColumnIndexById(column.getColumnId());
+        return index >= 0 && column.getDataType() == output.getColumnType(index)
+                && (source == expression || mapOrderRange(input, expression, tlOrderRange.get())) ? index : -1;
     }
 
     /**
@@ -1714,4 +1713,130 @@ public final class LogicalPlans {
         return isComputing && inputStability != SEQUENCE_STABLE ? 0 : inputStability;
     }
 
+    /**
+     * Sets the range of {@code scratch} to bounds of the values other than NULL of the column at {@code columnIndex} of
+     * the plan: zero to the {@link io.questdb.cairo.TimestampDriver#getMaxDesignatedTimestamp} of its type for the
+     * designated timestamp of a table, which the writer stores in that range; the range an expression of a projection
+     * or a grouping key that keeps the order of a column maps that column's range to, see {@link #mapOrderRange}; the
+     * range of the timestamp a SAMPLE BY or a FILL buckets, below which a bucket may start and above which only a TO
+     * bound may reach; the range of the column a filter, a LIMIT, a sort, a DISTINCT, a LATEST BY, a window or a join
+     * passes on and the union of both branches of a set operation; the range of a LONG for any other column.
+     */
+    private static void columnRange(LogicalPlan plan, int columnIndex, OrderRange scratch) {
+        final Interval range = scratch.range;
+        range.of(MIN_NON_NULL, Long.MAX_VALUE);
+        while (columnIndex >= 0) {
+            final OutputSchema output = plan.getOutput();
+            final int columnId = output.getColumnId(columnIndex);
+            final int type = output.getColumnType(columnIndex);
+            LogicalPlan input = null;
+            int inputColumnId = columnId;
+            switch (plan) {
+                case ScanPlan scan -> {
+                    if (columnId == scan.getNativeTimestampColumnId() && type == scan.getNativeTimestampType()) {
+                        range.of(0, ColumnType.getTimestampDriver(type).getMaxDesignatedTimestamp());
+                    }
+                    return;
+                }
+                case ProjectPlan project -> {
+                    final BoundExpression expression = project.getExpressions().getQuick(columnIndex);
+                    if (expression.getDataType() == type) {
+                        mapOrderRange(project.getChild(), expression, scratch);
+                    }
+                    return;
+                }
+                case SampleByPlan sampleBy when output.getTimestampColumnId() == columnId -> {
+                    input = sampleBy.getChild();
+                    inputColumnId = sampleBy.getTimestampColumnId();
+                    final int inputIndex = input.getOutput().getColumnIndexById(inputColumnId);
+                    if (inputIndex >= 0 && input.getOutput().getColumnType(inputIndex) == type) {
+                        columnRange(input, inputIndex, scratch);
+                        range.of(MIN_NON_NULL, sampleBy.getTo() == null ? range.getHi() : Long.MAX_VALUE);
+                    }
+                    return;
+                }
+                case GroupingPlan grouping -> {
+                    final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
+                    if (columnIndex < keys.size() && keys.getQuick(columnIndex).getDataType() == type) {
+                        mapOrderRange(grouping.getChild(), keys.getQuick(columnIndex), scratch);
+                    }
+                    return;
+                }
+                case FillPlan fill -> {
+                    input = fill.getChild();
+                    final int inputIndex = input.getOutput().getColumnIndexById(columnId);
+                    if (inputIndex >= 0 && input.getOutput().getColumnType(inputIndex) == type) {
+                        columnRange(input, inputIndex, scratch);
+                        range.of(fill.getFrom() == null ? range.getLo() : MIN_NON_NULL, fill.getTo() == null ? range.getHi() : Long.MAX_VALUE);
+                    }
+                    return;
+                }
+                case JoinPlan join -> {
+                    for (int i = 0, n = join.inputCount(); i < n && input == null; i++) {
+                        if (join.inputAt(i).getOutput().getColumnIndexById(columnId) >= 0) {
+                            input = join.inputAt(i);
+                        }
+                    }
+                }
+                case SetOperationPlan operation -> {
+                    final LogicalPlan left = operation.getLeft();
+                    final LogicalPlan right = operation.getRight();
+                    if (left.getOutput().getColumnType(columnIndex) == type && right.getOutput().getColumnType(columnIndex) == type) {
+                        columnRange(right, columnIndex, scratch);
+                        final long rightLo = range.getLo();
+                        final long rightHi = range.getHi();
+                        columnRange(left, columnIndex, scratch);
+                        range.of(Math.min(range.getLo(), rightLo), Math.max(range.getHi(), rightHi));
+                    }
+                    return;
+                }
+                case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, SortPlan _, WindowPlan _ -> input = plan.inputAt(0);
+                default -> {
+                    return;
+                }
+            }
+            if (input == null) {
+                return;
+            }
+            columnIndex = input.getOutput().getColumnIndexById(inputColumnId);
+            if (columnIndex >= 0 && input.getOutput().getColumnType(columnIndex) != type) {
+                return;
+            }
+            plan = input;
+        }
+    }
+
+    /**
+     * Maps the range of the column of {@code input} whose order the expression keeps, see {@link #columnRange},
+     * through the calls over it, each as its factory declares, see
+     * {@link MonotonicTimestampFunctionFactory#mapTimestampRange}, into the range of {@code scratch}, and returns
+     * whether every call keeps the order of its argument over the range that argument takes. A chain of calls each of
+     * which keeps that order may still wrap around at the bounds of a LONG, which only this range rules out. False,
+     * with the range of a LONG, for an expression that keeps the order of no column of {@code input}.
+     */
+    private static boolean mapOrderRange(LogicalPlan input, BoundExpression expression, OrderRange scratch) {
+        if (expression instanceof FunctionExpression call && call.getOrderArgumentIndex() >= 0) {
+            if (mapOrderRange(input, call.argumentAt(call.getOrderArgumentIndex()), scratch)
+                    && (call.isOrderIdentity() || MonotonicTimestampFunctionFactory.mapsTimestampRange(call, scratch.arguments, scratch.range))) {
+                return true;
+            }
+        } else if (expression instanceof ColumnExpression column) {
+            final OutputSchema output = input.getOutput();
+            final int index = output.getColumnIndexById(column.getColumnId());
+            if (index >= 0 && column.getDataType() == output.getColumnType(index)) {
+                columnRange(input, index, scratch);
+                return true;
+            }
+        }
+        scratch.range.of(MIN_NON_NULL, Long.MAX_VALUE);
+        return false;
+    }
+
+    /**
+     * The scratch state of an order proof, see {@link #mapOrderRange}, one per thread that compiles.
+     */
+    private static final class OrderRange {
+        private final MonotonicTimestampFunctionFactory.ConstantArguments arguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
+        private final Interval range = new Interval();
+    }
 }

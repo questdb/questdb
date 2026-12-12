@@ -485,6 +485,69 @@ public class OrderPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testChainedTimestampShiftsKeepSort() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('1970-01-01T00:00:00.000000Z'), ('1970-01-01T00:00:00.000010Z')");
+            final String expected = """
+                    v
+                    -9223372036854775806
+                    9223372036854775800
+                    """;
+            assertQuery("SELECT x::LONG v FROM (SELECT (ts + 4611686018427387900L) + 4611686018427387900L AS x FROM t ORDER BY x)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [x::long]
+                                Encode sort light
+                                  keys: [x]
+                                    VirtualRecord
+                                      functions: [ts+4611686018427387900L+4611686018427387900L]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                            """)
+                    .returns(expected);
+            assertQuery("SELECT y::LONG v FROM (SELECT x + 4611686018427387900L AS y FROM (SELECT ts + 4611686018427387900L AS x FROM t) ORDER BY y)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [y::long]
+                                Encode sort light
+                                  keys: [y]
+                                    VirtualRecord
+                                      functions: [x+4611686018427387900L]
+                                        VirtualRecord
+                                          functions: [ts+4611686018427387900L]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                            """)
+                    .returns(expected);
+            assertQuery("SELECT y FROM (SELECT x + 1000L AS y FROM (SELECT ts + 1000L AS x FROM t) ORDER BY y)")
+                    .noLeakCheck()
+                    .timestamp("y")
+                    .expectSize()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [x+1000L]
+                                VirtualRecord
+                                  functions: [ts+1000L]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                            """)
+                    .returns("""
+                            y
+                            1970-01-01T00:00:00.002000Z
+                            1970-01-01T00:00:00.002010Z
+                            """);
+        });
+    }
+
+    @Test
     public void testDescendingScanThroughProjection() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
@@ -1143,6 +1206,79 @@ public class OrderPlanningTest extends AbstractCairoTest {
                             2024-01-01T00:00:00.000000Z	3
                             2024-01-01T00:00:01.000000Z	2
                             2024-01-01T00:00:02.000000Z	1
+                            """);
+        });
+    }
+
+    @Test
+    public void testNonDesignatedTimestampShiftKeepsSort() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_ns (ts TIMESTAMP_NS)");
+            execute("INSERT INTO t_ns VALUES ('2024-01-01T00:00:00.000000000Z'), ('1677-09-22T00:00:00.000000000Z')");
+            assertQuery("SELECT d::LONG v FROM (SELECT dateadd('d', -10, ts) AS d FROM (SELECT ts FROM t_ns ORDER BY ts LIMIT 100) ORDER BY d)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [d::long]
+                                Encode sort light
+                                  keys: [d]
+                                    VirtualRecord
+                                      functions: [dateadd('d',-10,ts)]
+                                        Async Top K lo: 100 workers: 1
+                                          filter: null
+                                          keys: [ts]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t_ns
+                            """)
+                    .returns("""
+                            v
+                            1703203200000000000
+                            9222593673709551616
+                            """);
+        });
+    }
+
+    @Test
+    public void testSingleShiftOfDesignatedTimestampElidesSort() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_ns (ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_ns VALUES ('1970-01-01T00:00:00.000000000Z'), ('2024-01-01T00:00:00.000000000Z')");
+            assertQuery("SELECT d FROM (SELECT dateadd('d', -10, ts) AS d FROM (SELECT ts FROM t_ns ORDER BY ts LIMIT 100) ORDER BY d)")
+                    .noLeakCheck()
+                    .timestamp("d")
+                    .expectSize()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [dateadd('d',-10,ts)]
+                                Limit value: 100 skip-rows: 0 take-rows: 2
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t_ns
+                            """)
+                    .returns("""
+                            d
+                            1969-12-22T00:00:00.000000000Z
+                            2023-12-22T00:00:00.000000000Z
+                            """);
+            execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('1970-01-01T00:00:00.000000Z'), ('9999-12-31T23:59:59.999999Z')");
+            assertQuery("SELECT ts - 1000L x FROM t ORDER BY x DESC")
+                    .noLeakCheck()
+                    .timestampDesc("x")
+                    .expectSize()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [ts-1000L]
+                                PageFrame
+                                    Row backward scan
+                                    Frame backward scan on: t
+                            """)
+                    .returns("""
+                            x
+                            9999-12-31T23:59:59.998999Z
+                            1969-12-31T23:59:59.999000Z
                             """);
         });
     }

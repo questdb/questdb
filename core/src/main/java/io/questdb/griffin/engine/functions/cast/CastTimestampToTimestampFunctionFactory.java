@@ -118,6 +118,14 @@ public class CastTimestampToTimestampFunctionFactory implements FunctionFactory,
     }
 
     @Override
+    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
+        if (call.argumentAt(0).getDataType() != call.getDataType()) {
+            range.of(range.getLo() / Func.NANOS_PER_MICRO - 1, range.getHi() / Func.NANOS_PER_MICRO + 1);
+        }
+        return true;
+    }
+
+    @Override
     public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) {
         if (getTimestampArgumentIndex(call, arguments) < 0) {
             return false;

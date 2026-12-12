@@ -78,6 +78,12 @@ public class AddLongToTimestampFunctionFactory implements FunctionFactory, Monot
     }
 
     @Override
+    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
+        final long shift = MonotonicTimestampFunction.constantShift(arguments.constant(call.argumentAt(1)));
+        return shift != Numbers.LONG_NULL && MonotonicTimestampFunctionFactory.mapShiftRange(range, shift, shift);
+    }
+
+    @Override
     public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) {
         return call.argumentAt(1) instanceof ConstantExpression
                 && preservesOrder(call.argumentAt(0).getDataType(), call.getDataType(),

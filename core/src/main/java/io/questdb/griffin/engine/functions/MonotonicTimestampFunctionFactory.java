@@ -37,6 +37,7 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.Interval;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.datetime.DateLocaleFactory;
@@ -68,6 +69,19 @@ public interface MonotonicTimestampFunctionFactory {
         try {
             return factory != null && factory.getTimestampArgumentIndex(call, arguments) >= 0 && factory.preservesTimestampOrder(call, arguments);
         } catch (SqlException | CairoException | ImplicitCastException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Maps the range through the call as its factory declares, see {@link #mapTimestampRange}; false when the call has
+     * no such factory or the declaration cannot read a constant argument.
+     */
+    static boolean mapsTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
+        final MonotonicTimestampFunctionFactory factory = of(call);
+        try {
+            return factory != null && factory.mapTimestampRange(call, arguments, range);
+        } catch (SqlException | CairoException | ImplicitCastException | ArithmeticException e) {
             return false;
         }
     }
@@ -152,6 +166,49 @@ public interface MonotonicTimestampFunctionFactory {
      */
     default boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) throws SqlException {
         return false;
+    }
+
+    /**
+     * Maps {@code range}, bounds of the values other than NULL that the call's timestamp argument takes, to bounds of
+     * the values other than NULL the built function returns over them, and returns whether the built function keeps
+     * the order of that argument over the range, see {@link #preservesTimestampOrder}: no value in the range makes it
+     * decrease or overflow. Called only for a call whose order the factory declares. The built function returns NULL
+     * for a NULL argument, the smallest value, so NULL keeps its place. The default takes the declaration of
+     * {@link #preservesTimestampOrder}, which holds for the values a table stores as its designated timestamp, zero to
+     * {@link TimestampDriver#getMaxDesignatedTimestamp}, and bounds the result by nothing.
+     */
+    default boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) throws SqlException {
+        final int argumentType = call.argumentAt(call.getOrderArgumentIndex()).getDataType();
+        if (!ColumnType.isTimestamp(argumentType) || range.getLo() < 0
+                || range.getHi() > ColumnType.getTimestampDriver(argumentType).getMaxDesignatedTimestamp()) {
+            return false;
+        }
+        range.of(Numbers.LONG_NULL + 1, Long.MAX_VALUE);
+        return true;
+    }
+
+    /**
+     * Maps {@code range} through a floor, see {@link #mapTimestampRange}: a floor never exceeds its argument, and
+     * returns NULL where its value would fall below the smallest timestamp, so its values start at {@code lo}, the
+     * floor of the smallest argument other than NULL when the caller knows it, else the smallest timestamp.
+     */
+    static boolean mapFloorRange(Interval range, long lo) {
+        range.of(lo == Numbers.LONG_NULL || lo > range.getLo() ? Numbers.LONG_NULL + 1 : lo, range.getHi());
+        return true;
+    }
+
+    /**
+     * Maps {@code range} through a call that adds between {@code minShift} and {@code maxShift} to its argument, see
+     * {@link #mapTimestampRange}: false when a value in the range would pass a bound of a LONG.
+     */
+    static boolean mapShiftRange(Interval range, long minShift, long maxShift) {
+        final long lo = Math.addExact(range.getLo(), minShift);
+        final long hi = Math.addExact(range.getHi(), maxShift);
+        if (lo == Numbers.LONG_NULL) {
+            return false;
+        }
+        range.of(lo, hi);
+        return true;
     }
 
     /**

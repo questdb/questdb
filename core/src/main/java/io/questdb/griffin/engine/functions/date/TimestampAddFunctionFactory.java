@@ -147,6 +147,14 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
     }
 
     @Override
+    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) throws SqlException {
+        final char period = arguments.constant(call.argumentAt(0)).getChar(null);
+        final long width = addMethod(period, call.getDataType(), call.argumentAt(0).getPosition()).add(0, 1);
+        final long shift = Math.multiplyExact(width, constantStride(arguments.constant(call.argumentAt(1)), call.argumentAt(1).getPosition()));
+        return MonotonicTimestampFunctionFactory.mapShiftRange(range, shift, shift);
+    }
+
+    @Override
     public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) throws SqlException {
         if (getTimestampArgumentIndex(call, arguments) < 0) {
             return false;
