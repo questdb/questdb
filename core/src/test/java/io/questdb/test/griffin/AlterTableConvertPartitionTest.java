@@ -2959,6 +2959,50 @@ public class AlterTableConvertPartitionTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testConvertPartitionToNativeKeepsItsStamp() throws Exception {
+        // A conversion changes no row: the native partition keeps the stamp of the write that made its rows, which
+        // its parquet form's _pm carried, not the ALTER's seqTxn, so a copy keyed by that stamp still matches it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES (1, '2024-06-10T00:00:00.000000Z'), (2, '2024-06-11T00:00:00.000000Z')");
+            drainWalQueue();
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-06-10'");
+            drainWalQueue();
+            final String partitions = "SELECT name, isParquet, seqTxn FROM table_partitions('t')";
+            assertQuery(partitions)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            name\tisParquet\tseqTxn
+                            2024-06-10\ttrue\t1
+                            2024-06-11\tfalse\t1
+                            """);
+
+            execute("ALTER TABLE t CONVERT PARTITION TO NATIVE LIST '2024-06-10'");
+            drainWalQueue();
+            assertQuery(partitions)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            name\tisParquet\tseqTxn
+                            2024-06-10\tfalse\t1
+                            2024-06-11\tfalse\t1
+                            """);
+            assertQuery("SELECT * FROM t")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tts
+                            1\t2024-06-10T00:00:00.000000Z
+                            2\t2024-06-11T00:00:00.000000Z
+                            """);
+        });
+    }
+
     private void assertConvertToNativeIndexesSymbolColTopOnce(String indexClause, boolean isWal) throws Exception {
         // Back to native, the skipped leading row groups become the column top again, for which index
         // readers synthesize NULL rows, so the native index must not also hold them.
