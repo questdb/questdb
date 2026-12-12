@@ -131,22 +131,6 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
     // with the first cursor.
     private SampleByFillRecord valueFillRecord;
 
-    // Fixed-size scalars and wide types that MapValue can put/get directly.
-    // SYMBOL is cached as the int symbol id. UUID, INTERVAL, and variable-width
-    // types fall back to the recordAt path -- MapValue lacks symmetric put APIs
-    // for those.
-    public static boolean isPrevSlotEligible(int srcTag) {
-        return switch (srcTag) {
-            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.CHAR, ColumnType.DATE, ColumnType.DECIMAL128,
-                 ColumnType.DECIMAL16, ColumnType.DECIMAL256, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
-                 ColumnType.DECIMAL8, ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.GEOBYTE, ColumnType.GEOINT,
-                 ColumnType.GEOLONG, ColumnType.GEOSHORT, ColumnType.INT, ColumnType.IPv4, ColumnType.LONG,
-                 ColumnType.LONG128, ColumnType.LONG256, ColumnType.SHORT, ColumnType.SYMBOL,
-                 ColumnType.TIMESTAMP -> true;
-            default -> false;
-        };
-    }
-
     /**
      * Appends the fixed-width value header (LAST_KNOWN_TS_SLOT, PREV_ROWID_SLOT
      * - two LONGs) the cursor expects on every key entry. External map builders

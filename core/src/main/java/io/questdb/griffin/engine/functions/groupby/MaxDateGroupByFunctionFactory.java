@@ -41,7 +41,8 @@ public class MaxDateGroupByFunctionFactory implements MaxAggregate {
         return BoundExpression.SCALAR_STATE
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
-                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.DATE);
+                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.DATE)
+                | VectorAggregateFlags.over(args, ColumnType.DATE);
     }
 
     @Override

@@ -306,7 +306,7 @@ final class SampleByFactoryGenerator {
                 int srcTag = ColumnType.tagOf(srcType);
                 // Multi-slot wide types and variable-width fall back to recordAt; a
                 // SAMPLE BY source serves every PREV value from its own rows.
-                if (isSampleBySource || !SampleByFillRecordCursorFactory.isPrevSlotEligible(srcTag)) {
+                if (isSampleBySource || !PlanToFactoryRules.isPrevSlotEligible(srcTag)) {
                     isPrevRecordRequired = true;
                     continue;
                 }

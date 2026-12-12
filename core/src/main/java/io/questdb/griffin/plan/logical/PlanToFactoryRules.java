@@ -31,10 +31,6 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.map.RecordValueSinkFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlKeywords;
-import io.questdb.griffin.engine.functions.date.HourOfDayFunctionFactory;
-import io.questdb.griffin.engine.groupby.SampleByFillRecordCursorFactory;
-import io.questdb.griffin.engine.groupby.vect.VectorAggregateConstructors;
-import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunctionConstructor;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
@@ -266,7 +262,7 @@ public final class PlanToFactoryRules {
             return false;
         }
         for (int i = 0, n = plan.getAggregates().size(); i < n; i++) {
-            if (vectorConstructor(plan.getAggregates().getQuick(i)) == null) {
+            if (!isVectorAggregate(plan.getAggregates().getQuick(i))) {
                 return false;
             }
         }
@@ -565,6 +561,24 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Whether the fill keeps the previous value of a column of the type tag in a fixed-size slot of its map value:
+     * a fixed-size scalar or wide type that a map value puts and gets directly, a SYMBOL as its key. A column of any
+     * other type, UUID, INTERVAL or a variable-size type, the fill reads back from the row that held it, see
+     * {@link #isPrevRowRead}.
+     */
+    public static boolean isPrevSlotEligible(int srcTag) {
+        return switch (srcTag) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.CHAR, ColumnType.DATE, ColumnType.DECIMAL128,
+                 ColumnType.DECIMAL16, ColumnType.DECIMAL256, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                 ColumnType.DECIMAL8, ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.GEOBYTE, ColumnType.GEOINT,
+                 ColumnType.GEOLONG, ColumnType.GEOSHORT, ColumnType.INT, ColumnType.IPv4, ColumnType.LONG,
+                 ColumnType.LONG128, ColumnType.LONG256, ColumnType.SHORT, ColumnType.SYMBOL,
+                 ColumnType.TIMESTAMP -> true;
+            default -> false;
+        };
+    }
+
+    /**
      * Whether the fill reads the row it takes a PREV value from again by row id: a fill without keys that repeats the
      * PREV value of a column it cannot cache in a slot. The keyed fill copies such rows itself as it finds its keys.
      */
@@ -585,7 +599,7 @@ public final class PlanToFactoryRules {
             final FillMode mode = modes.getQuick(i);
             if (mode == FillMode.PREV || mode == FillMode.PREV_COLUMN) {
                 final int sourceId = mode == FillMode.PREV ? fill.getTargetColumnIds().getQuick(i) : fill.getSourceColumnIds().getQuick(i);
-                if (!SampleByFillRecordCursorFactory.isPrevSlotEligible(ColumnType.tagOf(output.getColumnType(output.getColumnIndexById(sourceId))))) {
+                if (!isPrevSlotEligible(ColumnType.tagOf(output.getColumnType(output.getColumnIndexById(sourceId))))) {
                     return true;
                 }
             }
@@ -961,32 +975,28 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The vector implementation of an aggregate call over a direct column, or of {@code count()}; null when it has none.
+     * Whether a vector GROUP BY computes the aggregate call: its factory declares a vector implementation for the type
+     * of its argument, see {@link BoundExpression#VECTOR_AGGREGATE}, and the call reads no argument, as
+     * {@code count()}, or a column directly.
      */
-    public static VectorAggregateFunctionConstructor vectorConstructor(FunctionExpression call) {
-        if (!call.isAggregate()) {
-            return null;
+    public static boolean isVectorAggregate(FunctionExpression call) {
+        if (!call.isAggregate() || (call.getFunctionFlags() & BoundExpression.VECTOR_AGGREGATE) == 0) {
+            return false;
         }
         final int count = call.getArgumentCount();
-        if (count == 0) {
-            return VectorAggregateConstructors.of(call.getName(), ColumnType.UNDEFINED, true);
-        }
-        if (count == 1 && call.argumentAt(0) instanceof ColumnExpression column) {
-            return VectorAggregateConstructors.of(call.getName(), column.getDataType(), false);
-        }
-        return null;
+        return count == 0 || count == 1 && call.argumentAt(0) instanceof ColumnExpression;
     }
 
     /**
-     * The column a vector GROUP BY keys on: an INT or SYMBOL column, or the timestamp under {@code hour()}, whose hour of
-     * day the vector key computes itself, as the function {@link HourOfDayFunctionFactory} builds does; null when the
-     * key has no vector form.
+     * The column a vector GROUP BY keys on: an INT or SYMBOL column, or the timestamp under a call that returns its hour
+     * of day, see {@link io.questdb.griffin.FunctionFactory#isHourOfDay}, which the vector key computes itself; null
+     * when the key has no vector form.
      */
     public static ColumnExpression vectorKey(BoundExpression key) {
         if (key instanceof ColumnExpression column) {
             return column.getDataType() == ColumnType.INT || column.getDataType() == ColumnType.SYMBOL ? column : null;
         }
-        if (key instanceof FunctionExpression call && call.getOverload().getFactory() instanceof HourOfDayFunctionFactory
+        if (key instanceof FunctionExpression call && call.getOverload().getFactory().isHourOfDay()
                 && call.getArgumentCount() == 1 && call.argumentAt(0) instanceof ColumnExpression column
                 && ColumnType.isTimestamp(column.getDataType())) {
             return column;

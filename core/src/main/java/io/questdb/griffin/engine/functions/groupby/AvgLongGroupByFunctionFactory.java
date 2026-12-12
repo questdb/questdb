@@ -42,7 +42,8 @@ public class AvgLongGroupByFunctionFactory implements AvgAggregate {
         return BoundExpression.SCALAR_STATE
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
-                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.LONG);
+                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.LONG)
+                | VectorAggregateFlags.over(args, ColumnType.LONG);
     }
 
     @Override

@@ -58,6 +58,7 @@ import io.questdb.griffin.engine.groupby.TimestampEndpointRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.vect.CountVectorAggregateFunction;
 import io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunction;
+import io.questdb.griffin.engine.groupby.vect.VectorAggregateConstructors;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunctionConstructor;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.table.AsyncFilterResources;
@@ -588,7 +589,9 @@ public final class AggregateFactoryGenerator {
                 final FunctionExpression call = plan.getAggregates().getQuick(i - 1);
                 final int index = call.getArgumentCount() == 0 ? -1
                         : input.getColumnIndexById(((ColumnExpression) call.argumentAt(0)).getColumnId());
-                final VectorAggregateFunctionConstructor constructor = PlanToFactoryRules.vectorConstructor(call);
+                final VectorAggregateFunctionConstructor constructor = call.getArgumentCount() == 0
+                        ? VectorAggregateConstructors.of(call.getName(), ColumnType.UNDEFINED, true)
+                        : VectorAggregateConstructors.of(call.getName(), call.argumentAt(0).getDataType(), false);
                 assert constructor != null;
                 final VectorAggregateFunction function = constructor.create(keyKind,
                         index, base.getMetadata().getTimestampIndex(), ParallelWorkers.count(executionContext));

@@ -41,7 +41,8 @@ public class SumIntGroupByFunctionFactory implements SumAggregate {
         return BoundExpression.SCALAR_STATE
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
-                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.INT);
+                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.INT)
+                | VectorAggregateFlags.over(args, ColumnType.INT);
     }
 
     @Override

@@ -42,7 +42,8 @@ public class MaxShortGroupByFunctionFactory implements MaxAggregate {
         return BoundExpression.SCALAR_STATE
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
-                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.SHORT);
+                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.SHORT)
+                | VectorAggregateFlags.over(args, ColumnType.SHORT);
     }
 
     @Override

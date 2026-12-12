@@ -41,7 +41,8 @@ public class MaxDoubleGroupByFunctionFactory implements MaxAggregate {
         return BoundExpression.SCALAR_STATE
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
-                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.DOUBLE);
+                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.DOUBLE)
+                | VectorAggregateFlags.over(args, ColumnType.DOUBLE);
     }
 
     @Override

@@ -865,11 +865,13 @@ public final class FunctionInstantiator implements Mutable {
                 }
                 // Optimiser-built calls may record a weaker stability than the built function proves; the bound
                 // flags stay the conservative ones optimisations relied on. The function does not report the binding's
-                // designated timestamp and ordered input flags, and static symbol table capability follows the final
-                // input metadata (verified against generated factories by SqlCodeGenerator.physicalPropertyMismatch).
+                // designated timestamp and ordered input flags, nor the vector implementation its factory declares, and
+                // static symbol table capability follows the final input metadata (verified against generated factories
+                // by SqlCodeGenerator.physicalPropertyMismatch).
                 final int ignored = BoundExpression.DESIGNATED_TIMESTAMP
                         | BoundExpression.ORDERED_INPUT
-                        | BoundExpression.STATIC_SYMBOL_TABLE;
+                        | BoundExpression.STATIC_SYMBOL_TABLE
+                        | BoundExpression.VECTOR_AGGREGATE;
                 final int flags = call.getFunctionFlags() & ~ignored;
                 final int actualFlags = FunctionFlags.of(function) & ~BoundExpression.STATIC_SYMBOL_TABLE;
                 if (function.getType() != call.getDataType() || ParanoiaState.PLAN_PARANOIA_MODE

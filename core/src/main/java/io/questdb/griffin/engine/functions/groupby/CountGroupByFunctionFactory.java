@@ -42,7 +42,8 @@ public class CountGroupByFunctionFactory implements CountAggregate {
         return BoundExpression.SCALAR_STATE
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
-                | BoundExpression.HASH_JOIN_FUSIBLE;
+                | BoundExpression.HASH_JOIN_FUSIBLE
+                | BoundExpression.VECTOR_AGGREGATE;
     }
 
     @Override

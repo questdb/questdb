@@ -109,6 +109,13 @@ public abstract sealed class BoundExpression implements Mutable
      * The aggregate function of the call requires the designated timestamp of its input as its second argument.
      */
     public static final int TIMESTAMP_ARGUMENT = 1024;
+    /**
+     * The aggregate function of the call has a vector implementation, which a vector GROUP BY runs over the column the
+     * call passes, of the type it passes, or over every row for {@code count()}, see
+     * {@link io.questdb.griffin.engine.groupby.vect.VectorAggregateConstructors}. The function the factory builds does
+     * not report it.
+     */
+    public static final int VECTOR_AGGREGATE = 524288;
     private int dataType = ColumnType.UNDEFINED;
     // Expression sub-queries dropped by folding into this expression during a view definition compile.
     // Lazily created only on that path; clear() empties the list for pooled reuse.

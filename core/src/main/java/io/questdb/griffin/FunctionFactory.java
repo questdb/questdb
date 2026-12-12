@@ -99,6 +99,15 @@ public interface FunctionFactory {
     }
 
     /**
+     * Returns true when the function the factory builds returns the hour of the day, 0 to 23, of its only argument, a
+     * TIMESTAMP, as hour() does. A vector GROUP BY keyed on such a call over a timestamp column computes the hour
+     * itself, see {@link io.questdb.griffin.plan.logical.PlanToFactoryRules#vectorKey}.
+     */
+    default boolean isHourOfDay() {
+        return false;
+    }
+
+    /**
      * Returns true when the function built by this factory is non-deterministic.
      */
     default boolean isNonDeterministic() {
