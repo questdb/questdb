@@ -1643,6 +1643,7 @@ public final class SqlBinder implements Mutable {
      * {@link #bindTableColumn}, with the indexes they carry.
      */
     void bindScanColumns(ScanPlan scan, PlanTable table) {
+        scan.setNativeTimestampUpperBound(table.getTimestampUpperBound());
         for (int i = 0, n = table.getColumnCount(); i < n; i++) {
             bindScanColumn(scan, i, table.getColumnName(i), table.getColumnType(i), table.isSymbolTableStatic(i), table.isIndexed(i),
                     i == table.getTimestampIndex());

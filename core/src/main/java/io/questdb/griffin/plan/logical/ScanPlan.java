@@ -93,6 +93,7 @@ public final class ScanPlan extends LeafPlan {
     private long minRowCount;
     private int nativeTimestampColumnId = -1;
     private int nativeTimestampType = ColumnType.UNDEFINED;
+    private long nativeTimestampUpperBound = Long.MAX_VALUE;
     private BoundExpression residual;
     private FilterPlan.Algorithm residualAlgorithm;
     private TableRowCountProbe rowCountProbe;
@@ -120,6 +121,7 @@ public final class ScanPlan extends LeafPlan {
         metadataVersion = -1;
         nativeTimestampColumnId = -1;
         nativeTimestampType = ColumnType.UNDEFINED;
+        nativeTimestampUpperBound = Long.MAX_VALUE;
         tableToken = null;
         viewRead = null;
         isExpiringRead = false;
@@ -387,6 +389,10 @@ public final class ScanPlan extends LeafPlan {
 
     public int getNativeTimestampType() {
         return nativeTimestampType;
+    }
+
+    public long getNativeTimestampUpperBound() {
+        return nativeTimestampUpperBound;
     }
 
     public IntList getReferencedColumnIndexes() {
@@ -783,6 +789,10 @@ public final class ScanPlan extends LeafPlan {
         nativeTimestampType = columnType;
     }
 
+    public void setNativeTimestampUpperBound(long upperBound) {
+        nativeTimestampUpperBound = upperBound;
+    }
+
     public void setRandomAccess(boolean isRandomAccess) {
         this.isRandomAccess = isRandomAccess;
     }
@@ -870,6 +880,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.fact("minRowCount", minRowCount);
         visitor.columnId("nativeTimestampColumnId", nativeTimestampColumnId);
         visitor.fact("nativeTimestampType", nativeTimestampType);
+        visitor.fact("nativeTimestampUpperBound", nativeTimestampUpperBound);
         pushdown.visitFacts(visitor);
         visitor.fact("residualAlgorithm", residualAlgorithm);
         visitor.fact("rowCountProbe", rowCountProbe);

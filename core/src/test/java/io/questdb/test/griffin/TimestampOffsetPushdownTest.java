@@ -1090,6 +1090,57 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateaddFixedDurationChainOverNanosKeepsDesignatedTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tn (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tn VALUES
+                    ('2024-01-01T00:00:00.000000000Z', 1),
+                    ('2024-01-01T00:30:00.000000000Z', 2),
+                    ('2024-01-01T01:10:00.000000000Z', 3)
+                    """);
+            final String chain = "(SELECT dateadd('h', 1, t) t2, v FROM (SELECT dateadd('h', 1, ts) t, v FROM tn))";
+            assertQuery("SELECT t2, v FROM " + chain)
+                    .noLeakCheck()
+                    .timestamp("t2")
+                    .expectSize()
+                    .returns("""
+                            t2\tv
+                            2024-01-01T02:00:00.000000000Z\t1
+                            2024-01-01T02:30:00.000000000Z\t2
+                            2024-01-01T03:10:00.000000000Z\t3
+                            """);
+            assertQuery("SELECT t2, count() c, sum(v) s FROM " + chain + " SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .timestamp("t2")
+                    .noRandomAccess()
+                    .returns("""
+                            t2\tc\ts
+                            2024-01-01T02:00:00.000000000Z\t2\t3
+                            2024-01-01T03:00:00.000000000Z\t1\t3
+                            """);
+            assertQuery("SELECT t2, v FROM " + chain + " ORDER BY t2")
+                    .noLeakCheck()
+                    .timestamp("t2")
+                    .expectSize()
+                    .withPlanNotContaining("keys: [t2]")
+                    .returns("""
+                            t2\tv
+                            2024-01-01T02:00:00.000000000Z\t1
+                            2024-01-01T02:30:00.000000000Z\t2
+                            2024-01-01T03:10:00.000000000Z\t3
+                            """);
+            // The last legal nanosecond of 2261 leaves room for 100 whole days, but not 101.
+            try (RecordCursorFactory factory = select("SELECT dateadd('d', 1, t) t2 FROM (SELECT dateadd('d', 100, ts) t FROM tn)", sqlExecutionContext)) {
+                Assert.assertEquals(-1, factory.getMetadata().getTimestampIndex());
+            }
+            try (RecordCursorFactory factory = select("SELECT dateadd('d', 1, t) t2 FROM (SELECT dateadd('d', 99, ts) t FROM tn)", sqlExecutionContext)) {
+                Assert.assertEquals(0, factory.getMetadata().getTimestampIndex());
+            }
+        });
+    }
+
+    @Test
     public void testDateaddFixedDurationUnitKeepsDesignatedTimestamp() throws Exception {
         // Control for the calendar-unit gate: every unit that adds a fixed duration keeps the
         // designated timestamp, the elided sort and the exact interval pushdown. The unit is

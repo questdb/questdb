@@ -410,6 +410,14 @@ public interface TimestampDriver {
     long getMaxDesignatedTimestamp();
 
     /**
+     * The largest timestamp that {@link #validateBounds(long)} accepts today. Earlier writers could
+     * store larger nanosecond values, so interval pruning uses {@link #getMaxDesignatedTimestamp()}.
+     */
+    default long getMaxValidDesignatedTimestamp() {
+        return getMaxDesignatedTimestamp();
+    }
+
+    /**
      * Returns the largest magnitude, counted in {@code unit}s, that {@link #from(long, char)}
      * converts into this driver's units without losing the value. A count beyond this ceiling
      * does not fail: {@code from()} multiplies by a per-unit constant without an overflow check,

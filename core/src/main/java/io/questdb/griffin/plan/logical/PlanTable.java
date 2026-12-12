@@ -67,6 +67,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     private TableToken tableToken;
     private int timestampIndex = -1;
     private int timestampType;
+    private long timestampUpperBound;
 
     @Override
     public void clear() {
@@ -167,6 +168,10 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         return timestampIndex;
     }
 
+    public long getTimestampUpperBound() {
+        return timestampUpperBound;
+    }
+
     @Override
     public int getWriterIndex(int columnIndex) {
         return columns.getQuick(columnIndex).writerIndex;
@@ -242,6 +247,7 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         tableToken = null;
         timestampIndex = -1;
         timestampType = 0;
+        timestampUpperBound = Long.MAX_VALUE;
     }
 
     public void markReadByPlan() {
@@ -265,6 +271,11 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         partitionBy = readerMetadata.getPartitionBy();
         timestampIndex = readerMetadata.getTimestampIndex();
         timestampType = readerMetadata.getTimestampType();
+        if (timestampIndex >= 0) {
+            // Older writers admitted nanosecond values beyond the current limit. Include those rows
+            // and everything a writer can append while a cached plan remains in use.
+            timestampUpperBound = Math.max(reader.getMaxTimestamp(), ColumnType.getTimestampDriver(timestampType).getMaxValidDesignatedTimestamp());
+        }
         columnCount = readerMetadata.getColumnCount();
         columnIndexes.clear();
         symbolColumnIndexes.clear();

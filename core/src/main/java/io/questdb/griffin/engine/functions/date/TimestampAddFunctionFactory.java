@@ -188,7 +188,7 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
      */
     static boolean preservesOrder(int argumentType, int type, char period, TimestampDriver.TimestampAddMethod periodAddFunction, int stride) {
         return argumentType == type && (stride == 0 || period == 'u' || period == 'H' || CommonUtils.isFixedDurationUnit(period))
-                && periodAddFunction.add(0, stride) <= Long.MAX_VALUE - ColumnType.getTimestampDriver(type).getMaxDesignatedTimestamp();
+                && periodAddFunction.add(0, stride) <= Long.MAX_VALUE - ColumnType.getTimestampDriver(type).getMaxValidDesignatedTimestamp();
     }
 
     /**

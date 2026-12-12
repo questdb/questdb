@@ -1759,7 +1759,7 @@ public final class LogicalPlans {
 
     /**
      * Sets the range of {@code scratch} to bounds of the values other than NULL of the column at {@code columnIndex} of
-     * the plan: zero to the {@link io.questdb.cairo.TimestampDriver#getMaxDesignatedTimestamp} of its type for the
+     * the plan: zero to the {@link ScanPlan#getNativeTimestampUpperBound()} for the
      * designated timestamp of a table, which the writer stores in that range; the range an expression of a projection
      * or a grouping key that keeps the order of a column maps that column's range to, see {@link #mapOrderRange}; the
      * range of the timestamp a SAMPLE BY or a FILL buckets, below which a bucket may start and above which only a TO
@@ -1778,7 +1778,7 @@ public final class LogicalPlans {
             switch (plan) {
                 case ScanPlan scan -> {
                     if (columnId == scan.getNativeTimestampColumnId() && type == scan.getNativeTimestampType()) {
-                        range.of(0, ColumnType.getTimestampDriver(type).getMaxDesignatedTimestamp());
+                        range.of(0, scan.getNativeTimestampUpperBound());
                     }
                     return;
                 }

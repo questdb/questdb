@@ -647,6 +647,27 @@ public class TimestampBoundsTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testLegacyNanosOffsetChainKeepsSort() throws Exception {
+        Assume.assumeTrue(walEnabled);
+        assertMemoryLeak(() -> {
+            seedLegacyBandRow();
+            execute("INSERT INTO legacy VALUES (0, 2)");
+            drainWalQueue();
+            // The older row crosses the long limit after 80 days. The epoch row stays positive.
+            assertQuery("SELECT t2::LONG shifted, x FROM (SELECT dateadd('d', 40, t) t2, x FROM "
+                    + "(SELECT dateadd('d', 40, ts) t, x FROM legacy) ORDER BY t2)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("keys: [t2]")
+                    .returns("""
+                            shifted\tx
+                            -9222507273709551616\t1
+                            6912000000000000\t2
+                            """);
+        });
+    }
+
     /**
      * The pushed-down twin of
      * {@link #testDesignatedNanosTimestampOutOfBoundsRowSurvivesDateaddFilter()}. The sub-query

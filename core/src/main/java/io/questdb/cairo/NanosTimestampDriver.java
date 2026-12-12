@@ -554,6 +554,11 @@ public class NanosTimestampDriver implements TimestampDriver {
     }
 
     @Override
+    public long getMaxValidDesignatedTimestamp() {
+        return CommonUtils.MAX_TIMESTAMP;
+    }
+
+    @Override
     public long getMaxUnitValue(char unit) {
         return switch (unit) {
             case 'n' -> Long.MAX_VALUE;
