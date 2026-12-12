@@ -196,7 +196,7 @@ class BucketSelectWindowFunction extends BaseWindowFunction implements Reopenabl
             throw SqlException.$(position, name).put("() does not support framing; remove ROWS/RANGE clause");
         }
 
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             throw SqlException.$(position, name).put("() does not support PARTITION BY");
         }
 
