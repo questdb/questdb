@@ -737,7 +737,7 @@ public class SqlParser {
             SqlParserCallback sqlParserCallback
     ) throws SqlException {
         final ExpireRowsClause clause = parseExpireRowsClause(lexer, true, null, sqlParserCallback);
-        builder.setExpiryPredicate(clause.predicate);
+        builder.setExpiryPredicate(clause.predicate, clause.predicatePos);
         builder.setExpiryCleanupIntervalMicros(clause.cleanupIntervalMicros);
         return clause.nextTok;
     }
@@ -845,7 +845,7 @@ public class SqlParser {
             lexer.unparseLast();
             expectTok(lexer, "when");
 
-            predicateStart = lexer.getPosition();
+            int start = lexer.getPosition();
             int predicateEnd;
             int depth = 0;
             while (true) {
@@ -878,6 +878,11 @@ public class SqlParser {
                     }
                 }
             }
+            // Match the leading whitespace that trim() removes before the binder sees the predicate.
+            while (start < predicateEnd && lexer.getContent().charAt(start) <= ' ') {
+                start++;
+            }
+            predicateStart = start;
             if (depth != 0) {
                 // Reached the clause boundary / EOF with open parens still pending (e.g. CLEANUP/EOF got
                 // swallowed into the predicate text). Report at the predicate start so the user sees where

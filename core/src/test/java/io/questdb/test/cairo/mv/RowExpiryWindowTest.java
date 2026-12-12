@@ -794,7 +794,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             createBase();
             assertExceptionNoLeakCheck(
                     "create materialized view mvbad as (select * from base) expire rows keep highest on nope partition by k",
-                    25,
+                    67,
                     "invalid EXPIRE ROWS KEEP column: nope"
             );
         });
@@ -806,12 +806,12 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             createBase();
             assertExceptionNoLeakCheck(
                     "create materialized view mvbad as (select * from base) expire rows keep highest on v partition by nope",
-                    25,
+                    67,
                     "invalid EXPIRE ROWS KEEP HIGHEST PARTITION BY column: nope"
             );
             assertExceptionNoLeakCheck(
                     "create materialized view mvbad as (select * from base) expire rows keep 2 lowest on v partition by k, nope",
-                    25,
+                    67,
                     "invalid EXPIRE ROWS KEEP LOWEST PARTITION BY column: nope"
             );
             execute("CREATE MATERIALIZED VIEW mvalt AS (SELECT * FROM base) PARTITION BY DAY");
@@ -914,7 +914,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
 
             assertExceptionNoLeakCheck(
                     "CREATE MATERIALIZED VIEW mvbad AS (SELECT * FROM l256base) EXPIRE ROWS KEEP HIGHEST ON v PARTITION BY k",
-                    25,
+                    71,
                     "EXPIRE ROWS KEEP HIGHEST/LOWEST requires a BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, DATE,"
                             + " TIMESTAMP or DECIMAL column, but 'v' is LONG256"
                             + "; use KEEP <N> HIGHEST/LOWEST ON <column> to rank an orderable column of any type"
@@ -978,7 +978,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             createTypedBase();
             assertExceptionNoLeakCheck(
                     "CREATE MATERIALIZED VIEW mvbad AS (SELECT * FROM typed) EXPIRE ROWS KEEP 2 HIGHEST ON bin PARTITION BY k",
-                    25,
+                    68,
                     "EXPIRE ROWS KEEP <N> HIGHEST/LOWEST requires an orderable column, but 'bin' is BINARY"
             );
             Assert.assertNull(engine.getTableTokenIfExists("mvbad"));
@@ -1397,7 +1397,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
     private void assertKeepExtremeRejected(String col, String typeName) throws Exception {
         assertExceptionNoLeakCheck(
                 "CREATE MATERIALIZED VIEW mvbad AS (SELECT * FROM typed) EXPIRE ROWS KEEP HIGHEST ON " + col + " PARTITION BY k",
-                25,
+                68,
                 "EXPIRE ROWS KEEP HIGHEST/LOWEST requires a BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, DATE, TIMESTAMP"
                         + " or DECIMAL column, but '" + col + "' is " + typeName
                         + "; use KEEP <N> HIGHEST/LOWEST ON <column> to rank an orderable column of any type"

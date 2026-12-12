@@ -1340,9 +1340,12 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
 
             assertExceptionNoLeakCheck(
                     "create materialized view mv as (select * from base) expire rows when sym in (select s from blk)",
-                    25,
+                    69,
                     "query is not allowed here"
             );
+            Assert.assertNull(engine.getTableTokenIfExists("mv"));
+            final String spaced = "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN   \n  sym IN (SELECT s FROM blk)";
+            assertExceptionNoLeakCheck(spaced, spaced.indexOf("sym IN"), "query is not allowed here");
             Assert.assertNull(engine.getTableTokenIfExists("mv"));
 
             execute("create materialized view mv as (select * from base) expire rows when v < 2.0");
@@ -1396,7 +1399,7 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertExceptionNoLeakCheck(
                     "create materialized view mv as (select * from base) expire rows when v > $1",
-                    25,
+                    69,
                     "invalid EXPIRE ROWS predicate: bind variables are not supported"
             );
             execute("create materialized view mv as (select * from base)");
@@ -1465,7 +1468,7 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertExceptionNoLeakCheck(
                     "create materialized view mv as (select * from base) expire rows when v < 2.0 oops",
-                    25,
+                    69,
                     "invalid EXPIRE ROWS predicate: unexpected token after expression: oops"
             );
             execute("create materialized view mv as (select * from base)");
@@ -1494,19 +1497,19 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
             // scalar WHEN, unknown column
             assertExceptionNoLeakCheck(
                     "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN nope > 1",
-                    25,
+                    69,
                     "invalid EXPIRE ROWS predicate: Invalid column: nope"
             );
             // scalar WHEN, unknown function
             assertExceptionNoLeakCheck(
                     "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN nosuchfunc(v) > 1",
-                    25,
+                    69,
                     "invalid EXPIRE ROWS predicate: unknown function name: nosuchfunc(DOUBLE)"
             );
             // window WHEN, unknown column in the OVER clause
             assertExceptionNoLeakCheck(
                     "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN v < max(v) OVER (PARTITION BY nope)",
-                    25,
+                    69,
                     "invalid EXPIRE ROWS policy: Invalid column: nope"
             );
             Assert.assertNull(engine.getTableTokenIfExists("mv"));
@@ -1563,7 +1566,7 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
             for (String[] c : rejected) {
                 assertExceptionNoLeakCheck(
                         "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN " + c[0],
-                        25,
+                        69,
                         "invalid EXPIRE ROWS predicate: inconvertible value: " + c[1]
                 );
                 Assert.assertNull(engine.getTableTokenIfExists("mv"));
@@ -1685,14 +1688,14 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
                     .noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
             assertExceptionNoLeakCheck(
                     "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN k = 12345",
-                    25,
+                    69,
                     "invalid EXPIRE ROWS predicate: type mismatch [expected=SYMBOL, actual=INT]"
             );
             Assert.assertNull(engine.getTableTokenIfExists("mv"));
 
             assertExceptionNoLeakCheck(
                     "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN s = 12345",
-                    25,
+                    69,
                     "invalid EXPIRE ROWS predicate: type mismatch [expected=STRING, actual=INT]"
             );
             Assert.assertNull(engine.getTableTokenIfExists("mv"));
@@ -1702,7 +1705,7 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
             // an invalid policy instead of letting it escape
             assertExceptionNoLeakCheck(
                     "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN i = 'abc'",
-                    25,
+                    69,
                     "invalid EXPIRE ROWS predicate: inconvertible value: `abc` [STRING -> INT]"
             );
             Assert.assertNull(engine.getTableTokenIfExists("mv"));
@@ -2008,13 +2011,13 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertExceptionNoLeakCheck(
                     "create materialized view mv as (select * from base) expire rows when bool_and(flag)",
-                    25,
+                    69,
                     "invalid EXPIRE ROWS predicate: aggregate functions are not supported"
             );
             // an aggregate nested under an operator is rejected by the function parser
             assertExceptionNoLeakCheck(
                     "create materialized view mv as (select * from base) expire rows when max(v) > 1.0",
-                    25,
+                    69,
                     "invalid EXPIRE ROWS predicate"
             );
             Assert.assertNull(engine.getTableTokenIfExists("mv"));

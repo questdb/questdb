@@ -60,6 +60,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
     private int defaultSymbolCapacity;
     private long expiryCleanupIntervalMicros;
     private String expiryPredicate;
+    private int expiryPredicatePosition;
     private boolean ignoreIfExists = false;
     private ExpressionNode likeTableNameExpr;
     private int maxUncommittedRows;
@@ -142,6 +143,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                     tableKind,
                     autoIncludeTs
             );
+            op.setExpiryPredicatePosition(expiryPredicatePosition);
             return op;
         }
 
@@ -190,6 +192,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                 walEnabled,
                 autoIncludeTs
         );
+        op.setExpiryPredicatePosition(expiryPredicatePosition);
         return op;
     }
 
@@ -220,6 +223,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         ttlHoursOrMonths = 0;
         ttlPosition = 0;
         expiryPredicate = null;
+        expiryPredicatePosition = 0;
         expiryCleanupIntervalMicros = 0;
         walEnabled = false;
         tableKind = TableUtils.TABLE_KIND_REGULAR_TABLE;
@@ -392,8 +396,9 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         this.ttlPosition = ttlPosition;
     }
 
-    public void setExpiryPredicate(String expiryPredicate) {
+    public void setExpiryPredicate(String expiryPredicate, int expiryPredicatePosition) {
         this.expiryPredicate = expiryPredicate;
+        this.expiryPredicatePosition = expiryPredicatePosition;
     }
 
     public void setExpiryCleanupIntervalMicros(long expiryCleanupIntervalMicros) {

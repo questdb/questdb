@@ -1004,7 +1004,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
             // the EXPIRE ROWS validator reports every predicate error at the name of the view
             assertExceptionNoLeakCheck(
                     "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN " + fiveDays,
-                    25,
+                    69,
                     "invalid EXPIRE ROWS predicate: Bracket expansion produces too many intervals (max 1024)"
             );
             Assert.assertNull(engine.getTableTokenIfExists("v"));
@@ -1893,7 +1893,7 @@ public class IntervalFilterTest extends AbstractCairoTest {
                 // the EXPIRE ROWS validator reports every predicate error at the name of the view
                 assertExceptionNoLeakCheck(
                         "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN ts IN " + tick,
-                        25,
+                        69,
                         "invalid EXPIRE ROWS predicate: Bracket expansion produces too many intervals (max 1024)"
                 );
             }

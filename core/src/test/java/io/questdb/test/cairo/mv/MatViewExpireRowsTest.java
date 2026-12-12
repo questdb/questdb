@@ -1890,7 +1890,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             execute("create table base (sym symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
             assertExceptionNoLeakCheck(
                     "create materialized view mv as (select * from base) EXPIRE ROWS WHEN no_such_col < now()",
-                    25,
+                    69,
                     "invalid EXPIRE ROWS predicate: Invalid column: no_such_col"
             );
             org.junit.Assert.assertNull(engine.getTableTokenIfExists("mv"));
@@ -1905,7 +1905,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             execute("create table base (sym symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
             assertExceptionNoLeakCheck(
                     "create materialized view mv as (select * from base) EXPIRE ROWS WHEN v",
-                    25,
+                    69,
                     "invalid EXPIRE ROWS predicate: expected a boolean expression"
             );
             org.junit.Assert.assertNull(engine.getTableTokenIfExists("mv"));
@@ -2020,7 +2020,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             execute("create table base (__qdb_re_keep int, v double, k symbol, ts timestamp) timestamp(ts) partition by day wal");
             assertExceptionNoLeakCheck(
                     "create materialized view mv as (select * from base) expire rows keep highest on v partition by k",
-                    25,
+                    64,
                     "cannot be used on a view with a column named '__qdb_re_keep'"
             );
             org.junit.Assert.assertNull(engine.getTableTokenIfExists("mv"));
@@ -2166,7 +2166,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             }) {
                 assertExceptionNoLeakCheck(
                         "create materialized view mv as (select * from base) expire rows when ts < " + threshold,
-                        25,
+                        69,
                         "the threshold is NULL, so no row can ever expire"
                 );
             }
@@ -2214,7 +2214,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             for (String[] policy : policies) {
                 assertExceptionNoLeakCheck(
                         "create materialized view mv as (select * from base) expire rows when " + policy[0],
-                        25,
+                        69,
                         "invalid EXPIRE ROWS predicate: Invalid date [str='" + policy[1] + "']"
                 );
             }
@@ -2261,7 +2261,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             for (String[] policy : policies) {
                 assertExceptionNoLeakCheck(
                         "create materialized view mv as (select * from base) expire rows when " + policy[0],
-                        25,
+                        69,
                         "invalid EXPIRE ROWS predicate: " + policy[1]
                 );
             }
@@ -2324,7 +2324,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             final String error = "invalid EXPIRE ROWS predicate: boolean expression expected";
             final String[] rejected = {"NOT null", "not (null)", "NOT NOT NOT null", "NOT ((null))"};
             for (String policy : rejected) {
-                assertExceptionNoLeakCheck("create materialized view mv as (select * from base) expire rows when " + policy, 25, error);
+                assertExceptionNoLeakCheck("create materialized view mv as (select * from base) expire rows when " + policy, 69, error);
                 assertNull(engine.getTableTokenIfExists("mv"));
             }
             // NULL reads as false, so NOT NOT NULL expires no row, and NOT NULL as true expires every row it meets. A
@@ -2388,7 +2388,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     {"bool_or(flag) over ()", "invalid EXPIRE ROWS policy: non-window function called in window context"}
             };
             for (String[] policy : rejected) {
-                assertExceptionNoLeakCheck("create materialized view mv as (select * from base) expire rows when " + policy[0], 25, policy[1]);
+                assertExceptionNoLeakCheck("create materialized view mv as (select * from base) expire rows when " + policy[0], 69, policy[1]);
                 assertNull(engine.getTableTokenIfExists("mv"));
             }
             execute("create materialized view mv as (select * from base) expire rows when array_elem_max(a, a)[1] > 0");
@@ -2464,7 +2464,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             assertExceptionNoLeakCheck(
                     "create materialized view mv as (select ts, ts mx, sum(v) s from base sample by 1h) timestamp(mx) "
                             + "expire rows when mx < cast(null as timestamp)",
-                    25,
+                    114,
                     "invalid EXPIRE ROWS predicate: the threshold is NULL, so no row can ever expire"
             );
             assertNull(engine.getTableTokenIfExists("mv"));
@@ -2720,7 +2720,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             }) {
                 assertExceptionNoLeakCheck(
                         "create materialized view mv as (select * from base) expire rows when " + predicate,
-                        25,
+                        69,
                         "the threshold is NULL, so no row can ever expire"
                 );
             }

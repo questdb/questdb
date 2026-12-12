@@ -8444,12 +8444,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final GenericRecordMetadata boundMetadata = GenericRecordMetadata.copyOfSansTimestamp(viewMetadata);
         boundMetadata.setTimestampIndex(createTableOp.getTimestampIndex());
         // Borrow a separate compiler so we don't disturb this one's in-flight CREATE (lexer/parser state).
-        // The error caret points at the table name rather than the predicate: the predicate's source
-        // position is not threaded through CreateTableOperation, and the message already names the cause.
-        // The view does not exist yet, so its name alone qualifies the columns of its reads.
+        // An error points at the predicate, as ALTER ... SET EXPIRE reports it. The view does not exist yet, so its
+        // name alone qualifies the columns of its reads.
         try (SqlCompiler validationCompiler = engine.getSqlCompiler()) {
             return validationCompiler.validateExpiryPolicy(
-                    executionContext, createTableOp.getTableName(), boundMetadata, predicate, createTableOp.getTableNamePosition());
+                    executionContext, createTableOp.getTableName(), boundMetadata, predicate, createTableOp.getExpiryPredicatePosition());
         }
     }
 
@@ -8471,7 +8470,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (predicate == null) {
             return;
         }
-        final int pos = createTableOp.getTableNamePosition();
+        final int pos = createTableOp.getExpiryPredicatePosition();
         // EXPIRE ROWS on an AGGREGATING (non-passthrough) view is ALLOWED but advisory. The cleanup job
         // physically reclaims rows; a passthrough view mirrors base rows 1:1 so reclamation is permanent, but
         // an aggregating view's rows are DERIVED - a later incremental/full refresh can regenerate a reclaimed

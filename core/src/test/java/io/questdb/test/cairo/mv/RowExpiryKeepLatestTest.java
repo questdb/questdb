@@ -321,7 +321,7 @@ public class RowExpiryKeepLatestTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertExceptionNoLeakCheck(
                     "create materialized view mvbad as (select * from base) expire rows keep latest partition by nope",
-                    25,
+                    67,
                     "invalid EXPIRE ROWS KEEP LATEST PARTITION BY column: nope"
             );
         });
@@ -615,7 +615,7 @@ public class RowExpiryKeepLatestTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertExceptionNoLeakCheck(
                     "create materialized view mv as (select * from base) expire rows keep latest on v partition by k",
-                    25,
+                    64,
                     "EXPIRE ROWS KEEP LATEST ON must name the designated timestamp 'ts', not 'v'"
             );
         });

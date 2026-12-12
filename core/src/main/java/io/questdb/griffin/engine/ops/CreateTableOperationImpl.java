@@ -88,6 +88,7 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     private int defaultSymbolCapacity = -1;
     private long expiryCleanupIntervalMicros;
     private String expiryPredicate;
+    private int expiryPredicatePosition;
     private boolean ignoreIfExists;
     private String likeTableName;
     // position of the "like" table name in the SQL text, for error reporting
@@ -407,6 +408,11 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     }
 
     @Override
+    public int getExpiryPredicatePosition() {
+        return expiryPredicatePosition;
+    }
+
+    @Override
     public int getIndexBlockCapacity(int index) {
         return getHighAt(index * 2 + 1);
     }
@@ -627,6 +633,10 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     @Override
     public void setCopyDataProgressReporter(CopyDataProgressReporter reporter) {
         this.reporter = reporter;
+    }
+
+    public void setExpiryPredicatePosition(int expiryPredicatePosition) {
+        this.expiryPredicatePosition = expiryPredicatePosition;
     }
 
     public void setPartitionBy(int partitionBy) {

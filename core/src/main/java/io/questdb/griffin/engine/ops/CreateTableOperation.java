@@ -60,6 +60,13 @@ public interface CreateTableOperation extends TableStructure, Operation {
 
     int getTableNamePosition();
 
+    /**
+     * Returns the start of the WHEN predicate or KEEP clause. The legacy planner reports the table name.
+     */
+    default int getExpiryPredicatePosition() {
+        return getTableNamePosition();
+    }
+
     CharSequence getVolumeAlias();
 
     int getVolumePosition();

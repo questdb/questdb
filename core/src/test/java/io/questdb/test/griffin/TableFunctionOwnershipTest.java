@@ -1371,7 +1371,7 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
 
             final String createView = "CREATE MATERIALIZED VIEW stmt_mv2 AS (SELECT ts, avg(v) v FROM stmt_base SAMPLE BY 1h) "
                     + "PARTITION BY DAY EXPIRE ROWS WHEN v < " + subQuery;
-            assertQueryNotAllowed(compiler, createView, createView.indexOf("stmt_mv2"));
+            assertQueryNotAllowed(compiler, createView, createView.indexOf("v < "));
             assertNull(engine.getTableTokenIfExists("stmt_mv2"));
             assertNoFactory.run();
 
