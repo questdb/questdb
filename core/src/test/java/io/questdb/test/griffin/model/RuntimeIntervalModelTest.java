@@ -70,18 +70,9 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         assertOnePartition(ColumnType.TIMESTAMP, new LongList(new long[]{-2_000, -1_000, 0, 1_000}), true);
         assertOnePartition(ColumnType.TIMESTAMP, new LongList(new long[]{Long.MIN_VALUE, Long.MAX_VALUE}), false);
         assertOnePartition(ColumnType.TIMESTAMP_NANO, new LongList(new long[]{DAY_NANOS - 1, DAY_NANOS}), false);
-        assertOnePartition(
-                ColumnType.TIMESTAMP,
-                new LongList(new long[]{Long.MAX_VALUE - 3 * DAY_MICROS, Long.MAX_VALUE - 3 * DAY_MICROS + 1}),
-                false,
-                PartitionBy.WEEK
-        );
-        assertOnePartition(
-                ColumnType.TIMESTAMP_NANO,
-                new LongList(new long[]{Long.MAX_VALUE - 3 * DAY_NANOS, Long.MAX_VALUE - 3 * DAY_NANOS + 1}),
-                false,
-                PartitionBy.WEEK
-        );
+        // Adding three days to align the epoch with Monday would overflow at the second tick.
+        assertLastWeek(ColumnType.TIMESTAMP, DAY_MICROS);
+        assertLastWeek(ColumnType.TIMESTAMP_NANO, DAY_NANOS);
     }
 
     @Test
@@ -614,6 +605,16 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         )) {
             Assert.assertTrue(model.isNonDeterministic());
         }
+    }
+
+    private static void assertLastWeek(int type, long day) {
+        final long tick = Long.MAX_VALUE - 3 * day;
+        assertOnePartition(type, new LongList(new long[]{tick, tick + 1}), true, PartitionBy.WEEK);
+        // 1970-01-01 was a Thursday. Count whole days before shifting to avoid overflow.
+        final long lastDay = Long.MAX_VALUE / day;
+        final long monday = (lastDay - (lastDay + 3) % 7) * day;
+        assertOnePartition(type, new LongList(new long[]{monday - 1, monday}), false, PartitionBy.WEEK);
+        assertOnePartition(type, new LongList(new long[]{monday, Long.MAX_VALUE}), true, PartitionBy.WEEK);
     }
 
     private static void assertOnePartition(int timestampType, LongList intervals, boolean expected) {

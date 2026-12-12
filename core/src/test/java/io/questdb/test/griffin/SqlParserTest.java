@@ -9752,6 +9752,8 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                             GenericRecord
                             """)
                     .returns("TABLE_CAT\tTABLE_SCHEM\tTABLE_NAME\tTABLE_TYPE\tREMARKS\tTYPE_CAT\tTYPE_SCHEM\tTYPE_NAME\tSELF_REFERENCING_COL_NAME\tREF_GENERATION\n");
+            // A NULL-extended CHAR reads as zero. The planner cannot prove that relkind = 'r'
+            // rejects that value, so RIGHT and FULL keep the CHAR filter above the join.
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .withPlan("""
@@ -9774,7 +9776,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                                         Hash Right Outer Join Light
                                                           condition: d.objoid=c.oid
                                                           filter: d.objsubid=0
-                                                            Filter filter: (relname ~ quickstart-events2 and relkind=r)
+                                                            Filter filter: relname ~ quickstart-events2
                                                                 pg_class
                                                             Hash
                                                                 Empty table
@@ -9806,7 +9808,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                                         Hash Full Outer Join Light
                                                           condition: d.objoid=c.oid
                                                           filter: d.objsubid=0
-                                                            Filter filter: (relname ~ quickstart-events2 and relkind=r)
+                                                            Filter filter: relname ~ quickstart-events2
                                                                 pg_class
                                                             Hash
                                                                 Empty table

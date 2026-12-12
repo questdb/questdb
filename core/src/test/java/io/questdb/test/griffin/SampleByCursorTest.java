@@ -100,11 +100,16 @@ public class SampleByCursorTest extends AbstractCairoTest {
                         + "((SELECT 9_223_372_036_854_775_807L::" + type
                         + " ts,1.0 v FROM long_sequence(1)) TIMESTAMP(ts))" + sample + ")")
                         .noLeakCheck().noRandomAccess().returns("t\ta\n");
-                assertQuery("SELECT ts,avg(v) a FROM ((SELECT "
+                // Both strides span 7.2e18 ticks. The second row belongs to the bucket one stride after -2.
+                assertQuery("SELECT ts::LONG t, a FROM (SELECT ts,avg(v) a FROM ((SELECT "
                         + "(CASE WHEN x = 1 THEN -2L ELSE 9_223_372_036_854_775_806L END)::" + type
                         + " ts,1.0 v FROM long_sequence(2) ORDER BY ts) TIMESTAMP(ts))"
-                        + " SAMPLE BY " + (precision == 0 ? "2000000000h" : "2000000h") + " FILL(PREV) ALIGN TO FIRST OBSERVATION")
-                        .noLeakCheck().failsWith("data row timestamp 4046744073709551614 precedes next bucket 7199999999999999998");
+                        + " SAMPLE BY " + (precision == 0 ? "2_000_000_000h" : "2_000_000h") + " FILL(PREV) ALIGN TO FIRST OBSERVATION)")
+                        .noLeakCheck().noRandomAccess().returns("""
+                                t\ta
+                                -2\t1.0
+                                7199999999999999998\t1.0
+                                """);
                 assertQuery("SELECT ts,avg(v) a FROM ((SELECT NULL::" + type
                         + " ts,1.0 v FROM long_sequence(1)) TIMESTAMP(ts))" + sample)
                         .noLeakCheck().failsWith("SAMPLE BY designated timestamp cannot be NULL");
