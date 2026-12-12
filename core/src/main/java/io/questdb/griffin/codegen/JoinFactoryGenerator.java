@@ -1942,7 +1942,7 @@ final class JoinFactoryGenerator implements Mutable {
             if (ParanoiaState.PLAN_PARANOIA_MODE && !isWindowJoinSymbolKey(step, scope, joinMetadata, splitIndex, masterSymbolIndex, slaveSymbolIndex)) {
                 throw new AssertionError("window join step symbol key differs from its factories");
             }
-            BoundExpression filter = step.getResidualFilter();
+            final BoundExpression filter = step.getResidualFilter();
             Function joinFilter = null;
             if (filter != null) {
                 joinFilter = frame.own(functionInstantiator.instantiate(filter, scope, joinMetadata, executionContext));
@@ -1971,13 +1971,10 @@ final class JoinFactoryGenerator implements Mutable {
                             emptyValues, emptyValues != null ? emptyValueTypes : null);
                     return columnIndex == null ? extension : CodegenSupport.select(outerMetadata, columnIndex, extension, false);
                 }
-                if (joinFilter.isConstant()) {
-                    if (ParanoiaState.PLAN_PARANOIA_MODE) {
-                        throw new AssertionError("window join step kept a constant residual filter");
-                    }
-                    frame.untrack(mark, joinFilter);
-                    joinFilter = Misc.free(joinFilter);
-                    filter = null;
+                // Operator planning drops a constant-true residual and null-extends a step whose filter is constant
+                // false, so the factory evaluates whatever residual the plan records on each pair of rows.
+                if (ParanoiaState.PLAN_PARANOIA_MODE && joinFilter.isConstant()) {
+                    throw new AssertionError("window join step kept a constant residual filter");
                 }
             }
 

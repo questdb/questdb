@@ -3132,6 +3132,46 @@ public class WindowJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstantFalseOrNullResidualAfterSymbolKeyMatchesNoRow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE cr_trades (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE cr_prices (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO cr_trades VALUES
+                        ('a', '2024-01-01T09:00:00.000000Z'),
+                        ('a', '2024-01-01T09:01:00.000000Z'),
+                        ('b', '2024-01-01T09:02:00.000000Z')""");
+            execute("""
+                    INSERT INTO cr_prices VALUES
+                        ('a', 1.0, '2024-01-01T08:59:30.000000Z'),
+                        ('a', 2.0, '2024-01-01T09:00:30.000000Z'),
+                        ('b', 3.0, '2024-01-01T09:01:30.000000Z')""");
+            // Each residual left after the symbol key is false or NULL, so no price row matches a trade.
+            final String[] residuals = {
+                    "NULL", "NULL::BOOLEAN", "NOT true", "(NULL OR false)", "NULL AND p.price > 0", "1 IN (2, 3)",
+                    "'a' = 'b'", "1 BETWEEN 2 AND 3", "CASE WHEN 1 = 1 THEN false ELSE true END", "coalesce(NULL, false)",
+                    "NULL IS NOT NULL", "(p.price > 0 OR 1 = 0) AND 2 > 3"
+            };
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+                for (String residual : residuals) {
+                    assertQuery("SELECT t.ts, count() c, sum(p.price) s FROM cr_trades t WINDOW JOIN cr_prices p " +
+                            "ON (t.sym = p.sym AND " + residual + ") RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    ts\tc\ts
+                                    2024-01-01T09:00:00.000000Z\t0\tnull
+                                    2024-01-01T09:01:00.000000Z\t0\tnull
+                                    2024-01-01T09:02:00.000000Z\t0\tnull
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testConstantFalseWindowJoinOverPageFrameMasterSortedByTimestamp() throws Exception {
         // A WINDOW JOIN whose ON clause folds to false splices NULL aggregates onto its master and passes the
         // master's page frames on, so over a covering-index scan its rows arrive with page frames but without
