@@ -71,6 +71,11 @@ import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.result;
  * plan aggregates serially.
  */
 public class HashJoinGroupByAggregatesTest extends AbstractCairoTest {
+    private static final String[] CONSTANT_ARGUMENTS = {
+            "NULL", "true", "1::byte", "1::short", "'1'::char", "1", "1L", "1.5f", "1.5", "'2024-01-01'::date",
+            "'2024-01-01'::timestamp", "'2024-01-01'::timestamp_ns", "'1'", "'1'::varchar", "'1'::symbol", "'1.2.3.4'::ipv4",
+            "1.5m", "1.5::decimal(20,2)", "1.5::decimal(40,2)"
+    };
     // Two-argument aggregates declare DOUBLE parameters. The function parser converts these column types.
     // CHAR converts too, but a NULL CHAR fails the conversion, so CHAR arguments run separately.
     private static final String[] BINARY_ARGUMENTS = {"d", "f", "l", "i", "h", "y", "dt", "t"};
@@ -147,6 +152,10 @@ public class HashJoinGroupByAggregatesTest extends AbstractCairoTest {
                 for (String name : functionNames) {
                     for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
                         calls.add(name + '(' + metadata.getColumnName(i) + ')');
+                    }
+                    // a factory may build another function over a constant
+                    for (String constant : CONSTANT_ARGUMENTS) {
+                        calls.add(name + '(' + constant + ')');
                     }
                 }
                 // The sweep rescales to scale 4, which takes DECIMAL(76,2) past the maximum precision.
