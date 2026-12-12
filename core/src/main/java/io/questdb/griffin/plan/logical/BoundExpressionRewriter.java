@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
@@ -56,6 +57,7 @@ public final class BoundExpressionRewriter implements Mutable {
     private final ObjList<BoundExpression> tmpArguments;
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
     private final ObjectPool<ColumnExpression> columns;
+    private final CairoConfiguration configuration;
     private final ColumnRemap columnRemap = new ColumnRemap();
     private final ObjectPool<ConstantExpression> constants;
     // the arguments the function of a call discards, see FunctionFactory.markDiscardedArguments()
@@ -134,11 +136,13 @@ public final class BoundExpressionRewriter implements Mutable {
      * lists are borrowed for single calls only.
      */
     public BoundExpressionRewriter(
+            CairoConfiguration configuration,
             FunctionFactoryCache functionFactoryCache,
             PlanNodePools planNodes,
             ObjList<BoundExpression> tmpArguments,
             IntList tmpPositions
     ) {
+        this.configuration = configuration;
         this.functionFactoryCache = functionFactoryCache;
         this.rewriteArguments = new ObjectPool<>(ObjList::new, 8, planNodes.minRetainedExpressions);
         this.columns = planNodes.columns;
@@ -398,6 +402,32 @@ public final class BoundExpressionRewriter implements Mutable {
             return replaceConjunction(call, left, retainConjuncts(call.argumentAt(1), test));
         }
         return predicate == null || test.test(predicate) ? predicate : null;
+    }
+
+    /**
+     * Rejects the statement when the rewrite of {@code original} into {@code rewritten} deepens the expression past
+     * the limit, see {@link #isDeepened}: for a rewrite the planner cannot decline.
+     */
+    public void checkDepth(BoundExpression original, BoundExpression rewritten) throws SqlException {
+        if (isDeepened(original, rewritten)) {
+            throw SqlException.$(rewritten.getPosition(), "expression is too deeply nested [max=")
+                    .put(configuration.getSqlExpressionMaxDepth()).put(']');
+        }
+    }
+
+    /**
+     * Whether the rewrite of {@code original} into {@code rewritten} nests the expression deeper than
+     * {@code cairo.sql.expression.max.depth} and deeper than the original: substituting expressions for columns adds
+     * their depth to the depth of the columns. The parser holds every expression it builds to the limit, so that the
+     * recursive walkers of an expression stay within the thread stack; the planner declines such a rewrite, or rejects
+     * the statement where it cannot, see {@link #checkDepth}, so that no rewrite takes an expression past it either.
+     */
+    public boolean isDeepened(BoundExpression original, BoundExpression rewritten) {
+        final int maxDepth = configuration.getSqlExpressionMaxDepth();
+        // counts far enough past the limit to tell an original already past it from a rewrite that deepens it
+        final int cap = maxDepth > Integer.MAX_VALUE / 2 ? Integer.MAX_VALUE - 1 : 2 * maxDepth;
+        final int depth = BoundExpression.depth(rewritten, cap);
+        return depth > maxDepth && depth > BoundExpression.depth(original, cap);
     }
 
     public boolean isPreservingViewSubqueries() {

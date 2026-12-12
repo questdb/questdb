@@ -412,10 +412,12 @@ final class HashJoinAggregationPlanning implements Mutable {
     /**
      * The expression over the columns of the frame sources: each column a projection between the aggregate and the
      * frame sources computes reads the projected expression instead, in place of a cast column whose type it keeps.
-     * Null when the expression reads a column of neither frame source.
+     * Null when the expression reads a column of neither frame source, or when the projected expressions would nest
+     * it past {@code cairo.sql.expression.max.depth}.
      */
     private BoundExpression resolve(BoundExpression expression) {
         final BoundExpressionRewriter rewriter = context.getRewriter();
+        final BoundExpression original = expression;
         hasConstantSubstitution = false;
         for (int i = 0, n = projections.size(); i < n; i++) {
             projection = projections.getQuick(i);
@@ -432,6 +434,9 @@ final class HashJoinAggregationPlanning implements Mutable {
                 }
             }
             expression = rewriter.substituteColumns(expression, projectedIds, expressions);
+            if (rewriter.isDeepened(original, expression)) {
+                return null;
+            }
         }
         return expression.walk(frameReads) ? expression : null;
     }

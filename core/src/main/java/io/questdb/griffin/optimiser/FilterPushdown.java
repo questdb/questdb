@@ -1069,6 +1069,9 @@ final class FilterPushdown implements OptimiserPass {
         }
         final BoundExpression residual = conjunctSplit.getRemainder();
         final BoundExpression substituted = context.getRewriter().substituteProjection(movable, project);
+        if (context.getRewriter().isDeepened(movable, substituted)) {
+            return result;
+        }
         final FilterPlan pushed = filters.next().of(project.getChild(), substituted, substituted.getPosition());
         project.replaceInput(0, pushDownScopedFilter(pushed));
         return spliceResidual(result, parent, filter, project, residual);

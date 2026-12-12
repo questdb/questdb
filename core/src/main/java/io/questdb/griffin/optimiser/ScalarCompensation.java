@@ -440,7 +440,9 @@ final class ScalarCompensation implements Mutable {
                 }
             }
             if (replacement != null) {
-                value = context.getRewriter().substituteColumn(value, columnId, replacement);
+                final BoundExpression substituted = context.getRewriter().substituteColumn(value, columnId, replacement);
+                context.getRewriter().checkDepth(value, substituted);
+                value = substituted;
             }
         }
         tmpColumnIds.setPos(columnBase);
@@ -932,7 +934,7 @@ final class ScalarCompensation implements Mutable {
      * conjuncts above it. Returns null, changing nothing, when a hoisted conjunct reads a column the projection
      * does not select as is.
      */
-    LogicalPlan compensateConsumer(ProjectPlan project) {
+    LogicalPlan compensateConsumer(ProjectPlan project) throws SqlException {
         final BoundExpression hoisted = pendingConjuncts;
         substitution.clear();
         if (hoisted != null) {
@@ -951,7 +953,10 @@ final class ScalarCompensation implements Mutable {
         }
         final ObjList<BoundExpression> expressions = project.getExpressions();
         for (int i = 0, n = expressions.size(); i < n; i++) {
-            expressions.setQuick(i, context.getRewriter().substituteColumns(expressions.getQuick(i), compensatedIds, compensations));
+            final BoundExpression expression = expressions.getQuick(i);
+            final BoundExpression substituted = context.getRewriter().substituteColumns(expression, compensatedIds, compensations);
+            context.getRewriter().checkDepth(expression, substituted);
+            expressions.setQuick(i, substituted);
         }
         return endCompensation(project, substitution);
     }
@@ -984,7 +989,10 @@ final class ScalarCompensation implements Mutable {
                 if (empty != null) {
                     final ObjList<BoundExpression> expressions = consumer.getExpressions();
                     for (int k = 0, e = expressions.size(); k < e; k++) {
-                        expressions.setQuick(k, context.getRewriter().substituteColumn(expressions.getQuick(k), output.getColumnId(i), empty));
+                        final BoundExpression expression = expressions.getQuick(k);
+                        final BoundExpression substituted = context.getRewriter().substituteColumn(expression, output.getColumnId(i), empty);
+                        context.getRewriter().checkDepth(expression, substituted);
+                        expressions.setQuick(k, substituted);
                     }
                 }
             }
@@ -1020,7 +1028,9 @@ final class ScalarCompensation implements Mutable {
         if (on != null) {
             BoundExpression condition = on;
             for (int i = start, n = compensatedIds.size(); i < n; i++) {
-                condition = context.getRewriter().substituteColumn(condition, compensatedIds.getQuick(i), compensations.getQuick(i));
+                final BoundExpression substituted = context.getRewriter().substituteColumn(condition, compensatedIds.getQuick(i), compensations.getQuick(i));
+                context.getRewriter().checkDepth(condition, substituted);
+                condition = substituted;
             }
             for (int i = start, n = compensations.size(); i < n; i++) {
                 compensations.setQuick(i, guarded(condition, compensations.getQuick(i), input, step.getPosition()));

@@ -26,8 +26,10 @@ package io.questdb.griffin;
 
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntStack;
+import io.questdb.std.ObjList;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -42,6 +44,8 @@ public final class ExpressionTreeBuilder implements ExpressionParserListener {
     // the nesting depth of each node on argStack, see checkDepth()
     private final IntStack depthStack = new IntStack();
     private final Deque<QueryModel> modelStack = new ArrayDeque<>();
+    // the trees checkTreeDepth() has yet to check: the root, then the sub-expressions of each window it finds
+    private final ObjList<ExpressionNode> pendingTrees = new ObjList<>();
     // the nesting depth of each subtree checkTreeDepth() has visited and whose parent it has yet to visit
     private final IntStack treeDepthStack = new IntStack();
     private final PostOrderTreeTraversalAlgo.Visitor treeDepthVisitor = this::visitTreeDepth;
@@ -128,13 +132,21 @@ public final class ExpressionTreeBuilder implements ExpressionParserListener {
     }
 
     /**
-     * Rejects a node of the tree that nests deeper than the maximum, see {@link #checkDepth}: the parser checks a tree
-     * it has rewritten after building it, such as one where the values of declared variables replaced their
-     * references.
+     * Rejects a node of the tree, or of the PARTITION BY, ORDER BY and frame bound expressions of a window in it, that
+     * nests deeper than the maximum, see {@link #checkDepth}: the parser checks a tree it has rewritten after building
+     * it, such as one where the values of declared variables replaced their references.
      */
     void checkTreeDepth(ExpressionNode root, PostOrderTreeTraversalAlgo traversalAlgo) throws SqlException {
-        treeDepthStack.clear();
-        traversalAlgo.traverse(root, treeDepthVisitor);
+        pendingTrees.clear();
+        pendingTrees.add(root);
+        for (int i = 0; i < pendingTrees.size(); i++) {
+            final ExpressionNode tree = pendingTrees.getQuick(i);
+            if (tree != null) {
+                treeDepthStack.clear();
+                traversalAlgo.traverse(tree, treeDepthVisitor);
+            }
+        }
+        pendingTrees.clear();
     }
 
     void popJoinOnClause() {
@@ -187,7 +199,8 @@ public final class ExpressionTreeBuilder implements ExpressionParserListener {
 
     /**
      * Pops the depths of the operands of the node, which the post-order traversal visited just before it: the
-     * right-hand operand first, then the left-hand one or the arguments, as it descends.
+     * right-hand operand first, then the left-hand one or the arguments, as it descends. The traversal does not
+     * descend into the sub-expressions of a window, so the node queues them for checkTreeDepth() to check apart.
      */
     private void visitTreeDepth(ExpressionNode node) throws SqlException {
         int depth = -1;
@@ -206,6 +219,13 @@ public final class ExpressionTreeBuilder implements ExpressionParserListener {
             }
         }
         treeDepthStack.push(checkDepth(node.position, depth, maxDepth));
+        final WindowExpression window = node.windowExpression;
+        if (window != null) {
+            pendingTrees.addAll(window.getPartitionBy());
+            pendingTrees.addAll(window.getOrderBy());
+            pendingTrees.add(window.getRowsLoExpr());
+            pendingTrees.add(window.getRowsHiExpr());
+        }
     }
 
     private ExpressionNode pollArg() {

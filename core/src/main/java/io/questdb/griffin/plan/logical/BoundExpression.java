@@ -115,6 +115,28 @@ public abstract sealed class BoundExpression implements Mutable
     private int position = -1;
 
     /**
+     * The nesting depth of the expression, as the parser counts it for {@code cairo.sql.expression.max.depth}: the
+     * number of calls on the longest path from the expression down to a leaf, 0 for a leaf. Past {@code cap} it stops
+     * counting and returns {@code cap + 1}, so it never descends more than {@code cap + 1} levels.
+     */
+    public static int depth(BoundExpression expression, int cap) {
+        if (!(expression instanceof FunctionExpression call)) {
+            return 0;
+        }
+        if (cap == 0) {
+            return 1;
+        }
+        int deepest = 0;
+        for (int i = 0, n = call.getArgumentCount(); i < n && deepest < cap; i++) {
+            final BoundExpression argument = call.argumentAt(i);
+            if (argument != null) {
+                deepest = Math.max(deepest, depth(argument, cap - 1));
+            }
+        }
+        return deepest + 1;
+    }
+
+    /**
      * The flags of a bound expression whose function is {@code function}.
      */
     public static int functionFlags(Function function) {

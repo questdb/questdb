@@ -150,8 +150,76 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDeclaredVariableInWindowPastLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            final int valueDepth = 600;
+            final String declaration = "DECLARE @a := " + chain("x", " + ", valueDepth + 1) + ", @n := " + chain("1", " + ", valueDepth + 1) + ' ';
+            final String outer = chain("x", " + ", MAX_DEPTH - valueDepth + 1);
+            final String constants = chain("1", " + ", MAX_DEPTH - valueDepth + 1);
+            final String[] windows = {
+                    "PARTITION BY @a + " + outer,
+                    "ORDER BY @a + " + outer,
+                    "ORDER BY ts ROWS BETWEEN @n + " + constants + " PRECEDING AND CURRENT ROW",
+            };
+            for (String window : windows) {
+                final String sql = declaration + "SELECT x, sum(x) OVER (" + window + ") FROM t";
+                final int reference = sql.lastIndexOf(window.contains("@a") ? "@a + " : "@n + ");
+                final String operand = window.contains("@a") ? "x" : "1";
+                assertExceptionNoLeakCheck(sql, reference + 5 + nthOperatorOffset(operand, " + ", MAX_DEPTH - valueDepth), TOO_DEEP);
+            }
+            runOnWorkerStack(() -> assertRowsOnly(
+                    declaration + "SELECT x, sum(x) OVER (PARTITION BY @a + " + chain("x", " + ", MAX_DEPTH - valueDepth) + ") y FROM t",
+                    "x\ty\n1\t1.0\n-2\t-2.0\n3\t3.0\n"
+            ));
+        });
+    }
+
+    @Test
     public void testDefault() {
         Assert.assertEquals(MAX_DEPTH, configuration.getSqlExpressionMaxDepth());
+    }
+
+    @Test
+    public void testHashJoinGroupByDeclinedPastLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE p (k INT, g INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE q (k INT, w LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO p VALUES
+                        (1, 10, '2024-01-01T00:00:00.000000Z'),
+                        (2, 10, '2024-01-01T01:00:00.000000Z'),
+                        (3, 20, '2024-01-02T00:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO q VALUES
+                        (1, 5, '2024-01-01T00:00:00.000000Z'),
+                        (2, 6, '2024-01-01T01:00:00.000000Z'),
+                        (3, 7, '2024-01-02T00:00:00.000000Z')
+                    """);
+            // the aggregate, as deep as its chain of + operators, reads the projected u, 600 deep, at its deepest leaf
+            final int projectedDepth = 600;
+            final String projected = chain("q.w", " + ", projectedDepth + 1);
+            runOnWorkerStack(() -> {
+                final int atLimit = MAX_DEPTH - projectedDepth;
+                assertQuery("SELECT g, sum(u" + " + 1".repeat(atLimit - 1) + ") s FROM (SELECT p.g, " + projected + " u FROM p JOIN q ON p.k = q.k) GROUP BY g ORDER BY g")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .inferTimestamp()
+                        .sizeMayVary()
+                        .withPlanContaining("Hash Join Group By")
+                        .returns("g\ts\n10\t" + (601 * (5 + 6) + 2 * (atLimit - 1)) + "\n20\t" + (601 * 7 + atLimit - 1) + "\n");
+                final int pastLimit = atLimit + 1;
+                assertQuery("SELECT g, sum(u" + " + 1".repeat(pastLimit - 1) + ") s FROM (SELECT p.g, " + projected + " u FROM p JOIN q ON p.k = q.k) GROUP BY g ORDER BY g")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .inferTimestamp()
+                        .sizeMayVary()
+                        .withPlanContaining("GroupBy", "Hash Join Light")
+                        .withPlanNotContaining("Hash Join Group By")
+                        .returns("g\ts\n10\t" + (601 * (5 + 6) + 2 * (pastLimit - 1)) + "\n20\t" + (601 * 7 + pastLimit - 1) + "\n");
+            });
+        });
     }
 
     @Test

@@ -894,8 +894,11 @@ final class Decorrelation implements OptimiserPass {
             }
             for (int s = 1, m = join.getInputs().size(); s < m; s++) {
                 final JoinInput input = join.getInputs().getQuick(s);
-                if (input.getOnResidual() != null) {
-                    input.setOnResidual(context.getRewriter().substituteColumn(input.getOnResidual(), columnId, input == step ? value : lifted));
+                final BoundExpression residual = input.getOnResidual();
+                if (residual != null) {
+                    final BoundExpression substituted = context.getRewriter().substituteColumn(residual, columnId, input == step ? value : lifted);
+                    context.getRewriter().checkDepth(residual, substituted);
+                    input.setOnResidual(substituted);
                 }
             }
             compensation.addCompensation(columnId, output.getColumnName(index), lifted);

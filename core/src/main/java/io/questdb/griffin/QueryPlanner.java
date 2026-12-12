@@ -916,7 +916,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     private BoundExpressionRewriter newExpressionRewriter(FunctionParser parser) {
-        return new BoundExpressionRewriter(parser.getFunctionFactoryCache(), planNodePools, temporaries.arguments, temporaries.positions);
+        return new BoundExpressionRewriter(configuration, parser.getFunctionFactoryCache(), planNodePools, temporaries.arguments, temporaries.positions);
     }
 
     private FunctionInstantiator newFunctionInstantiator(FunctionParser parser) {
