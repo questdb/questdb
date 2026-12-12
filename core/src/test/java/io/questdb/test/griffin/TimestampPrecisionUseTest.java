@@ -70,12 +70,14 @@ import static io.questdb.griffin.TimestampPrecisionUse.PRESERVING;
 /**
  * Pins how each timestamp factory answers {@link FunctionFactory#getTimestampPrecisionUse} for the bound first
  * argument of a call. The expectations follow the units the factories document: a calendar field of an instant is the
- * same at every precision (INVARIANT); truncation to a calendar unit, a ceiling and a time zone shift return the same
- * instant (PRESERVING); {@code dateadd()} shifts by its period, which every precision counts exactly except a
- * nanosecond ({@link TimestampPrecisionUse#ofShift}); {@code timestamp_floor()} floors to a grid of its stride and
- * unit, which is the same instant at microsecond and nanosecond precision except for a nanosecond stride that neither
- * divides nor is a multiple of a microsecond ({@link TimestampPrecisionUse#ofFloor}). A unit is the characters of a
- * STRING, VARCHAR, SYMBOL or CHAR constant; any other first argument leaves the answer DEPENDENT.
+ * same at every precision (INVARIANT); truncation to a calendar unit and a time zone shift return the same instant
+ * (PRESERVING); {@code dateadd()} shifts by its period, which every precision counts exactly except a nanosecond
+ * ({@link TimestampPrecisionUse#ofShift}); {@code timestamp_floor()} floors to a grid of its stride and unit, which is
+ * the same instant at microsecond and nanosecond precision except for a nanosecond stride that neither divides nor is
+ * a multiple of a microsecond ({@link TimestampPrecisionUse#ofFloor}); {@code timestamp_ceil()} returns the same
+ * instant for every unit but the microsecond, which keeps a microsecond timestamp and moves a nanosecond one to the
+ * next microsecond ({@link TimestampPrecisionUse#ofCeil}). A unit is the characters of a STRING, VARCHAR, SYMBOL or
+ * CHAR constant; any other first argument leaves the answer DEPENDENT.
  */
 public class TimestampPrecisionUseTest {
     private static final String FOUR_BYTE = new String(Character.toChars(0x1D11E));
@@ -143,16 +145,43 @@ public class TimestampPrecisionUseTest {
     @Test
     public void testSameInstantAtEveryPrecision() {
         final FunctionFactory[] factories = {
-                new DateTruncFunctionFactory(), new TimestampCeilFunctionFactory(), new ToTimezoneTimestampFunctionFactory(),
-                new ToUTCTimestampFunctionFactory()
+                new DateTruncFunctionFactory(), new ToTimezoneTimestampFunctionFactory(), new ToUTCTimestampFunctionFactory()
         };
         for (FunctionFactory factory : factories) {
             assertEveryArgument(factory, PRESERVING);
-            // date_trunc() and timestamp_ceil() answer alike for every unit, the nanosecond included
+            // date_trunc() answers alike for every unit, the nanosecond included
             for (String unit : new String[]{"nanosecond", "microsecond", "day", "n", "U", "d", "M", "y"}) {
                 assertText(factory, unit, PRESERVING);
             }
         }
+    }
+
+    @Test
+    public void testTimestampCeilUnits() {
+        final FunctionFactory factory = new TimestampCeilFunctionFactory();
+        // the ceiling of a nanosecond keeps the timestamp, and the ceiling of a millisecond or a longer unit is one unit
+        // past the floor, at every precision
+        final String units = "yMwdhmsTn";
+        for (int i = 0, n = units.length(); i < n; i++) {
+            assertUnit(factory, String.valueOf(units.charAt(i)), PRESERVING);
+        }
+        // the microsecond ceiling keeps a microsecond timestamp and moves 2024-01-01T00:00:00.000001Z, widened to
+        // nanoseconds, one microsecond on
+        assertUnit(factory, "U", DEPENDENT);
+        // only a single character spells a unit
+        assertText(factory, "UU", DEPENDENT);
+        assertText(factory, "1U", DEPENDENT);
+        assertText(factory, "microsecond", DEPENDENT);
+        assertText(factory, "day", DEPENDENT);
+        assertText(factory, "", DEPENDENT);
+        assertText(factory, FOUR_BYTE, DEPENDENT);
+        // the unit is case-sensitive: units timestamp_ceil() rejects never bind, and their answer still follows
+        // ofCeil(), which singles out the microsecond alone
+        assertUnit(factory, "u", PRESERVING);
+        assertUnit(factory, "N", PRESERVING);
+        assertUnit(factory, "x", PRESERVING);
+        assertUse(factory, "CHAR NULL", PRESERVING, new ConstantExpression().ofChar((char) 0, 0));
+        assertNoUnit(factory);
     }
 
     @Test

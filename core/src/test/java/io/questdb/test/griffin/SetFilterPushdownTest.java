@@ -655,6 +655,11 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                     "id\n1\n", 1);
             assertPrecisionFilter(precisions, "timestamp_floor('3U',{c})='1970-01-01T00:00:00.000000Z'", "1\n11\n");
             assertPrecisionFilter(precisions, "timestamp_ceil('n',{c})='1970-01-01T00:00:00.000001Z'", "1\n");
+            assertPrecisionFilter(precisions, "timestamp_ceil('U',{c})='2024-01-01T00:00:00.000001Z'", "2\n12\n");
+            assertLogicalResidual("SELECT id FROM " + precisions + " WHERE timestamp_ceil('U',c)='2024-01-01T00:00:00.000002000Z'::TIMESTAMP_NS ORDER BY id",
+                    "id\n3\n13\n", 1);
+            assertLogicalResidual("SELECT id FROM " + precisions + " WHERE timestamp_ceil('T',c)='2024-01-01T00:00:00.001Z' ORDER BY id",
+                    "id\n2\n3\n12\n13\n", 0);
             assertPrecisionFilter(precisions, "date_trunc('nanosecond',{c})='1970-01-01T00:00:00.000001Z'", "1\n");
             assertPrecisionFilter(precisions, "to_utc({c},'Europe/Berlin')='1969-12-31T23:00:00.000001Z'", "1\n");
             assertPrecisionFilter(precisions, "to_timezone({c},'Europe/Berlin')='1970-01-01T01:00:00.000001Z'", "1\n");

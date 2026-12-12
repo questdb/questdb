@@ -29,9 +29,9 @@ import io.questdb.std.datetime.microtime.Micros;
 /**
  * How a function's value depends on the precision of its TIMESTAMP argument, which the function's factory answers for
  * the call's bound first argument, see {@link FunctionFactory#getTimestampPrecisionUse}. A factory whose answer
- * depends on a constant unit, such as the period of {@code dateadd()} or the stride and unit of
- * {@code timestamp_floor()}, reads the unit from the characters of a text or CHAR constant and answers through
- * {@link #ofShift} or {@link #ofFloor}.
+ * depends on a constant unit, such as the period of {@code dateadd()}, the stride and unit of
+ * {@code timestamp_floor()} or the unit of {@code timestamp_ceil()}, reads the unit from the characters of a text or
+ * CHAR constant and answers through {@link #ofShift}, {@link #ofFloor} or {@link #ofCeil}.
  */
 public enum TimestampPrecisionUse {
     /**
@@ -46,6 +46,16 @@ public enum TimestampPrecisionUse {
      * The value is a timestamp of the same instant at every precision, typed at the argument's precision.
      */
     PRESERVING;
+
+    /**
+     * The use of a call that ceils its TIMESTAMP argument to the constant time unit {@code unit}: {@link #DEPENDENT}
+     * for a microsecond, which a microsecond timestamp keeps as it is while a nanosecond timestamp moves to the next
+     * microsecond, and {@link #PRESERVING} for any other unit, as the ceiling of a nanosecond keeps the timestamp at
+     * every precision and the ceiling of a longer unit is the instant one unit past the floor at every precision.
+     */
+    public static TimestampPrecisionUse ofCeil(char unit) {
+        return unit != 'U' ? PRESERVING : DEPENDENT;
+    }
 
     /**
      * The use of a call that floors its TIMESTAMP argument to the epoch-aligned grid of {@code stride} constant time

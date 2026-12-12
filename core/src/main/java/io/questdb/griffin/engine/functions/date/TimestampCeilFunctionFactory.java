@@ -87,7 +87,8 @@ public class TimestampCeilFunctionFactory implements FunctionFactory, MonotonicT
 
     @Override
     public TimestampPrecisionUse getTimestampPrecisionUse(BoundExpression firstArgument) {
-        return TimestampPrecisionUse.PRESERVING;
+        final CharSequence unit = firstArgument instanceof ConstantExpression constant ? constant.getChars() : null;
+        return unit != null && unit.length() == 1 ? TimestampPrecisionUse.ofCeil(unit.charAt(0)) : TimestampPrecisionUse.DEPENDENT;
     }
 
     @Override
