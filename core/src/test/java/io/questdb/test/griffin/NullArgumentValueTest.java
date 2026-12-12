@@ -200,7 +200,7 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             Assert.assertTrue(booleanOverloads.size() > 200);
             Assert.assertTrue(String.valueOf(checked), checked > 300);
             Assert.assertEquals(
-                    "[!=, !~, %, *, +, -, /, <, <<, <<=, <=, <>, =, >, >=, >>, >>=, and, between, cast, glob, ilike, in, "
+                    "[!=, !~, %, *, +, -, /, <, <<, <<=, <=, <>, =, >, >=, >>, >>=, and, between, cast, glob, hour, ilike, in, "
                             + "is_end_of_month, is_leap_year, like, not, or, starts_with, within, ~]",
                     declaring.toString()
             );

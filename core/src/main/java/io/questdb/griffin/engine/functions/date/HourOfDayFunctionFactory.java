@@ -61,6 +61,11 @@ public class HourOfDayFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNullPropagating() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function arg = args.getQuick(0);
         return new HourOfDayFunction(arg, ColumnType.getTimestampDriver(ColumnType.getTimestampType(arg.getType())));
