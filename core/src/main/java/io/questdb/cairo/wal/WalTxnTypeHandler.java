@@ -37,6 +37,15 @@ public interface WalTxnTypeHandler {
     );
 
     /**
+     * Returns an invalidation reason if a downstream/custom WAL transaction type at the
+     * cursor's current position replaces base-table history (for example a backup reseed)
+     * and must invalidate dependent materialized views, or {@code null} otherwise.
+     */
+    default @Nullable String getMatViewInvalidationReason(byte walTxnType, WalEventCursor cursor) {
+        return null;
+    }
+
+    /**
      * Returns whether a downstream/custom WAL transaction type (for example in
      * {@link WalTxnType#isDownstreamType(byte)}) acts as a table-truncation barrier for
      * incremental view maintenance. Built-in {@link WalTxnType#TRUNCATE} is handled directly

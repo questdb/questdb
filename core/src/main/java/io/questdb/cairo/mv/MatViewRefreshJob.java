@@ -1302,9 +1302,14 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // The view's refresh position belongs to another table than the one under the base's name now.
                 return RANGE_DROPPED;
             }
-            // The view has completed a refresh, so the scan has a position to start from: null means only that it
-            // could not read the base table's WAL and cleared the cache.
-            isCacheCleared = updateRefreshIntervals0(lastBaseTxn, baseTableToken, viewDefinition, viewState, walWriter, false) == null;
+            // The view has completed a refresh, so the scan has a position to start from: null means either it
+            // invalidated the view (e.g. a history-replacing custom event) or it could not read the base table's
+            // WAL and cleared the cache.
+            final LongList cachedIntervals = updateRefreshIntervals0(lastBaseTxn, baseTableToken, viewDefinition, viewState, walWriter, false);
+            if (viewState.isInvalid()) {
+                return RANGE_DROPPED;
+            }
+            isCacheCleared = cachedIntervals == null;
         }
         // Every scan that changes the cache moves its base txn.
         final boolean isScanned = viewState.getRefreshIntervalsBaseTxn() != scannedFromTxn;
@@ -1717,6 +1722,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             if (lastRefreshTxn > -1) {
                 // It's a subsequent incremental refresh, so WalPurgeJob must be aware of us.
                 final LongList cachedIntervals = updateRefreshIntervals0(lastTxn, baseTableToken, viewDefinition, viewState, walWriter, true);
+                if (viewState.isInvalid()) {
+                    return null;
+                }
                 if (cachedIntervals != null) {
                     if (cachedIntervals.size() > 0) {
                         // Merge cached intervals into cost-aware clusters so a single far-back
@@ -5126,6 +5134,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     return toBaseTxn << 1;
                 }
                 final RefreshContext refreshContext = findRefreshIntervals(baseTableReader, viewDefinition, viewState, walWriter, fromBaseTxn);
+                if (refreshContext == null) {
+                    return toBaseTxn << 1;
+                }
                 final boolean refreshed = insertAsSelect(viewDefinition, viewState, walWriter, refreshContext, refreshTriggerTimestamp, refreshTask, true, FAILURE_MODE_INVALIDATE);
                 if (refreshed) {
                     publishBareNameSwitchAboveRefreshPosition(baseTableToken, viewDefinition, viewState);
@@ -5627,30 +5638,34 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 return viewState.getRefreshIntervals();
             }
 
+            final String invalidationReason;
             try {
                 intervals.clear();
                 txnRangeLoader.load(engine, Path.PATH.get(), baseTableToken, intervals, lastRefreshTxn, lastBaseTxn);
-                if (txnRangeLoader.hasTruncate()) {
-                    // The TRUNCATE cut. The scan met a base TRUNCATE and kept only the intervals of the
-                    // transactions after it. The cached intervals all predate the truncate too, so they go as
-                    // well. Recomputing them against a base that no longer holds their rows would delete the
-                    // view's rows there; the view keeps them instead, and follows the rows written after the
-                    // truncate.
-                    LOG.info().$("base table was truncated, dropping refresh intervals queued before the truncate [view=").$(viewToken)
-                            .$(", baseTable=").$(baseTableToken)
-                            .$(", fromTxn=").$(lastRefreshTxn)
-                            .$(", toTxn=").$(lastBaseTxn)
-                            .I$();
-                    viewState.getRefreshIntervals().clear();
+                invalidationReason = txnRangeLoader.getMatViewInvalidationReason();
+                if (invalidationReason == null) {
+                    if (txnRangeLoader.hasTruncate()) {
+                        // The TRUNCATE cut. The scan met a base TRUNCATE and kept only the intervals of the
+                        // transactions after it. The cached intervals all predate the truncate too, so they go as
+                        // well. Recomputing them against a base that no longer holds their rows would delete the
+                        // view's rows there; the view keeps them instead, and follows the rows written after the
+                        // truncate.
+                        LOG.info().$("base table was truncated, dropping refresh intervals queued before the truncate [view=").$(viewToken)
+                                .$(", baseTable=").$(baseTableToken)
+                                .$(", fromTxn=").$(lastRefreshTxn)
+                                .$(", toTxn=").$(lastBaseTxn)
+                                .I$();
+                        viewState.getRefreshIntervals().clear();
+                    }
+                    if (intervals.size() > 0) {
+                        mergeIntoCachedIntervals(viewState, intervals);
+                    }
+                    viewState.setRefreshIntervalsBaseTxn(lastBaseTxn);
+                    if (isPersisted) {
+                        persistRefreshIntervals(walWriter, viewState, false);
+                    }
+                    return viewState.getRefreshIntervals();
                 }
-                if (intervals.size() > 0) {
-                    mergeIntoCachedIntervals(viewState, intervals);
-                }
-                viewState.setRefreshIntervalsBaseTxn(lastBaseTxn);
-                if (isPersisted) {
-                    persistRefreshIntervals(walWriter, viewState, false);
-                }
-                return viewState.getRefreshIntervals();
             } catch (CairoException ex) {
                 if (ex.isAuthorizationError()) {
                     // A read-only refusal from the commit fence of the interval-state mint above is a
@@ -5672,7 +5687,17 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         .I$();
                 viewState.getRefreshIntervals().clear();
                 viewState.setRefreshIntervalsBaseTxn(-1);
+                return null;
             }
+            LOG.error().$("base table history was replaced, invalidating materialized view [view=").$(viewToken)
+                    .$(", baseTable=").$(baseTableToken)
+                    .$(", fromTxn=").$(lastRefreshTxn)
+                    .$(", toTxn=").$(lastBaseTxn)
+                    .$(", reason=").$safe(invalidationReason)
+                    .I$();
+            viewState.markBacklogLost(MatViewBacklog.LOST_BASE_TABLE_REPLACED);
+            refreshFailState(viewDefinition, viewState, walWriter, invalidationReason);
+            return null;
         }
 
         return null;

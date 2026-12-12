@@ -1171,6 +1171,35 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                     markCheckpointedBacklogLost(checkpointRoot, matViewToken, matViewStateReader, matViewFileWriter, MatViewBacklog.LOST_BASE_TABLE_WAL_MISSING);
                     continue;
                 }
+                final String invalidationReason = walTxnRangeLoader.getMatViewInvalidationReason();
+                if (invalidationReason != null) {
+                    if (isBacklog) {
+                        markCheckpointedBacklogLost(checkpointRoot, matViewToken, matViewStateReader, matViewFileWriter, MatViewBacklog.LOST_BASE_TABLE_REPLACED);
+                    } else {
+                        path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(matViewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
+                        matViewFileWriter.of(path.$());
+                        MatViewState.append(
+                                matViewStateReader.getLastRefreshTimestampUs(),
+                                matViewStateReader.getLastRefreshBaseTxn(),
+                                true,
+                                invalidationReason,
+                                matViewStateReader.getLastPeriodHi(),
+                                null,
+                                -1,
+                                matViewStateReader.getBackfillFrontier(),
+                                matViewStateReader.getFrozenBoundaryFloor(),
+                                matViewStateReader.getFrozenBoundaryLimitHoursOrMonths(),
+                                matViewStateReader.getBackfillBucketEnd(),
+                                baseTableId,
+                                MatViewBacklog.LOST_BASE_TABLE_REPLACED,
+                                matViewFileWriter
+                        );
+                        LOG.info().$("invalidated materialized view in the checkpoint after base history replacement [view=").$(matViewToken)
+                                .$(", reason=").$safe(invalidationReason)
+                                .I$();
+                    }
+                    continue;
+                }
                 // The TRUNCATE cut, as in the refresh: when the gap holds a base TRUNCATE, the loader keeps only
                 // the intervals after it, and the view's cached intervals, which all predate it, go too. Otherwise
                 // the restored view would recompute pre-truncate intervals against a base that no longer holds

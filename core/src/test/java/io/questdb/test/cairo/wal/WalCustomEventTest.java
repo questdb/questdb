@@ -50,6 +50,7 @@ import org.junit.Test;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -504,6 +505,8 @@ public class WalCustomEventTest extends AbstractCairoTest {
         for (byte type : new byte[]{WalTxnType.DATA, WalTxnType.TRUNCATE, CUSTOM_TYPE_LONG, (byte) 69, (byte) 127}) {
             assertFalse(UnsupportedWalTxnTypeHandler.INSTANCE.isTruncate(type));
             assertFalse(lambdaHandler.isTruncate(type));
+            assertNull(UnsupportedWalTxnTypeHandler.INSTANCE.getMatViewInvalidationReason(type, null));
+            assertNull(lambdaHandler.getMatViewInvalidationReason(type, null));
         }
     }
 
