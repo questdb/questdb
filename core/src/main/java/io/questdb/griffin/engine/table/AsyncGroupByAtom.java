@@ -108,15 +108,15 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
             @NotNull AsyncFilterResources filterResources,
             int workerCount
     ) {
-        assert filterResources.getPerWorkerFilters() == null || filterResources.getPerWorkerFilters().size() == workerCount;
-        assert perWorkerKeyFunctions == null || perWorkerKeyFunctions.size() == workerCount;
-        assert perWorkerGroupByFunctions == null || perWorkerGroupByFunctions.size() == workerCount;
-
         try {
             this.ownerKeyFunctions = ownerKeyFunctions;
             this.perWorkerKeyFunctions = perWorkerKeyFunctions;
             this.ownerGroupByFunctions = ownerGroupByFunctions;
             this.perWorkerGroupByFunctions = perWorkerGroupByFunctions;
+            // close() frees what the atom took when an assertion fails
+            assert filterResources.getPerWorkerFilters() == null || filterResources.getPerWorkerFilters().size() == workerCount;
+            assert perWorkerKeyFunctions == null || perWorkerKeyFunctions.size() == workerCount;
+            assert perWorkerGroupByFunctions == null || perWorkerGroupByFunctions.size() == workerCount;
 
             this.filterCtx = new AsyncFilterContext(configuration, filterResources, workerCount, workerCount, 0L, 0L);
 

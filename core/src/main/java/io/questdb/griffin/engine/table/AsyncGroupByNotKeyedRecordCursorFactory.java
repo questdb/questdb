@@ -48,6 +48,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.functions.groupby.MaxTimestampGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.MinTimestampGroupByFunction;
@@ -96,6 +97,8 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             @Nullable ObjList<ObjList<Function>> sharedRecordFunctions
     ) {
         super(groupByMetadata);
+        // The atom owns the per-worker functions from its constructor on, also when the constructor fails.
+        boolean isPerWorkerOwned = false;
         try {
             this.base = base;
             this.groupByFunctions = groupByFunctions;
@@ -134,6 +137,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             }
 
             final boolean hasFilter = filterResources.getFilter() != null;
+            isPerWorkerOwned = true;
             AsyncGroupByNotKeyedAtom atom = new AsyncGroupByNotKeyedAtom(
                     asm,
                     configuration,
@@ -166,6 +170,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             this.cursor = new AsyncGroupByNotKeyedRecordCursor(groupByFunctions);
             this.workerCount = workerCount;
         } catch (Throwable e) {
+            if (!isPerWorkerOwned) {
+                PerWorkerFunctionList.closePerWorker(e, perWorkerGroupByFunctions);
+            }
             Misc.free(this, e);
             Misc.free(filterResources, e);
             throw e;

@@ -91,9 +91,6 @@ public class AsyncGroupByNotKeyedAtom implements StatefulAtom, PerWorkerLockOwne
             @NotNull AsyncFilterResources filterResources,
             int workerCount
     ) {
-        assert filterResources.getPerWorkerFilters() == null || filterResources.getPerWorkerFilters().size() == workerCount;
-        assert perWorkerGroupByFunctions == null || perWorkerGroupByFunctions.size() == workerCount;
-
         try {
             this.ownerGroupByFunctions = ownerGroupByFunctions;
             this.batchColumnIndexes = batchColumnIndexes;
@@ -106,6 +103,9 @@ public class AsyncGroupByNotKeyedAtom implements StatefulAtom, PerWorkerLockOwne
             }
             this.hasNonBatchFunctions = hasNonBatch;
             this.perWorkerGroupByFunctions = perWorkerGroupByFunctions;
+            // close() frees what the atom took when an assertion fails
+            assert filterResources.getPerWorkerFilters() == null || filterResources.getPerWorkerFilters().size() == workerCount;
+            assert perWorkerGroupByFunctions == null || perWorkerGroupByFunctions.size() == workerCount;
 
             this.filterCtx = new AsyncFilterContext(configuration, filterResources, workerCount, workerCount, 0L, 0L);
 
