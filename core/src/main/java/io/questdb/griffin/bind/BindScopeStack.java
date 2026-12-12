@@ -24,6 +24,8 @@
 
 package io.questdb.griffin.bind;
 
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.RetainedCapacity;
@@ -35,10 +37,16 @@ import org.jetbrains.annotations.TestOnly;
  * only inside the query that contains it, so the scope of a depth serves every sub-query of that depth. Generating a
  * sub-query enters the depth it bound at. Clearing the stack keeps the scopes of the depths its recent uses reached,
  * see {@link RetainedCapacity}, and of at least the first {@link #MIN_RETAINED_DEPTH} depths, and drops deeper ones.
+ * It replaces a scope whose lists and sets keep more room than the recent uses of its depth needed, and than
+ * {@link OutputSchema#MAX_RETAINED_CAPACITY}, with an empty one.
  */
 public final class BindScopeStack implements Mutable {
     static final int MIN_RETAINED_DEPTH = 32;
     private final RetainedCapacity retainedScopeCapacity = new RetainedCapacity(MIN_RETAINED_DEPTH);
+    // the room each scope needed in the recent uses of its depth, see BindScope.capacity()
+    private final ObjList<RetainedCapacity> retainedScopeWidths = new ObjList<>();
+    // the room each scope had when its statement began
+    private final IntList scopeStartCapacities = new IntList();
     private final ObjList<BindScope> scopes = new ObjList<>();
     private BindScope current;
     private int depth;
@@ -56,7 +64,18 @@ public final class BindScopeStack implements Mutable {
         peakScopeCount = 0;
         if (scopes.size() > retainedScopeCount) {
             scopes.remove(retainedScopeCount, scopes.size() - 1);
+            retainedScopeWidths.remove(retainedScopeCount, retainedScopeWidths.size() - 1);
+            scopeStartCapacities.setPos(retainedScopeCount);
         }
+        for (int i = 0, n = scopes.size(); i < n; i++) {
+            final int capacity = scopes.getQuick(i).capacity();
+            final int used = capacity > scopeStartCapacities.getQuick(i) ? capacity : 0;
+            if (capacity > retainedScopeWidths.getQuick(i).endUse(used)) {
+                scopes.setQuick(i, new BindScope());
+            }
+            scopeStartCapacities.setQuick(i, scopes.getQuick(i).capacity());
+        }
+        current = scopes.getQuick(0);
     }
 
     /**
@@ -173,6 +192,18 @@ public final class BindScopeStack implements Mutable {
         return scopes.getQuick(depth).hasWindowScope();
     }
 
+    /**
+     * Returns the largest room, in values, that a list or set of a scope keeps, see {@link BindScope#capacity()}.
+     */
+    @TestOnly
+    public int getScopeCapacity() {
+        int capacity = 0;
+        for (int i = 0, n = scopes.size(); i < n; i++) {
+            capacity = Math.max(capacity, scopes.getQuick(i).capacity());
+        }
+        return capacity;
+    }
+
     @TestOnly
     public Mutable joinScopeForTesting(int depth) {
         return scopes.getQuick(depth).joinOrNull();
@@ -210,7 +241,10 @@ public final class BindScopeStack implements Mutable {
 
     private BindScope scopeAt(int depth) {
         while (scopes.size() <= depth) {
-            scopes.add(new BindScope());
+            final BindScope scope = new BindScope();
+            scopes.add(scope);
+            retainedScopeWidths.add(new RetainedCapacity(OutputSchema.MAX_RETAINED_CAPACITY));
+            scopeStartCapacities.add(scope.capacity());
         }
         usedScopeCount = Math.max(usedScopeCount, depth + 1);
         return scopes.getQuick(depth);

@@ -154,6 +154,16 @@ public final class BoundExpressionRewriter implements Mutable {
     @Override
     public void clear() {
         rewriteArguments.clear();
+        columnRemap.of(null);
+        projectionRemap.of(null, false);
+        projectionSubstitution.of(null);
+        remappedCopy.of(null);
+        rewrittenArguments.of(null, null, false);
+        substitution.of(null, null);
+        substitutedColumnId.clear();
+        substitutedValue.clear();
+        foldedSubqueryTarget = null;
+        isReplacementPlaced = false;
     }
 
     /**

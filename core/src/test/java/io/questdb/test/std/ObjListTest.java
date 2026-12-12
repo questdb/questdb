@@ -34,6 +34,33 @@ import org.junit.Test;
 public class ObjListTest {
 
     @Test
+    public void testClearAndTrim() {
+        final ObjList<Object> list = new ObjList<>(4);
+        final int initialCapacity = list.capacity();
+        final Object value = new Object();
+        for (int i = 0; i < 1_000; i++) {
+            list.add(value);
+        }
+        final int capacity = list.capacity();
+        list.clearAndTrim(capacity);
+        Assert.assertEquals(0, list.size());
+        Assert.assertEquals(capacity, list.capacity());
+        Assert.assertTrue(list.hasOnlyNullsBeyondSizeForTesting());
+        for (int i = 0; i < 1_000; i++) {
+            list.add(value);
+        }
+        list.clearAndTrim(capacity - 1);
+        Assert.assertEquals(0, list.size());
+        Assert.assertEquals(initialCapacity, list.capacity());
+        Assert.assertTrue(list.hasOnlyNullsBeyondSizeForTesting());
+        list.add(value);
+        list.add(null);
+        Assert.assertEquals(2, list.size());
+        Assert.assertSame(value, list.getQuick(0));
+        Assert.assertNull(list.getQuick(1));
+    }
+
+    @Test
     public void testClearCostFollowsSlotsInUse() {
         final ObjList<Object> list = new ObjList<>(1_000_000);
         final Object value = new Object();

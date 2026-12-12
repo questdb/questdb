@@ -50,6 +50,7 @@ import java.util.function.ToIntFunction;
  */
 public class SqlCompilerRetentionTest extends AbstractCairoTest {
     private static final int MIN_RETAINED_DEPTH = 32;
+    private static final int MIN_RETAINED_SELECT_OVERRIDES = 8;
 
     @Test
     public void testCteChainReturnsPoolsAfterSmallStatements() throws Exception {
@@ -481,6 +482,39 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testQuotedQualifiedNamesReturnSelectOverrides() throws Exception {
+        assertMemoryLeak(() -> {
+            final int branchCount = 64;
+            final StringSink sql = new StringSink();
+            for (int i = 0; i < branchCount; i++) {
+                if (i > 0) {
+                    sql.put(" UNION ALL ");
+                }
+                sql.put("SELECT \"a.b\" FROM (SELECT ").put(i).put(" AS \"a.b\")");
+            }
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                compileAndClose(compiler, sql);
+                Assert.assertEquals(branchCount, compiler.getSelectOverridePoolSize());
+                compiler.clear();
+                Assert.assertEquals(branchCount, compiler.getSelectOverridePoolSize());
+                clearPastRetention(compiler);
+                Assert.assertEquals(MIN_RETAINED_SELECT_OVERRIDES, compiler.getSelectOverridePoolSize());
+
+                assertQuery("SELECT \"a.b\" FROM (SELECT 7 AS \"a.b\") UNION ALL SELECT \"a.b\" FROM (SELECT 8 AS \"a.b\")")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                a.b
+                                7
+                                8
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testRecurringCteChainCreatesNoPooledObjects() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_MODEL_POOL_CAPACITY, "16");
@@ -701,6 +735,58 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                                 3\t4
                                 """);
                 Assert.assertEquals(ceiling, compiler.getSqlNodePoolCapacity());
+            }
+        });
+    }
+
+    @Test
+    public void testWideSelectReturnsBindScopeRoom() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final int floor = compiler.getBindScopeCapacity();
+                compileAndClose(compiler, wideSelect(2_000, true));
+                final int peak = compiler.getBindScopeCapacity();
+                Assert.assertTrue(peak > OutputSchema.MAX_RETAINED_CAPACITY);
+                compiler.clear();
+                Assert.assertEquals(peak, compiler.getBindScopeCapacity());
+                clearPastRetention(compiler);
+                Assert.assertEquals(floor, compiler.getBindScopeCapacity());
+
+                assertQuery("SELECT x + 1 c0, x + 2 c1 FROM long_sequence(2)")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                c0\tc1
+                                2\t3
+                                3\t4
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testWideSelectReturnsTemporaryCollections() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final int floor = compiler.getTemporaryCollectionCapacity();
+                compileAndClose(compiler, wideSelect(2_000, true));
+                final int peak = compiler.getTemporaryCollectionCapacity();
+                Assert.assertTrue(peak > OutputSchema.MAX_RETAINED_CAPACITY);
+                compiler.clear();
+                Assert.assertEquals(peak, compiler.getTemporaryCollectionCapacity());
+                clearPastRetention(compiler);
+                Assert.assertEquals(floor, compiler.getTemporaryCollectionCapacity());
+
+                assertQuery("SELECT x + 1 c0, x + 2 c1 FROM long_sequence(2)")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                c0\tc1
+                                2\t3
+                                3\t4
+                                """);
             }
         });
     }

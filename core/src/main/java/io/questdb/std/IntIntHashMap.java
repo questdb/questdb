@@ -55,6 +55,18 @@ public class IntIntHashMap extends AbstractIntHashSet {
         clear();
     }
 
+    /**
+     * Empties the map, and gives it back its initial capacity when it has room for more than
+     * {@code maxRetainedCapacity} keys, so that a map one large use grew does not keep that memory.
+     */
+    public void clearAndTrim(int maxRetainedCapacity) {
+        if (capacity > maxRetainedCapacity) {
+            restoreInitialCapacity();
+        } else {
+            clear();
+        }
+    }
+
     public int get(int key) {
         return valueAt(keyIndex(key));
     }

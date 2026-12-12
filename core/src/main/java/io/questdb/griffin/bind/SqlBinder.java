@@ -285,6 +285,7 @@ public final class SqlBinder implements Mutable {
     @Override
     public void clear() {
         resetScratch();
+        ctx.trimSelectOverrides();
         referencedColumns.clear();
     }
 
@@ -298,6 +299,11 @@ public final class SqlBinder implements Mutable {
     @TestOnly
     public int getReferencedColumnsCapacity() {
         return referencedColumns.getCapacity();
+    }
+
+    @TestOnly
+    public int getSelectOverridePoolSize() {
+        return ctx.getSelectOverridePoolSize();
     }
 
     /**

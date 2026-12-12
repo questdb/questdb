@@ -124,6 +124,18 @@ public class ObjList<T> implements Mutable, Sinkable, ReadOnlyObjList<T> {
         staleLimit = 0;
     }
 
+    /**
+     * Empties the list, and gives it back its initial capacity when it has room for more than
+     * {@code maxRetainedCapacity} values, so that a list one large use grew does not keep that memory.
+     */
+    public void clearAndTrim(int maxRetainedCapacity) {
+        if (buffer.length > maxRetainedCapacity) {
+            restoreInitialCapacity();
+        } else {
+            clear();
+        }
+    }
+
     public boolean contains(T value) {
         for (int i = 0, n = pos; i < n; i++) {
             T o = getQuick(i);

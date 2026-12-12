@@ -122,6 +122,7 @@ import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.RenameTableModel;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.log.Log;
@@ -923,6 +924,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return planner.getViewDependencyVisitCount();
     }
 
+    /**
+     * Returns the largest room, in values, that a list of a bind scope of the compiler keeps.
+     */
+    @TestOnly
+    public int getBindScopeCapacity() {
+        return planner.getBindScopeCapacity();
+    }
+
     @TestOnly
     public int getBindScopeCount() {
         return planner.getBindScopeCount();
@@ -1087,6 +1096,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getSelectOverridePoolSize() {
+        return planner.getSelectOverridePoolSize();
+    }
+
+    @TestOnly
     public int getQueryModelPoolCapacity() {
         return queryModelPool.getCapacity();
     }
@@ -1116,6 +1130,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public int getSubqueryPoolCapacity() {
         return planner.getSubqueryPoolCapacity();
+    }
+
+    /**
+     * Returns the largest room, in values, that a scratch object list, hash set, hash map or the scratch sink of the
+     * compiler keeps.
+     */
+    @TestOnly
+    public int getTemporaryCollectionCapacity() {
+        return temporaries.getCollectionCapacity();
     }
 
     /**
@@ -3569,6 +3592,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         failure = Misc.clearBestEffort(failure, compiledQuery);
         failure = Misc.clearBestEffort(failure, temporaries);
         failure = Misc.clearBestEffort(failure, matViewSqlValidator);
+        expiryPolicySql.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
         CairoException.rethrowCleanupFailure(failure);
     }
 

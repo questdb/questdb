@@ -151,11 +151,15 @@ final class DecorrelationContext implements Mutable {
         copier.clear();
         outerAliases.clear();
         carrierSequence = 0;
+        columnIdSink = null;
         domainSequence = 0;
         master = null;
         masterLimit = 0;
+        outerIdBase = 0;
+        outerIdSink = null;
         outerRefSequence = -1;
         readIds = null;
+        readMappingBase = 0;
         readOutput = null;
     }
 

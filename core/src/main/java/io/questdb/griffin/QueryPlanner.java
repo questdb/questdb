@@ -212,6 +212,8 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @Override
     public void clear() {
         Throwable failure = clearPlan(null, true);
+        expressionScope.clearAndTrim();
+        nonDeterministicCalls.clear();
         failure = Misc.clearBestEffort(failure, scopes);
         failure = clearBinding(failure);
         failure = Misc.clearBestEffort(failure, optimiser);
@@ -381,6 +383,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @TestOnly
+    int getBindScopeCapacity() {
+        return scopes.getScopeCapacity();
+    }
+
+    @TestOnly
     int getBindScopeCount() {
         return scopes.scopeCount();
     }
@@ -497,6 +504,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @TestOnly
     int getReferencedColumnsCapacity() {
         return binder.getReferencedColumnsCapacity();
+    }
+
+    @TestOnly
+    int getSelectOverridePoolSize() {
+        return binder.getSelectOverridePoolSize();
     }
 
     /**

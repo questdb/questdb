@@ -76,13 +76,16 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.RetainedCapacity;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * The binding context the planner's binder services share: the statement's pools and preparations, the expression
  * stage, the temporaries whose every use is a leaf step and the {@link BindScope} of the query binding now.
  */
 final class BindContext implements Mutable {
+    static final int MIN_RETAINED_SELECT_OVERRIDES = 8;
     final ObjectPool<ExpressionNode> bindingExpressions;
     final CharacterStore characterStore;
     /**
@@ -138,6 +141,8 @@ final class BindContext implements Mutable {
     private final BoolList rowCountAnswers = new BoolList();
     // the calls classifyRowCount() classified in this compile
     private final ObjList<ExpressionNode> rowCountCalls = new ObjList<>();
+    // the select overrides that the pool keeps once its statement ends, see trimSelectOverrides()
+    private final RetainedCapacity retainedSelectOverrides = new RetainedCapacity(MIN_RETAINED_SELECT_OVERRIDES);
     private final BindScopeStack scopes;
     private final ObjList<SelectOverrides> selectOverridePool = new ObjList<>();
     private final ObjObjHashMap<QueryModel, SelectOverrides> selectOverrides = new ObjObjHashMap<>();
@@ -149,6 +154,8 @@ final class BindContext implements Mutable {
      * resets it while it binds.
      */
     boolean isSetOperationBranch;
+    // the most select overrides that a binding of the statement took from the pool
+    private int peakSelectOverrideCount;
     private int selectOverrideCount;
 
     /**
@@ -204,6 +211,7 @@ final class BindContext implements Mutable {
                 selectOverridePool.getQuick(i).clear();
             }
             selectOverrides.clear();
+            peakSelectOverrideCount = Math.max(peakSelectOverrideCount, selectOverrideCount);
             selectOverrideCount = 0;
         }
         syntheticNodes.clear();
@@ -798,6 +806,11 @@ final class BindContext implements Mutable {
         rowCountCalls.clear();
     }
 
+    @TestOnly
+    int getSelectOverridePoolSize() {
+        return selectOverridePool.size();
+    }
+
     SelectOverrides selectOverrides(QueryModel model) {
         SelectOverrides overrides = selectOverrides.get(model);
         if (overrides == null) {
@@ -892,6 +905,18 @@ final class BindContext implements Mutable {
      * Rejects the first key recorded from {@code mark} on that a map key cannot hold, see {@link #addKey}, at the
      * expression that computes it. Runs once the statement those keys belong to has bound.
      */
+    /**
+     * Ends the statement of the select override pool, which keeps as many overrides as its recent statements took, see
+     * {@link RetainedCapacity}, and at least {@link #MIN_RETAINED_SELECT_OVERRIDES}. Runs after {@link #clear()}.
+     */
+    void trimSelectOverrides() {
+        final int retained = retainedSelectOverrides.endUse(peakSelectOverrideCount);
+        peakSelectOverrideCount = 0;
+        if (selectOverridePool.size() > retained) {
+            selectOverridePool.remove(retained, selectOverridePool.size() - 1);
+        }
+    }
+
     void validateKeys(int mark) throws SqlException {
         if (unsupportedKeys.size() > mark) {
             throw SqlException.$(unsupportedKeys.getQuick(mark + 1), "key type is not supported: ").put(ColumnType.nameOf(unsupportedKeys.getQuick(mark)));

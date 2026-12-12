@@ -34,6 +34,7 @@ import java.util.Arrays;
 
 public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements Sinkable {
     private static final int MIN_INITIAL_CAPACITY = 16;
+    private final int initialCapacity;
     private final ObjList<CharSequence> list;
     private boolean hasNull = false;
 
@@ -53,6 +54,7 @@ public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements 
 
     public CharSequenceHashSet(int initialCapacity, double loadFactor) {
         super(initialCapacity, loadFactor);
+        this.initialCapacity = capacity;
         list = new ObjList<>(free);
         clear();
     }
@@ -140,12 +142,34 @@ public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements 
         return true;
     }
 
+    /**
+     * Returns how many keys the set holds before it grows.
+     */
+    public int capacity() {
+        return capacity;
+    }
+
     @Override
     public final void clear() {
         free = capacity;
         Arrays.fill(keys, null);
         list.clear();
         hasNull = false;
+    }
+
+    /**
+     * Empties the set, and gives it back its initial capacity when it has room for more than
+     * {@code maxRetainedCapacity} keys, so that a set one large use grew does not keep that memory.
+     */
+    public void clearAndTrim(int maxRetainedCapacity) {
+        if (capacity > maxRetainedCapacity) {
+            capacity = initialCapacity;
+            final int len = Numbers.ceilPow2((int) (capacity / loadFactor));
+            keys = new CharSequence[len];
+            mask = len - 1;
+            list.restoreInitialCapacity();
+        }
+        clear();
     }
 
     @Override
