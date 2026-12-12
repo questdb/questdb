@@ -30,6 +30,8 @@ import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
@@ -37,6 +39,9 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameSequence;
+import io.questdb.griffin.engine.join.AsyncWindowJoinAtom;
+import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
+import io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory;
 import io.questdb.network.NetworkError;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -458,6 +463,142 @@ public class PageFrameReduceTaskTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowJoinReexecutionGrowsResultSlotsFromInitialCapacity() throws Exception {
+        // A window join reduces each master frame into a result slot's list, one aggregate value per master row
+        // through ensureCapacity(). The first execution of a compiled query builds its result slots open at
+        // cairo.page.frame.rowid.list.capacity longs. Closing the cursor closes them, and of() leaves them closed, so
+        // every later execution grows each used slot from closed: to its initial capacity in one realloc() call, then
+        // with the same doublings as the first execution. A later execution therefore makes exactly one realloc()
+        // call per used slot more than the first. With capacity 0 the first execution's slots start closed too.
+        // m: 32 HOUR partitions of 1_000 rows, one frame each, over the 32 result slots of the reduce queue;
+        // m64: 64 partitions of 2_000 rows, two frames per slot; m256: 32 partitions of 256 rows, whose 8-byte values
+        // fill a 256-long list exactly; me: no rows.
+        assertMemoryLeak(() -> {
+            Assert.assertEquals(32, configuration.getPageFrameReduceQueueCapacity());
+            AsyncWindowJoinAtom.GROUP_BY_VALUE_USE_COMPACT_DIRECT_MAP = true;
+            execute("CREATE TABLE m AS (SELECT timestamp_sequence(0, 3_600_000) ts, rnd_symbol('a','b','c','d') sym, x v, 60L w"
+                    + " FROM long_sequence(32_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE m64 AS (SELECT timestamp_sequence(0, 1_800_000) ts, rnd_symbol('a','b','c','d') sym, x v, 60L w"
+                    + " FROM long_sequence(128_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE m256 AS (SELECT timestamp_sequence(0, 14_062_500) ts, rnd_symbol('a','b','c','d') sym, x v, 60L w"
+                    + " FROM long_sequence(8_192)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE me (ts TIMESTAMP, sym SYMBOL, v LONG, w LONG) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE s AS (SELECT timestamp_sequence(0, 60_000_000) ts, rnd_symbol('a','b','c','d') sym, rnd_double() price"
+                    + " FROM long_sequence(1_920)) TIMESTAMP(ts) PARTITION BY HOUR");
+            final String range = " RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING";
+            final String dynamicRange = " RANGE BETWEEN w::long seconds PRECEDING AND w::long seconds FOLLOWING";
+            // master table, query, window join factory, reducer
+            final Object[][] shapes = {
+                    {"m", "SELECT m.ts, sum(s.price) FROM m WINDOW JOIN s ON (m.sym = s.sym)" + range + " EXCLUDE PREVAILING",
+                            AsyncWindowJoinFastRecordCursorFactory.class, "AGGREGATE_VECT"},
+                    {"m", "SELECT m.ts, sum(s.price) FROM m WINDOW JOIN s ON (m.sym = s.sym)" + range + " INCLUDE PREVAILING",
+                            AsyncWindowJoinFastRecordCursorFactory.class, "AGGREGATE_VECT_PREVAILING"},
+                    {"m", "SELECT m.ts, sum(s.price + m.v) FROM m WINDOW JOIN s ON (m.sym = s.sym)" + range + " EXCLUDE PREVAILING",
+                            AsyncWindowJoinFastRecordCursorFactory.class, "AGGREGATE"},
+                    {"m", "SELECT m.ts, sum(s.price) FROM m WINDOW JOIN s ON (m.sym = s.sym) AND s.price < 0.9" + range + " EXCLUDE PREVAILING",
+                            AsyncWindowJoinFastRecordCursorFactory.class, "AGGREGATE"},
+                    {"m", "SELECT m.ts, sum(s.price + m.v) FROM m WINDOW JOIN s ON (m.sym = s.sym)" + range + " INCLUDE PREVAILING",
+                            AsyncWindowJoinFastRecordCursorFactory.class, "AGGREGATE_PREVAILING"},
+                    {"m", "SELECT m.ts, sum(s.price) FROM m WINDOW JOIN s ON (m.sym = s.sym) AND s.price < 0.9" + range + " INCLUDE PREVAILING",
+                            AsyncWindowJoinFastRecordCursorFactory.class, "AGGREGATE_PREVAILING_JOIN_FILTERED"},
+                    // 16-byte values
+                    {"m", "SELECT m.ts, sum(s.price), max(s.price) FROM m WINDOW JOIN s ON (m.sym = s.sym)" + range + " EXCLUDE PREVAILING",
+                            AsyncWindowJoinFastRecordCursorFactory.class, "AGGREGATE_VECT"},
+                    {"m", "SELECT m.ts, sum(s.price) FROM m WINDOW JOIN s" + range + " EXCLUDE PREVAILING",
+                            AsyncWindowJoinRecordCursorFactory.class, "AGGREGATE_VECT"},
+                    {"m", "SELECT m.ts, sum(s.price) FROM m WINDOW JOIN s" + range + " INCLUDE PREVAILING",
+                            AsyncWindowJoinRecordCursorFactory.class, "AGGREGATE_VECT_PREVAILING"},
+                    {"m", "SELECT m.ts, sum(s.price + m.v) FROM m WINDOW JOIN s" + range + " EXCLUDE PREVAILING",
+                            AsyncWindowJoinRecordCursorFactory.class, "AGGREGATE"},
+                    {"m", "SELECT m.ts, sum(s.price + m.v) FROM m WINDOW JOIN s" + range + " INCLUDE PREVAILING",
+                            AsyncWindowJoinRecordCursorFactory.class, "AGGREGATE_PREVAILING"},
+                    {"m", "SELECT m.ts, sum(s.price) FROM m WINDOW JOIN s ON s.price < 0.9" + range + " INCLUDE PREVAILING",
+                            AsyncWindowJoinRecordCursorFactory.class, "AGGREGATE_PREVAILING_JOIN_FILTERED"},
+                    {"m", "SELECT m.ts, sum(s.price) FROM m WINDOW JOIN s" + dynamicRange + " EXCLUDE PREVAILING",
+                            AsyncWindowJoinRecordCursorFactory.class, "AGGREGATE_DYNAMIC"},
+                    {"m", "SELECT m.ts, sum(s.price) FROM m WINDOW JOIN s" + dynamicRange + " INCLUDE PREVAILING",
+                            AsyncWindowJoinRecordCursorFactory.class, "AGGREGATE_DYNAMIC_PREVAILING"},
+                    {"m", "SELECT m.ts, sum(s.price) FROM m WINDOW JOIN s ON s.price < 0.9" + dynamicRange + " INCLUDE PREVAILING",
+                            AsyncWindowJoinRecordCursorFactory.class, "AGGREGATE_DYNAMIC_PREVAILING_JOIN_FILTERED"},
+                    {"m64", "SELECT m64.ts, sum(s.price) FROM m64 WINDOW JOIN s ON (m64.sym = s.sym)" + range + " EXCLUDE PREVAILING",
+                            AsyncWindowJoinFastRecordCursorFactory.class, "AGGREGATE_VECT"},
+                    {"m64", "SELECT m64.ts, sum(s.price + m64.v) FROM m64 WINDOW JOIN s" + range + " EXCLUDE PREVAILING",
+                            AsyncWindowJoinRecordCursorFactory.class, "AGGREGATE"},
+                    {"m256", "SELECT m256.ts, sum(s.price) FROM m256 WINDOW JOIN s ON (m256.sym = s.sym)" + range + " EXCLUDE PREVAILING",
+                            AsyncWindowJoinFastRecordCursorFactory.class, "AGGREGATE_VECT"},
+                    {"me", "SELECT me.ts, sum(s.price) FROM me WINDOW JOIN s ON (me.sym = s.sym)" + range + " EXCLUDE PREVAILING",
+                            AsyncWindowJoinFastRecordCursorFactory.class, "AGGREGATE_VECT"},
+                    {"me", "SELECT me.ts, sum(s.price + me.v) FROM me WINDOW JOIN s" + range + " EXCLUDE PREVAILING",
+                            AsyncWindowJoinRecordCursorFactory.class, "AGGREGATE"},
+            };
+            for (int initialCapacity : new int[]{0, 32, 256, 1_024}) {
+                setProperty(PropertyKey.CAIRO_PAGE_FRAME_ROWID_LIST_CAPACITY, initialCapacity);
+                for (Object[] shape : shapes) {
+                    final String master = (String) shape[0];
+                    final String sql = (String) shape[1];
+                    final long expectedRows;
+                    final int frames;
+                    switch (master) {
+                        case "m" -> {
+                            expectedRows = 32_000;
+                            frames = 32;
+                        }
+                        case "m64" -> {
+                            expectedRows = 128_000;
+                            frames = 64;
+                        }
+                        case "m256" -> {
+                            expectedRows = 8_192;
+                            frames = 32;
+                        }
+                        default -> {
+                            expectedRows = 0;
+                            frames = 0;
+                        }
+                    }
+                    final long expectedReallocDelta = initialCapacity > 0 ? Math.min(frames, 32) : 0;
+                    final String description = "capacity " + initialCapacity + ": " + sql;
+                    try (RecordCursorFactory factory = select(sql)) {
+                        TestUtils.assertFactoryInTree(factory, (Class<?>) shape[2], description);
+                        Assert.assertEquals(description, shape[3], getWindowJoinReducerName(factory));
+                        long firstReallocCount = 0;
+                        long firstChecksum = 0;
+                        for (int execution = 0; execution < 4; execution++) {
+                            final long reallocCountBefore = Unsafe.getReallocCount();
+                            long rows = 0;
+                            long checksum = 0;
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                final Record record = cursor.getRecord();
+                                final int columnCount = factory.getMetadata().getColumnCount();
+                                while (cursor.hasNext()) {
+                                    rows++;
+                                    checksum = 31 * checksum + record.getTimestamp(0);
+                                    for (int column = 1; column < columnCount; column++) {
+                                        checksum = 31 * checksum + Double.doubleToLongBits(record.getDouble(column));
+                                    }
+                                }
+                            }
+                            final long reallocCount = Unsafe.getReallocCount() - reallocCountBefore;
+                            Assert.assertEquals(description + ", execution " + execution, expectedRows, rows);
+                            if (execution == 0) {
+                                firstReallocCount = reallocCount;
+                                firstChecksum = checksum;
+                            } else {
+                                Assert.assertEquals(description + ", execution " + execution, firstChecksum, checksum);
+                                Assert.assertEquals(
+                                        description + ", realloc() calls of execution " + execution + " minus the first's",
+                                        expectedReallocDelta,
+                                        reallocCount - firstReallocCount
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testClearDoesNotReallocateClosedLists() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
@@ -476,5 +617,20 @@ public class PageFrameReduceTaskTest extends AbstractCairoTest {
                 Assert.assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
             }
         });
+    }
+
+    private static String getWindowJoinReducerName(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof AsyncWindowJoinFastRecordCursorFactory fast) {
+                return fast.getReducerName();
+            }
+            if (f instanceof AsyncWindowJoinRecordCursorFactory general) {
+                return general.getReducerName();
+            }
+            if (f.getBaseFactory() == f) {
+                break;
+            }
+        }
+        throw new AssertionError("no async window join in the factory tree");
     }
 }

@@ -26,6 +26,8 @@ package io.questdb.test.griffin.engine.orderby;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
@@ -38,11 +40,19 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.orderby.EncodedSortLightRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.EncodedSortLimitedLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortRecordCursorFactory;
 import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.Chars;
+import io.questdb.std.LongList;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TestTableReaderRecordCursor;
 import io.questdb.test.tools.LimitedMemoryTracker;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -103,6 +113,109 @@ public class EncodedSortRecordCursorReuseTest extends AbstractCairoTest {
                             }
                             Assert.assertEquals("iteration " + i + " row count", 100, rows);
                         }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFirstRunGrowsEntryBufferLikeLaterRuns() throws Exception {
+        // The encoded sorts declare a 16_384-long (128 KiB) entry buffer that stays closed until a run needs it.
+        // Every run after the first reopens it at that capacity in of(), with one malloc() call. The first run of a
+        // compiled query finds it closed and, without a size to presize it with, grows it from closed: one realloc()
+        // call to the initial capacity, then the doublings a later run makes too. So the first run makes exactly one
+        // realloc() call more than each later one. A sort that presizes its buffer from a sized input, or puts no
+        // entry, makes the same calls on every run. The filter runs serially: the closed result slots of a parallel
+        // filter would regrow on every run after the first and add calls of their own.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_ENABLED, "false");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (SELECT x k, x % 7 j, rnd_str(4, 4, 0) s, rnd_str(4, 4, 0)::VARCHAR vc, rnd_symbol('x', 'y', 'z') sy"
+                    + " FROM long_sequence(2_000))");
+            execute("CREATE TABLE a2 AS (SELECT x + 2_000 k FROM long_sequence(2_000))");
+            execute("CREATE TABLE b AS (SELECT x k, x % 7 j FROM long_sequence(7))");
+            execute("CREATE TABLE e AS (SELECT x k, x % 7 j FROM long_sequence(2_000) WHERE x < 0)");
+            execute("CREATE TABLE lt AS (SELECT x k, x % 7 j, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(2_000)) TIMESTAMP(ts)");
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            // Every a row joins the one b row with its j, and the cross join keeps min(a.k - 1, 7) b rows per a row.
+            final LongList crossJoinKeys = new LongList();
+            for (long k = 2_000; k > 1; k--) {
+                for (long i = 0, n = Math.min(k - 1, 7); i < n; i++) {
+                    crossJoinKeys.add(k);
+                }
+            }
+            // query, sort factory, expected keys in the first column (null: 2_000 strings in descending order),
+            // realloc() calls of the first run minus those of each later run
+            final Object[][] shapes = {
+                    {"SELECT a.k FROM a JOIN b ON (j) ORDER BY a.k DESC", EncodedSortRecordCursorFactory.class, keys(2_000, 1), 1},
+                    {"SELECT a.vc FROM a JOIN b ON (j) ORDER BY a.vc DESC", EncodedSortRecordCursorFactory.class, null, 1},
+                    {"SELECT a.s FROM a JOIN b ON (j) ORDER BY a.s DESC", EncodedSortRecordCursorFactory.class, null, 1},
+                    {"SELECT a.sy FROM a JOIN b ON (j) ORDER BY a.sy DESC", EncodedSortRecordCursorFactory.class, null, 1},
+                    // 13_972 entries of 16 bytes, past the initial capacity
+                    {"SELECT a.k, b.k FROM a CROSS JOIN b WHERE a.k > b.k ORDER BY a.k DESC", EncodedSortRecordCursorFactory.class, crossJoinKeys, 1},
+                    {"SELECT * FROM lt WHERE k > 1 ORDER BY k DESC", EncodedSortLightRecordCursorFactory.class, keys(2_000, 2), 1},
+                    {"SELECT * FROM lt LATEST ON ts PARTITION BY j ORDER BY k DESC", EncodedSortLightRecordCursorFactory.class, keys(2_000, 1_994), 1},
+                    {"SELECT k FROM (SELECT k FROM a UNION ALL SELECT k FROM a2) ORDER BY k DESC LIMIT 5_000", EncodedSortLimitedLightRecordCursorFactory.class, keys(4_000, 1), 1},
+                    {"SELECT k FROM (SELECT k FROM a UNION ALL SELECT k FROM a2) ORDER BY k LIMIT -3", EncodedSortLimitedLightRecordCursorFactory.class, keys(3_998, 4_000), 1},
+                    {"SELECT a.k FROM a JOIN b ON (j) ORDER BY a.k DESC LIMIT -3", EncodedSortLimitedLightRecordCursorFactory.class, keys(3, 1), 1},
+                    // the top-K copies the rows of a base without random access
+                    {"SELECT k FROM (SELECT k FROM a UNION ALL SELECT k FROM a2) ORDER BY k DESC LIMIT 3", EncodedSortLimitedLightRecordCursorFactory.class, keys(4_000, 3_998), 1},
+                    {"SELECT e.k FROM e JOIN b ON (j) ORDER BY e.k DESC", EncodedSortRecordCursorFactory.class, new LongList(), 0},
+                    // UNION ALL of two tables knows its size
+                    {"SELECT k FROM (SELECT k FROM a UNION ALL SELECT k FROM a2) ORDER BY k DESC", EncodedSortRecordCursorFactory.class, keys(4_000, 1), 0},
+            };
+            for (Object[] shape : shapes) {
+                final String sql = (String) shape[0];
+                try (RecordCursorFactory factory = select(sql)) {
+                    TestUtils.assertFactoryInTree(factory, (Class<?>) shape[1], sql);
+                    long firstReallocCount = 0;
+                    for (int run = 0; run < 3; run++) {
+                        final long reallocCountBefore = Unsafe.getReallocCount();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertSortKeys(sql + ", run " + run, cursor, factory.getMetadata(), (LongList) shape[2]);
+                        }
+                        final long reallocCount = Unsafe.getReallocCount() - reallocCountBefore;
+                        if (run == 0) {
+                            firstReallocCount = reallocCount;
+                        } else {
+                            Assert.assertEquals(sql + ", realloc() calls of the first run minus run " + run, (int) shape[3], firstReallocCount - reallocCount);
+                        }
+                    }
+                }
+            }
+
+            // With a per-query tracker, the entry buffer of every run, the first included, starts at the same
+            // 131_072 bytes, so each run holds the same tracked memory once its sort is built. The light sort over
+            // the serial filter holds nothing else.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L << 20);
+            // query, tracked bytes after the build when known up front (-1: only equal on every run)
+            final Object[][] trackedShapes = {
+                    {"SELECT a.k FROM a JOIN b ON (j) ORDER BY a.k DESC", -1L},
+                    {"SELECT * FROM lt WHERE k > 1 ORDER BY k DESC", 16_384L * Long.BYTES},
+                    {"SELECT * FROM lt LATEST ON ts PARTITION BY j ORDER BY k DESC", -1L},
+                    {"SELECT k FROM (SELECT k FROM a UNION ALL SELECT k FROM a2) ORDER BY k DESC LIMIT 5_000", -1L},
+                    {"SELECT k FROM (SELECT k FROM a UNION ALL SELECT k FROM a2) ORDER BY k LIMIT -3", -1L},
+                    {"SELECT k FROM (SELECT k FROM a UNION ALL SELECT k FROM a2) ORDER BY k DESC LIMIT 3", -1L},
+            };
+            for (Object[] shape : trackedShapes) {
+                final String sql = (String) shape[0];
+                try (RecordCursorFactory factory = select(sql)) {
+                    final LongList usedAfterBuild = new LongList();
+                    for (int run = 0; run < 3; run++) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            //noinspection StatementWithEmptyBody
+                            while (cursor.hasNext()) {
+                            }
+                            final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
+                            Assert.assertNotNull(sql, tracker);
+                            usedAfterBuild.add(tracker.getUsed());
+                        }
+                    }
+                    Assert.assertEquals(sql, usedAfterBuild.getQuick(0), usedAfterBuild.getQuick(1));
+                    Assert.assertEquals(sql, usedAfterBuild.getQuick(0), usedAfterBuild.getQuick(2));
+                    final long expectedUsed = (long) shape[1];
+                    if (expectedUsed > -1) {
+                        Assert.assertEquals(sql, expectedUsed, usedAfterBuild.getQuick(0));
                     }
                 }
             }
@@ -260,6 +373,123 @@ public class EncodedSortRecordCursorReuseTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testUnsizedBuildStartsEntryBufferAtInitialCapacity() throws Exception {
+        // A base cursor with no size, no estimate and no upper bound leaves the entry buffer closed until row 0,
+        // which grows it to its initial capacity, 16_384 longs = 131_072 bytes. The 100 entries of 16 bytes fit
+        // there, so the buffer never grows after row 0, and the tracker holds the buffer and one 4_096-byte record
+        // chain page. A limit below 128 KiB fails row 0 on the buffer's initial capacity.
+        final long valuePageSize = 4096;
+        setProperty(PropertyKey.CAIRO_SQL_SORT_VALUE_PAGE_SIZE, (int) valuePageSize);
+
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (key LONG, payload LONG, ts TIMESTAMP) " +
+                    "TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t " +
+                    "SELECT cast(100 - x AS LONG), x, " +
+                    "       timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000) " +
+                    "FROM long_sequence(100)");
+
+            final BytecodeAssembler asm = new BytecodeAssembler();
+            final EntityColumnFilter ecf = new EntityColumnFilter();
+            final ListColumnFilter sortFilter = new ListColumnFilter();
+            sortFilter.add(1);
+
+            try (TableReader reader = newOffPoolReader(configuration, "t")) {
+                ecf.of(reader.getMetadata().getColumnCount());
+                final RecordSink sink = RecordSinkFactory.getInstance(
+                        configuration, asm, reader.getMetadata(), ecf);
+
+                try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(256 * 1024)) {
+                    final SqlExecutionContextImpl boundedCtx = new SqlExecutionContextImpl(engine, 1);
+                    boundedCtx.with(sqlExecutionContext.getSecurityContext(), null, null, -1, null);
+                    boundedCtx.setMemoryTracker(tracker);
+
+                    try (
+                            ObservingCursor base = new ObservingCursor(tracker, false, -1, -1, -1);
+                            EncodedSortRecordCursorFactory factory = new EncodedSortRecordCursorFactory(
+                                    configuration,
+                                    reader.getMetadata(),
+                                    new SingleCursorFactory(reader.getMetadata(), base.of(reader)),
+                                    sink,
+                                    sortFilter,
+                                    configuration.getSqlSortValueMaxBytes()
+                            )
+                    ) {
+                        try (RecordCursor sortCursor = factory.getCursor(boundedCtx)) {
+                            assertSortedRows(sortCursor, 100);
+                            Assert.assertEquals(0, base.usedAfterPresize);
+                            Assert.assertEquals(1, base.sizeEstimateCalls);
+                            Assert.assertEquals(0, base.entryGrowthsAfterRow0);
+                            Assert.assertEquals(16_384 * Long.BYTES + valuePageSize, tracker.getUsed());
+                        }
+                        Assert.assertEquals(0, tracker.getUsed());
+                    }
+                }
+
+                try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(64 * 1024)) {
+                    final SqlExecutionContextImpl boundedCtx = new SqlExecutionContextImpl(engine, 1);
+                    boundedCtx.with(sqlExecutionContext.getSecurityContext(), null, null, -1, null);
+                    boundedCtx.setMemoryTracker(tracker);
+
+                    try (
+                            ObservingCursor base = new ObservingCursor(tracker, false, -1, -1, -1);
+                            EncodedSortRecordCursorFactory factory = new EncodedSortRecordCursorFactory(
+                                    configuration,
+                                    reader.getMetadata(),
+                                    new SingleCursorFactory(reader.getMetadata(), base.of(reader)),
+                                    sink,
+                                    sortFilter,
+                                    configuration.getSqlSortValueMaxBytes()
+                            )
+                    ) {
+                        try (RecordCursor sortCursor = factory.getCursor(boundedCtx)) {
+                            sortCursor.hasNext();
+                            Assert.fail("expected the per-query limit to fail the entry buffer at row 0");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                            TestUtils.assertContains(e.getFlyweightMessage(), "size=131072");
+                        }
+                        Assert.assertEquals(1, base.hasNextCalls);
+                        Assert.assertEquals(0, tracker.getUsed());
+                    }
+                }
+            }
+        });
+    }
+
+    // Asserts the first column of a sort's rows: the expected keys, or 2_000 strings in descending order.
+    private static void assertSortKeys(String description, RecordCursor cursor, RecordMetadata metadata, LongList expectedKeys) {
+        final Record record = cursor.getRecord();
+        if (expectedKeys != null) {
+            final LongList keys = new LongList();
+            while (cursor.hasNext()) {
+                keys.add(record.getLong(0));
+            }
+            Assert.assertEquals(description, expectedKeys, keys);
+            return;
+        }
+        final int columnType = metadata.getColumnType(0);
+        String previous = null;
+        int rows = 0;
+        while (cursor.hasNext()) {
+            final String value = switch (ColumnType.tagOf(columnType)) {
+                case ColumnType.VARCHAR -> Utf8s.toString(record.getVarcharA(0));
+                case ColumnType.STRING -> Chars.toString(record.getStrA(0));
+                case ColumnType.SYMBOL -> Chars.toString(record.getSymA(0));
+                default -> throw new AssertionError("unexpected key type: " + ColumnType.nameOf(columnType));
+            };
+            Assert.assertNotNull(description, value);
+            if (previous != null) {
+                Assert.assertTrue(description + ": " + previous + " before " + value, previous.compareTo(value) >= 0);
+            }
+            previous = value;
+            rows++;
+        }
+        Assert.assertEquals(description, 2_000, rows);
+    }
+
     private static void assertSortedRows(RecordCursor sortCursor, int expectedRows) {
         final Record record = sortCursor.getRecord();
         long lastKey = Long.MIN_VALUE;
@@ -271,6 +501,16 @@ public class EncodedSortRecordCursorReuseTest extends AbstractCairoTest {
             rows++;
         }
         Assert.assertEquals(expectedRows, rows);
+    }
+
+    // The keys from first to last, one apart, in either direction.
+    private static LongList keys(long first, long last) {
+        final LongList keys = new LongList();
+        final long step = first <= last ? 1 : -1;
+        for (long k = first; k != last + step; k += step) {
+            keys.add(k);
+        }
+        return keys;
     }
 
     private static final class ObservingCursor extends TestTableReaderRecordCursor {

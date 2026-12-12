@@ -115,13 +115,13 @@ public class DirectLongList implements Mutable, Closeable, Reopenable {
         }
     }
 
-    // allocates space for the required number of long values
+    // Allocates space for the required number of long values; a closed list starts at its initial capacity, as in add().
     public void ensureCapacity(long required) {
         final long requiredBytes = required << 3;
         if (pos + requiredBytes <= limit) {
             return;
         }
-        setCapacityBytes(Math.max(capacity << 1, capacity + requiredBytes));
+        setCapacityBytes(Math.max(capacity > 0 ? capacity << 1 : initialCapacity, capacity + requiredBytes));
     }
 
     public void fill(int v) {

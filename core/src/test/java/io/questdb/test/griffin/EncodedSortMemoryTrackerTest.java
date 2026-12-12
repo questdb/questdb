@@ -26,12 +26,15 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.orderby.EncodedSortLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortLimitedLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortRecordCursorFactory;
+import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
+import io.questdb.std.MemoryTag;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -180,8 +183,8 @@ public class EncodedSortMemoryTrackerTest extends AbstractCairoTest {
     @Test
     public void testEncodedSortLimitedCopyFailsOnWideRows() throws Exception {
         // The top-K copies every row until its first compaction at 4_096 entries, so 3_000
-        // wide rows breach through the row copies alone: the entry buffer stays far below
-        // the limit.
+        // wide rows breach through the row copies alone: the entry buffer keeps its initial
+        // 128 KiB.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a AS (SELECT x AS k, rnd_str(200, 200, 0) s FROM long_sequence(1_500))");
             execute("CREATE TABLE b AS (SELECT x AS k, rnd_str(200, 200, 0) s FROM long_sequence(1_500))");
@@ -261,6 +264,52 @@ public class EncodedSortMemoryTrackerTest extends AbstractCairoTest {
                             rows++;
                         }
                         Assert.assertEquals(60, rows);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testUnsizedSortReservesEntryBufferOnEveryRun() throws Exception {
+        // A serial filter gives the sort no size to presize its entry buffer with, so the first row
+        // grows the closed buffer to its initial capacity, 16_384 longs = 128 KiB, as of() reopens it
+        // at that capacity on every later run of the compiled query. A per-query limit below 128 KiB
+        // fails every run alike, and one above it lets every run through.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_ENABLED, "false");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab AS (SELECT x AS k FROM long_sequence(2_000))");
+            drainWalQueue();
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            final String sql = "SELECT * FROM tab WHERE k > 1 ORDER BY k DESC";
+            try (SqlCompiler compiler = engine.getSqlCompiler();
+                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                TestUtils.assertFactoryInTree(factory, EncodedSortLightRecordCursorFactory.class);
+                TestUtils.assertFactoryInTree(factory, FilteredRecordCursorFactory.class);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64 * 1024L);
+                for (int run = 0; run < 3; run++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                            // drain until the breach
+                        }
+                        Assert.fail("run " + run + ": expected a per-query memory limit breach");
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "size=131072, memoryTag=" + MemoryTag.NATIVE_DEFAULT + ']');
+                    }
+                    Assert.assertEquals("run " + run + " busy reader count", 0, engine.getBusyReaderCount());
+                }
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 256 * 1024L);
+                for (int run = 0; run < 3; run++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final Record record = cursor.getRecord();
+                        long expectedKey = 2_000;
+                        while (cursor.hasNext()) {
+                            Assert.assertEquals("run " + run, expectedKey--, record.getLong(0));
+                        }
+                        Assert.assertEquals("run " + run + " ends after key 2", 1, expectedKey);
                     }
                 }
             }

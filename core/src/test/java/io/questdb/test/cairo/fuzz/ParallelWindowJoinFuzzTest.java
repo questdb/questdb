@@ -26,11 +26,15 @@ package io.questdb.test.cairo.fuzz;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.mp.TestWorkerPool;
@@ -561,7 +565,8 @@ public class ParallelWindowJoinFuzzTest extends AbstractCairoTest {
     private void testParallelWindowJoinDynamic(String... queriesAndExpectedResults) throws Exception {
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(rnd));
-            TestUtils.execute(
+            // The pool's engine takes over the table name registry, so that the parquet leg can create a WAL table.
+            executeWithPool(
                     pool,
                     (engine, compiler, sqlExecutionContext) -> {
                         engine.execute(
@@ -614,9 +619,10 @@ public class ParallelWindowJoinFuzzTest extends AbstractCairoTest {
                         );
 
                         assertQueries(engine, sqlExecutionContext, queriesAndExpectedResults);
-                    },
-                    configuration,
-                    LOG
+                        assertQueriesOnRerun(engine, sqlExecutionContext, queriesAndExpectedResults);
+                        convertTradesToParquet(engine, sqlExecutionContext);
+                        assertQueriesOnRerun(engine, sqlExecutionContext, queriesAndExpectedResults);
+                    }
             );
         });
     }
@@ -624,7 +630,8 @@ public class ParallelWindowJoinFuzzTest extends AbstractCairoTest {
     private void testParallelWindowJoin(BindVariablesInitializer initializer, String... queriesAndExpectedResults) throws Exception {
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(rnd));
-            TestUtils.execute(
+            // The pool's engine takes over the table name registry, so that the parquet leg can create a WAL table.
+            executeWithPool(
                     pool,
                     (engine, compiler, sqlExecutionContext) -> {
                         if (initializer != null) {
@@ -677,9 +684,10 @@ public class ParallelWindowJoinFuzzTest extends AbstractCairoTest {
                         );
 
                         assertQueries(engine, sqlExecutionContext, queriesAndExpectedResults);
-                    },
-                    configuration,
-                    LOG
+                        assertQueriesOnRerun(engine, sqlExecutionContext, queriesAndExpectedResults);
+                        convertTradesToParquet(engine, sqlExecutionContext);
+                        assertQueriesOnRerun(engine, sqlExecutionContext, queriesAndExpectedResults);
+                    }
             );
         });
     }
@@ -693,6 +701,57 @@ public class ParallelWindowJoinFuzzTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returnsOnce(expected);
         }
+    }
+
+    // Runs each query, and the window join inside it, twice through one compiled factory: the second run finds the
+    // result slots of a parallel window join closed by the first run. The query returns the expected rows on both runs,
+    // and the window join the same rows on its second run as on its first.
+    private static void assertQueriesOnRerun(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String... queriesAndExpectedResults) throws Exception {
+        final StringSink sink = new StringSink();
+        final StringSink firstRunSink = new StringSink();
+        for (int i = 0, n = queriesAndExpectedResults.length; i < n; i += 2) {
+            final String query = queriesAndExpectedResults[i];
+            final String expected = queriesAndExpectedResults[i + 1];
+            try (RecordCursorFactory factory = engine.select(query, sqlExecutionContext)) {
+                for (int run = 0; run < 2; run++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);
+                    }
+                    TestUtils.assertEquals(query + ", run " + run, expected, sink);
+                }
+            }
+            // Every query aggregates the rows of a window join: SELECT ... FROM (<window join>).
+            final String windowJoin = query.substring(query.indexOf("FROM (") + "FROM (".length(), query.lastIndexOf(')'));
+            try (RecordCursorFactory factory = engine.select(windowJoin, sqlExecutionContext)) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), firstRunSink, true, false);
+                }
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);
+                }
+                TestUtils.assertEquals(windowJoin + ", run 1", firstRunSink, sink);
+            }
+        }
+    }
+
+    // Replaces trades with a WAL copy of its rows and converts every partition of the copy to parquet, the active one
+    // included, which only a WAL table allows, so that the window joins read their master from parquet row groups.
+    private static void convertTradesToParquet(CairoEngine engine, SqlExecutionContext sqlExecutionContext) throws Exception {
+        engine.execute("CREATE TABLE trades_parquet AS (SELECT * FROM trades) TIMESTAMP(ts) PARTITION BY DAY WAL", sqlExecutionContext);
+        TestUtils.drainWalQueue(engine);
+        engine.execute("DROP TABLE trades", sqlExecutionContext);
+        engine.execute("RENAME TABLE trades_parquet TO trades", sqlExecutionContext);
+        engine.execute("ALTER TABLE trades CONVERT PARTITION TO PARQUET WHERE ts >= 0", sqlExecutionContext);
+        TestUtils.drainWalQueue(engine);
+        // The trades of every test fall on 2020-01-01.
+        TestUtils.assertEquals(
+                "name\tisParquet\n2020-01-01\ttrue\n",
+                TestUtils.printSqlToString(engine, sqlExecutionContext, "SELECT name, isParquet FROM table_partitions('trades')", new StringSink())
+        );
+        TestUtils.assertEquals(
+                "count\n" + ROW_COUNT + "\n",
+                TestUtils.printSqlToString(engine, sqlExecutionContext, "SELECT count() FROM trades", new StringSink())
+        );
     }
 
     private interface BindVariablesInitializer {
