@@ -24,26 +24,32 @@
 
 package io.questdb.test.cairo.sql.async;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.network.NetworkError;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.Unsafe;
-import io.questdb.test.AbstractTest;
+import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-public class PageFrameReduceTaskTest extends AbstractTest {
+public class PageFrameReduceTaskTest extends AbstractCairoTest {
 
     @Test
     public void testAsyncQueryErrorStateCairoExceptionRoundTrip() {
@@ -354,6 +360,80 @@ public class PageFrameReduceTaskTest extends AbstractTest {
                 TestUtils.assertContains(ne.getFlyweightMessage(), "integer constant expected");
             } finally {
                 Misc.free(task);
+            }
+        });
+    }
+
+    @Test
+    public void testPopulateJitDataGrowsRowIdsByDoublingUpToLargestFrame() throws Exception {
+        // populateJitData() grows a row-id list that cannot hold the frame to the larger of the frame's rows and twice
+        // its capacity, capped at the largest frame of the scan, and frees the old block instead of calling realloc().
+        // Each daily partition is one page frame, of 300, 500, 1_300, 1_400, 2_000 and 1_000 rows, so the largest
+        // frame is not the last.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE growing_frames AS (
+                        SELECT
+                            x v,
+                            ((CASE WHEN x <= 300 THEN 0 WHEN x <= 800 THEN 1 WHEN x <= 2_100 THEN 2
+                                   WHEN x <= 3_500 THEN 3 WHEN x <= 5_500 THEN 4 ELSE 5 END)
+                                * 86_400_000_000L + x)::TIMESTAMP ts
+                        FROM long_sequence(6_500)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            // Per scan: the initial capacity of the task's row-id list, then the rows of each frame, the largest frame
+            // of the scan and the list capacity after each frame. Capacity 0 stands for a result slot's list that
+            // releaseMemory() closed, and is the lower limit of cairo.page.frame.rowid.list.capacity. The last scan
+            // reuses the sequence of two larger ones, so its own largest frame must cap the list.
+            final String[] scans = {"growing_frames", "growing_frames", "growing_frames WHERE ts < '1970-01-05'"};
+            final int[] initialCapacities = {256, 0, 256};
+            final String[] expectedFrameRows = {"[300,500,1300,1400,2000,1000]", "[300,500,1300,1400,2000,1000]", "[300,500,1300,1400]"};
+            final long[] expectedMaxFrameRowCounts = {2_000, 2_000, 1_400};
+            final String[] expectedCapacities = {"[512,512,1300,2000,2000,2000]", "[300,600,1300,2000,2000,2000]", "[512,512,1300,1400]"};
+            final PageFrameSequence<StatefulAtom> sequence = new PageFrameSequence<>(
+                    engine,
+                    configuration,
+                    engine.getMessageBus(),
+                    new StatefulAtom() {
+                    },
+                    (_, _, _, _, _) -> {
+                    },
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                    4,
+                    PageFrameReduceTask.TYPE_FILTER
+            );
+            try {
+                for (int i = 0; i < scans.length; i++) {
+                    final String scanDescription = scans[i] + " from capacity " + initialCapacities[i];
+                    try (RecordCursorFactory scan = select(scans[i])) {
+                        setProperty(PropertyKey.CAIRO_PAGE_FRAME_ROWID_LIST_CAPACITY, initialCapacities[i]);
+                        sequence.of(scan, sqlExecutionContext, null, PartitionFrameCursorFactory.ORDER_ASC);
+                        try (PageFrameReduceTask task = new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD)) {
+                            sequence.prepareForDispatch();
+                            Assert.assertEquals(scanDescription, initialCapacities[i], task.getFilteredRows().getCapacity());
+                            final LongList frameRows = new LongList();
+                            final LongList capacities = new LongList();
+                            long reallocCount = 0;
+                            for (int taskIndex = 0, n = sequence.getTaskCount(); taskIndex < n; taskIndex++) {
+                                task.of(sequence, taskIndex, false);
+                                task.populateFrameMemory();
+                                final long reallocCountBefore = Unsafe.getReallocCount();
+                                task.populateJitData();
+                                reallocCount += Unsafe.getReallocCount() - reallocCountBefore;
+                                frameRows.add(task.getFrameRowCount());
+                                capacities.add(task.getFilteredRows().getCapacity());
+                            }
+                            Assert.assertEquals(scanDescription, expectedFrameRows[i], frameRows.toString());
+                            Assert.assertEquals(scanDescription, expectedMaxFrameRowCounts[i], sequence.getPageFrameAddressCache().getMaxFrameRowCount());
+                            Assert.assertEquals(scanDescription, expectedCapacities[i], capacities.toString());
+                            Assert.assertEquals(scanDescription + ", realloc() calls", 0, reallocCount);
+                        } finally {
+                            sequence.reset();
+                        }
+                    }
+                }
+            } finally {
+                Misc.free(sequence);
             }
         });
     }
