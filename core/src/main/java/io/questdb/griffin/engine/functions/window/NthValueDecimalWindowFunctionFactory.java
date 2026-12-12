@@ -219,7 +219,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, NTH_VALUE_DECIMAL128_TYPES);
                     try {
                         return new Decimal128NthValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), n, argType);
@@ -321,7 +321,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal128NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
                     return new Decimal128NthValueOverWholeResultSetFunction(args.get(0), n, argType);
@@ -385,7 +385,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, NTH_VALUE_DECIMAL64_TYPES);
                     try {
                         return new Decimal16NthValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), n, argType);
@@ -487,7 +487,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal16NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
                     return new Decimal16NthValueOverWholeResultSetFunction(args.get(0), n, argType);
@@ -551,7 +551,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, NTH_VALUE_DECIMAL256_TYPES);
                     try {
                         return new Decimal256NthValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), n, argType);
@@ -653,7 +653,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal256NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
                     return new Decimal256NthValueOverWholeResultSetFunction(args.get(0), n, argType);
@@ -717,7 +717,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, NTH_VALUE_DECIMAL64_TYPES);
                     try {
                         return new Decimal32NthValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), n, argType);
@@ -819,7 +819,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal32NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
                     return new Decimal32NthValueOverWholeResultSetFunction(args.get(0), n, argType);
@@ -884,7 +884,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, NTH_VALUE_DECIMAL64_TYPES);
                     try {
                         return new Decimal64NthValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), n, argType);
@@ -986,7 +986,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal64NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
                     return new Decimal64NthValueOverWholeResultSetFunction(args.get(0), n, argType);
@@ -1050,7 +1050,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, NTH_VALUE_DECIMAL64_TYPES);
                     try {
                         return new Decimal8NthValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), n, argType);
@@ -1152,7 +1152,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal8NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
                     return new Decimal8NthValueOverWholeResultSetFunction(args.get(0), n, argType);

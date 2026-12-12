@@ -103,7 +103,7 @@ public class FirstValueWindowFunctionFactoryHelper {
         final boolean ignoreNulls = windowContext.isIgnoreNulls();
         if (windowContext.getPartitionByRecord() != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     return ignoreNulls ? BoundExpression.MULTI_PASS : 0;
                 }
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -123,7 +123,7 @@ public class FirstValueWindowFunctionFactoryHelper {
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return ignoreNulls ? BoundExpression.MULTI_PASS : 0;
                 }
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -237,7 +237,7 @@ public class FirstValueWindowFunctionFactoryHelper {
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 // moving first_value() ignore nulls over whole partition (no order by, default frame) or (order by, unbounded preceding to unbounded following)
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = null;
                     try {
                         map = MapFactory.createUnorderedMap(
@@ -406,8 +406,8 @@ public class FirstValueWindowFunctionFactoryHelper {
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // if there's no order by then all elements are equal in range mode, thus calculation is done on whole result set
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                // the frame holds every row (no order by, default frame) or (order by, unbounded preceding to unbounded following)
+                if (windowContext.isWholePartitionFrame()) {
                     return notNullWholeResultSetConstructor.newFunction(args.get(0));
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -489,7 +489,7 @@ public class FirstValueWindowFunctionFactoryHelper {
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 // moving average over whole partition (no order by, default frame) or (order by, unbounded preceding to unbounded following)
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = null;
                     try {
                         map = MapFactory.createUnorderedMap(
@@ -659,8 +659,8 @@ public class FirstValueWindowFunctionFactoryHelper {
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // if there's no order by then all elements are equal in range mode, thus calculation is done on whole result set
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                // the frame holds every row (no order by, default frame) or (order by, unbounded preceding to unbounded following)
+                if (windowContext.isWholePartitionFrame()) {
                     return wholeResultSetConstructor.newFunction(args.get(0));
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {

@@ -173,7 +173,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 // whole partition (no order by, default frame) or (order by, unbounded preceding to unbounded following)
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -384,8 +384,8 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // if there's no order by then all elements are equal in range mode, thus calculation is done on whole result set
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                // the frame holds every row (no order by, default frame) or (order by, unbounded preceding to unbounded following)
+                if (windowContext.isWholePartitionFrame()) {
                     return new NthValueOverWholeResultSetFunction(args.get(0), n);
                 } // between unbounded preceding and unbounded following -- whole result set
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {

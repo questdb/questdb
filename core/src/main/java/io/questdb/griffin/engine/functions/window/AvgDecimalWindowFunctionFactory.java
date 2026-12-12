@@ -235,7 +235,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, AVG_DECIMAL128_TYPES);
                     try {
                         return new Decimal128AvgOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, argType, argPos);
@@ -320,7 +320,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal128AvgOverWholeResultSetFunction(arg, argType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal128AvgOverUnboundedRowsFrameFunction(arg, argType, argPos);
@@ -368,7 +368,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, AVG_DECIMAL_NARROW_TYPES);
                     try {
                         return new Decimal16AvgOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, argType, argPos);
@@ -453,7 +453,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal16AvgOverWholeResultSetFunction(arg, argType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal16AvgOverUnboundedRowsFrameFunction(arg, argType, argPos);
@@ -501,7 +501,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, AVG_DECIMAL128_TYPES);
                     try {
                         return new Decimal256AvgOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, argType, argPos);
@@ -586,7 +586,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal256AvgOverWholeResultSetFunction(arg, argType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal256AvgOverUnboundedRowsFrameFunction(arg, argType, argPos);
@@ -634,7 +634,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, AVG_DECIMAL_NARROW_TYPES);
                     try {
                         return new Decimal32AvgOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, argType, argPos);
@@ -719,7 +719,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal32AvgOverWholeResultSetFunction(arg, argType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal32AvgOverUnboundedRowsFrameFunction(arg, argType, argPos);
@@ -767,7 +767,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, AVG_DECIMAL64_TYPES);
                     try {
                         return new Decimal64AvgOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, argType, argPos);
@@ -852,7 +852,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal64AvgOverWholeResultSetFunction(arg, argType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal64AvgOverUnboundedRowsFrameFunction(arg, argType, argPos);
@@ -900,7 +900,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, AVG_DECIMAL_NARROW_TYPES);
                     try {
                         return new Decimal8AvgOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, argType, argPos);
@@ -985,7 +985,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal8AvgOverWholeResultSetFunction(arg, argType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal8AvgOverUnboundedRowsFrameFunction(arg, argType, argPos);

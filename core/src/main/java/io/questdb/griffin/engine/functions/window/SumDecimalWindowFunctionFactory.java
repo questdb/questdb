@@ -268,7 +268,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL128_TYPES);
                     try {
                         return new Decimal128SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -351,7 +351,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal128SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal128SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
@@ -398,7 +398,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL16_TYPES);
                     try {
                         return new Decimal16SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType);
@@ -481,7 +481,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal16SumOverWholeResultSetFunction(arg, outputType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal16SumOverUnboundedRowsFrameFunction(arg, outputType);
@@ -529,7 +529,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL128_TYPES);
                     try {
                         return new Decimal256SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -612,7 +612,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal256SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal256SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
@@ -660,7 +660,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL64_TYPES);
                     try {
                         return new Decimal32SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -743,7 +743,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal32SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal32SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
@@ -791,7 +791,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL64_TYPES);
                     try {
                         return new Decimal64SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -874,7 +874,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal64SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal64SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
@@ -921,7 +921,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL8_TYPES);
                     try {
                         return new Decimal8SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType);
@@ -1004,7 +1004,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal8SumOverWholeResultSetFunction(arg, outputType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal8SumOverUnboundedRowsFrameFunction(arg, outputType);

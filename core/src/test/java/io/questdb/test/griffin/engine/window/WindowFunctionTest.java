@@ -20098,6 +20098,92 @@ public class WindowFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWholePartitionFrameMatchesUnorderedWindow() throws Exception {
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("""
+                    CREATE TABLE wp (
+                        ts #TIMESTAMP, k SYMBOL, d DOUBLE, y DOUBLE, l LONG, dt DATE, t2 #TIMESTAMP, s SYMBOL, v VARCHAR,
+                        d8 DECIMAL(2,1), d16 DECIMAL(4,1), d32 DECIMAL(9,2), d64 DECIMAL(18,2), d128 DECIMAL(38,2),
+                        d256 DECIMAL(60,2)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""", timestampType.getTypeName());
+            final ObjList<String> functions = new ObjList<>();
+            for (String f : new String[]{
+                    "count()", "count(*)", "count(d)", "count(l)", "count(s)", "count(v)",
+                    "sum(d)", "avg(d)", "ksum(d)", "min(d)", "max(d)", "min(l)", "max(l)",
+                    "min(dt)", "max(dt)", "min(t2)", "max(t2)",
+                    "stddev(d)", "stddev_pop(d)", "stddev_samp(d)", "variance(d)", "var_pop(d)", "var_samp(d)",
+                    "corr(d, y)", "covar_pop(d, y)", "covar_samp(d, y)"
+            }) {
+                functions.add(f);
+            }
+            for (String column : new String[]{"d", "l", "dt", "t2", "d8", "d16", "d32", "d64", "d128", "d256"}) {
+                functions.add("first_value(" + column + ")");
+                functions.add("first_value(" + column + ") IGNORE NULLS");
+                functions.add("last_value(" + column + ")");
+                functions.add("last_value(" + column + ") IGNORE NULLS");
+                functions.add("nth_value(" + column + ", 2)");
+            }
+            for (String column : new String[]{"d8", "d16", "d32", "d64", "d128", "d256"}) {
+                functions.add("count(" + column + ")");
+                functions.add("sum(" + column + ")");
+                functions.add("avg(" + column + ")");
+                functions.add("avg(" + column + ", 3)");
+                functions.add("min(" + column + ")");
+                functions.add("max(" + column + ")");
+            }
+
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = 0, n = functions.size(); i < n; i++) {
+                    final String function = functions.getQuick(i);
+                    for (String partition : new String[]{"", "PARTITION BY k "}) {
+                        final String unordered = "SELECT ts, " + function + " OVER (" + partition + ") w FROM wp";
+                        for (String direction : new String[]{"", " DESC"}) {
+                            final String rows = "SELECT ts, " + function + " OVER (" + partition + "ORDER BY ts" + direction
+                                    + " ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) w FROM wp";
+                            final String range = "SELECT ts, " + function + " OVER (" + partition + "ORDER BY ts" + direction
+                                    + " RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) w FROM wp";
+                            if (direction.isEmpty()) {
+                                assertSqlCursors(unordered, rows);
+                                assertSqlCursors(unordered, range);
+                            } else {
+                                assertSqlCursors(rows, range);
+                            }
+                        }
+                    }
+                }
+                if (pass == 0) {
+                    execute("""
+                            INSERT INTO wp VALUES
+                                (1, 'a', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+                                (2, 'b', 2.5, 1.0, 20, '2024-01-02', 2_000, 'x', 'p', 2.5m, 2.5m, 2.5m, 2.5m, 2.5m, 2.5m),
+                                (3, 'a', 1.5, 3.0, 10, '2024-01-01', 1_000, 'y', 'q', 1.5m, 1.5m, 1.5m, 1.5m, 1.5m, 1.5m),
+                                (4, 'c', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+                                (5, 'b', -4.0, 2.0, -40, '2023-12-31', -4_000, 'x', 'r', -4.0m, -4.0m, -4.0m, -4.0m, -4.0m, -4.0m),
+                                (6, 'a', 7.0, 5.0, 70, '2024-01-07', 7_000, 'z', 's', 7.0m, 7.0m, 7.0m, 7.0m, 7.0m, 7.0m),
+                                (7, 'b', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                            """);
+                }
+            }
+
+            assertQuery("SELECT ts, sum(d) OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) s," +
+                    " count(d) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) c FROM wp")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns(replaceTimestampSuffix1("""
+                            ts\ts\tc
+                            1970-01-01T00:00:00.000001Z\t7.0\t2
+                            1970-01-01T00:00:00.000002Z\t7.0\t2
+                            1970-01-01T00:00:00.000003Z\t7.0\t2
+                            1970-01-01T00:00:00.000004Z\t7.0\t0
+                            1970-01-01T00:00:00.000005Z\t7.0\t2
+                            1970-01-01T00:00:00.000006Z\t7.0\t2
+                            1970-01-01T00:00:00.000007Z\t7.0\t2
+                            """));
+        });
+    }
+
+    @Test
     public void testWindowArgumentReadsVolatileWindowAliasAsOneValue() throws Exception {
         assertQuery("SELECT a = c eq, count() FROM (SELECT rnd_int(1, 1_000_000, 0) + first_value(x) OVER (ORDER BY ts) a, " +
                 "sum(a) OVER (ORDER BY ts ROWS CURRENT ROW) c FROM t)")

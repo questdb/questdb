@@ -179,7 +179,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, MAX_DECIMAL128_TYPES);
                     return new Decimal128MaxMinOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -260,7 +260,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal128MaxMinOverWholeResultSetFunction(arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal128MaxMinOverUnboundedRowsFrameFunction(arg, comparator, name, argType);
@@ -336,7 +336,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, MAX_DECIMAL64_TYPES);
                     return new Decimal16MaxMinOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -417,7 +417,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal16MaxMinOverWholeResultSetFunction(arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal16MaxMinOverUnboundedRowsFrameFunction(arg, comparator, name, argType);
@@ -493,7 +493,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, MAX_DECIMAL256_TYPES);
                     return new Decimal256MaxMinOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -574,7 +574,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal256MaxMinOverWholeResultSetFunction(arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal256MaxMinOverUnboundedRowsFrameFunction(arg, comparator, name, argType);
@@ -650,7 +650,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, MAX_DECIMAL64_TYPES);
                     return new Decimal32MaxMinOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -731,7 +731,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal32MaxMinOverWholeResultSetFunction(arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal32MaxMinOverUnboundedRowsFrameFunction(arg, comparator, name, argType);
@@ -807,7 +807,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, MAX_DECIMAL64_TYPES);
                     return new Decimal64MaxMinOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -888,7 +888,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal64MaxMinOverWholeResultSetFunction(arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal64MaxMinOverUnboundedRowsFrameFunction(arg, comparator, name, argType);
@@ -964,7 +964,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, MAX_DECIMAL64_TYPES);
                     return new Decimal8MaxMinOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -1045,7 +1045,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal8MaxMinOverWholeResultSetFunction(arg, comparator, name, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal8MaxMinOverUnboundedRowsFrameFunction(arg, comparator, name, argType);

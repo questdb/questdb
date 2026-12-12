@@ -79,7 +79,7 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         final long rowsHi = windowContext.getRowsHi();
         if (windowContext.getPartitionByRecord() != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     return BoundExpression.MULTI_PASS;
                 }
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -99,7 +99,7 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
             }
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
+                if (windowContext.isWholePartitionFrame()) {
                     return BoundExpression.MULTI_PASS;
                 }
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
