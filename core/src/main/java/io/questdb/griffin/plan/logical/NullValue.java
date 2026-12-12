@@ -30,6 +30,7 @@ import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * What the optimiser knows of the value of an expression on a row whose every column the expression reads is NULL, as
@@ -176,12 +177,20 @@ public final class NullValue {
      * element is.
      */
     public static int membership(IntList argValues) {
+        return membership(null, argValues, ColumnType.UNDEFINED);
+    }
+
+    /**
+     * A variadic IN list retains the element types at binding. Test membership after the conversions
+     * the set builder applies, since text such as 0.0.0.0 can represent a typed NULL.
+     */
+    public static int membership(@Nullable ObjList<BoundExpression> args, IntList argValues, short elementType) {
         if (argValues.getQuick(0) != NULL) {
             return UNKNOWN;
         }
         int value = FALSE;
         for (int i = 1, n = argValues.size(); i < n; i++) {
-            final int element = argValues.getQuick(i);
+            final int element = args == null ? argValues.getQuick(i) : ofArgument(args.getQuick(i), argValues.getQuick(i), elementType);
             if (element == NULL) {
                 return TRUE;
             }

@@ -29,12 +29,56 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class OuterJoinTest extends AbstractCairoTest {
+    @Test
+    public void testInListTextThatConvertsToNullOnOuterJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, ip IPv4, d DOUBLE, l LONG, h LONG256)");
+            execute("CREATE TABLE b (k INT)");
+            execute("""
+                    INSERT INTO a VALUES
+                    (1, '10.0.0.1', 1.0, 10, '0x01'),
+                    (2, '10.0.0.2', 2.0, 20, '0x02'),
+                    (3, NULL, NULL, NULL, NULL)
+                    """);
+            execute("INSERT INTO b VALUES (1), (2), (3), (4)");
+            // Key 1 matches a row that fails the predicate. Filtering a first would
+            // replace it with a NULL-extended row, which passes the predicate.
+            final String expected = """
+                    x\tk
+                    2\t2
+                    3\t3
+                    null\t4
+                    """;
+            final ObjList<String> predicates = new ObjList<>(
+                    "ip IN ('0.0.0.0'%s, '10.0.0.2')",
+                    "d IN ('NaN'%s, '2.0')",
+                    "l IN ('-9223372036854775808'%s, '20')",
+                    "h IN ('0x" + "8000000000000000".repeat(4) + "'%s, '0x02')"
+            );
+            final ObjList<String> suffixes = new ObjList<>("", "::VARCHAR", "::SYMBOL");
+            for (int i = 0; i < predicates.size(); i++) {
+                final String predicate = predicates.getQuick(i);
+                for (int j = 0; j < suffixes.size(); j++) {
+                    final String suffix = suffixes.getQuick(j);
+                    final String filter = " WHERE a." + predicate.formatted(suffix) + " ORDER BY b.k";
+                    assertQuery("SELECT a.x, b.k FROM a RIGHT JOIN b ON a.x = b.k" + filter)
+                            .noLeakCheck().inferRandomAccess().returns(expected);
+                    assertQuery("SELECT a.x, b.k FROM b LEFT JOIN a ON a.x = b.k" + filter)
+                            .noLeakCheck().inferRandomAccess().returns(expected);
+                    assertQuery("SELECT a.x, b.k FROM a FULL JOIN b ON a.x = b.k" + filter)
+                            .noLeakCheck().inferRandomAccess().returns(expected);
+                }
+            }
+        });
+    }
+
     @Test
     public void testBetweenAndInListOverRuntimeValuesStayRuntimeOn() throws Exception {
         assertMemoryLeak(() -> {

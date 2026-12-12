@@ -107,7 +107,7 @@ public final class InLong256FunctionFactory implements FunctionFactory {
      */
     @Override
     public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.membership(argValues);
+        return NullValue.membership(args, argValues, ColumnType.LONG256);
     }
 
     @Override

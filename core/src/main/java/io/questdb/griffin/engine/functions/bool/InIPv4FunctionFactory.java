@@ -114,7 +114,7 @@ public final class InIPv4FunctionFactory implements FunctionFactory {
      */
     @Override
     public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.membership(argValues);
+        return NullValue.membership(args, argValues, ColumnType.IPv4);
     }
 
     @Override
