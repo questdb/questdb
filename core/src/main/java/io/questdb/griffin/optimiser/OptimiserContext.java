@@ -65,6 +65,7 @@ final class OptimiserContext implements Mutable {
     private final BoundExpressionRewriter rewriter;
     private final PlanNodePools planNodes;
     private final PlanTables planTables;
+    private int copiedPlanNodes;
     private SqlExecutionContext executionContext;
     private boolean hasSharedSources;
     private boolean isParallelGroupByEnabled;
@@ -91,6 +92,7 @@ final class OptimiserContext implements Mutable {
      */
     @Override
     public void clear() {
+        copiedPlanNodes = 0;
         executionContext = null;
         hasSharedSources = false;
         isParallelGroupByEnabled = false;
@@ -266,6 +268,18 @@ final class OptimiserContext implements Mutable {
         this.executionContext = executionContext;
         this.isParallelGroupByEnabled = executionContext.isParallelGroupByEnabled() && executionContext.getSharedQueryWorkerCount() > 0;
         this.isTimestampRequired = isTimestampRequired;
+    }
+
+    /**
+     * Counts a plan node the plan copier creates for the statement, see {@link LogicalPlanCopier}, and rejects the
+     * statement, at {@code position}, the position of the plan node that needs the copy, once the count exceeds
+     * {@link SqlOptimiser#MAX_COPIED_PLAN_NODES}.
+     */
+    void recordCopiedNode(int position) throws SqlException {
+        if (++copiedPlanNodes > SqlOptimiser.MAX_COPIED_PLAN_NODES) {
+            throw SqlException.$(position, "statement is too complex to plan [copiedPlanNodes=").put(copiedPlanNodes)
+                    .put(", max=").put(SqlOptimiser.MAX_COPIED_PLAN_NODES).put(']');
+        }
     }
 
     /**

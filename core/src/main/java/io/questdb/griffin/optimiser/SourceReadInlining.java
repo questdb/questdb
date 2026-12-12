@@ -123,9 +123,9 @@ final class SourceReadInlining implements OptimiserPass {
     /**
      * A projection of the source read's columns from a copy of its source, under the read's own column ids.
      */
-    private ProjectPlan inline(SourceReadPlan read) {
+    private ProjectPlan inline(SourceReadPlan read) throws SqlException {
         final OutputSchema sourceOutput = read.getSource().getInput().getOutput();
-        final LogicalPlan copy = copier.copy(read.getSource().getInput());
+        final LogicalPlan copy = copier.copy(read.getSource().getInput(), read.getPosition());
         final ProjectPlan project = planNodes.projects.next().of(copy, read.getPosition());
         final OutputSchema output = read.getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {

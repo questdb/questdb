@@ -25,6 +25,7 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.ParanoiaState;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -89,6 +90,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     private final ObjList<AggregatePlan> originalProducers = new ObjList<>();
     private final PlanNodePools planNodes;
     private @Nullable PlanFactRecorder copiedFacts;
+    private int copyPosition;
     private boolean isVerifyingCopy;
     private IntIntHashMap remappedIds;
     private @Nullable PlanFactRecorder sourceFacts;
@@ -107,6 +109,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
             sourceFacts.clear();
             copiedFacts.clear();
         }
+        copyPosition = 0;
         isVerifyingCopy = false;
         remappedIds = null;
     }
@@ -285,7 +288,8 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         return clone;
     }
 
-    private LogicalPlan cloneNode(LogicalPlan plan) {
+    private LogicalPlan cloneNode(LogicalPlan plan) throws SqlException {
+        context.recordCopiedNode(copyPosition);
         final LogicalPlan clone = switch (plan) {
             case ScanPlan scan -> cloneScan(scan);
             case FunctionSourcePlan source -> context.getFunctionSources().copy(source);
@@ -471,9 +475,10 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         return clone;
     }
 
-    private LogicalPlan copy(LogicalPlan plan, @Nullable ObjList<JoinInput> readInputs) {
+    private LogicalPlan copy(LogicalPlan plan, @Nullable ObjList<JoinInput> readInputs, int position) throws SqlException {
         columnIds.clear();
         clearCopies();
+        copyPosition = position;
         isVerifyingCopy = ParanoiaState.PLAN_PARANOIA_MODE;
         if (isVerifyingCopy) {
             if (sourceFacts == null) {
@@ -492,7 +497,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         return copy;
     }
 
-    private LogicalPlan copyTree(LogicalPlan plan, @Nullable ObjList<JoinInput> readInputs) {
+    private LogicalPlan copyTree(LogicalPlan plan, @Nullable ObjList<JoinInput> readInputs) throws SqlException {
         final LogicalPlan copy = cloneNode(plan);
         if (isVerifyingCopy) {
             sourceFacts.pair(plan, copy);
@@ -509,7 +514,8 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     /**
      * A source read of every output column of the input, under the ids {@link #assignTreeColumnIds} gave them.
      */
-    private SourceReadPlan readInput(JoinInput input) {
+    private SourceReadPlan readInput(JoinInput input) throws SqlException {
+        context.recordCopiedNode(copyPosition);
         final SourceReadPlan read = context.nextSourceRead(input, input.getPosition());
         final OutputSchema output = input.getInput().getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
@@ -537,20 +543,22 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     }
 
     /**
-     * Copies the subtree, giving the columns it defines fresh ids.
+     * Copies the subtree, giving the columns it defines fresh ids. Counts each node of the copy against the statement's
+     * budget, see {@link OptimiserContext#recordCopiedNode}, which rejects the statement at {@code position}, the
+     * position of the plan node that needs the copy.
      */
-    LogicalPlan copy(LogicalPlan plan) {
-        return copy(plan, null);
+    LogicalPlan copy(LogicalPlan plan, int position) throws SqlException {
+        return copy(plan, null, position);
     }
 
     /**
-     * Copies the join as {@link #copy(LogicalPlan)} does, but reads the rows of each of its inputs that
+     * Copies the join as {@link #copy(LogicalPlan, int)} does, but reads the rows of each of its inputs that
      * {@code readInputs} holds through a source read of the input, which pairs a column of its own with each output
      * column of the input, instead of copying the input's plan, see {@link SourceReadPlan}; the copy of the join then
      * designates the timestamp its steps deliver, as a source read designates none.
      */
-    JoinPlan copyReadingInputs(JoinPlan join, ObjList<JoinInput> readInputs) {
-        final JoinPlan copy = (JoinPlan) copy(join, readInputs);
+    JoinPlan copyReadingInputs(JoinPlan join, ObjList<JoinInput> readInputs, int position) throws SqlException {
+        final JoinPlan copy = (JoinPlan) copy(join, readInputs, position);
         copy.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(copy, copy.getOrderedInputs().size()));
         return copy;
     }

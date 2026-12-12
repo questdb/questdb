@@ -98,6 +98,20 @@ final class DecorrelationDomains implements Mutable {
     }
 
     /**
+     * True when a step of the prefix matches rows by designated timestamp: it reads the timestamp order of the first
+     * input, which leads the steps before it, and of its own input.
+     */
+    private static boolean hasTemporalStep(JoinPlan prefix) {
+        final ObjList<JoinInput> inputs = prefix.getInputs();
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            if (inputs.getQuick(i).getJoinType().isTemporal()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * The first domain the step built and did not retire that reads the master input or prefix {@code source}, see
      * {@link #sourceKey}, and covers the outer columns {@link #domainOuterIds} holds, in any order; null when none does.
      */
@@ -124,26 +138,25 @@ final class DecorrelationDomains implements Mutable {
      * A copy of the master prefix that reads through a source read, see {@link SourceReadPlan}, each input that is a
      * decorrelated step or holds one, as an input with a nested LATERAL join does: a copy of such an input would copy
      * the domains and copies in it, which doubles the plan at each nesting level. A source read needs its source
-     * ordered before the step that holds the read; an input that is not copies. A prefix with a step that matches rows
-     * by designated timestamp copies every input, since a source read keeps no timestamp order.
+     * ordered before the step that holds the read; an input that is not copies. A source read keeps no timestamp
+     * order, so when a step of the prefix matches rows by designated timestamp, the first input and the input of each
+     * such step copy, see {@link #hasTemporalStep}; the other inputs, decorrelated steps among them, still read.
      */
-    private LogicalPlan copyPrefix(JoinPlan prefix) {
+    private LogicalPlan copyPrefix(JoinPlan prefix) throws SqlException {
         readInputs.clear();
         final ObjList<JoinInput> inputs = prefix.getInputs();
         final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(ctx.master());
         final int stepOrder = ordered.indexOf(ctx.step());
+        final JoinInput first = hasTemporalStep(prefix) ? prefix.getOrderedInputs().getQuick(0) : null;
         for (int i = 0, n = inputs.size(); i < n; i++) {
             final JoinInput input = inputs.getQuick(i);
-            if (input.getJoinType().isTemporal()) {
-                readInputs.clear();
-                break;
-            }
             if (input.getInput() != null && ordered.indexOf(input) < stepOrder
+                    && input != first && !input.getJoinType().isTemporal()
                     && (isDecorrelated(input) || !input.getInput().walkTopDown(nestedLaterals))) {
                 readInputs.add(input);
             }
         }
-        return ctx.copyReadingInputs(prefix, readInputs);
+        return ctx.copyReadingInputs(prefix, readInputs, ctx.step().getPosition());
     }
 
     /**
@@ -177,7 +190,7 @@ final class DecorrelationDomains implements Mutable {
      * A new domain of the outer columns {@link #outerIds} holds over the master input or prefix {@code source}, see
      * {@link #buildProducer}, which later domains of the step may read.
      */
-    private AggregatePlan produce(int source, int position) {
+    private AggregatePlan produce(int source, int position) throws SqlException {
         final JoinPlan prefix = source < 0 ? prefix(-source, position) : null;
         final LogicalPlan input = prefix != null
                 ? copyPrefix(prefix)
@@ -297,7 +310,7 @@ final class DecorrelationDomains implements Mutable {
      * The domain of the outer columns {@link #outerIds} holds: a read of the domain the step built for them from the
      * same master input or prefix, see {@link #buildProducer}, else a new one. Maps each outer column to its column.
      */
-    LogicalPlan buildDomain(int position) {
+    LogicalPlan buildDomain(int position) throws SqlException {
         final int source = sourceKey();
         final Producer producer = findProducer(source);
         return producer != null ? read(producer, position) : produce(source, position);
@@ -309,7 +322,7 @@ final class DecorrelationDomains implements Mutable {
      * or when a step of the prefix can NULL-extend them, see {@link #sourceKey}. Maps each outer column to its domain
      * column. Later domains of the step over the same input and outer columns read it, see {@link #buildDomain}.
      */
-    AggregatePlan buildProducer(int position) {
+    AggregatePlan buildProducer(int position) throws SqlException {
         return produce(sourceKey(), position);
     }
 
@@ -420,7 +433,7 @@ final class DecorrelationDomains implements Mutable {
      * see {@link #beginOperation}, to the domain of those columns, keyed on the columns the branch maps: each row of
      * the branch pairs only with the outer values that share its own. Maps each outer column to its domain column.
      */
-    LogicalPlan joinMissing(LogicalPlan branch, int ownBase, int position) {
+    LogicalPlan joinMissing(LogicalPlan branch, int ownBase, int position) throws SqlException {
         final int ownEnd = mapping.mark();
         domainOuterIds.clear();
         for (int i = operationOuterBase, n = operationOuterIds.size(); i < n; i++) {

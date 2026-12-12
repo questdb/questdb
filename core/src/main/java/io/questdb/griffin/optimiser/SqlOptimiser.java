@@ -76,6 +76,9 @@ import org.jetbrains.annotations.TestOnly;
  * pools, to each pass through its constructor.
  */
 public final class SqlOptimiser implements Mutable {
+    // The most plan nodes the optimiser may copy for one statement, see OptimiserContext.recordCopiedNode(). A domain
+    // of a LATERAL join and a source read inlining copy plans, and nested LATERAL joins can multiply those copies.
+    public static final int MAX_COPIED_PLAN_NODES = 20_000;
     private static final String ACCESS_PATH_PLANNING = "access path planning";
     private static final String BINDING = "SqlBinder.bind";
     private final AccessPathPlanning accessPathPlanning;

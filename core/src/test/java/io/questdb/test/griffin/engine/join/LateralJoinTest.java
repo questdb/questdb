@@ -8460,6 +8460,87 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testChainedLateralJoinsAfterAsofJoinCopyPrefixOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t0 (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t1 (y INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t0 VALUES (1, '2024-01-01'), (2, '2024-01-02'), (3, '2024-01-03')");
+            execute("INSERT INTO t1 VALUES (10, '2024-01-01'), (20, '2024-01-02T12:00:00.000000Z')");
+            final int[] xs = {1, 2, 3};
+            final int[] ys = {10, 10, 20};
+            for (int n : new int[]{2, 4, 8}) {
+                final StringBuilder sql = new StringBuilder("SELECT t0.x, t1.y, l").append(n).append(".c").append(n)
+                        .append(" FROM t0 ASOF JOIN t1 CROSS JOIN LATERAL (SELECT count() c1 FROM t0 s WHERE s.x * 10 > t1.y) l1");
+                for (int i = 2; i <= n; i++) {
+                    sql.append(" CROSS JOIN LATERAL (SELECT count() c").append(i).append(" FROM t0 s WHERE s.x > l")
+                            .append(i - 1).append(".c").append(i - 1).append(") l").append(i);
+                }
+                final StringBuilder expected = new StringBuilder("x\ty\tc").append(n).append('\n');
+                for (int r = 0; r < xs.length; r++) {
+                    long c = 0;
+                    for (int x : xs) {
+                        c += x * 10 > ys[r] ? 1 : 0;
+                    }
+                    for (int i = 2; i <= n; i++) {
+                        long next = 0;
+                        for (int x : xs) {
+                            next += x > c ? 1 : 0;
+                        }
+                        c = next;
+                    }
+                    expected.append(xs[r]).append('\t').append(ys[r]).append('\t').append(c).append('\n');
+                }
+                assertQuery(sql + " ORDER BY 1").noLeakCheck().sizeMayVary().returns(expected);
+                // the domain of each step copies t0 ASOF JOIN t1 once and reads each earlier step through a source
+                // read; EXPLAIN prints the GROUP BY of the domain of each step but the last twice, once more under the
+                // shared cursor the compensation of the step reads
+                printSql("EXPLAIN " + sql);
+                final String plan = sink.toString();
+                Assert.assertEquals(plan, 2 * n, countOccurrences(plan, "Frame forward scan on: t1"));
+                Assert.assertEquals(plan, 2 * n, countOccurrences(plan, "AsOf Join"));
+                Assert.assertEquals(plan, (n - 1) * (n - 1), countOccurrences(plan, "source: l"));
+            }
+        });
+    }
+
+    @Test
+    public void testNestedLateralJoinsExceedPlanCopyBudget() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t0 (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t1 (y INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE u (x INT)");
+            execute("INSERT INTO t0 VALUES (1, '2024-01-01'), (2, '2024-01-02'), (3, '2024-01-03')");
+            execute("INSERT INTO t1 VALUES (0, '2024-01-01'), (1, '2024-01-02T12:00:00.000000Z')");
+            execute("INSERT INTO u SELECT x::INT FROM long_sequence(10)");
+            final int[] ys = {0, 0, 1};
+            String m = "t0";
+            String nested = null;
+            for (int d = 1; d <= 11; d++) {
+                m = "(SELECT l.c x, m.ts FROM " + m + " m ASOF JOIN t1 CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.x > m.x + t1.y) l)";
+                if (d == 3) {
+                    nested = "SELECT x FROM " + m + " q ORDER BY ts";
+                }
+            }
+            // each level replaces x with the count of the ten values of u above x plus the y of t1 at or before ts
+            final StringBuilder expected = new StringBuilder("x\n");
+            for (int r = 0; r < 3; r++) {
+                int x = r + 1;
+                for (int d = 0; d < 3; d++) {
+                    x = Math.max(0, Math.min(10, 10 - x - ys[r]));
+                }
+                expected.append(x).append('\n');
+            }
+            assertQuery(nested).noLeakCheck().noRandomAccess().sizeMayVary().returns(expected);
+            // a domain copies the plan of the first input of a prefix that an ASOF JOIN matches by timestamp, so the
+            // copies double with each level; the ten inner levels fit the budget and the outermost LATERAL join
+            // exceeds it
+            final String tooDeep = "SELECT x FROM " + m + " q ORDER BY ts";
+            assertException(tooDeep, tooDeep.lastIndexOf("CROSS JOIN LATERAL"), "statement is too complex to plan [copiedPlanNodes=20001, max=20000]");
+            assertQuery(nested).noLeakCheck().noRandomAccess().sizeMayVary().returns(expected);
+        });
+    }
+
+    @Test
     public void testLateralSharedSourceCopyKeepsToJoinBudget() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 256L);
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 256L);
@@ -21167,5 +21248,4 @@ public class LateralJoinTest extends AbstractCairoTest {
         execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
         execute("INSERT INTO trades VALUES " + rows);
     }
-
 }
