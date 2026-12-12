@@ -32,6 +32,7 @@ import io.questdb.std.ObjectFactory;
  */
 public final class FunctionSourcePlan extends LeafPlan {
     public static final ObjectFactory<FunctionSourcePlan> FACTORY = FunctionSourcePlan::new;
+    private final ParquetPushdown pushdown = new ParquetPushdown();
     private final OutputSchema recordSchema = new OutputSchema();
     private final IntList sourceColumnIndexes = new IntList();
     private RequirementFact administrativeFact;
@@ -49,6 +50,7 @@ public final class FunctionSourcePlan extends LeafPlan {
     @Override
     public void clear() {
         super.clear();
+        pushdown.clear();
         recordSchema.clearAndTrim();
         sourceColumnIndexes.clear();
         administrativeFact = null;
@@ -84,6 +86,14 @@ public final class FunctionSourcePlan extends LeafPlan {
      */
     public RequirementFact getAdministrativeFact() {
         return administrativeFact;
+    }
+
+    /**
+     * The Parquet row-group pushdown conditions of the predicate of the filter over the source, which operator planning
+     * records, see {@link ParquetPushdown}.
+     */
+    public ParquetPushdown getPushdown() {
+        return pushdown;
     }
 
     /**
@@ -222,6 +232,7 @@ public final class FunctionSourcePlan extends LeafPlan {
         super.visitFacts(visitor);
         visitor.recordFields("recordSchema", recordSchema);
         visitor.facts("sourceColumnIndexes", sourceColumnIndexes);
+        pushdown.visitFacts(visitor);
         visitor.fact("administrativeFact", administrativeFact);
         visitor.fact("hasExternalDataSource", hasExternalDataSource);
         visitor.fact("isDeterministic", isDeterministic);

@@ -976,6 +976,9 @@ final class OperatorPlanning implements Mutable {
             final FilterPlan.Algorithm algorithm = filterAlgorithm(filter, isKnownYes(PhysicalProperties.supportsPageFrameCursor(filter.getChild())));
             filter.setAlgorithm(algorithm);
             filter.setJitEligible(algorithm == FilterPlan.Algorithm.PARALLEL && context.isJitEnabled(LogicalPlans.hasUpdateScan(filter.getChild())));
+            if (filter.getChild() instanceof FunctionSourcePlan source) {
+                ParquetPushdownPlanning.plan(source, filter.getPredicate(), context.isParquetRowGroupPruningEnabled());
+            }
             return;
         }
         final ScanPlan scan = (ScanPlan) filter.getChild();

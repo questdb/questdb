@@ -86,6 +86,7 @@ import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.ParquetPushdown;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanTable;
 import io.questdb.griffin.plan.logical.PlanTables;
@@ -214,6 +215,12 @@ final class ScanFactoryGenerator {
         }
     }
 
+    private static void verifyPushdown(ParquetPushdown pushdown, @Nullable BoundExpression residual, SqlExecutionContext executionContext) {
+        if (ParanoiaState.PLAN_PARANOIA_MODE && pushdown.isPushed() != (residual != null && executionContext.isParquetRowGroupPruningEnabled())) {
+            throw new AssertionError("planned Parquet pushdown differs from the predicate the generator reads the rows under");
+        }
+    }
+
     /**
      * The interval model of the scan: none, the static intervals planning recorded, or the runtime intervals the
      * generator extracted into {@code scanIntervals}, which then own the functions of their bounds.
@@ -234,9 +241,17 @@ final class ScanFactoryGenerator {
         };
     }
 
-    private void configurePushdown(GenerationFrame frame, PartitionFrameCursorFactory frames, BoundExpression residual, ScanPlan scan,
+    /**
+     * Prunes the Parquet row groups the frames read by the conditions operator planning records for the scan, see
+     * {@link ScanPlan#getPushdown}, when the table has Parquet partitions. Under
+     * {@link ParanoiaState#PLAN_PARANOIA_MODE} checks the plan against {@code residual}, the predicate the generator
+     * reads the rows under, or null.
+     */
+    private void configurePushdown(GenerationFrame frame, PartitionFrameCursorFactory frames, @Nullable BoundExpression residual, ScanPlan scan,
                                    RecordMetadata metadata, PlanTable table, SqlExecutionContext executionContext) throws SqlException {
-        if (residual == null || !executionContext.isParquetRowGroupPruningEnabled()) {
+        final ParquetPushdown pushdown = scan.getPushdown();
+        verifyPushdown(pushdown, residual, executionContext);
+        if (!pushdown.isPushed()) {
             return;
         }
         final long partitionTableVersion = table.getPartitionTableVersion();
@@ -244,7 +259,7 @@ final class ScanFactoryGenerator {
             frames.setPushdownFilterCondition(partitionTableVersion, null);
             return;
         }
-        final ObjList<PushdownFilterExtractor.PushdownFilterCondition> conditions = frame.pushdown.extract(residual, scan.getOutput(),
+        final ObjList<PushdownFilterExtractor.PushdownFilterCondition> conditions = frame.pushdown.build(pushdown, scan.getOutput(),
                 metadata, null, metadata, functionInstantiator, executionContext);
         if (conditions != null) {
             frames.setPushdownFilterCondition(partitionTableVersion, conditions);
@@ -386,9 +401,8 @@ final class ScanFactoryGenerator {
             instantiateKeys(scan.getIndexKeys(), keys, scan, metadata, executionContext);
             instantiateKeys(scan.getExcludedKeys(), excludedKeys, scan, metadata, executionContext);
             frames = newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan));
-            if (residual != null && (residual.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) == 0) {
-                configurePushdown(frame, frames, residual, scan, metadata, table, executionContext);
-            }
+            configurePushdown(frame, frames, residual != null && !residual.isConstantOrRuntimeConstant() ? residual : null, scan, metadata,
+                    table, executionContext);
             if (keySubquery != null) {
                 subquery = functionInstantiator.generateSubquery(keySubquery, executionContext);
                 keyGetter = subqueryKeyGetter(subquery.getMetadata().getColumnType(0));
@@ -705,11 +719,18 @@ final class ScanFactoryGenerator {
         return frames;
     }
 
+    /**
+     * Prunes the Parquet row groups the function source reads by the conditions operator planning records for the
+     * predicate of the filter over it, see {@link FunctionSourcePlan#getPushdown}, when the source may have Parquet
+     * partitions. Under {@link ParanoiaState#PLAN_PARANOIA_MODE} checks the plan against {@code residual}, that predicate.
+     */
     void configurePushdown(GenerationFrame frame, FunctionSourcePlan source, RecordCursorFactory base, BoundExpression residual,
                            SqlExecutionContext executionContext) throws SqlException {
+        final ParquetPushdown pushdown = source.getPushdown();
+        verifyPushdown(pushdown, residual, executionContext);
         final RecordCursorFactory target = CodegenSupport.unwrapSelected(base);
-        if (target.mayHaveParquetPartitions(executionContext) && executionContext.isParquetRowGroupPruningEnabled()) {
-            target.setPushdownFilterCondition(frame.pushdown.extract(residual, source.getOutput(), base.getMetadata(),
+        if (pushdown.isPushed() && target.mayHaveParquetPartitions(executionContext)) {
+            target.setPushdownFilterCondition(frame.pushdown.build(pushdown, source.getOutput(), base.getMetadata(),
                     target == base ? null : source.getSourceColumnIndexes(), target.getMetadata(), functionInstantiator, executionContext));
         }
     }

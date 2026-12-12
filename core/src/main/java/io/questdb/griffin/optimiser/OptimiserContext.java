@@ -238,6 +238,10 @@ final class OptimiserContext implements Mutable {
         return hasSharedSources;
     }
 
+    boolean isParquetRowGroupPruningEnabled() {
+        return executionContext.isParquetRowGroupPruningEnabled();
+    }
+
     boolean isParallelFilterEnabled() {
         return executionContext.isParallelFilterEnabled() && executionContext.getSharedQueryWorkerCount() > 0;
     }

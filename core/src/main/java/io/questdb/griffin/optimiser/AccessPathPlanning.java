@@ -633,6 +633,7 @@ final class AccessPathPlanning implements Mutable {
         table = null;
         try {
             planTableScan(scan, predicate, latest, step, isTimestampRequired);
+            ParquetPushdownPlanning.plan(scan, context.isParquetRowGroupPruningEnabled());
         } finally {
             table = null;
         }

@@ -97,7 +97,7 @@ final class GenerationFrame implements Closeable, Mutable {
     final IntList masterSymbolColumns = new IntList();
     final CodegenSupport.ProjectedSelection projectedSelection = new CodegenSupport.ProjectedSelection();
     final GenericRecordMetadata projectionScopeMetadata = new GenericRecordMetadata();
-    final ParquetPushdownExtractor pushdown = new ParquetPushdownExtractor(expressions, intListB);
+    final ParquetPushdownExtractor pushdown = new ParquetPushdownExtractor();
     final IntList sampleByFirstLastIndexes = new IntList();
     final IntList sampleByFirstLastKinds = new IntList();
     final IntList sampleByFirstLastPositions = new IntList();

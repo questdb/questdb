@@ -31,6 +31,8 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.optimiser.PlanVerifier;
 import io.questdb.griffin.optimiser.DecorrelationCarriers;
 import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.TemporalReading;
+import io.questdb.griffin.engine.table.PushdownFilterExtractor;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
@@ -57,6 +59,7 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.NullKeyMatch;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.ParquetPushdown;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanFactRecorder;
 import io.questdb.griffin.plan.logical.PlanStage;
@@ -1719,6 +1722,65 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParquetPushdownContradictsPredicate() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pp (ts TIMESTAMP, x LONG, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            assertAlgorithmContradicts("SELECT * FROM pp WHERE x > 1", ScanPlan.class, scan -> {
+                Assert.assertTrue(scan.getPushdown().isPushed());
+                scan.getPushdown().clear();
+                scan.getPushdown().setPushed(true);
+            }, PlanVerifier.PARQUET_PUSHDOWN);
+            assertAlgorithmContradicts("SELECT * FROM pp WHERE x > 1 AND s = 'a'", ScanPlan.class, scan -> {
+                final ParquetPushdown pushdown = scan.getPushdown();
+                Assert.assertEquals(2, pushdown.getConditionCount());
+                pushdown.addCondition(pushdown.getColumnId(0), PushdownFilterExtractor.OP_IS_NULL, TemporalReading.EXACT, false, pushdown.valueMark());
+            }, PlanVerifier.PARQUET_PUSHDOWN);
+            assertAlgorithmContradicts("SELECT * FROM pp", ScanPlan.class, scan -> {
+                Assert.assertFalse(scan.getPushdown().isPushed());
+                scan.getPushdown().setPushed(true);
+            }, PlanVerifier.PARQUET_PUSHDOWN);
+            assertAlgorithmContradicts("SELECT x FROM long_sequence(5) WHERE x > 3", FilterPlan.class, filter -> {
+                final ParquetPushdown pushdown = ((FunctionSourcePlan) filter.getChild()).getPushdown();
+                Assert.assertEquals(1, pushdown.getConditionCount());
+                pushdown.clear();
+                pushdown.setPushed(true);
+            }, PlanVerifier.PARQUET_PUSHDOWN);
+            sqlExecutionContext.setParquetRowGroupPruningEnabled(false);
+            assertAlgorithmContradicts("SELECT * FROM pp WHERE x > 1", ScanPlan.class, scan -> {
+                Assert.assertFalse(scan.getPushdown().isPushed());
+                scan.getPushdown().setPushed(true);
+            }, PlanVerifier.PARQUET_PUSHDOWN);
+        });
+    }
+
+    @Test
+    public void testParquetPushdownRecordsPredicateConditions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pp (ts TIMESTAMP, t2 TIMESTAMP, x LONG, d DOUBLE, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            assertPushdown("SELECT * FROM pp WHERE x > 1", "x > 1 values");
+            assertPushdown("SELECT * FROM pp WHERE 5 > x", "x < 1 values");
+            assertPushdown("SELECT * FROM pp WHERE NOT (x < 5)", "x >= 1 values or NULL");
+            assertPushdown("SELECT * FROM pp WHERE NOT (x = 5)", "");
+            assertPushdown("SELECT * FROM pp WHERE x = NULL", "x IS NULL 0 values");
+            assertPushdown("SELECT * FROM pp WHERE x != NULL", "x IS NOT NULL 0 values");
+            assertPushdown("SELECT * FROM pp WHERE d = NULL", "");
+            assertPushdown("SELECT * FROM pp WHERE d != NULL", "d IS NOT NULL 0 values");
+            assertPushdown("SELECT * FROM pp WHERE x IN (1, 2, 3)", "x = 3 values");
+            assertPushdown("SELECT * FROM pp WHERE x = 1 OR x = 2", "x = 2 values");
+            assertPushdown("SELECT * FROM pp WHERE x = 1 OR d = 2", "");
+            assertPushdown("SELECT * FROM pp WHERE x BETWEEN 1 AND 3", "x BETWEEN 2 values");
+            assertPushdown("SELECT * FROM pp WHERE x > rnd_long()", "");
+            assertPushdown("SELECT * FROM pp WHERE x > 1 AND s = 'a' AND x < d", "x > 1 values; s = 1 values");
+            assertPushdown("SELECT * FROM pp WHERE t2 IN '2024-01-01'", "t2 BETWEEN 1704067200000000..1704153599999999");
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 3);
+            assertPushdown("SELECT * FROM pp WHERE x > $1", "x > 1 values");
+            sqlExecutionContext.setParquetRowGroupPruningEnabled(false);
+            assertPushdown("SELECT * FROM pp WHERE x > 1", null);
+        });
+    }
+
+    @Test
     public void testPredicateConstant() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE constant_predicate (a INT, b INT)");
@@ -2787,6 +2849,46 @@ public class PlanVerifierTest extends AbstractCairoTest {
             verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             change.apply(node);
             assertFails(plan, invariant, type.getSimpleName());
+        }
+    }
+
+    private void assertPushdown(String sql, String expected) throws Exception {
+        try (
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+        ) {
+            final ScanPlan scan = find(compiler.getPlanForTesting(), ScanPlan.class);
+            Assert.assertNotNull(scan);
+            final ParquetPushdown pushdown = scan.getPushdown();
+            Assert.assertEquals(sql, expected != null, pushdown.isPushed());
+            final StringBuilder sink = new StringBuilder();
+            for (int i = 0, r = 0, n = pushdown.getConditionCount(); i < n; i++) {
+                if (i > 0) {
+                    sink.append("; ");
+                }
+                sink.append(scan.getOutput().getColumnName(scan.getOutput().getColumnIndexById(pushdown.getColumnId(i)))).append(' ');
+                sink.append(switch (pushdown.getOperation(i)) {
+                    case PushdownFilterExtractor.OP_EQ -> "=";
+                    case PushdownFilterExtractor.OP_LT -> "<";
+                    case PushdownFilterExtractor.OP_LE -> "<=";
+                    case PushdownFilterExtractor.OP_GT -> ">";
+                    case PushdownFilterExtractor.OP_GE -> ">=";
+                    case PushdownFilterExtractor.OP_IS_NULL -> "IS NULL";
+                    case PushdownFilterExtractor.OP_IS_NOT_NULL -> "IS NOT NULL";
+                    case PushdownFilterExtractor.OP_BETWEEN -> "BETWEEN";
+                    default -> "?";
+                }).append(' ');
+                if (pushdown.getValueCount(i) == ParquetPushdown.RANGE) {
+                    sink.append(pushdown.getRangeLo(r)).append("..").append(pushdown.getRangeHi(r));
+                    r++;
+                } else {
+                    sink.append(pushdown.getValueCount(i)).append(" values");
+                }
+                if (pushdown.isNullMatching(i)) {
+                    sink.append(" or NULL");
+                }
+            }
+            Assert.assertEquals(sql, expected == null ? "" : expected, sink.toString());
         }
     }
 

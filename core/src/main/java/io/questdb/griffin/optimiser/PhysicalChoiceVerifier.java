@@ -46,6 +46,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.ParquetPushdown;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
@@ -273,6 +274,22 @@ final class PhysicalChoiceVerifier {
      * takes a copy that replays them under the input for one, see {@link PhysicalProperties#rewindRecomputesUncopied};
      * one that reads them again for each row of another input does not, see {@link PhysicalProperties#rewindRecomputes}.
      */
+    /**
+     * Whether the pushdown records the conditions of the predicate over a node with output {@code input}, whose source
+     * holds its columns at {@code sourceIndexes}, if given, see {@link ParquetPushdownPlanning}, or none when it pushes
+     * nothing. Whether the execution context enables row-group pruning is no fact of the plan: the generator checks
+     * that the pushdown pushes exactly when the context enables it and the node reads its rows under a predicate.
+     */
+    private static boolean isPushdownPlanned(ParquetPushdown pushdown, @Nullable BoundExpression predicate, OutputSchema input,
+                                             @Nullable IntList sourceIndexes) {
+        if (!pushdown.isPushed()) {
+            return pushdown.getConditionCount() == 0;
+        }
+        final ParquetPushdown expected = new ParquetPushdown();
+        ParquetPushdownPlanning.plan(predicate, input, sourceIndexes, true, expected);
+        return expected.isSame(pushdown);
+    }
+
     private static boolean isRecomputedOnRewind(LogicalPlan input, boolean isReadOnceMore) {
         return (isReadOnceMore ? PhysicalProperties.rewindRecomputesUncopied(input) : PhysicalProperties.rewindRecomputes(input))
                 == PhysicalProperties.Capability.YES
@@ -587,6 +604,10 @@ final class PhysicalChoiceVerifier {
         if (filter.isJitEligible() && algorithm != FilterPlan.Algorithm.PARALLEL) {
             return PlanVerifier.FILTER_ALGORITHM;
         }
+        if (filter.getChild() instanceof FunctionSourcePlan source
+                && !isPushdownPlanned(source.getPushdown(), filter.getPredicate(), source.getOutput(), source.getSourceColumnIndexes())) {
+            return PlanVerifier.PARQUET_PUSHDOWN;
+        }
         if (algorithm == null) {
             return null;
         }
@@ -821,6 +842,9 @@ final class PhysicalChoiceVerifier {
         }
         if (scan.isResidualJitEligible() && !OperatorPlanning.isJitResidualShape(scan) && !OperatorPlanning.isJitLatestByResidualShape(scan)) {
             return PlanVerifier.FILTER_ALGORITHM;
+        }
+        if (!isPushdownPlanned(scan.getPushdown(), ParquetPushdownPlanning.pushdownPredicate(scan), scan.getOutput(), null)) {
+            return PlanVerifier.PARQUET_PUSHDOWN;
         }
         if (algorithm == null) {
             return null;

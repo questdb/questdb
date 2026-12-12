@@ -59,6 +59,7 @@ public final class ScanPlan extends LeafPlan {
     private final ObjList<BoundExpression> indexKeys = new ObjList<>();
     private final LongList joinIntervals = new LongList();
     private final IntList latestKeyValueCounts = new IntList();
+    private final ParquetPushdown pushdown = new ParquetPushdown();
     private final IntList referencedColumnIndexes = new IntList();
     private final ObjList<CharSequence> referencedColumnNames = new ObjList<>();
     private final IntList referencedColumnPositions = new IntList();
@@ -161,6 +162,7 @@ public final class ScanPlan extends LeafPlan {
         residual = null;
         residualAlgorithm = null;
         isResidualJitEligible = false;
+        pushdown.clear();
         within = null;
     }
 
@@ -410,6 +412,15 @@ public final class ScanPlan extends LeafPlan {
      * The predicate the access path filters the rows it reads with, null for none. The pattern access path filters
      * with it whole, its key pattern included.
      */
+    /**
+     * The Parquet row-group pushdown conditions of the residual, which operator planning records, see
+     * {@link ParquetPushdown}.
+     */
+    public ParquetPushdown getPushdown() {
+        checkAccessPath("ScanPlan.pushdown");
+        return pushdown;
+    }
+
     public BoundExpression getResidual() {
         checkAccessPath("ScanPlan.residual");
         return residual;
@@ -859,6 +870,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.fact("minRowCount", minRowCount);
         visitor.columnId("nativeTimestampColumnId", nativeTimestampColumnId);
         visitor.fact("nativeTimestampType", nativeTimestampType);
+        pushdown.visitFacts(visitor);
         visitor.fact("residualAlgorithm", residualAlgorithm);
         visitor.fact("rowCountProbe", rowCountProbe);
         visitor.fact("rowIdFrameReader", rowIdFrameReader);
