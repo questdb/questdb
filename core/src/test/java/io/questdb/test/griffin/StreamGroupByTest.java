@@ -3595,6 +3595,9 @@ public class StreamGroupByTest extends AbstractCairoTest {
     public void testUnsafeKeysAndAggregatesUseHash() throws Exception {
         run((engine, compiler, context) -> {
             createTable(compiler, context);
+            assertQuery("select timestamp_floor('2147483647d', ts), sum(v) from trades")
+                    .withEngine(engine).withContext(context).noLeakCheck()
+                    .fails(23, "stride is out of range for the timestamp type [stride=2147483647, max=106751991]");
             for (String sql : new String[]{
                     "select timestamp_floor('1m', ts), rnd_long(), sum(v) from trades",
                     "select timestamp_floor('1m', ts), sym, count_distinct(v) from trades",
@@ -3604,7 +3607,6 @@ public class StreamGroupByTest extends AbstractCairoTest {
                     "select timestamp_floor('1m', ts), sum(rnd_long()) from trades",
                     "select timestamp_floor('1m', ts), sum(v) from trades where rnd_boolean()",
                     "select timestamp_floor('1m', ts), sym, sum(v) from trades where rnd_boolean()",
-                    "select timestamp_floor('2147483647d', ts), sum(v) from trades",
                     "select timestamp_floor('3n', ts), sum(v) from trades",
                     "select dateadd('M', 1, ts), sum(v) from trades",
                     "select dateadd('h', 1, ts, 'Europe/Berlin'), sum(v) from trades",
@@ -3663,7 +3665,8 @@ public class StreamGroupByTest extends AbstractCairoTest {
             engine.execute("insert into hash_input select * from trades", context);
             for (String key : new String[]{"timestamp_floor('7s', ts)", "timestamp_floor('1n', ts)",
                     "timestamp_floor('3M', ts)", "timestamp_floor('5y', ts)", "date_trunc('month', ts)",
-                    "dateadd('h', -1, ts, '+05:30')", "timestamp_ceil('n', ts)", "year(ts)"}) {
+                    "dateadd('h', -1, ts, '+05:30')", "dateadd('h', 1, ts)", "dateadd('h', 1, ts, '+05:30')",
+                    "timestamp_ceil('h', ts)", "timestamp_ceil('n', ts)", "year(ts)"}) {
                 assertMatchesHash(compiler, context, "select " + key + " bucket, count(*), sum(v), first(v), last(v) from $table order by bucket");
             }
             try (RecordCursorFactory factory = compiler.compile(
@@ -3674,9 +3677,9 @@ public class StreamGroupByTest extends AbstractCairoTest {
                     "select dateadd('h', -1, ts) bucket, count(*), sum(v) from $table order by bucket");
             assertMatchesHash(compiler, context,
                     "select ts::timestamp bucket, count(*), sum(v) from $table order by bucket");
-            for (String key : new String[]{"dateadd('h', 1, ts)", "timestamp_floor_utc('1h', ts, null, '00:00', '+01:00')",
+            for (String key : new String[]{"dateadd('d', 101, ts)", "timestamp_floor_utc('1h', ts, null, '00:00', '+01:00')",
                     "timestamp_floor_utc('1w', ts, null, '00:00', null)", "timestamp_floor('1w', ts)",
-                    "dateadd('h', 1, ts, '+05:30')", "timestamp_ceil('h', ts)"}) {
+                    "dateadd('d', 101, ts, '+05:30')"}) {
                 try (RecordCursorFactory factory = compiler.compile(
                         "select " + key + ", sum(v) from trades", context).getRecordCursorFactory()) {
                     assertStream(factory, false);
