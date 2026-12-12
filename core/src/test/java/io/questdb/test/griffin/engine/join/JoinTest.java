@@ -11932,6 +11932,30 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWideJoinPastOrderSearchBoundKeepsWrittenOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (a INT)");
+            execute("INSERT INTO t VALUES (1)");
+            // 101 parentless inputs and 102 inputs take 101 * 101 * 102 search steps, within the bound of 2^20
+            assertQuery(wideJoin(102))
+                    .noLeakCheck()
+                    .assertsLogicalPlan(wideJoinPlan(102, true));
+            // 102 parentless inputs and 103 inputs would take 102 * 102 * 103 steps, past the bound
+            assertQuery(wideJoin(103))
+                    .noLeakCheck()
+                    .assertsLogicalPlan(wideJoinPlan(103, false));
+            assertQuery(wideJoin(103))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            1
+                            """);
+        });
+    }
+
+    @Test
     public void testWrappedBarrierSlaveMasterFilterStaysPostJoin() throws Exception {
         // LEAK-B: a single-table predicate (b.w + b.m > 0) references only b, which is the SLAVE of
         // the inner RIGHT join AND is NULL-extended by the later c RIGHT join. Because the join is
@@ -12010,6 +12034,50 @@ public class JoinTest extends AbstractCairoTest {
                         .returns(empty);
             }
         });
+    }
+
+    // inputs t0 to t(inputCount - 2) CROSS joined, then t(inputCount - 1) keyed on t0
+    private static String wideJoin(int inputCount) {
+        final StringBuilder query = new StringBuilder("SELECT count() FROM t t0");
+        for (int i = 1, keyed = inputCount - 1; i < keyed; i++) {
+            query.append(" CROSS JOIN t t").append(i);
+        }
+        return query.append(" JOIN t t").append(inputCount - 1).append(" ON t").append(inputCount - 1).append(".a = t0.a").toString();
+    }
+
+    private static String wideJoinPlan(int inputCount, boolean isKeyedInputMoved) {
+        final int keyed = inputCount - 1;
+        final StringBuilder plan = new StringBuilder("""
+                Aggregate
+                  keys: []
+                  values: [count() AS count]
+                  Join
+                    Master t0
+                      Scan
+                        table: t
+                        columns: [a]
+                """);
+        if (isKeyedInputMoved) {
+            wideJoinKeyedInput(plan, keyed);
+        }
+        for (int i = 1; i < keyed; i++) {
+            plan.append("    CROSS t").append(i).append('\n')
+                    .append("      Scan\n")
+                    .append("        table: t\n")
+                    .append("        columns: []\n");
+        }
+        if (!isKeyedInputMoved) {
+            wideJoinKeyedInput(plan, keyed);
+        }
+        return plan.toString();
+    }
+
+    private static void wideJoinKeyedInput(StringBuilder plan, int keyed) {
+        plan.append("    INNER t").append(keyed).append('\n')
+                .append("      keys: [t").append(keyed).append(".a = t0.a]\n")
+                .append("      Scan\n")
+                .append("        table: t\n")
+                .append("        columns: [a]\n");
     }
 
     private void assertFailure(String query, String expectedMessage, int position) {

@@ -54,6 +54,13 @@ import io.questdb.std.ObjectPool;
  * the lists it owns stay until {@link #clear()}, and the borrowed ones are temporaries of one ordering.
  */
 final class JoinOrderSolver implements Mutable {
+    /**
+     * The most steps the cost search may take, see {@link #reorder()}: it tries each parentless input as the root of
+     * the order and moves keys towards every other parentless input across the steps around it, so its steps grow with
+     * the square of the parentless inputs times the inputs. A wider join orders by the edges its semantics impose,
+     * see {@link #orderBySemantics()}, so its compile time stays bounded.
+     */
+    private static final long MAX_ORDER_SEARCH_STEPS = 1 << 20;
     private static final IntList NO_CONSTRAINTS = new IntList();
     private final ObjList<JoinKind> bestJoinTypes = new ObjList<>();
     private final IntList bestOrder;
@@ -642,11 +649,16 @@ final class JoinOrderSolver implements Mutable {
                 roots.add(i);
             }
         }
+        final int rootCount = roots.size();
+        if ((long) rootCount * rootCount * dependencies.size() > MAX_ORDER_SEARCH_STEPS) {
+            orderBySemantics();
+            return;
+        }
         final IntList constraints = graph.getOrderingConstraints();
         int bestCost = Integer.MAX_VALUE;
         boolean hasCandidate = false;
         isOrderStale = true;
-        for (int candidate = 0, rootCount = roots.size(); candidate < rootCount; candidate++) {
+        for (int candidate = 0; candidate < rootCount; candidate++) {
             for (int i = 0; i < rootCount; i++) {
                 if (candidate != i) {
                     final int target = roots.getQuick(i);
