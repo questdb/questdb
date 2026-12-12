@@ -1058,6 +1058,38 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDateaddFixedDurationChainThatOverflowsIsNotDesignatedTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('1970-01-01T00:00:00.000000Z'), ('1970-01-03T00:00:00.000000Z')");
+            try (RecordCursorFactory factory = select("SELECT dateadd('d', 53375995, x) y FROM (SELECT dateadd('d', 53375995, ts) x FROM t)", sqlExecutionContext)) {
+                Assert.assertEquals(-1, factory.getMetadata().getTimestampIndex());
+            }
+            try (RecordCursorFactory factory = select("SELECT dateadd('d', 1, x) y FROM (SELECT dateadd('d', 53375995, ts) x FROM t)", sqlExecutionContext)) {
+                Assert.assertEquals(0, factory.getMetadata().getTimestampIndex());
+            }
+            assertQuery("SELECT y::LONG v FROM (SELECT dateadd('d', 53375995, x) y FROM (SELECT dateadd('d', 53375995, ts) x FROM t) ORDER BY y)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("keys: [y]")
+                    .returns("""
+                            v
+                            -9223371964909551616
+                            9223371936000000000
+                            """);
+            assertQuery("SELECT y::LONG v FROM (SELECT dateadd('d', 1, x) y FROM (SELECT dateadd('d', 53375995, ts) x FROM t) ORDER BY y)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanNotContaining("keys: [y]")
+                    .returns("""
+                            v
+                            4611686054400000000
+                            4611686227200000000
+                            """);
+        });
+    }
+
+    @Test
     public void testDateaddFixedDurationUnitKeepsDesignatedTimestamp() throws Exception {
         // Control for the calendar-unit gate: every unit that adds a fixed duration keeps the
         // designated timestamp, the elided sort and the exact interval pushdown. The unit is
@@ -3193,7 +3225,6 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             assertQuery("SELECT t2, v FROM (SELECT dateadd('d', 1, t) t2, v FROM " +
                     "(SELECT dateadd('d', 100_000, ts) t, v FROM tnn)) WHERE t2 < '1990-01-01T00:00:00Z'")
                     .noLeakCheck()
-                    .timestamp("t2")
                     .returns(allThree);
 
             // Micros is where the two levels answer DIFFERENTLY, so it is the arm that discriminates

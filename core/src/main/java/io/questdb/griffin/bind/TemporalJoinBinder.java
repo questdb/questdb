@@ -594,7 +594,10 @@ final class TemporalJoinBinder implements Mutable {
     /**
      * A constant timestamp offset over the designated timestamp keeps its order when its unit adds a fixed duration,
      * see {@link LogicalPlans#timestampOffsetColumn}, so it designates the projection when the timestamp itself is not
-     * selected.
+     * selected. Over a timestamp a projection computes, see {@link LogicalPlans#isComputedColumn}, such as another
+     * offset, the offset designates only when no value of that timestamp passes a bound of a LONG through it, see
+     * {@link LogicalPlans#orderSourceIndex}: a chain of offsets may wrap around where a single one over a stored or
+     * declared timestamp keeps the designation its pushdown relies on.
      */
     static void designateTimestampOffset(ProjectPlan project) {
         final OutputSchema output = project.getOutput();
@@ -609,9 +612,12 @@ final class TemporalJoinBinder implements Mutable {
                 return;
             }
         }
+        final boolean isProofRequired = LogicalPlans.isComputedColumn(input, input.getOutput().getTimestampIndex());
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            final ColumnExpression shifted = LogicalPlans.timestampOffsetColumn(project.getExpressions().getQuick(i), -1);
-            if (shifted != null && shifted.getColumnId() == timestampId) {
+            final BoundExpression expression = project.getExpressions().getQuick(i);
+            final ColumnExpression shifted = LogicalPlans.timestampOffsetColumn(expression, -1);
+            if (shifted != null && shifted.getColumnId() == timestampId
+                    && (!isProofRequired || LogicalPlans.orderSourceIndex(input, expression) >= 0)) {
                 assert ColumnType.isTimestamp(output.getColumnType(i)) : "dateadd() returns the type of the timestamp it shifts";
                 output.setTimestampIndex(i);
                 return;

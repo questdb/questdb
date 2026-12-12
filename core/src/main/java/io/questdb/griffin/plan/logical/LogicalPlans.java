@@ -976,6 +976,49 @@ public final class LogicalPlans {
     }
 
     /**
+     * True when a projection computes the column at {@code columnIndex} of the plan from an expression, past the
+     * filters, LIMITs, sorts, DISTINCTs, LATEST BYs, windows and joins that pass the column on and the projections
+     * that select it, see {@link #skipIdentities}; false when the column comes from a table, a grouping or any other
+     * source, or a projection declares it as its designated timestamp.
+     */
+    public static boolean isComputedColumn(LogicalPlan plan, int columnIndex) {
+        while (columnIndex >= 0) {
+            final int columnId = plan.getOutput().getColumnId(columnIndex);
+            LogicalPlan input = null;
+            int inputColumnId = columnId;
+            switch (plan) {
+                case ProjectPlan project -> {
+                    if (project.hasTimestampDeclaration() && project.getOutput().getTimestampIndex() == columnIndex) {
+                        return false;
+                    }
+                    if (!(skipIdentities(project.getExpressions().getQuick(columnIndex)) instanceof ColumnExpression column)) {
+                        return true;
+                    }
+                    input = project.getChild();
+                    inputColumnId = column.getColumnId();
+                }
+                case JoinPlan join -> {
+                    for (int i = 0, n = join.inputCount(); i < n && input == null; i++) {
+                        if (join.inputAt(i).getOutput().getColumnIndexById(columnId) >= 0) {
+                            input = join.inputAt(i);
+                        }
+                    }
+                }
+                case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, SortPlan _, WindowPlan _ -> input = plan.inputAt(0);
+                default -> {
+                    return false;
+                }
+            }
+            if (input == null) {
+                return false;
+            }
+            columnIndex = input.getOutput().getColumnIndexById(inputColumnId);
+            plan = input;
+        }
+        return false;
+    }
+
+    /**
      * True when the plan is a projection that only declares a designated timestamp over its unchanged input.
      */
     public static boolean isTimestampDeclarationOnly(LogicalPlan plan) {
