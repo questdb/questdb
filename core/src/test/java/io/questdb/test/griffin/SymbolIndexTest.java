@@ -57,6 +57,56 @@ public class SymbolIndexTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLargeInListMinusLargeNotInList() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE indexed AS (SELECT ('s' || x)::SYMBOL sym, x FROM long_sequence(10_000)), INDEX(sym)");
+            execute("CREATE TABLE plain AS (SELECT ('s' || x)::SYMBOL sym, x FROM long_sequence(10_000))");
+            final StringBuilder in = new StringBuilder();
+            for (int i = 1; i <= 8_000; i++) {
+                in.append(i > 1 ? ", " : "").append("'s").append(i).append('\'');
+            }
+            final StringBuilder evens = new StringBuilder("'absent'");
+            final StringBuilder all = new StringBuilder("'absent'");
+            for (int i = 1; i <= 10_000; i++) {
+                if (i % 2 == 0) {
+                    evens.append(", 's").append(i).append('\'');
+                }
+                all.append(", 's").append(i).append('\'');
+            }
+            for (String table : new String[]{"indexed", "plain"}) {
+                assertQuery("SELECT count(), sum(x) FROM " + table + " WHERE sym IN (" + in + ") AND sym NOT IN (" + evens + ")")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                count\tsum
+                                4000\t16000000
+                                """);
+                assertQuery("SELECT count(), sum(x) FROM " + table + " WHERE sym IN (" + in + ") AND sym NOT IN (" + evens + ") AND sym != 's1' AND sym != 's3'")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                count\tsum
+                                3998\t15999996
+                                """);
+                assertQuery("SELECT count(), sum(x) FROM " + table + " WHERE sym IN (" + in + ") AND sym NOT IN (" + all + ")")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                count\tsum
+                                0\tnull
+                                """);
+                assertQuery("SELECT x FROM " + table + " WHERE sym IN ('s5', 's1', 's4', 's2', 's3') AND sym NOT IN ('s4', 's9', 's1') ORDER BY x")
+                        .returns("""
+                                x
+                                2
+                                3
+                                5
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testResidualsKeepNativeIndexFiltering() throws Exception {
         assertMemoryLeak(() -> {
             createRows(false);
