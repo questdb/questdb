@@ -68,12 +68,36 @@ public class LikeVarcharFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstContainsSwarAnchorsOnRarestByte() throws Exception {
+        // The SWAR scan returns the same rows whichever pattern byte it searches for, but it verifies the whole
+        // pattern at each occurrence of that byte, so it runs fastest on the byte that is rarest in text.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, s VARCHAR)");
+            // URLs repeat '.' in every host name; 'g' is rarer than 'o', 'l' and 'e' in English
+            assertSwarAnchorByte((byte) 'g', ".google.");
+            // the space, 'e' and 't' are the most common bytes of English text
+            assertSwarAnchorByte((byte) 'h', "the ");
+            // 'x' is among the rarest English letters; '/' separates every URL path segment
+            assertSwarAnchorByte((byte) 'x', "/index");
+            // capitals make up a few percent of text, spread over 26 letters, so 'G' is rarer than 'g', 'l', 'o'
+            // and 'e'; a rare first byte stays the anchor
+            assertSwarAnchorByte((byte) 'G', "Google");
+            // U+0449 is D1 89: every Russian letter from р to я starts with 0xD1, while among Russian letters
+            // only щ ends in 0x89
+            assertSwarAnchorByte((byte) 0x89, "щ");
+            // U+0434 is D0 B4: every uppercase Russian letter and а to п start with 0xD0, while among Russian
+            // letters only д ends in 0xB4
+            assertSwarAnchorByte((byte) 0xB4, "д");
+        });
+    }
+
+    @Test
     public void testContainsPatternRoutesByByteSize() throws Exception {
         // The three scans print the same plan (s like %p%), report the same cost and return the same rows,
-        // so only the filter's class shows which one a pattern gets. They are private, so the test names
-        // them by their binary names.
+        // so only the filter's class shows which one a pattern gets. The byte and generic scans are private,
+        // so the test names them by their binary names.
         final String byteScan = AbstractLikeVarcharFunctionFactory.class.getName() + "$ConstContainsByteVarcharFunction";
-        final String swarScan = AbstractLikeVarcharFunctionFactory.class.getName() + "$ConstContainsSwarVarcharFunction";
+        final String swarScan = AbstractLikeVarcharFunctionFactory.ConstContainsSwarVarcharFunction.class.getName();
         final String genericScan = AbstractLikeVarcharFunctionFactory.class.getName() + "$ConstContainsVarcharFunction";
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (id INT, s VARCHAR)");
@@ -576,17 +600,31 @@ public class LikeVarcharFunctionFactoryTest extends AbstractCairoTest {
     }
 
     private static void assertContainsFilterClass(String expectedClassName, String pattern) throws SqlException {
-        final String query = "SELECT id FROM t WHERE s LIKE '%" + pattern + "%'";
-        try (RecordCursorFactory factory = select(query)) {
-            for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
-                final Function filter = f.getFilter();
-                if (filter != null) {
-                    Assert.assertEquals(pattern, expectedClassName, filter.getClass().getName());
-                    return;
-                }
-            }
-            Assert.fail("no filter in the factory tree: " + query);
+        try (RecordCursorFactory factory = select("SELECT id FROM t WHERE s LIKE '%" + pattern + "%'")) {
+            Assert.assertEquals(pattern, expectedClassName, findFilter(factory).getClass().getName());
         }
+    }
+
+    private static void assertSwarAnchorByte(byte expectedAnchorByte, String pattern) throws SqlException {
+        try (RecordCursorFactory factory = select("SELECT id FROM t WHERE s LIKE '%" + pattern + "%'")) {
+            final Function filter = findFilter(factory);
+            if (filter instanceof AbstractLikeVarcharFunctionFactory.ConstContainsSwarVarcharFunction swarScan) {
+                Assert.assertEquals(pattern, expectedAnchorByte, swarScan.getAnchorByte());
+            } else {
+                Assert.fail(pattern + ": expected the SWAR scan, got " + filter.getClass().getName());
+            }
+        }
+    }
+
+    private static Function findFilter(RecordCursorFactory factory) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            final Function filter = f.getFilter();
+            if (filter != null) {
+                return filter;
+            }
+        }
+        Assert.fail("no filter in the factory tree under " + factory.getClass().getSimpleName());
+        return null;
     }
 
     private void assertLike(String expected, String query) throws Exception {

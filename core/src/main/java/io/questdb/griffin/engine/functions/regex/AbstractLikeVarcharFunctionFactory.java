@@ -41,6 +41,7 @@ import io.questdb.std.*;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.TestOnly;
 
 import java.util.Arrays;
 import java.util.regex.Pattern;
@@ -232,7 +233,7 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
      * Optimized variant of {@link ConstContainsVarcharFunction} with SWAR-based contains implementation.
      * Works only for patterns between 2 and 8 bytes in size.
      */
-    private static class ConstContainsSwarVarcharFunction extends BooleanFunction implements UnaryFunction {
+    public static class ConstContainsSwarVarcharFunction extends BooleanFunction implements UnaryFunction {
         // Approximate byte frequency weights (0 = rarest, 255 = most common) for choosing
         // the anchor byte searched by the SWAR scan. Cyrillic UTF-8 lead bytes (0xD0, 0xD1)
         // carry high weights so non-ASCII text still anchors on rarer ASCII or continuation bytes.
@@ -335,6 +336,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
             this.anchorByte = pattern.byteAt(bestAnchorIdx);
             this.searchWord = SwarUtils.broadcast(anchorByte);
             this.pattern = pattern;
+        }
+
+        @TestOnly
+        public byte getAnchorByte() {
+            return anchorByte;
         }
 
         @Override
