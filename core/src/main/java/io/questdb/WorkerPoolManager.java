@@ -30,12 +30,15 @@ import io.questdb.metrics.MetricSnapshotVisitor;
 import io.questdb.metrics.Target;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
+import io.questdb.log.LogRecord;
+import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.str.BorrowableUtf8Sink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
@@ -44,7 +47,8 @@ import java.util.concurrent.locks.ReentrantLock;
 
 public abstract class WorkerPoolManager implements Target {
 
-    private static final Log LOG = LogFactory.getLog(WorkerPoolManager.class);
+    // not final, so that tests can enable guaranteed logging on it
+    private static Log LOG = LogFactory.getLog(WorkerPoolManager.class);
     protected final WorkerPool sharedPoolNetwork;
     // When parallel querying is disabled, query pool will be null. All Network and Write pools will always be created.
     @Nullable
@@ -59,6 +63,8 @@ public abstract class WorkerPoolManager implements Target {
     private WorkerPool lineTcpIOPool;
     @Nullable
     private WorkerPool lineTcpWriterPool;
+    // dedicated pools whose every requester asked for a quiet startup
+    private final CharSequenceHashSet quietDedicatedPools = new CharSequenceHashSet();
     private final AtomicBoolean running = new AtomicBoolean();
     private final ServerConfiguration serverConfiguration;
 
@@ -86,6 +92,11 @@ public abstract class WorkerPoolManager implements Target {
             rollbackConstruction(networkPool, queryPool, writePool, th);
             throw th;
         }
+    }
+
+    @TestOnly
+    public @Nullable WorkerPool getDedicatedPool(@NotNull CharSequence poolName) {
+        return dedicatedPools.get(poolName);
     }
 
     @Nullable
@@ -128,11 +139,15 @@ public abstract class WorkerPoolManager implements Target {
             throw new IllegalStateException("can only get instance before start");
         }
 
+        final boolean isQuiet = requesterName.isQuietStartup();
         final WorkerPool pool;
         if (config.getWorkerCount() < 1) {
-            LOG.info().$("default thread pool [requester=").$(requesterName)
-                    .$(", workers=").$(sharedPool.getWorkerCount())
-                    .$(", pool=").$(sharedPool.getPoolName())
+            final int sharedWorkerCount = sharedPool.getWorkerCount();
+            final String sharedPoolName = sharedPool.getPoolName();
+            final LogRecord record = isQuiet ? LOG.debug() : LOG.info();
+            record.$("default thread pool [requester=").$(requesterName)
+                    .$(", workers=").$(sharedWorkerCount)
+                    .$(", pool=").$(sharedPoolName)
                     .I$();
             pool = sharedPool;
         } else {
@@ -147,11 +162,20 @@ public abstract class WorkerPoolManager implements Target {
                     throw th;
                 }
                 dedicatedPools.put(poolName, dedicatedPool);
+                if (isQuiet) {
+                    quietDedicatedPools.add(poolName);
+                }
+            } else if (!isQuiet) {
+                // a pool shared with a requester that logs normally starts normally
+                quietDedicatedPools.remove(poolName);
             }
-            LOG.info().$("custom thread pool [name=").$(poolName)
+            final int dedicatedWorkerCount = dedicatedPool.getWorkerCount();
+            final int priority = config.workerPoolPriority();
+            final LogRecord record = isQuiet ? LOG.debug() : LOG.info();
+            record.$("custom thread pool [name=").$(poolName)
                     .$(", requester=").$(requesterName)
-                    .$(", workers=").$(dedicatedPool.getWorkerCount())
-                    .$(", priority=").$(config.workerPoolPriority())
+                    .$(", workers=").$(dedicatedWorkerCount)
+                    .$(", priority=").$(priority)
                     .I$();
             pool = dedicatedPool;
         }
@@ -237,16 +261,16 @@ public abstract class WorkerPoolManager implements Target {
 
     public void start(Log sharedPoolLog) {
         if (running.compareAndSet(false, true)) {
-            startWorkerPool(sharedPoolLog, sharedPoolNetwork, "started shared pool [name=");
-            startWorkerPool(sharedPoolLog, sharedPoolQuery, "started shared pool [name=");
-            startWorkerPool(sharedPoolLog, sharedPoolWrite, "started shared pool [name=");
+            startWorkerPool(sharedPoolLog, sharedPoolNetwork, "started shared pool [name=", false);
+            startWorkerPool(sharedPoolLog, sharedPoolQuery, "started shared pool [name=", false);
+            startWorkerPool(sharedPoolLog, sharedPoolWrite, "started shared pool [name=", false);
 
             ReadOnlyObjList<CharSequence> poolNames = dedicatedPools.keys();
             for (int i = 0, limit = poolNames.size(); i < limit; i++) {
                 CharSequence name = poolNames.get(i);
                 WorkerPool pool = dedicatedPools.get(name);
 
-                startWorkerPool(sharedPoolLog, pool, "started dedicated pool [name=");
+                startWorkerPool(sharedPoolLog, pool, "started dedicated pool [name=", quietDedicatedPools.contains(name));
             }
         }
     }
@@ -273,9 +297,9 @@ public abstract class WorkerPoolManager implements Target {
         return true;
     }
 
-    private static void startWorkerPool(Log sharedPoolLog, WorkerPool p, String msg) {
+    private static void startWorkerPool(Log sharedPoolLog, WorkerPool p, String msg, boolean isQuietStartup) {
         if (p != null) {
-            p.start(sharedPoolLog);
+            p.start(sharedPoolLog, isQuietStartup);
             LOG.debug().$(msg).$(p.getPoolName())
                     .$(", workers=").$(p.getWorkerCount())
                     .I$();
@@ -360,6 +384,7 @@ public abstract class WorkerPoolManager implements Target {
         closed.set(true);
         if (isHaltComplete) {
             dedicatedPools.clear();
+            quietDedicatedPools.clear();
         }
         return isHaltComplete;
     }
@@ -392,6 +417,7 @@ public abstract class WorkerPoolManager implements Target {
             Misc.free(dedicatedPools.get(poolNames.getQuick(i)), primary);
         }
         dedicatedPools.clear();
+        quietDedicatedPools.clear();
         Misc.free(networkPool, primary);
         Misc.free(queryPool, primary);
         Misc.free(writePool, primary);
@@ -419,6 +445,13 @@ public abstract class WorkerPoolManager implements Target {
     );
 
     public interface RequesterName {
+        /**
+         * Returns true when the pools of this requester log their startup at DEBUG, to keep it out of the server log.
+         */
+        default boolean isQuietStartup() {
+            return false;
+        }
+
         String toString();
     }
 
@@ -435,12 +468,24 @@ public abstract class WorkerPoolManager implements Target {
         MAT_VIEW_REFRESH("mat-view-refresh"),
         LIVE_VIEW_REFRESH("live-view-refresh"),
         PARTITION_COMPACTION("partition-compaction"),
-        EXPORT("export");
+        EXPORT("export"),
+        TELEMETRY_SEND("telemetry-send", true);
 
+        private final boolean isQuietStartup;
         private final String requester;
 
         Requester(String requester) {
+            this(requester, false);
+        }
+
+        Requester(String requester, boolean isQuietStartup) {
             this.requester = requester;
+            this.isQuietStartup = isQuietStartup;
+        }
+
+        @Override
+        public boolean isQuietStartup() {
+            return isQuietStartup;
         }
 
         @Override

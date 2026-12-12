@@ -617,6 +617,7 @@ public enum PropertyKey implements ConfigPropertyKey {
     TELEMETRY_TABLE_TTL_WEEKS("telemetry.table.ttl.weeks"),
     TELEMETRY_EVENT_THROTTLE_INTERVAL("telemetry.event.throttle.interval"),
     TELEMETRY_DB_SIZE_ESTIMATE_TIMEOUT("telemetry.db.size.estimate.timeout"),
+    TELEMETRY_SEND_ENDPOINT("telemetry.send.endpoint", false, true),
     PG_UPDATE_CACHE_ENABLED("pg.update.cache.enabled"),
     PG_UPDATE_CACHE_BLOCK_COUNT("pg.update.cache.block.count"),
     PG_UPDATE_CACHE_ROW_COUNT("pg.update.cache.row.count"),

@@ -65,7 +65,7 @@ public class HttpClientWindows extends HttpClient {
     }
 
     @Override
-    protected void ioWait(int timeout, int op) {
+    protected int ioWaitOnce(int timeout, int op) {
         final long readAddr;
         final long writeAddr;
         fdSet.clear();
@@ -78,7 +78,7 @@ public class HttpClientWindows extends HttpClient {
             readAddr = 0;
             writeAddr = fdSet.address();
         }
-        dieWaiting(sf.select(readAddr, writeAddr, 0, timeout));
+        return sf.select(readAddr, writeAddr, 0, timeout);
     }
 
     @Override

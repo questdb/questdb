@@ -2305,7 +2305,31 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.telemetryDbSizeEstimateTimeout = getMillis(properties, env, PropertyKey.TELEMETRY_DB_SIZE_ESTIMATE_TIMEOUT, Micros.SECOND_MILLIS);
             int telemetryTableTTLWeeks = getInt(properties, env, PropertyKey.TELEMETRY_TABLE_TTL_WEEKS, 4);
             long telemetryThrottleInterval = getMicros(properties, env, PropertyKey.TELEMETRY_EVENT_THROTTLE_INTERVAL, 60000000L);
-            this.telemetryConfiguration = new PropTelemetryConfiguration(telemetryEnabled, telemetryQueueCapacity, telemetryHideTables, telemetryTableTTLWeeks, telemetryThrottleInterval);
+            // this.buildInformation is assigned later in the constructor, read the parameter
+            final String swVersion = buildInformation.getSwVersion();
+            final boolean isReleaseBuild = swVersion != null
+                    && !Chars.isBlank(swVersion)
+                    && !"[DEVELOPMENT]".equals(swVersion)
+                    && !"unknown".equals(swVersion)
+                    && !Chars.endsWithLowerCase(swVersion, "-snapshot");
+            final String telemetrySendEndpointUrl = getString(
+                    properties,
+                    env,
+                    PropertyKey.TELEMETRY_SEND_ENDPOINT,
+                    isReleaseBuild ? TelemetryConfiguration.DEFAULT_SEND_ENDPOINT : null
+            );
+            // an explicitly empty value turns the sender off, even in a release build
+            final TelemetryEndpoint telemetrySendEndpoint = telemetrySendEndpointUrl == null || telemetrySendEndpointUrl.isEmpty()
+                    ? null
+                    : TelemetryEndpoint.parse(telemetrySendEndpointUrl);
+            this.telemetryConfiguration = new PropTelemetryConfiguration(
+                    telemetryEnabled,
+                    telemetryQueueCapacity,
+                    telemetryHideTables,
+                    telemetryTableTTLWeeks,
+                    telemetryThrottleInterval,
+                    telemetrySendEndpoint
+            );
 
             this.o3PartitionPurgeListCapacity = getInt(properties, env, PropertyKey.CAIRO_O3_PARTITION_PURGE_LIST_INITIAL_CAPACITY, 1);
             this.ioURingEnabled = getBoolean(properties, env, PropertyKey.CAIRO_IO_URING_ENABLED, true);
@@ -8802,14 +8826,23 @@ public class PropServerConfiguration implements ServerConfiguration {
         private final Boolean enabled;
         private final boolean hideTable;
         private final int queueCapacity;
+        private final @Nullable TelemetryEndpoint sendEndpoint;
         private final int ttlWeeks;
 
-        PropTelemetryConfiguration(boolean enabled, int queueCapacity, boolean hideTable, int ttlWeeks, long ThrottleInterval) {
+        PropTelemetryConfiguration(
+                boolean enabled,
+                int queueCapacity,
+                boolean hideTable,
+                int ttlWeeks,
+                long ThrottleInterval,
+                @Nullable TelemetryEndpoint sendEndpoint
+        ) {
             this.enabled = enabled;
             this.queueCapacity = queueCapacity;
             this.hideTable = hideTable;
             this.ttlWeeks = ttlWeeks;
             this.ThrottleInterval = ThrottleInterval;
+            this.sendEndpoint = sendEndpoint;
         }
 
         @Override
@@ -8830,6 +8863,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getQueueCapacity() {
             return queueCapacity;
+        }
+
+        @Override
+        public @Nullable TelemetryEndpoint getSendEndpoint() {
+            return sendEndpoint;
         }
 
         @Override

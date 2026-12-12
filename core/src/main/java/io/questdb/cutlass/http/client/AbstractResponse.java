@@ -37,10 +37,40 @@ public abstract class AbstractResponse implements Response, Fragment {
     public AbstractResponse(long bufLo, long bufHi, int defaultTimeout) {
         this.bufLo = bufLo;
         this.bufHi = bufHi;
+        this.dataLo = bufLo;
+        this.dataHi = bufLo;
         this.defaultTimeout = defaultTimeout;
     }
 
+    /**
+     * Returns the milliseconds left until {@code deadlineNanos}, rounded up, or throws a timeout once it passed.
+     */
+    static int remainingMillisOrDie(long deadlineNanos) {
+        final long remainingNanos = deadlineNanos - System.nanoTime();
+        if (remainingNanos <= 0) {
+            throw HttpClientException.instance("timed out").flagAsTimeout();
+        }
+        return (int) Math.min((remainingNanos + 999_999L) / 1_000_000L, Integer.MAX_VALUE);
+    }
+
     public void begin(long lo, long hi, long contentLength) {
+        begin(lo, hi, contentLength, Long.MAX_VALUE);
+    }
+
+    /**
+     * Starts a body of {@code contentLength} bytes, -1 for a body this response does not read.
+     */
+    public void begin(long lo, long hi, long contentLength, long maxResponseBodySize) {
+        if (contentLength > maxResponseBodySize) {
+            this.dataLo = bufLo;
+            this.dataHi = bufLo;
+            this.contentLength = 0;
+            this.bytesReceived = 0;
+            this.receive = true;
+            throw HttpClientException.instance("response body exceeds the limit [contentLength=").put(contentLength)
+                    .put(", maxResponseBodySize=").put(maxResponseBodySize)
+                    .put(']');
+        }
         this.dataLo = lo;
         this.dataHi = hi;
         this.contentLength = contentLength;
@@ -58,19 +88,30 @@ public abstract class AbstractResponse implements Response, Fragment {
         return dataLo;
     }
 
+    /**
+     * Returns the next body fragment, or null at the end of the body. A non-negative {@code timeout} bounds the
+     * whole call; a negative one waits without a deadline.
+     */
     @Override
     public Fragment recv(int timeout) {
         if (bytesReceived >= contentLength) {
             return null;
         }
         if (receive) {
+            final boolean isBounded = timeout >= 0;
+            final long deadlineNanos = isBounded ? System.nanoTime() + timeout * 1_000_000L : 0;
             dataLo = bufLo;
             dataHi = bufLo;
             int len = 0;
             while (len == 0) {
-                len = recvOrDie(dataHi, bufHi, timeout);
+                len = recvOrDie(dataHi, bufHi, isBounded ? remainingMillisOrDie(deadlineNanos) : timeout);
             }
             dataHi += len;
+        }
+        // bytes past the body, received along with it, are not part of this response
+        final long bodyBytesLeft = contentLength - bytesReceived;
+        if (dataHi - dataLo > bodyBytesLeft) {
+            dataHi = dataLo + bodyBytesLeft;
         }
         bytesReceived += dataHi - dataLo;
         receive = true;

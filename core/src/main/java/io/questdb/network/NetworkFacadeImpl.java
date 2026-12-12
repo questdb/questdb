@@ -105,6 +105,11 @@ public class NetworkFacadeImpl implements NetworkFacade {
     }
 
     @Override
+    public int connectAddrInfoTimeout(long fd, long pAddrInfo, int timeoutMillis) {
+        return Net.connectAddrInfoTimeout(fd, pAddrInfo, timeoutMillis);
+    }
+
+    @Override
     public int errno() {
         return Os.errno();
     }

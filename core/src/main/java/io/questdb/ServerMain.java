@@ -915,14 +915,53 @@ public class ServerMain implements Closeable {
                     }
 
                     // telemetry
-                    if (!cairoConfig.getTelemetryConfiguration().getDisableCompletely()) {
+                    final TelemetryConfiguration telemetryConfig = cairoConfig.getTelemetryConfiguration();
+                    if (!telemetryConfig.getDisableCompletely()) {
                         final TelemetryJob telemetryJob = new TelemetryJob(engine);
                         freeOnExit(telemetryJob);
                         sharedPoolWrite.assign(telemetryJob);
+
+                        // start the sender when usage telemetry is enabled, or when this build requires a heartbeat
+                        final TelemetryEndpoint sendEndpoint = telemetryConfig.getSendEndpoint();
+                        if (sendEndpoint != null && (telemetryConfig.getEnabled() || config.isTelemetryHeartbeatRequired())) {
+                            setupTelemetrySendJob(sendEndpoint, telemetryConfig, sharedPoolWrite);
+                        }
                     }
 
                 } catch (Throwable thr) {
                     throw new Bootstrap.BootstrapException(thr);
+                }
+            }
+
+            private void setupTelemetrySendJob(
+                    TelemetryEndpoint sendEndpoint,
+                    TelemetryConfiguration telemetryConfig,
+                    WorkerPool sharedPoolWrite
+            ) {
+                final String swVersion = cairoConfig.getBuildInformation().getSwVersion();
+                TelemetryUploader telemetryUploader = new TelemetryUploader(
+                        sendEndpoint,
+                        telemetryConfig,
+                        swVersion != null ? swVersion : "unknown",
+                        engine::isClosing
+                );
+                TelemetrySendJob telemetrySendJob = null;
+                try {
+                    telemetrySendJob = new TelemetrySendJob(engine, config.getReleaseType(), telemetryUploader);
+                    // the job owns the uploader from here on
+                    telemetryUploader = null;
+                    // a dedicated thread, because a send blocks on the network for seconds
+                    final WorkerPool telemetrySendPool = getWorkerPool(
+                            new TelemetrySendPoolConfiguration(config.getMetrics()),
+                            Requester.TELEMETRY_SEND,
+                            sharedPoolWrite
+                    );
+                    telemetrySendPool.assign(telemetrySendJob);
+                    telemetrySendPool.freeOnExit(telemetrySendJob);
+                    telemetrySendJob = null;
+                } finally {
+                    Misc.free(telemetrySendJob);
+                    Misc.free(telemetryUploader);
                 }
             }
         };

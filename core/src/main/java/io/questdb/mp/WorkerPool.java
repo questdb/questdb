@@ -545,12 +545,21 @@ public class WorkerPool implements Closeable {
     }
 
     public void start(@Nullable Log log) {
+        start(log, false);
+    }
+
+    /**
+     * Starts the workers. A quiet startup logs the pool configuration at DEBUG instead of INFO;
+     * the workers still log their errors to the given log.
+     */
+    public void start(@Nullable Log log, boolean isQuietStartup) {
         if (!closed.get() && running.compareAndSet(false, true)) {
             isStartAttempted = true;
             int spawnedWorkerCount = 0;
             try {
                 if (log != null) {
-                    final LogRecord record = log.info().$("worker pool configured [pool=").$(poolName)
+                    final LogRecord record = isQuietStartup ? log.debug() : log.info();
+                    record.$("worker pool configured [pool=").$(poolName)
                             .$(", workers=").$(workerCount)
                             .$(", mode=").$(mode.name());
                     if (groupCount > 1) {

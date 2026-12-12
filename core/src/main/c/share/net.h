@@ -13,6 +13,16 @@ extern "C" {
 #define com_questdb_network_Net_EPEERDISCONNECT -1L
 #undef com_questdb_network_Net_EOTHERDISCONNECT
 #define com_questdb_network_Net_EOTHERDISCONNECT -2L
+#undef com_questdb_network_Net_ECONNTIMEOUT
+#define com_questdb_network_Net_ECONNTIMEOUT -3L
+
+/*
+ * Class:     com_questdb_network_Net
+ * Method:    connectAddrInfoTimeout
+ * Signature: (IJI)I
+ */
+JNIEXPORT jint JNICALL Java_io_questdb_network_Net_connectAddrInfoTimeout
+        (JNIEnv *, jclass, jint, jlong, jint);
 /*
  * Class:     com_questdb_network_Net
  * Method:    abortAccept

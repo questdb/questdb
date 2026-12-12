@@ -24,7 +24,12 @@
 
 package io.questdb;
 
+import io.questdb.std.datetime.microtime.Micros;
+import org.jetbrains.annotations.Nullable;
+
 public interface TelemetryConfiguration {
+    String DEFAULT_SEND_ENDPOINT = "https://fara.questdb.io";
+
     long getDbSizeEstimateTimeout();
 
     boolean getDisableCompletely();
@@ -32,6 +37,73 @@ public interface TelemetryConfiguration {
     boolean getEnabled();
 
     int getQueueCapacity();
+
+    default int getSendConnectTimeoutMillis() {
+        return 10_000;
+    }
+
+    default long getSendConsoleWindowMicros() {
+        return 75 * Micros.MINUTE_MICROS;
+    }
+
+    /**
+     * Returns the collector the server sends telemetry to, or null when the server sends none.
+     */
+    default @Nullable TelemetryEndpoint getSendEndpoint() {
+        return null;
+    }
+
+    default long getSendFirstDelayMaxMicros() {
+        return 5 * Micros.MINUTE_MICROS;
+    }
+
+    default long getSendFirstDelayMinMicros() {
+        return 2 * Micros.MINUTE_MICROS;
+    }
+
+    default long getSendHeartbeatIntervalMicros() {
+        return 24 * Micros.HOUR_MICROS;
+    }
+
+    default long getSendInitialBackoffMicros() {
+        return 60 * Micros.MINUTE_MICROS;
+    }
+
+    default long getSendIntervalJitterMicros() {
+        return 5 * Micros.MINUTE_MICROS;
+    }
+
+    default long getSendIntervalMicros() {
+        return 60 * Micros.MINUTE_MICROS;
+    }
+
+    default long getSendMaxBackoffMicros() {
+        return 24 * Micros.HOUR_MICROS;
+    }
+
+    default int getSendMaxRequestBodyBytes() {
+        return 1024 * 1024;
+    }
+
+    default int getSendMaxResponseBodyBytes() {
+        return 64 * 1024;
+    }
+
+    default long getSendQueryTimeoutMillis() {
+        return 10_000L;
+    }
+
+    default int getSendRequestTimeoutMillis() {
+        return 10_000;
+    }
+
+    default int getSendStopCheckIntervalMillis() {
+        return 200;
+    }
+
+    default int getSendTlsTimeoutMillis() {
+        return 10_000;
+    }
 
     long getThrottleIntervalMicros();
 

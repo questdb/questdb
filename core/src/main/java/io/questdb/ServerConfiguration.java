@@ -115,4 +115,13 @@ public interface ServerConfiguration {
 
     default void init(CairoEngine engine, FreeOnExit freeOnExit) {
     }
+
+    /**
+     * Returns true when this server distribution sends the telemetry instance heartbeat even with
+     * usage telemetry disabled.
+     */
+    default boolean isTelemetryHeartbeatRequired() {
+        final String releaseType = getReleaseType();
+        return releaseType != null && !OSS.equals(releaseType);
+    }
 }
