@@ -78,6 +78,7 @@ import static io.questdb.griffin.optimiser.DecorrelationContext.pairIndex;
 final class ScalarCompensation implements Mutable {
     private static final String CARRIER_PREFIX = "__qdb_count_carrier__";
     private static final String NEGATIVE_LIMIT_OVER_NON_CONSTANT = "negative LIMIT with a non-constant upper bound is not supported in a correlated lateral sub-query";
+    private static final ExpressionVisitor UNSTABLE_NODES = expression -> LogicalPlans.isStableWithinExecution(expression) ? TreeWalk.CONTINUE : TreeWalk.STOP;
     private final IntList compensatedIds = new IntList();
     private final ObjList<CharSequence> compensatedNames = new ObjList<>();
     private final ObjList<ProjectPlan> compensatedScalars = new ObjList<>();
@@ -265,6 +266,15 @@ final class ScalarCompensation implements Mutable {
      */
     private static boolean isOrderedAtExecution(BoundExpression lo, BoundExpression hi) {
         return !(lo instanceof ConstantExpression first) || !(hi instanceof ConstantExpression) && LogicalPlans.limitValue(first) > 0;
+    }
+
+    /**
+     * True when two evaluations of the expression within one execution may yield two values: a call under it is random
+     * or non-deterministic and not a runtime constant, as its factory declares, see
+     * {@link io.questdb.griffin.FunctionFactory#isStableWithinExecution}.
+     */
+    private static boolean isUnstable(BoundExpression expression) {
+        return expression != null && !expression.walk(UNSTABLE_NODES);
     }
 
     private static boolean keepsEveryCountConjunct(BoundExpression predicate, ProjectPlan scalar) {
@@ -1058,7 +1068,13 @@ final class ScalarCompensation implements Mutable {
         }
         boolean hasCount = false;
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            hasCount |= project.getOutput().isVisible(i) && readsAggregateOf(project.getExpressions().getQuick(i), aggregate, EmptyGroupValue.ZERO);
+            if (project.getOutput().isVisible(i)) {
+                final BoundExpression expression = project.getExpressions().getQuick(i);
+                if (isUnstable(expression)) {
+                    return null;
+                }
+                hasCount |= readsAggregateOf(expression, aggregate, EmptyGroupValue.ZERO);
+            }
         }
         if (!hasCount) {
             return null;
@@ -1166,6 +1182,31 @@ final class ScalarCompensation implements Mutable {
     boolean isEmptyRowRejected(JoinInput step, ProjectPlan scalar) {
         return scalar.getChild() instanceof AggregatePlan
                 && (rejectsZeroCount(step.getOnResidual(), scalar) || rejectsZeroCount(step.getPostJoinFilter(), scalar));
+    }
+
+    /**
+     * True when restoring the values of the step's scalar body over the join, see {@link #compensateStep}, would
+     * evaluate an expression that may yield another value at each evaluation, see {@link #isUnstable}, more than once
+     * per row: the projection over the join recomputes each column of the body's top projection, and a LEFT step
+     * guards each restored value with its ON condition and the bounds of the body's LIMIT. The body then restores its
+     * own values, see {@link #compensateBlock}, which the step and its consumers read as columns.
+     */
+    boolean isRestoredUnstably(JoinInput step) {
+        final LogicalPlan body = step.getInput();
+        final LimitPlan limit = body instanceof LimitPlan l ? l : null;
+        if (step.getJoinType() == JoinKind.LEFT_OUTER && (isUnstable(step.getOnResidual())
+                || limit != null && (isUnstable(limit.getLo()) || isUnstable(limit.getHi())))) {
+            return true;
+        }
+        final ProjectPlan project = topProjection(limit != null ? limit.getChild() : body);
+        if (project != null) {
+            for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
+                if (project.getOutput().isVisible(i) && isUnstable(project.getExpressions().getQuick(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**

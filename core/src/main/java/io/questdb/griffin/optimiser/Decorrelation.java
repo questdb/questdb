@@ -112,7 +112,7 @@ final class Decorrelation implements OptimiserPass {
             && (ColumnType.isArray(outer.getDataType()) || ColumnType.isGeoHash(outer.getDataType()) || ColumnType.isCursor(outer.getDataType()))
             ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final ExpressionVisitor UNLIFTABLE_NODES = expression -> expression instanceof FunctionExpression call && (call.isWindow() || call.isAggregate())
-            || expression instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
+            || expression instanceof CursorExpression || !LogicalPlans.isStableWithinExecution(expression) ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final PlanVisitor bodyOuterReads = this::findBodyOuterColumn;
     private final OuterJoinCarriers carriers;
     private final ObjList<LogicalPlan> chain;
@@ -260,6 +260,11 @@ final class Decorrelation implements OptimiserPass {
                 && (!hasFilter || CorrelatedChainRewriter.isCommutingWithFilter(unary));
     }
 
+    /**
+     * True when the step can compute the expression above the join: it calls no window, aggregate or sub-query, and
+     * each evaluation within an execution yields the same value, see {@link LogicalPlans#isStableWithinExecution}, as
+     * the ON conditions and the projection over the join each evaluate a lifted term.
+     */
     private static boolean isLiftable(BoundExpression expression) {
         return expression.walk(UNLIFTABLE_NODES);
     }
@@ -399,7 +404,8 @@ final class Decorrelation implements OptimiserPass {
                 }
                 tmpColumnIds.setPos(keyedBase);
             }
-            final boolean isUncompensated = isBodyTop && !isBodyReadLater(ctx.master(), ctx.master().getInputs().getQuick(ctx.stepIndex()));
+            final JoinInput step = ctx.master().getInputs().getQuick(ctx.stepIndex());
+            final boolean isUncompensated = isBodyTop && !isBodyReadLater(ctx.master(), step) && !compensation.isRestoredUnstably(step);
             return rewriter.rewriteChain(source, chainBase, base, isUncompensated, isBranch);
         } finally {
             chain.setPos(chainBase);

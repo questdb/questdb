@@ -28,11 +28,13 @@ import io.questdb.ParanoiaState;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import org.junit.Assert;
@@ -8538,6 +8540,110 @@ public class LateralJoinTest extends AbstractCairoTest {
             final String tooDeep = "SELECT x FROM " + m + " q ORDER BY ts";
             assertException(tooDeep, tooDeep.lastIndexOf("CROSS JOIN LATERAL"), "statement is too complex to plan [copiedPlanNodes=20001, max=20000]");
             assertQuery(nested).noLeakCheck().noRandomAccess().sizeMayVary().returns(expected);
+        });
+    }
+
+    @Test
+    public void testLateralRandomValueEvaluatesOncePerRow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x::INT id, (x % 5)::INT k FROM long_sequence(50))");
+            execute("CREATE TABLE u AS (SELECT (x % 3)::INT k FROM long_sequence(9))");
+            execute("CREATE TABLE w AS (SELECT x::INT one FROM long_sequence(1))");
+            sqlExecutionContext.setRandom(new Rnd());
+            try {
+                // u holds three rows of each k in 0, 1 and 2, and none of 3 and 4
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.r, lat.c FROM t LEFT JOIN LATERAL (SELECT count() + rnd_int(1, 100, 0) r, count() c FROM u WHERE u.k = t.k) lat ON lat.r > 50",
+                        (id, k, r, c) -> {
+                            Assert.assertEquals(r == Numbers.LONG_NULL, c == Numbers.LONG_NULL);
+                            if (c != Numbers.LONG_NULL) {
+                                Assert.assertTrue(r > 50);
+                                Assert.assertEquals(k < 3 ? 3 : 0, c);
+                                Assert.assertTrue(r - c >= 1 && r - c <= 100);
+                            }
+                            return c != Numbers.LONG_NULL;
+                        }
+                );
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.r, lat.r + 0 r2 FROM t CROSS JOIN LATERAL (SELECT count() + rnd_int(1, 100, 0) r FROM u WHERE u.k = t.k) lat",
+                        (id, k, r, r2) -> {
+                            Assert.assertEquals(r, r2);
+                            Assert.assertTrue(r - (k < 3 ? 3 : 0) >= 1 && r - (k < 3 ? 3 : 0) <= 100);
+                            return r - (k < 3 ? 3 : 0) > 50;
+                        }
+                );
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.c, lat.d FROM t LEFT JOIN LATERAL (SELECT count() c, max(u.k)::LONG d FROM u WHERE u.k = t.k) lat ON rnd_int(0, 1, 0) = 1",
+                        (id, k, c, d) -> {
+                            if (c == Numbers.LONG_NULL) {
+                                Assert.assertEquals(Numbers.LONG_NULL, d);
+                                return false;
+                            }
+                            Assert.assertEquals(k < 3 ? 3 : 0, c);
+                            Assert.assertEquals(k < 3 ? k : Numbers.LONG_NULL, d);
+                            return true;
+                        }
+                );
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.r, lat.r2 FROM t LEFT JOIN LATERAL (SELECT a.r, a.r + 0 r2 FROM w CROSS JOIN (SELECT count() + rnd_int(1, 100, 0) r FROM u WHERE u.k = t.k) a) lat ON true",
+                        (id, k, r, r2) -> {
+                            Assert.assertEquals(r, r2);
+                            Assert.assertTrue(r - (k < 3 ? 3 : 0) >= 1 && r - (k < 3 ? 3 : 0) <= 100);
+                            return r - (k < 3 ? 3 : 0) > 50;
+                        }
+                );
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.c, lat.c c2 FROM t LEFT JOIN LATERAL (SELECT count() c FROM u WHERE u.k = t.k LIMIT t.k * 0 + rnd_int(0, 1, 0)) lat ON true",
+                        (id, k, c, c2) -> {
+                            Assert.assertEquals(c, c2);
+                            if (c != Numbers.LONG_NULL) {
+                                Assert.assertEquals(k < 3 ? 3 : 0, c);
+                            }
+                            return c != Numbers.LONG_NULL;
+                        }
+                );
+                // the lifted value reads the outer id, so the ON condition and the projection would each compute it
+                final String lifted = "SELECT t.id, t.k, lat.v, lat.w FROM t LEFT JOIN LATERAL (SELECT u.k + t.id + rnd_int(1, 100, 0) v, u.k::LONG w FROM u WHERE u.k = t.k) lat ON lat.v > 60";
+                final int[] matches = new int[51];
+                final int[] misses = new int[51];
+                try (RecordCursorFactory factory = select(lifted); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final Record record = cursor.getRecord();
+                    while (cursor.hasNext()) {
+                        final int id = record.getInt(0);
+                        final int k = record.getInt(1);
+                        final int v = record.getInt(2);
+                        final long w = record.getLong(3);
+                        Assert.assertEquals(v == Numbers.INT_NULL, w == Numbers.LONG_NULL);
+                        if (v == Numbers.INT_NULL) {
+                            misses[id]++;
+                        } else {
+                            Assert.assertTrue(v > 60);
+                            Assert.assertEquals(k, w);
+                            Assert.assertTrue(v - k - id >= 1 && v - k - id <= 100);
+                            matches[id]++;
+                        }
+                    }
+                }
+                int matched = 0;
+                for (int id = 1; id <= 50; id++) {
+                    Assert.assertTrue(misses[id] == 1 && matches[id] == 0 || misses[id] == 0 && matches[id] > 0 && matches[id] <= (id % 5 < 3 ? 3 : 0));
+                    matched += matches[id];
+                }
+                Assert.assertTrue(matched > 0);
+                for (String sql : new String[]{
+                        "SELECT t.id, t.k, lat.r, lat.c FROM t LEFT JOIN LATERAL (SELECT count() + rnd_int(1, 100, 0) r, count() c FROM u WHERE u.k = t.k) lat ON lat.r > 50",
+                        "SELECT t.id, t.k, lat.r, lat.r + 0 r2 FROM t CROSS JOIN LATERAL (SELECT count() + rnd_int(1, 100, 0) r FROM u WHERE u.k = t.k) lat",
+                        "SELECT t.id, t.k, lat.c, lat.d FROM t LEFT JOIN LATERAL (SELECT count() c, max(u.k)::LONG d FROM u WHERE u.k = t.k) lat ON rnd_int(0, 1, 0) = 1",
+                        "SELECT t.id, t.k, lat.r, lat.r2 FROM t LEFT JOIN LATERAL (SELECT a.r, a.r + 0 r2 FROM w CROSS JOIN (SELECT count() + rnd_int(1, 100, 0) r FROM u WHERE u.k = t.k) a) lat ON true",
+                        "SELECT t.id, t.k, lat.c, lat.c c2 FROM t LEFT JOIN LATERAL (SELECT count() c FROM u WHERE u.k = t.k LIMIT t.k * 0 + rnd_int(0, 1, 0)) lat ON true",
+                        lifted
+                }) {
+                    printSql("EXPLAIN " + sql);
+                    Assert.assertEquals(sink.toString(), 1, countOccurrences(sink.toString(), "rnd_int("));
+                }
+            } finally {
+                sqlExecutionContext.setRandom(null);
+            }
         });
     }
 
@@ -21127,6 +21233,24 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertRandomLateralRows(String sql, RandomLateralRowCheck check) throws Exception {
+        int kept = 0;
+        int rows = 0;
+        final boolean[] isSeen = new boolean[51];
+        try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                rows++;
+                final int id = record.getInt(0);
+                Assert.assertFalse(sql, isSeen[id]);
+                isSeen[id] = true;
+                kept += check.isKept(id, record.getInt(1), record.getLong(2), record.getLong(3)) ? 1 : 0;
+            }
+        }
+        Assert.assertEquals(sql, 50, rows);
+        Assert.assertTrue(sql, kept > 0 && kept < rows);
+    }
+
     private static int countOccurrences(String text, String part) {
         int count = 0;
         for (int i = text.indexOf(part); i > -1; i = text.indexOf(part, i + part.length())) {
@@ -21317,5 +21441,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     private void createTrades(String rows) throws Exception {
         execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
         execute("INSERT INTO trades VALUES " + rows);
+    }
+
+    @FunctionalInterface
+    private interface RandomLateralRowCheck {
+        boolean isKept(int id, int k, long first, long second);
     }
 }
