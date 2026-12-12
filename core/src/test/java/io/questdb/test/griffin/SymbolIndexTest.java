@@ -107,6 +107,56 @@ public class SymbolIndexTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLongExclusionChainAfterInList() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE indexed AS (SELECT ('s' || x)::SYMBOL sym, x FROM long_sequence(200)), INDEX(sym)");
+            execute("CREATE TABLE plain AS (SELECT ('s' || x)::SYMBOL sym, x FROM long_sequence(200))");
+            final StringBuilder in = new StringBuilder("sym IN (");
+            for (int i = 1; i <= 20_000; i++) {
+                in.append(i > 1 ? ", " : "").append("'s").append(i).append('\'');
+            }
+            in.append(')');
+            final ObjList<String> notEquals = new ObjList<>();
+            final ObjList<String> mixed = new ObjList<>();
+            for (int i = 2; i <= 20_000; i += 2) {
+                notEquals.add("sym != 's" + i + "'");
+                mixed.add(i % 4 == 0 ? "sym NOT IN ('s" + i + "')" : "sym != 's" + i + "'");
+            }
+            notEquals.add("sym != 'absent'");
+            notEquals.add("sym != 's2'");
+            final ObjList<String> all = new ObjList<>();
+            for (int i = 1; i <= 20_000; i++) {
+                all.add(i % 2 == 0 ? "sym != 's" + i + "'" : "sym NOT IN ('s" + i + "')");
+            }
+            for (String table : new String[]{"indexed", "plain"}) {
+                // the extractor reads the IN list first, so each exclusion conjunct removes one of its values
+                final String query = "SELECT count(), sum(x) FROM " + table + " WHERE " + in + " AND ";
+                assertQuery(query + conjunction(notEquals, 0, notEquals.size()))
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                count\tsum
+                                100\t10000
+                                """);
+                assertQuery(query + conjunction(mixed, 0, mixed.size()))
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                count\tsum
+                                100\t10000
+                                """);
+                assertQuery(query + conjunction(all, 0, all.size()))
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                count\tsum
+                                0\tnull
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testResidualsKeepNativeIndexFiltering() throws Exception {
         assertMemoryLeak(() -> {
             createRows(false);
@@ -774,6 +824,15 @@ public class SymbolIndexTest extends AbstractCairoTest {
                             """
             );
         });
+    }
+
+    // a balanced AND tree of the conjuncts lo to hi, whose depth grows with the logarithm of their count
+    private static String conjunction(ObjList<String> conjuncts, int lo, int hi) {
+        if (hi - lo == 1) {
+            return conjuncts.getQuick(lo);
+        }
+        final int mid = (lo + hi) >>> 1;
+        return "(" + conjunction(conjuncts, lo, mid) + " AND " + conjunction(conjuncts, mid, hi) + ")";
     }
 
     private void assertTelemetry(String varcharSql, String plan, String expected) throws Exception {

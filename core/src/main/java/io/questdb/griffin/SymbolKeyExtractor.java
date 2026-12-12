@@ -64,7 +64,7 @@ public final class SymbolKeyExtractor implements Mutable {
     private final ObjHashSet<BoundExpression> intrinsics = new ObjHashSet<>();
     private final KeySet merged = new KeySet();
     private final KeySet pending = new KeySet();
-    // the included values the exclusions remove, see applyExclusions()
+    // the included values the exclusions remove, which applyRemovals() drops from the included values in one pass
     private final KeySet removed = new KeySet();
     private int columnId = -1;
     private boolean hasKey;
@@ -325,6 +325,7 @@ public final class SymbolKeyExtractor implements Mutable {
             markIncluded(call);
             return;
         }
+        applyRemovals();
         if (!included.isKnown || isBind(value) && included.size() > 0) {
             return;
         }
@@ -355,6 +356,7 @@ public final class SymbolKeyExtractor implements Mutable {
         if (!isNewKey && !included.isKnown) {
             return;
         }
+        applyRemovals();
         if (hasRejectedValue(call, !isNewKey && included.size() > 0)) {
             return;
         }
@@ -399,10 +401,9 @@ public final class SymbolKeyExtractor implements Mutable {
         }
         if (excluded.contains(value)) {
             markExcluded(call);
-        } else if (!isBind(value) && included.isKnown && included.contains(value)) {
-            included.remove(value);
+        } else if (!isBind(value) && included.isKnown && included.contains(value) && removed.add(value)) {
             removeIncludedConjuncts(value);
-            if (included.size() == 0) {
+            if (removed.size() == included.size()) {
                 isFalse = true;
             }
             markExcluded(call);
@@ -432,11 +433,11 @@ public final class SymbolKeyExtractor implements Mutable {
     }
 
     private void applyExclusions() {
+        applyRemovals();
         if (!hasKey || included.size() == 0 || excludedConjuncts.size() == 0) {
             return;
         }
         if (included.isKnown && excluded.isKnown) {
-            removed.clear();
             for (int i = 0, n = excludedConjuncts.size(); i < n && !isFalse; i++) {
                 final FunctionExpression conjunct = (FunctionExpression) excludedConjuncts.getQuick(i);
                 final FunctionExpression call = isNot(conjunct) ? (FunctionExpression) conjunct.argumentAt(0) : conjunct;
@@ -450,7 +451,7 @@ public final class SymbolKeyExtractor implements Mutable {
                 }
                 mark(conjunct);
             }
-            included.removeAll(removed);
+            applyRemovals();
         }
         if (included.size() > 0 && excluded.size() > 0) {
             if (!included.isKnown || !excluded.isKnown) {
@@ -463,6 +464,13 @@ public final class SymbolKeyExtractor implements Mutable {
     /**
      * The code of a one-character constant, CHAR, STRING or VARCHAR, so that every spelling compares equal; -1 otherwise.
      */
+    private void applyRemovals() {
+        if (removed.size() > 0) {
+            included.removeAll(removed);
+            removed.clear();
+        }
+    }
+
     private int charCodeOf(BoundExpression value) {
         if (!(value instanceof ConstantExpression constant)) {
             return -1;
@@ -617,6 +625,7 @@ public final class SymbolKeyExtractor implements Mutable {
     private void startKey() {
         hasKey = true;
         included.clear();
+        removed.clear();
         excluded.clear();
         revert(includedConjuncts);
         revert(excludedConjuncts);
@@ -703,28 +712,6 @@ public final class SymbolKeyExtractor implements Mutable {
                 }
             }
             values.setPos(kept);
-        }
-
-        void remove(BoundExpression value) {
-            if (!contains(value)) {
-                return;
-            }
-            for (int i = 0, n = values.size(); i < n; i++) {
-                if (isSameKey(values.getQuick(i), value)) {
-                    if (value instanceof BindVariableExpression parameter) {
-                        binds.remove(parameter.getName());
-                    } else {
-                        final int code = charCodeOf(value);
-                        if (code >= 0) {
-                            chars.remove(code);
-                        } else {
-                            constants.remove(textOf(value));
-                        }
-                    }
-                    values.remove(i);
-                    return;
-                }
-            }
         }
 
         int size() {
