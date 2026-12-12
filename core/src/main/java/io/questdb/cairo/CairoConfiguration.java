@@ -1128,6 +1128,13 @@ public interface CairoConfiguration {
 
     double getSqlDistinctTimestampLoadFactor();
 
+    /**
+     * The operators and function calls an expression may nest in one another before the parser rejects it at the
+     * first node past the limit. Compiling and running an expression walks it recursively, so the default leaves the
+     * deepest expression room on the stack of a thread of the JVM's default stack size.
+     */
+    int getSqlExpressionMaxDepth();
+
     int getSqlExpressionPoolCapacity();
 
     double getSqlFastMapLoadFactor();

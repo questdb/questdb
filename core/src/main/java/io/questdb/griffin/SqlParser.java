@@ -377,7 +377,8 @@ public class SqlParser {
         this.queryModelPool = queryModelPool;
         this.queryColumnPool = queryColumnPool;
         this.windowExpressionPool = windowExpressionPool;
-        this.expressionTreeBuilder = new ExpressionTreeBuilder();
+        final int maxExpressionDepth = configuration.getSqlExpressionMaxDepth();
+        this.expressionTreeBuilder = new ExpressionTreeBuilder(maxExpressionDepth);
         final int createTableColumnModelPoolCapacity = configuration.getCreateTableColumnModelPoolCapacity();
         this.createTableColumnModelPool = new ObjectPool<>(CreateTableColumnModel.FACTORY, createTableColumnModelPoolCapacity, createTableColumnModelPoolCapacity);
         final int renameTableModelPoolCapacity = configuration.getRenameTableModelPoolCapacity();
@@ -414,7 +415,8 @@ public class SqlParser {
                     this,
                     characterStore,
                     windowExpressionPool,
-                    paramCountStack
+                    paramCountStack,
+                    maxExpressionDepth
             );
         } else {
             this.expressionParser = new ExpressionParser(
@@ -424,7 +426,8 @@ public class SqlParser {
                     this,
                     characterStore,
                     windowExpressionPool,
-                    paramCountStack
+                    paramCountStack,
+                    maxExpressionDepth
             );
         }
         this.digit = 1;
@@ -8959,6 +8962,8 @@ public class SqlParser {
                 return expr;
             }
             final ExpressionNode rewritten = recursiveReplace(expr, rewriteDeclaredVariablesInExpressionVisitor.of(decls, null));
+            // a value of a variable nests below the reference it replaces
+            expressionTreeBuilder.checkTreeDepth(rewritten, traversalAlgo);
             spliceValueLists(rewritten, true);
             rejectValueList(rewritten);
             return rewritten;
@@ -8967,6 +8972,7 @@ public class SqlParser {
         // aliases another, `@b := @a`. Everywhere else a list only means something to IN.
         if (expr != null && expr.paramCount == 2 && Chars.equals(expr.token, ":=")) {
             expr.rhs = recursiveReplace(expr.rhs, rewriteDeclaredVariablesInExpressionVisitor.of(decls, exprTargetVariableName));
+            expressionTreeBuilder.checkTreeDepth(expr.rhs, traversalAlgo);
             spliceValueLists(expr.rhs, false);
         }
         return expr;
@@ -9890,6 +9896,10 @@ public class SqlParser {
         pivotQueryColumnPool.clear();
         expressionParser.clear();
         expressionTreeBuilder.reset();
+        // each statement reads the limit, see CairoConfiguration.getSqlExpressionMaxDepth()
+        final int maxExpressionDepth = configuration.getSqlExpressionMaxDepth();
+        expressionParser.setMaxExpressionDepth(maxExpressionDepth);
+        expressionTreeBuilder.setMaxDepth(maxExpressionDepth);
         copyModelPool.clear();
         topLevelWithModel.clear();
         withScope = topLevelWithModel;

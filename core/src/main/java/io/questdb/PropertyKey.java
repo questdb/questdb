@@ -313,6 +313,7 @@ public enum PropertyKey implements ConfigPropertyKey {
     CAIRO_SQL_SUBSAMPLE_MAX_ROWS("cairo.sql.subsample.max.rows"),
     CAIRO_SQL_ANALYTIC_STORE_PAGE_SIZE("cairo.sql.analytic.store.page.size"),
     CAIRO_SQL_WINDOW_MAX_RECURSION("cairo.sql.window.max.recursion"),
+    CAIRO_SQL_EXPRESSION_MAX_DEPTH("cairo.sql.expression.max.depth"),
     CAIRO_SQL_WINDOW_STORE_PAGE_SIZE("cairo.sql.window.store.page.size"),
     CAIRO_SQL_ANALYTIC_STORE_MAX_PAGES("cairo.sql.analytic.store.max.pages"),
     CAIRO_SQL_WINDOW_STORE_MAX_PAGES("cairo.sql.window.store.max.pages"),

@@ -612,6 +612,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int sqlDistinctTimestampKeyCapacity;
     private final double sqlDistinctTimestampLoadFactor;
     private final int sqlExplainModelPoolCapacity;
+    private final int sqlExpressionMaxDepth;
     private final int sqlExpressionPoolCapacity;
     private final double sqlFastMapLoadFactor;
     private final long sqlGroupByAllocatorChunkSize;
@@ -1918,6 +1919,13 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.sqlCharacterStoreCapacity = getInt(properties, env, PropertyKey.CAIRO_CHARACTER_STORE_CAPACITY, 1024);
             this.sqlCharacterStoreSequencePoolCapacity = getInt(properties, env, PropertyKey.CAIRO_CHARACTER_STORE_SEQUENCE_POOL_CAPACITY, 64);
             this.sqlColumnPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_COLUMN_POOL_CAPACITY, 4096);
+            this.sqlExpressionMaxDepth = getInt(properties, env, PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 1000);
+            if (sqlExpressionMaxDepth < 1) {
+                throw new ServerConfigurationException(
+                        PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH.getPropertyPath()
+                                + " must be between 1 and " + Integer.MAX_VALUE
+                );
+            }
             this.sqlExpressionPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_EXPRESSION_POOL_CAPACITY, 8192);
             this.sqlFastMapLoadFactor = getDouble(properties, env, PropertyKey.CAIRO_FAST_MAP_LOAD_FACTOR, "0.7");
             this.sqlJoinContextPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_SQL_JOIN_CONTEXT_POOL_CAPACITY, 64);
@@ -5949,6 +5957,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public double getSqlDistinctTimestampLoadFactor() {
             return sqlDistinctTimestampLoadFactor;
+        }
+
+        @Override
+        public int getSqlExpressionMaxDepth() {
+            return sqlExpressionMaxDepth;
         }
 
         @Override

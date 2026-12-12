@@ -1098,6 +1098,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.pivot.column.pool.capacity\tQDB_CAIRO_SQL_PIVOT_COLUMN_POOL_CAPACITY\t8\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.pivot.max.produced.columns\tQDB_CAIRO_SQL_PIVOT_MAX_PRODUCED_COLUMNS\t5000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.max.recursion\tQDB_CAIRO_SQL_WINDOW_MAX_RECURSION\t128\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.expression.max.depth\tQDB_CAIRO_SQL_EXPRESSION_MAX_DEPTH\t1000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.cache.max.bytes\tQDB_CAIRO_SQL_WINDOW_CACHE_MAX_BYTES\t9223372036854775807\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.rowid.max.bytes\tQDB_CAIRO_SQL_WINDOW_ROWID_MAX_BYTES\t9223372036854775807\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.rowid.max.pages\tQDB_CAIRO_SQL_WINDOW_ROWID_MAX_PAGES\t2147483647\tdefault\tfalse\tfalse\n" +

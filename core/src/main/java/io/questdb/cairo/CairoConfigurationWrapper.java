@@ -1340,6 +1340,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public int getSqlExpressionMaxDepth() {
+        return getDelegate().getSqlExpressionMaxDepth();
+    }
+
+    @Override
     public int getSqlExpressionPoolCapacity() {
         return getDelegate().getSqlExpressionPoolCapacity();
     }

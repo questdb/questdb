@@ -299,6 +299,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(Integer.MAX_VALUE, configuration.getCairoConfiguration().getSqlJoinMetadataMaxResizes());
         Assert.assertEquals(64, configuration.getCairoConfiguration().getWindowColumnPoolCapacity());
         Assert.assertEquals(128, configuration.getCairoConfiguration().getSqlWindowMaxRecursion());
+        Assert.assertEquals(1000, configuration.getCairoConfiguration().getSqlExpressionMaxDepth());
         Assert.assertEquals(512 * 1024, configuration.getCairoConfiguration().getSqlWindowTreeKeyPageSize());
         Assert.assertEquals(Long.MAX_VALUE, configuration.getCairoConfiguration().getSqlWindowTreeKeyMaxBytes());
         Assert.assertEquals(1024 * 1024, configuration.getCairoConfiguration().getSqlWindowStorePageSize());
@@ -1904,6 +1905,23 @@ public class PropServerConfigurationTest {
         Properties properties = new Properties();
         properties.setProperty("http.text.max.required.delimiter.stddev", "abc");
         newPropServerConfiguration(properties);
+    }
+
+    @Test
+    public void testInvalidExpressionMaxDepth() throws Exception {
+        for (String value : new String[]{"0", "-1"}) {
+            final Properties properties = new Properties();
+            properties.setProperty("cairo.sql.expression.max.depth", value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail(value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "cairo.sql.expression.max.depth must be between 1 and 2147483647");
+            }
+        }
+        final Properties properties = new Properties();
+        properties.setProperty("cairo.sql.expression.max.depth", "1");
+        Assert.assertEquals(1, newPropServerConfiguration(properties).getCairoConfiguration().getSqlExpressionMaxDepth());
     }
 
     @Test

@@ -1286,6 +1286,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getSqlExpressionMaxDepth() {
+        return 1000;
+    }
+
+    @Override
     public int getSqlExpressionPoolCapacity() {
         return 8192;
     }

@@ -334,7 +334,7 @@ public class ConstantReassociationTest extends AbstractCairoTest {
         // call would keep that test green. The fold-cache state is the only thing that tells the two
         // apart, so it is what this test asserts.
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            ExpressionTreeBuilder listener = new ExpressionTreeBuilder();
+            ExpressionTreeBuilder listener = new ExpressionTreeBuilder(configuration.getSqlExpressionMaxDepth());
             compiler.testParseExpression("l in (1, 5_000_000_000, null)", listener);
             ExpressionNode node = listener.poll();
             assert node != null;
@@ -365,7 +365,7 @@ public class ConstantReassociationTest extends AbstractCairoTest {
         // fold. Without this the assertions above would also pass if reassociateConstants stopped
         // caching altogether.
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            ExpressionTreeBuilder listener = new ExpressionTreeBuilder();
+            ExpressionTreeBuilder listener = new ExpressionTreeBuilder(configuration.getSqlExpressionMaxDepth());
             compiler.testParseExpression("1 + 5_000_000_000", listener);
             ExpressionNode node = listener.poll();
             assert node != null;
@@ -486,7 +486,7 @@ public class ConstantReassociationTest extends AbstractCairoTest {
      */
     private void assertReassociation(String inputExpr, String expectedExpr) throws SqlException {
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            ExpressionTreeBuilder listener = new ExpressionTreeBuilder();
+            ExpressionTreeBuilder listener = new ExpressionTreeBuilder(configuration.getSqlExpressionMaxDepth());
             compiler.testParseExpression(inputExpr, listener);
             ExpressionNode node = listener.poll();
             assert node != null;
@@ -510,7 +510,7 @@ public class ConstantReassociationTest extends AbstractCairoTest {
      */
     private void assertReassociationNoOp(String inputExpr) throws SqlException {
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            ExpressionTreeBuilder listener = new ExpressionTreeBuilder();
+            ExpressionTreeBuilder listener = new ExpressionTreeBuilder(configuration.getSqlExpressionMaxDepth());
             compiler.testParseExpression(inputExpr, listener);
             ExpressionNode node = listener.poll();
             assert node != null;

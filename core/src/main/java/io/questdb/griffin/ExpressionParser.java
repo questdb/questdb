@@ -86,7 +86,7 @@ public class ExpressionParser {
     private final ObjStack<Scope> scopeStack = new ObjStack<>();
     private final OperatorRegistry shadowRegistry;
     private final SqlParser sqlParser;
-    private final WindowExprTreeBuilder windowExprTreeBuilder = new WindowExprTreeBuilder();
+    private final WindowExprTreeBuilder windowExprTreeBuilder;
     private final ObjectPool<WindowExpression> windowExpressionPool;
     // Gates the live-view-only ANCHOR clause. Off by default so a normal query
     // rejects ANCHOR instead of parsing and silently dropping it; SqlParser turns
@@ -101,7 +101,8 @@ public class ExpressionParser {
             SqlParser sqlParser,
             CharacterStore characterStore,
             ObjectPool<WindowExpression> windowExpressionPool,
-            IntStack paramCountStack
+            IntStack paramCountStack,
+            int maxExpressionDepth
     ) {
         this.activeRegistry = activeRegistry;
         this.shadowRegistry = shadowRegistry;
@@ -110,6 +111,7 @@ public class ExpressionParser {
         this.characterStore = characterStore;
         this.windowExpressionPool = windowExpressionPool;
         this.paramCountStack = paramCountStack;
+        this.windowExprTreeBuilder = new WindowExprTreeBuilder(maxExpressionDepth);
     }
 
     public static int extractGeoHashSuffix(int position, CharSequence tok) throws SqlException {
@@ -2693,6 +2695,10 @@ public class ExpressionParser {
         }
     }
 
+    void setMaxExpressionDepth(int maxExpressionDepth) {
+        windowExprTreeBuilder.maxDepth = maxExpressionDepth;
+    }
+
     /**
      * Parses an HH:MM time-of-day literal into microseconds since midnight.
      */
@@ -2726,8 +2732,15 @@ public class ExpressionParser {
      * Uses lhs/rhs for paramCount < 3, args for paramCount >= 3.
      */
     private static class WindowExprTreeBuilder implements ExpressionParserListener {
+        // the nesting depth of each node on the stack, see ExpressionTreeBuilder.checkDepth()
+        private final IntStack depthStack = new IntStack();
         private final ObjStack<ExpressionNode> stack = new ObjStack<>();
+        private int maxDepth;
         private boolean subQueryAllowed;
+
+        WindowExprTreeBuilder(int maxDepth) {
+            this.maxDepth = maxDepth;
+        }
 
         public ExpressionNode getResult() {
             return stack.peek();
@@ -2751,26 +2764,32 @@ public class ExpressionParser {
             }
 
             // Match ExpressionTreeBuilder's behavior exactly
+            int operandDepth = node.paramCount == 0 ? -1 : 0;
             switch (node.paramCount) {
                 case 0:
                     break;
                 case 1:
+                    operandDepth = Math.max(operandDepth, depthStack.pop());
                     node.rhs = stack.pop();
                     break;
                 case 2:
+                    operandDepth = Math.max(operandDepth, Math.max(depthStack.pop(), depthStack.pop()));
                     node.rhs = stack.pop();
                     node.lhs = stack.pop();
                     break;
                 default:
                     for (int i = 0; i < node.paramCount; i++) {
+                        operandDepth = Math.max(operandDepth, depthStack.pop());
                         node.args.add(stack.pop());
                     }
                     break;
             }
+            depthStack.push(ExpressionTreeBuilder.checkDepth(node.position, operandDepth, maxDepth));
             stack.push(node);
         }
 
         public void reset() {
+            depthStack.clear();
             stack.clear();
         }
     }
