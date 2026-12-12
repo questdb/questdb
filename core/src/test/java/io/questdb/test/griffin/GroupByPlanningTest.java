@@ -54,7 +54,7 @@ public class GroupByPlanningTest extends AbstractCairoTest {
                     assertQuery("SELECT count() + abs(abs((pg_catalog.pg_class()).oid)) AS z, abs((pg_catalog.pg_class()).oid) AS k FROM long_sequence(2)")
                             .expectSize().returns("z\tk\n1261\t1259\n");
                     assertQuery("SELECT (pg_catalog.pg_class()).oid AS k, count() + abs((pg_catalog.pg_class()).oid) + length(typeOf(x)) AS z FROM long_sequence(2)")
-                            .expectSize().returns("k\tz\n1259\t1265\n");
+                            .expectSize().returns("k\tz\n1259\t1264\n1259\t1264\n");
                     assertQuery("SELECT (pg_catalog.pg_class()).oid AS k, count() + abs((pg_catalog.pg_class()).oid + x) AS z FROM long_sequence(2) ORDER BY z")
                             .expectSize().returns("k\tz\n1259\t1261\n1259\t1262\n");
                 }
@@ -75,12 +75,11 @@ public class GroupByPlanningTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testNestedConstantFunctionKeepsEmptyAggregateRow() throws Exception {
+    public void testNestedConstantFunctionOfColumnKeepsNoRowOverNoRows() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
             assertQuery("SELECT count()+length(typeOf(k)) AS z,count() AS n FROM lp_group WHERE k=100")
-                    .noRandomAccess().expectSize()
-                    .returns("z\tn\n3\t0\n");
+                    .returns("z\tn\n");
         });
     }
 
@@ -169,7 +168,7 @@ public class GroupByPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT count()+1 AS n FROM lp_group WHERE k=100 ORDER BY length(typeOf(k))")
                     .returns("n\n");
             assertQuery("SELECT count() AS n FROM lp_group WHERE k=100 ORDER BY count()+length(typeOf(k))")
-                    .noRandomAccess().expectSize().returns("n\n0\n");
+                    .returns("n\n");
             assertQuery("SELECT coalesce(NULL::INT,99) AS z FROM lp_group WHERE k=100 ORDER BY count()")
                     .noRandomAccess().expectSize().returns("z\n99\n");
         });
@@ -189,10 +188,10 @@ public class GroupByPlanningTest extends AbstractCairoTest {
                     assertFactory(retained).withContext(sqlExecutionContext).noRandomAccess().expectSize()
                             .returns("z\tn\n99\t0\n");
                     try (RecordCursorFactory other = compiler.compile(
-                            "SELECT count()+length(typeOf(k)) AS z FROM lp_group", sqlExecutionContext
+                            "SELECT count()+length(typeOf(k)) AS z FROM lp_group ORDER BY z", sqlExecutionContext
                     ).getRecordCursorFactory()) {
-                        assertFactory(other).withContext(sqlExecutionContext).noRandomAccess().expectSize()
-                                .returns("z\n9\n");
+                        assertFactory(other).withContext(sqlExecutionContext).expectSize()
+                                .returns("z\n4\n4\n5\n5\n");
                     }
                     try {
                         compiler.compile("SELECT coalesce($1,99) AS z,count(),missing(k) FROM lp_group", sqlExecutionContext);
@@ -224,13 +223,13 @@ public class GroupByPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT count()+abs(k) AS z FROM nested_group ORDER BY z")
                     .expectSize().returns("z\n3\n3\n");
             assertQuery("SELECT count()+abs(k+length(typeOf(j))) AS z FROM nested_group ORDER BY z")
-                    .expectSize().returns("z\n4\n6\n");
+                    .expectSize().returns("z\n3\n3\n5\n5\n");
             assertQuery("SELECT count()+abs(k) AS z FROM nested_group ORDER BY count()+abs(k+length(typeOf(j)))")
-                    .expectSize().returns("z\n3\n3\n");
+                    .expectSize().returns("z\n2\n2\n2\n2\n");
             assertQuery("SELECT count()+abs(k+length(typeOf(j))) AS z FROM nested_group WHERE k=100")
                     .expectSize().returns("z\n");
             assertQuery("SELECT count() AS n FROM (SELECT count()+coalesce(rnd_int(),length(typeOf(k))) AS z FROM nested_group WHERE k=100)")
-                    .noRandomAccess().expectSize().returns("n\n1\n");
+                    .noRandomAccess().expectSize().returns("n\n0\n");
         });
     }
 
@@ -239,11 +238,11 @@ public class GroupByPlanningTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createRows();
             assertQuery("SELECT coalesce(sum(k),length(typeOf(k)),99) AS z FROM lp_group WHERE k=100")
-                    .noRandomAccess().expectSize().returns("z\n3\n");
-            assertQuery("SELECT coalesce(sum(k),length(typeOf(k)),99) AS z FROM lp_group")
-                    .noRandomAccess().expectSize().returns("z\n9\n");
-            assertQuery("SELECT count()+length(typeOf(k)) AS z,count() AS n FROM lp_group")
-                    .noRandomAccess().expectSize().returns("z\tn\n9\t6\n");
+                    .returns("z\n");
+            assertQuery("SELECT coalesce(sum(k),length(typeOf(k)),99) AS z FROM lp_group ORDER BY z")
+                    .expectSize().returns("z\n2\n3\n3\n4\n");
+            assertQuery("SELECT count()+length(typeOf(k)) AS z,count() AS n FROM lp_group ORDER BY z,n")
+                    .expectSize().returns("z\tn\n4\t1\n4\t1\n5\t2\n5\t2\n");
         });
     }
 
@@ -255,14 +254,14 @@ public class GroupByPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT count()+abs(t.k) AS z FROM nested_group t ORDER BY z")
                     .expectSize().returns("z\n3\n3\n");
             assertQuery("SELECT count()+abs(t.k+length(typeOf(t.j))) AS z FROM nested_group t ORDER BY z")
-                    .expectSize().returns("z\n4\n6\n");
+                    .expectSize().returns("z\n3\n3\n5\n5\n");
             assertQuery("""
                     SELECT o.k,s.z FROM nested_group o
                     LEFT JOIN LATERAL (
                         SELECT count()+abs(o.k)+length(typeOf(i.j)) AS z FROM nested_group i WHERE i.k=o.k
                     ) s ON true ORDER BY o.k
                     """)
-                    .returns("k\tz\n-1\t6\n-1\t6\n1\t6\n1\t6\n");
+                    .returns("k\tz\n-1\t5\n-1\t5\n-1\t5\n-1\t5\n1\t5\n1\t5\n1\t5\n1\t5\n");
             assertQuery("SELECT typeOf(k) AS t,count()+length(typeOf((SELECT 1))) AS n FROM nested_group WHERE k=100")
                     .returns("t\tn\n");
         });

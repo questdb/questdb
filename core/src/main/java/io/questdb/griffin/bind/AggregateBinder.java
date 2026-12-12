@@ -348,6 +348,18 @@ final class AggregateBinder implements Mutable {
      * Adds the SAMPLE BY bucket as the next grouping key, under the name of the select expression at
      * {@code timestampIndex}, or of the timestamp when -1.
      */
+    // keys the groups by a column that the non-aggregate part of an expression mixing aggregates reads
+    private void addNestedGroupingColumn(int columnId, QueryModel model, QueryModel source, GroupingPlan aggregate, SqlExecutionContext context)
+            throws SqlException {
+        final BindScope.AggregateScope agg = ctx.scope().aggregate();
+        if (agg.columnMappings.get(columnId) < 0) {
+            final ExpressionNode spelling = columnSpellings.get(columnId);
+            addGroupingExpression(spelling, model, source, aggregate, context);
+            final int index = findGroupingExpression(spelling, source, aggregate);
+            agg.columnMappings.put(columnId, aggregate.getOutput().getColumnId(index));
+        }
+    }
+
     private void addSampleByBucket(QueryModel model, QueryModel source, GroupingPlan aggregate, BoundExpression bucket, int timestampIndex) {
         final BindScope scope = ctx.scope();
         final BindScope.AggregateScope agg = scope.aggregate();
@@ -902,6 +914,7 @@ final class AggregateBinder implements Mutable {
             if (!isConstantGroupingExpression(expression)) {
                 final OutputSchema bindingScope = groupingScope(ctx, aggregate);
                 final BindScope.CursorScope cursor = scope.cursorOrNull();
+                final int foldedReferenceCount = ctx.functionBinder.getFoldedReferences().size();
                 final BoundExpression bound = cursor != null && cursor.nodes.size() > 0
                         ? ctx.functionBinder.bindValue(expression, bindingScope, sourceAlias(source), cursor.nodes, cursor.columns, context)
                         : ctx.functionBinder.bindValue(expression, bindingScope, sourceAlias(source), context);
@@ -909,6 +922,14 @@ final class AggregateBinder implements Mutable {
                 collectColumnSpellings(expression, bindingScope, sourceAlias(source));
                 agg.columnMappings.clear();
                 collectNestedGroupingColumns(bound, model, source, aggregate, context);
+                // A column the expression reads groups the rows even when a fold drops it from the bound expression.
+                final LongList foldedReferences = ctx.functionBinder.getFoldedReferences();
+                for (int i = foldedReferenceCount, n = foldedReferences.size(); i < n; i++) {
+                    final int columnId = Numbers.decodeHighInt(foldedReferences.getQuick(i));
+                    if (bindingScope.getColumnIndexById(columnId) >= 0 && columnSpellings.get(columnId) != null) {
+                        addNestedGroupingColumn(columnId, model, source, aggregate, context);
+                    }
+                }
                 agg.projectionExpressions.put(expression, ctx.expressionRewriter.remapColumns(bound, agg.columnMappings));
                 columnSpellings.clear();
             }
@@ -935,14 +956,8 @@ final class AggregateBinder implements Mutable {
                 collectNestedGroupingColumns(call.argumentAt(i), model, source, aggregate, context);
             }
         } else if (expression instanceof ColumnExpression || expression instanceof OuterColumnExpression) {
-            final int columnId = expression instanceof ColumnExpression column ? column.getColumnId() : ((OuterColumnExpression) expression).getColumnId();
-            final BindScope.AggregateScope agg = ctx.scope().aggregate();
-            if (agg.columnMappings.get(columnId) < 0) {
-                final ExpressionNode spelling = columnSpellings.get(columnId);
-                addGroupingExpression(spelling, model, source, aggregate, context);
-                final int index = findGroupingExpression(spelling, source, aggregate);
-                agg.columnMappings.put(columnId, aggregate.getOutput().getColumnId(index));
-            }
+            addNestedGroupingColumn(expression instanceof ColumnExpression column ? column.getColumnId() : ((OuterColumnExpression) expression).getColumnId(),
+                    model, source, aggregate, context);
         }
     }
 

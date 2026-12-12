@@ -3447,6 +3447,56 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImplicitGroupByFoldedColumnReadMixedWithAggregates() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, j INT)");
+            execute("INSERT INTO t VALUES (1, 1), (1, 2), (2, 3), (2, 4), (NULL, 5), (3, 6)");
+            // length(typeOf(k)) folds to 3 but reads k outside an aggregate, so k keys the groups, as GROUP BY k would:
+            // no group over no rows, and groups of 2, 2, 1 and 1 rows over the table
+            for (String input : new String[]{"t WHERE k = 100", "t WHERE false"}) {
+                assertQuery("SELECT count() n FROM " + input + " ORDER BY count() + length(typeOf(k))")
+                        .returns("n\n");
+                assertQuery("SELECT count() + length(typeOf(k)) n FROM " + input)
+                        .returns("n\n");
+                assertQuery("SELECT n FROM (SELECT count() n, count() + length(typeOf(k)) m FROM " + input + ") WHERE m > 4")
+                        .returns("n\n");
+            }
+            assertQuery("SELECT count() n FROM t ORDER BY count() + length(typeOf(k))")
+                    .expectSize()
+                    .returns("""
+                            n
+                            1
+                            1
+                            2
+                            2
+                            """);
+            assertQuery("SELECT count() + length(typeOf(k)) n FROM t ORDER BY n")
+                    .expectSize()
+                    .returns("""
+                            n
+                            4
+                            4
+                            5
+                            5
+                            """);
+            assertQuery("SELECT n FROM (SELECT count() n, count() + length(typeOf(k)) m FROM t) WHERE m > 4 ORDER BY n")
+                    .returns("""
+                            n
+                            2
+                            2
+                            """);
+            // a part that reads no column stays a constant: one row over no rows
+            assertQuery("SELECT coalesce(NULL::INT, 99) + count() n FROM t WHERE k = 100")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            n
+                            99
+                            """);
+        });
+    }
+
+    @Test
     public void testImplicitGroupByKeyFoldedFromColumnStaysKey() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE empty_t (c1 INT, k SYMBOL)");
