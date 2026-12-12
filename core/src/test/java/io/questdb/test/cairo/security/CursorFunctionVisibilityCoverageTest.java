@@ -114,6 +114,7 @@ public class CursorFunctionVisibilityCoverageTest extends AbstractCairoTest {
             "io.questdb.griffin.engine.functions.table.ParquetScanFunctionFactory",
             "io.questdb.griffin.engine.functions.table.ReadParquetFunctionFactory",
             "io.questdb.griffin.engine.functions.table.TableWriterMetricsFunctionFactory",
+            "io.questdb.griffin.engine.functions.test.TestFiberSleepFunctionFactory",
             "io.questdb.griffin.engine.functions.test.TestOwnerCountingFunctionFactory",
             "io.questdb.griffin.engine.functions.test.TestTableReferenceOutOfDateFunctionFactory"
     );

@@ -13897,10 +13897,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         : null;
                 final LiveViewWindowStatePlan windowStatePlan = lvCompile
                         ? LiveViewCheckpointFunctionCompiler.windowStatePlan(
-                                functions,
-                                anchorableWindowFunctions,
-                                baseMetadata
-                        )
+                        functions,
+                        anchorableWindowFunctions,
+                        baseMetadata
+                )
                         : null;
                 final RecordCursorFactory windowBase = base;
                 final ObjList<Function> windowFunctions = functions;
