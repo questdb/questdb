@@ -209,6 +209,60 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByCalendarAtRangeEnds() throws Exception {
+        final long micro = 1_000_000L;
+        final long nano = 1_000_000_000L;
+        final long minMicros = Long.MIN_VALUE + 1;
+        final long maxMicros = Long.MAX_VALUE;
+        // the first year of the range ends 294247-01-10 for micros and 2262-04-11 for nanos, and starts
+        // -290308-12-21 for micros and 1677-09-21 for nanos, so the bucket of the smallest value starts below it
+        assertSampleBy("TIMESTAMP", new long[]{dayStart(294_246, 11, 15, micro), maxMicros}, "1M", new String[]{
+                dayStart(294_246, 11, 1, micro) + "\t1",
+                dayStart(294_246, 12, 1, micro) + "\tnull",
+                dayStart(294_247, 1, 1, micro) + "\t2"
+        });
+        assertSampleBy("TIMESTAMP", new long[]{minMicros, dayStart(-290_307, 2, 15, micro)}, "1M", new String[]{
+                "null\t1",
+                dayStart(-290_307, 2, 1, micro) + "\t2"
+        });
+        assertSampleBy("TIMESTAMP_NS", new long[]{dayStart(2260, 6, 1, nano), Long.MAX_VALUE}, "1y", new String[]{
+                dayStart(2260, 1, 1, nano) + "\t1",
+                dayStart(2261, 1, 1, nano) + "\tnull",
+                dayStart(2262, 1, 1, nano) + "\t2"
+        });
+        assertSampleBy("TIMESTAMP_NS", new long[]{Long.MIN_VALUE + 1, dayStart(1679, 6, 1, nano)}, "1y", new String[]{
+                "null\t1",
+                dayStart(1679, 1, 1, nano) + "\t2"
+        });
+        assertSampleBy("TIMESTAMP_NS", new long[]{Long.MIN_VALUE + 1, Long.MIN_VALUE + 2 * 86_400 * nano}, "1d", new String[]{
+                "null\t1",
+                dayStart(1677, 9, 23, nano) + "\t2"
+        });
+    }
+
+    @Test
+    public void testSampleByTimeZoneAtRangeEnds() throws Exception {
+        final long hour = 3_600_000_000L;
+        // +05:00 moves the local time of MAX - 3h past the range, so it joins the last local hour of the range,
+        // 294247-01-10T04:00 local or 294247-01-09T23:00Z; MAX - 7h reads 02:00:54 local and floors to 21:00Z
+        final long lastLocalHour = Long.MAX_VALUE - Long.MAX_VALUE % hour;
+        assertSampleBy("TIMESTAMP", new long[]{Long.MAX_VALUE - 7 * hour, Long.MAX_VALUE - 3 * hour}, "1h ALIGN TO CALENDAR TIME ZONE '+05:00'",
+                new String[]{
+                        (lastLocalHour - 7 * hour) + "\t1",
+                        (lastLocalHour - 6 * hour) + "\tnull",
+                        (lastLocalHour - 5 * hour) + "\t2"
+                });
+        // -05:00 moves the local time of MIN + 1 below the range, so its bucket is NULL; MIN + 7h reads MIN + 2h
+        // local, one hour after the first local hour of the range
+        final long firstLocalHour = Long.MIN_VALUE + 1 - Math.floorMod(Long.MIN_VALUE + 1, hour) + hour;
+        assertSampleBy("TIMESTAMP", new long[]{Long.MIN_VALUE + 1, Long.MIN_VALUE + 7 * hour}, "1h ALIGN TO CALENDAR TIME ZONE '-05:00'",
+                new String[]{
+                        "null\t1",
+                        (firstLocalHour + 6 * hour) + "\t2"
+                });
+    }
+
+    @Test
     public void testSampleByOverRangeEnds() throws Exception {
         assertMemoryLeak(() -> {
             execute("""
@@ -291,6 +345,10 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
         final BigInteger width = big(width(unit, perSecond));
         final BigInteger origin = big(unit == 'w' ? -3 * 86_400 * perSecond : 0);
         return saturate(gridFloor(big(x), origin, width).add(width));
+    }
+
+    private static long dayStart(int year, int month, int day, long perSecond) {
+        return LocalDate.of(year, month, day).toEpochDay() * 86_400 * perSecond;
     }
 
     private static BigInteger dayStart(LocalDate date, long perSecond) {
@@ -505,6 +563,30 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
                 Assert.fail(expression + ", nano: " + isNano + " decreases from " + actual[i - 1] + " to " + actual[i] + " at " + PROBES[i]);
             }
         }
+    }
+
+    private void assertSampleBy(String type, long[] values, String sampleBy, String[] filledRows) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("DROP TABLE IF EXISTS ends");
+            execute("CREATE TABLE ends AS (SELECT (" + values[0] + "L)::" + type + " ts, 1 v UNION ALL SELECT (" + values[1] + "L)::" + type + " ts, 2 v)");
+            final StringBuilder filled = new StringBuilder("t\ts\n");
+            final StringBuilder unfilled = new StringBuilder("t\ts\n");
+            for (String row : filledRows) {
+                filled.append(row).append('\n');
+                if (!row.endsWith("\tnull")) {
+                    unfilled.append(row).append('\n');
+                }
+            }
+            final String query = "SELECT ts::LONG t, s FROM (SELECT ts, sum(v) s FROM (SELECT * FROM ends ORDER BY ts) TIMESTAMP(ts) SAMPLE BY " + sampleBy;
+            assertQuery(query + ")").noLeakCheck().noRandomAccess().returns(unfilled);
+            final String fillQuery = query.replace(" ALIGN", " FILL(NULL) ALIGN") + (sampleBy.contains("ALIGN") ? ")" : " FILL(NULL))");
+            if (filledRows[0].startsWith("null")) {
+                // a filled grid has no place for a bucket that starts below the range
+                assertExceptionNoLeakCheck(fillQuery, 0, "SAMPLE BY FILL bucket starts below the smallest timestamp");
+            } else {
+                assertQuery(fillQuery).noLeakCheck().noRandomAccess().returns(filled);
+            }
+        });
     }
 
     private void prepareProbes(boolean isNano) throws Exception {

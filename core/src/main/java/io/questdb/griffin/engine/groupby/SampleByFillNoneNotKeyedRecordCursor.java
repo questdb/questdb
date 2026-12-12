@@ -32,6 +32,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.CommonUtils;
 
 class SampleByFillNoneNotKeyedRecordCursor extends AbstractVirtualRecordSampleByCursor implements SampleByFillSource {
     private final SimpleMapValue value;
@@ -89,7 +90,7 @@ class SampleByFillNoneNotKeyedRecordCursor extends AbstractVirtualRecordSampleBy
      */
     public long nextRowAndPeek() {
         notKeyedLoop(value);
-        return baseRecord != null ? localEpoch - tzOffset : Numbers.LONG_NULL;
+        return baseRecord != null ? CommonUtils.shiftWithinRange(localEpoch, -tzOffset) : Numbers.LONG_NULL;
     }
 
     @Override
@@ -104,7 +105,7 @@ class SampleByFillNoneNotKeyedRecordCursor extends AbstractVirtualRecordSampleBy
         if (initTimestamps()) {
             throw nullTimestampException();
         }
-        return baseRecord != null ? localEpoch - tzOffset : Numbers.LONG_NULL;
+        return baseRecord != null ? bucketLabel(localEpoch) : Numbers.LONG_NULL;
     }
 
     @Override

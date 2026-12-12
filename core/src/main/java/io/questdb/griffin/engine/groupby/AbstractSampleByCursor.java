@@ -138,7 +138,7 @@ public abstract class AbstractSampleByCursor implements NoRandomAccessRecordCurs
 
     // SampleByFactoryGenerator hands sub-day strides their FROM in UTC and longer strides in local time.
     protected long localBound(long timestamp) {
-        return CommonUtils.isSubDayUnit(samplingIntervalUnit) ? timestamp + tzOffset : timestamp;
+        return CommonUtils.isSubDayUnit(samplingIntervalUnit) ? CommonUtils.shiftWithinRange(timestamp, tzOffset) : timestamp;
     }
 
     protected long localFrom(long from) {

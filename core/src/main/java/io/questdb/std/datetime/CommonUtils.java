@@ -306,8 +306,11 @@ public class CommonUtils {
      * the line falls in a spring-forward gap, and its first occurrence when a fall-back repeats it.
      */
     public static long floorLocalToUtc(TimeZoneRules tzRules, long localGridLine, char unit) {
+        if (localGridLine == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
         if (isSubDayUnit(unit)) {
-            return localGridLine - tzRules.getStandardOffset();
+            return shiftWithinRange(localGridLine, -tzRules.getStandardOffset());
         }
         return tzRules.getFirstInstantAtOrAfter(localGridLine);
     }
@@ -345,7 +348,7 @@ public class CommonUtils {
      */
     public static long floorUtcToLocal(TimeZoneRules tzRules, long utcTimestamp, char unit) {
         if (isSubDayUnit(unit)) {
-            return utcTimestamp + tzRules.getStandardOffset();
+            return shiftWithinRange(utcTimestamp, tzRules.getStandardOffset());
         }
         return tzRules.getWallClockHighWater(utcTimestamp);
     }
@@ -644,6 +647,21 @@ public class CommonUtils {
             case '-' -> 1;
             default -> throw NumericException.instance();
         };
+    }
+
+    /**
+     * Returns {@code value + shift}: NULL for a NULL value and where the sum lies below the smallest non-NULL value,
+     * and {@link Long#MAX_VALUE} where it lies beyond it, so the shift never wraps.
+     */
+    public static long shiftWithinRange(long value, long shift) {
+        if (value == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+        final long sum = value + shift;
+        if (((value ^ sum) & (shift ^ sum)) < 0) {
+            return shift < 0 ? Numbers.LONG_NULL : Long.MAX_VALUE;
+        }
+        return sum;
     }
 
     public static int tenPow(int i) throws NumericException {

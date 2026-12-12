@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.groupby;
 
+import io.questdb.std.Numbers;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
@@ -58,6 +59,10 @@ public class SimpleTimestampSampler implements TimestampSampler {
 
     @Override
     public long nextTimestamp(long timestamp) {
+        // the bucket after the NULL bucket, which starts below the smallest timestamp, starts at the first grid line
+        if (timestamp == Numbers.LONG_NULL) {
+            return round(Long.MIN_VALUE + bucket);
+        }
         try {
             return Math.addExact(timestamp, bucket);
         } catch (ArithmeticException e) {
@@ -67,6 +72,9 @@ public class SimpleTimestampSampler implements TimestampSampler {
 
     @Override
     public long nextTimestamp(long timestamp, long numSteps) {
+        if (timestamp == Numbers.LONG_NULL && numSteps > 0) {
+            return nextTimestamp(nextTimestamp(timestamp), numSteps - 1);
+        }
         try {
             return Math.addExact(timestamp, Math.multiplyExact(numSteps, bucket));
         } catch (ArithmeticException e) {
@@ -76,7 +84,7 @@ public class SimpleTimestampSampler implements TimestampSampler {
 
     @Override
     public long previousTimestamp(long timestamp) {
-        return timestamp - bucket;
+        return CommonUtils.floorWithRemainder(timestamp, bucket);
     }
 
     @Override

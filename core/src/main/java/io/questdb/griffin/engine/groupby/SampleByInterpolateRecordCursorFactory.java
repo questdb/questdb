@@ -718,7 +718,7 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
             gridSampler = sampler;
             timezoneOffset = tzOffset;
             if (from != Long.MIN_VALUE && CommonUtils.isSubDayUnit(samplingIntervalUnit)) {
-                from = rules == null ? from - tzOffset : timestampDriver.toUTC(from, rules);
+                from = rules == null ? CommonUtils.shiftWithinRange(from, -tzOffset) : timestampDriver.toUTC(from, rules);
                 timezoneOffset = 0;
             } else if (rules != null && (CommonUtils.isSubDayUnit(samplingIntervalUnit) || rules.hasFixedOffset())) {
                 timezoneOffset = rules.getStandardOffset();
@@ -829,11 +829,11 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
         }
 
         private long nextTimestamp(long timestamp) {
-            final long nextLocal = gridSampler.nextTimestamp(timestamp + timezoneOffset);
+            final long nextLocal = gridSampler.nextTimestamp(CommonUtils.shiftWithinRange(timestamp, timezoneOffset));
             if (nextLocal == Long.MAX_VALUE) {
                 return Long.MAX_VALUE;
             }
-            final long next = nextLocal - timezoneOffset;
+            final long next = CommonUtils.shiftWithinRange(nextLocal, -timezoneOffset);
             return next > timestamp ? next : Long.MAX_VALUE;
         }
 
@@ -874,7 +874,7 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
         }
 
         private long round(long timestamp) {
-            return gridSampler.round(timestamp + timezoneOffset) - timezoneOffset;
+            return CommonUtils.shiftWithinRange(gridSampler.round(CommonUtils.shiftWithinRange(timestamp, timezoneOffset)), -timezoneOffset);
         }
 
         private int rowKeyCount(long bucket) {

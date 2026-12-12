@@ -290,10 +290,10 @@ class SampleByFillNoneRecordCursor extends AbstractVirtualRecordSampleByCursor i
     public long peekNextTimestamp() {
         initTimestamps();
         if (bucketRowsLeft > 0) {
-            return sampleLocalEpoch - tzOffset;
+            return bucketLabel(sampleLocalEpoch);
         }
         // The next bucket is not computed yet, so the latest row of every key stays readable.
-        return baseRecord != null ? localEpoch - tzOffset : Numbers.LONG_NULL;
+        return baseRecord != null ? bucketLabel(localEpoch) : Numbers.LONG_NULL;
     }
 
     /**

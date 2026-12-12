@@ -41,6 +41,7 @@ import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.CommonUtils;
 
 public abstract class AbstractNoRecordSampleByCursor extends AbstractSampleByCursor {
     protected final ObjList<GroupByFunction> groupByFunctions;
@@ -59,6 +60,10 @@ public abstract class AbstractNoRecordSampleByCursor extends AbstractSampleByCur
     private boolean isNotKeyedLoopInitialized;
     private long rowId;
     private long topLocalEpoch;
+
+    static CairoException bucketBelowRangeException() {
+        return CairoException.nonCritical().put("SAMPLE BY FILL bucket starts below the smallest timestamp");
+    }
 
     static CairoException nullTimestampException() {
         return CairoException.nonCritical().put("SAMPLE BY designated timestamp cannot be NULL");
@@ -182,8 +187,20 @@ public abstract class AbstractNoRecordSampleByCursor extends AbstractSampleByCur
         throw nullTimestampException();
     }
 
+    /**
+     * The UTC label of a bucket for a FILL, which reads NULL as the end of the rows: a bucket that starts below the
+     * smallest timestamp has no place on the filled grid.
+     */
+    protected long bucketLabel(long localEpoch) {
+        final long label = CommonUtils.shiftWithinRange(localEpoch, -tzOffset);
+        if (label == Numbers.LONG_NULL) {
+            throw bucketBelowRangeException();
+        }
+        return label;
+    }
+
     protected long getBaseRecordTimestamp() {
-        return baseRecord.getTimestamp(timestampIndex) + tzOffset;
+        return CommonUtils.shiftWithinRange(baseRecord.getTimestamp(timestampIndex), tzOffset);
     }
 
     /**
@@ -222,9 +239,9 @@ public abstract class AbstractNoRecordSampleByCursor extends AbstractSampleByCur
         if (from != Long.MIN_VALUE) {
             // the top epoch is the bucket of FROM
             topLocalEpoch = calendarBucket(timestampSampler.localAnchorAsUtc(localFrom(from)));
-            localEpoch = calendarBucket(timestamp + tzOffset);
+            localEpoch = calendarBucket(CommonUtils.shiftWithinRange(timestamp, tzOffset));
         } else {
-            topLocalEpoch = localEpoch = timestampSampler.round(timestamp + tzOffset);
+            topLocalEpoch = localEpoch = timestampSampler.round(CommonUtils.shiftWithinRange(timestamp, tzOffset));
         }
         sampleLocalEpoch = nextSampleLocalEpoch = topLocalEpoch;
         if (hasNullBucket) {
@@ -288,9 +305,9 @@ public abstract class AbstractNoRecordSampleByCursor extends AbstractSampleByCur
         return false;
     }
 
-    // TimestampFunc subtracts tzOffset, and the wrapped difference is NULL whatever the offset
+    // TimestampFunc keeps NULL when it shifts the label back by tzOffset
     private void setNullBucketLabel() {
-        sampleLocalEpoch = Numbers.LONG_NULL + tzOffset;
+        sampleLocalEpoch = Numbers.LONG_NULL;
     }
 
     protected class TimestampFunc extends TimestampFunction implements Function {
@@ -301,7 +318,7 @@ public abstract class AbstractNoRecordSampleByCursor extends AbstractSampleByCur
 
         @Override
         public long getTimestamp(Record rec) {
-            return sampleLocalEpoch - tzOffset;
+            return CommonUtils.shiftWithinRange(sampleLocalEpoch, -tzOffset);
         }
 
         @Override

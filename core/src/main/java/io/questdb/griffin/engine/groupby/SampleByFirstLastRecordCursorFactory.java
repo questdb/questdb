@@ -64,6 +64,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.CommonUtils;
 import org.jetbrains.annotations.NotNull;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
@@ -419,7 +420,7 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
         public long getNextTimestamp() {
             localEpoch = timestampSampler.nextTimestamp(localEpoch);
-            return localEpoch - tzOffset;
+            return CommonUtils.shiftWithinRange(localEpoch, -tzOffset);
         }
 
         @Override
@@ -465,15 +466,15 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
         public long startFrom(long timestamp) {
             // Skip initialization if timestamp is the same as last returned
-            if (!initialized || timestamp != localEpoch - tzOffset) {
+            if (!initialized || timestamp != CommonUtils.shiftWithinRange(localEpoch, -tzOffset)) {
                 if (isCalendarAligned()) {
-                    localEpoch = calendarBucket(timestamp + tzOffset);
+                    localEpoch = calendarBucket(CommonUtils.shiftWithinRange(timestamp, tzOffset));
                 } else {
-                    localEpoch = timestamp + tzOffset;
+                    localEpoch = CommonUtils.shiftWithinRange(timestamp, tzOffset);
                 }
                 initialized = true;
             }
-            return localEpoch - tzOffset;
+            return CommonUtils.shiftWithinRange(localEpoch, -tzOffset);
         }
 
         @Override

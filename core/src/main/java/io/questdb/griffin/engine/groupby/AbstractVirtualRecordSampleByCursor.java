@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.VirtualRecordNoRowid;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.CommonUtils;
 
 public abstract class AbstractVirtualRecordSampleByCursor extends AbstractNoRecordSampleByCursor {
     protected final VirtualRecord record;
@@ -104,6 +105,6 @@ public abstract class AbstractVirtualRecordSampleByCursor extends AbstractNoReco
     }
 
     public void setGapTimestamp(long timestamp) {
-        sampleLocalEpoch = timestamp + tzOffset;
+        sampleLocalEpoch = CommonUtils.shiftWithinRange(timestamp, tzOffset);
     }
 }
