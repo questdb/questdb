@@ -37,7 +37,6 @@ import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
@@ -174,28 +173,6 @@ final class JoinOrdering implements OptimiserPass {
     }
 
     /**
-     * True when the plan, one that can pass its input's order on, designates the designated timestamp of its input at
-     * {@code inputIndex} as its own: a filter, a LIMIT and a DISTINCT keep their input's designation, a projection
-     * keeps it when its designated column reads it, an EXCEPT or INTERSECT designates the one of its left input and a
-     * join the one of its first input.
-     */
-    private static boolean isTimestampForwarded(LogicalPlan plan, int inputIndex, LogicalPlan input) {
-        final OutputSchema output = plan.getOutput();
-        final OutputSchema source = input.getOutput();
-        if (output.getTimestampIndex() < 0 || source.getTimestampIndex() < 0) {
-            return false;
-        }
-        return switch (plan) {
-            case FilterPlan _, LimitPlan _, DistinctPlan _ -> true;
-            case ProjectPlan project ->
-                    project.getExpressions().getQuick(output.getTimestampIndex()) instanceof ColumnExpression column
-                            && column.getColumnId() == source.getTimestampColumnId();
-            case SetOperationPlan _, JoinPlan _ -> inputIndex == 0;
-            default -> false;
-        };
-    }
-
-    /**
      * The ordered position of the input, -1 for none.
      */
     private static int orderedPosition(JoinPlan join, int input) {
@@ -283,7 +260,7 @@ final class JoinOrdering implements OptimiserPass {
      * one it forwarded.
      */
     private void orderInputJoins(LogicalPlan plan, int inputIndex, LogicalPlan input, boolean isTimestampRequired) throws SqlException {
-        final boolean isForwarded = isTimestampForwarded(plan, inputIndex, input);
+        final boolean isForwarded = LogicalPlans.isTimestampForwarded(plan, inputIndex, input.getOutput().getTimestampColumnId());
         orderJoins(input, isInputTimestampRequired(plan, inputIndex, isTimestampRequired));
         if (isForwarded && input.getOutput().getTimestampIndex() < 0) {
             plan.getOutput().setTimestampIndex(-1);

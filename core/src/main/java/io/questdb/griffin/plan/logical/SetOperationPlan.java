@@ -66,6 +66,15 @@ public final class SetOperationPlan extends LogicalPlan {
     }
 
     /**
+     * The index of the output column the operation designates: the left branch's designated timestamp for EXCEPT and
+     * INTERSECT, which emit a subset of the left branch's rows in its order, unless they cast the branches; -1 for a
+     * UNION and for a cast.
+     */
+    public int derivedTimestampIndex() {
+        return operation.isUnion() || isCastRequired ? -1 : left.getOutput().getTimestampIndex();
+    }
+
+    /**
      * The type of each output column after the branches are cast, see {@link #isCastRequired()}: the type a UNION
      * restores as SYMBOL is the STRING it casts to, and without casts each type is the left branch's.
      */

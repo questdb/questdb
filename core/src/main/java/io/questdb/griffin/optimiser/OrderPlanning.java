@@ -448,11 +448,16 @@ final class OrderPlanning implements OptimiserPass {
             case AggregatePlan aggregate when aggregate == resortedAggregate && LogicalPlans.isAggregateOrderIndependent(aggregate) ->
                     replaceReorderedInput(aggregate, reordering.isReordered() ? Reordering.RESORTED : Reordering.NONE, isTimestampRead,
                             resortedAggregate);
-            case SetOperationPlan _ -> {
+            case SetOperationPlan operation -> {
+                final int previousTimestampId = operation.getLeft().getOutput().getTimestampColumnId();
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
                     final LogicalPlan input = plan.inputAt(i);
-                    plan.replaceInput(input, removeReorderedSorts0(input, reordering.isReordered() ? Reordering.SET_BRANCH : Reordering.NONE,
-                            isTimestampRead, resortedAggregate));
+                    final Reordering branchReordering = i == 0 && !operation.getOperation().isUnion() ? reordering
+                            : reordering.isReordered() ? Reordering.SET_BRANCH : Reordering.NONE;
+                    plan.replaceInput(input, removeReorderedSorts0(input, branchReordering, isTimestampRead, resortedAggregate));
+                }
+                if (operation.getLeft().getOutput().getTimestampColumnId() != previousTimestampId) {
+                    operation.getOutput().setTimestampIndex(operation.derivedTimestampIndex());
                 }
             }
             default -> {
@@ -465,16 +470,25 @@ final class OrderPlanning implements OptimiserPass {
         return plan;
     }
 
+    /**
+     * Replaces the input of the plan with the one {@link #removeReorderedSorts0} leaves, and designates the input's new
+     * timestamp where the plan designated none or forwarded the input's previous one, see
+     * {@link LogicalPlans#isTimestampForwarded}: a projection designates the column that selects it, none when it
+     * selects none, unless it declares its own, and a window designates it.
+     */
     private void replaceReorderedInput(LogicalPlan plan, Reordering reordering, boolean isTimestampRead, AggregatePlan resortedAggregate) {
         final int previousTimestampId = plan.inputAt(0).getOutput().getTimestampColumnId();
+        final boolean isForwarded = LogicalPlans.isTimestampForwarded(plan, 0, previousTimestampId);
         final LogicalPlan replacement = removeReorderedSorts0(plan.inputAt(0), reordering, isTimestampRead, resortedAggregate);
         plan.replaceInput(0, replacement);
         final int timestampId = replacement.getOutput().getTimestampColumnId();
-        if (timestampId == previousTimestampId || plan.getOutput().getTimestampIndex() >= 0) {
+        if (timestampId == previousTimestampId || plan.getOutput().getTimestampIndex() >= 0 && !isForwarded) {
             return;
         }
         if (plan instanceof ProjectPlan project) {
-            project.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(project, timestampId));
+            if (!project.hasTimestampDeclaration()) {
+                project.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(project, timestampId));
+            }
         } else if (plan instanceof WindowPlan) {
             plan.getOutput().setTimestampColumnId(timestampId);
         }
@@ -875,7 +889,8 @@ final class OrderPlanning implements OptimiserPass {
          */
         RESORTED,
         /**
-         * The consumer is a set operation, whose branch order never survives.
+         * The consumer is a set operation that does not keep the order of the branch: either branch of a UNION and
+         * the right branch of EXCEPT and INTERSECT, which read it as a set.
          */
         SET_BRANCH;
 

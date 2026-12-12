@@ -24,8 +24,14 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class OrderPlanningTest extends AbstractCairoTest {
@@ -1080,6 +1086,68 @@ public class OrderPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowAndProjectionDropTimestampTheirInputLoses() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_a (ts TIMESTAMP, x INT) TIMESTAMP(ts)");
+            execute("CREATE TABLE tab_b (y INT, z INT)");
+            execute("CREATE TABLE tab_c (x INT, y INT, z INT)");
+            execute("CREATE TABLE t1 (ts TIMESTAMP, v DOUBLE)");
+            execute("""
+                    INSERT INTO tab_a VALUES
+                    ('2024-01-01T00:00:01.000000Z', 1),
+                    ('2024-01-01T00:00:02.000000Z', 2),
+                    ('2024-01-01T00:00:03.000000Z', 3)
+                    """);
+            execute("INSERT INTO tab_b VALUES (10, 100), (20, 200), (10, 200)");
+            execute("INSERT INTO tab_c VALUES (1, 10, 100), (2, 20, 200), (3, 10, 200), (1, 20, 200)");
+            execute("""
+                    INSERT INTO t1 VALUES
+                    ('2024-01-01T00:00:02.000000Z', 3.0),
+                    ('2024-01-01T00:00:00.000000Z', 1.0),
+                    ('2024-01-01T00:00:01.000000Z', 2.0)
+                    """);
+            final String overReorderedJoin = """
+                    SELECT ts, s FROM (
+                        SELECT tab_a.ts, sum(tab_b.y) OVER (PARTITION BY tab_a.x) s
+                        FROM tab_a CROSS JOIN tab_b CROSS JOIN tab_c
+                        WHERE tab_a.x = tab_c.x AND tab_b.y = tab_c.y AND tab_b.z = tab_c.z
+                    )
+                    ORDER BY s, ts
+                    """;
+            assertNoForwardedTimestampWithoutInput(overReorderedJoin);
+            assertQuery(overReorderedJoin)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Frame forward scan on: tab_c")
+                    .returns("""
+                            ts	s
+                            2024-01-01T00:00:03.000000Z	10.0
+                            2024-01-01T00:00:02.000000Z	20.0
+                            2024-01-01T00:00:01.000000Z	30.0
+                            2024-01-01T00:00:01.000000Z	30.0
+                            """);
+            final String overDroppedSort = """
+                    SELECT ts, r FROM (
+                        SELECT ts, v, row_number() OVER (ORDER BY v DESC) r FROM (SELECT ts, v FROM t1 ORDER BY ts)
+                    )
+                    ORDER BY ts
+                    """;
+            assertNoForwardedTimestampWithoutInput(overDroppedSort);
+            assertQuery(overDroppedSort)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("keys: [ts]")
+                    .returns("""
+                            ts	r
+                            2024-01-01T00:00:00.000000Z	3
+                            2024-01-01T00:00:01.000000Z	2
+                            2024-01-01T00:00:02.000000Z	1
+                            """);
+        });
+    }
+
+    @Test
     public void testOuterSortPreservesIntraProjectionAliasOverHiddenSort() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t_alias (a INT)");
@@ -1100,6 +1168,26 @@ public class OrderPlanningTest extends AbstractCairoTest {
                             3\t5
                             """);
         });
+    }
+
+    private static void assertInputDesignatesForwardedTimestamp(LogicalPlan plan) {
+        final int timestampId = plan.getOutput().getTimestampColumnId();
+        if (timestampId >= 0
+                && (plan instanceof WindowPlan || plan instanceof ProjectPlan project && !project.hasTimestampDeclaration())) {
+            Assert.assertTrue(plan.getClass().getSimpleName() + " designates a timestamp its input does not",
+                    plan.inputAt(0).getOutput().getTimestampIndex() >= 0);
+        }
+        for (int i = 0, n = plan.inputCount(); i < n; i++) {
+            assertInputDesignatesForwardedTimestamp(plan.inputAt(i));
+        }
+    }
+
+    private static void assertNoForwardedTimestampWithoutInput(String sql) throws Exception {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            try (RecordCursorFactory ignore = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                assertInputDesignatesForwardedTimestamp(compiler.getPlanForTesting());
+            }
+        }
     }
 
     private static void createSequenceTable() throws Exception {

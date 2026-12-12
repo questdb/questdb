@@ -60,11 +60,6 @@ final class SetOperationBinder {
                 && plan.getLeft().getOutput().isSymbolTableStatic(index);
     }
 
-    static int resolveTimestampIndex(SetOperationPlan plan) {
-        return plan.getOperation().isUnion() || plan.isCastRequired()
-                ? -1 : plan.getLeft().getOutput().getTimestampIndex();
-    }
-
     /**
      * Resolves the output column types into {@code targetTypes} and records on the plan whether it casts its branches,
      * their cast types and its SYMBOL columns. An operation that keys the rows of its inputs, see

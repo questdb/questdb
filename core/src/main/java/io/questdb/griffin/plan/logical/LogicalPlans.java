@@ -946,6 +946,32 @@ public final class LogicalPlans {
     }
 
     /**
+     * True when the plan designates, as its own, the designated timestamp {@code inputTimestampId} of its input at
+     * {@code inputIndex}, an index of a join's {@link #orderedSteps}: a filter, a LIMIT, a DISTINCT, a LATEST BY and a
+     * window keep their input's designation, a projection designates a column that reads it or shifts it by a
+     * timestamp offset, see {@link #timestampOffsetColumn}, EXCEPT and INTERSECT designate the one of their left input
+     * and a join the one of its first input. A pass that takes that designation from the input takes it from the plan.
+     */
+    public static boolean isTimestampForwarded(LogicalPlan plan, int inputIndex, int inputTimestampId) {
+        final OutputSchema output = plan.getOutput();
+        if (output.getTimestampIndex() < 0 || inputTimestampId < 0) {
+            return false;
+        }
+        return switch (plan) {
+            case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, WindowPlan _ ->
+                    output.getTimestampColumnId() == inputTimestampId;
+            case ProjectPlan project -> {
+                final BoundExpression designated = project.getExpressions().getQuick(output.getTimestampIndex());
+                yield designated instanceof ColumnExpression column && column.getColumnId() == inputTimestampId
+                        || timestampOffsetColumn(designated, inputTimestampId) != null;
+            }
+            case SetOperationPlan operation -> inputIndex == 0 && !operation.getOperation().isUnion();
+            case JoinPlan _ -> inputIndex == 0;
+            default -> false;
+        };
+    }
+
+    /**
      * True when the plan is a projection that only declares a designated timestamp over its unchanged input.
      */
     public static boolean isTimestampDeclarationOnly(LogicalPlan plan) {

@@ -965,7 +965,7 @@ public final class SqlBinder implements Mutable {
                     scope.intrinsicTimestampColumnIds.add(operation.getOutput().getColumnId(i));
                 }
             }
-            operation.getOutput().setTimestampIndex(SetOperationBinder.resolveTimestampIndex(operation));
+            operation.getOutput().setTimestampIndex(operation.derivedTimestampIndex());
             result = operation;
             branch = next;
         }

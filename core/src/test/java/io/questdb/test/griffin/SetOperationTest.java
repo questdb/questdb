@@ -140,6 +140,54 @@ public class SetOperationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testExceptAndIntersectKeepLeftOrderReadByWindow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (ts TIMESTAMP, v DOUBLE)");
+            execute("CREATE TABLE t2 (ts TIMESTAMP, v DOUBLE)");
+            execute("""
+                    INSERT INTO t1 VALUES
+                    ('2024-01-01T00:00:02.000000Z', 3.0),
+                    ('2024-01-01T00:00:00.000000Z', 1.0),
+                    ('2024-01-01T00:00:03.000000Z', 4.0),
+                    ('2024-01-01T00:00:01.000000Z', 2.0)
+                    """);
+            execute("""
+                    INSERT INTO t2 VALUES
+                    ('2024-01-01T00:00:03.000000Z', 4.0),
+                    ('2024-01-01T00:00:05.000000Z', 6.0)
+                    """);
+            final String expected = """
+                    ts	a
+                    2024-01-01T00:00:00.000000Z	1.0
+                    2024-01-01T00:00:01.000000Z	1.5
+                    2024-01-01T00:00:02.000000Z	2.5
+                    """;
+            assertQuery("""
+                    SELECT ts, avg(v) OVER (ORDER BY ts RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW) AS a
+                    FROM ((SELECT ts, v FROM t1 ORDER BY ts) EXCEPT SELECT ts, v FROM t2)
+                    ORDER BY a
+                    """)
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("""
+                    SELECT ts, avg(v) OVER (ORDER BY ts RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW) AS a
+                    FROM ((SELECT ts, v FROM t1 ORDER BY ts) INTERSECT SELECT ts, v FROM t1 WHERE v < 4)
+                    ORDER BY a
+                    """)
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("SELECT ts, v FROM ((SELECT ts, v FROM t1 ORDER BY ts) EXCEPT SELECT ts, v FROM t2) ORDER BY v DESC")
+                    .noLeakCheck()
+                    .returns("""
+                            ts	v
+                            2024-01-01T00:00:02.000000Z	3.0
+                            2024-01-01T00:00:01.000000Z	2.0
+                            2024-01-01T00:00:00.000000Z	1.0
+                            """);
+        });
+    }
+
+    @Test
     public void testCountMismatchPreservesPositionAndCompilerRecovers() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_set_a (id INT, value LONG)");
