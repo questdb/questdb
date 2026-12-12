@@ -962,6 +962,32 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFloorEpochOriginInLocalTime() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, '1970-01-01T00:00:00Z'), (2, '1970-01-01T05:59:59.999999Z'), (3, '1970-01-01T06:00:00Z')
+                    """);
+            // New York was five hours behind UTC. The first local time precedes the origin, so
+            // both the midnight UTC row and the one just before 06:00 UTC floor to local midnight.
+            for (String zone : java.util.List.of("-05:00", "America/New_York")) {
+                assertQuery("SELECT id FROM t WHERE timestamp_floor('h', ts, '1970-01-01', '00:00', '" + zone + "') = '1970-01-01'")
+                        .noLeakCheck().returns("id\n1\n2\n");
+                assertQuery("SELECT id FROM t WHERE timestamp_floor_utc('h', ts, '1970-01-01', '00:00', '" + zone + "') = '1970-01-01T05:00:00Z'")
+                        .noLeakCheck().returns("id\n1\n2\n");
+                bindVariableService.setStr("zone", zone);
+                assertQuery("SELECT id FROM t WHERE timestamp_floor('h', ts, '1970-01-01', '00:00', :zone) = '1970-01-01'")
+                        .noLeakCheck().returns("id\n1\n2\n");
+            }
+            assertQuery("SELECT id FROM t WHERE timestamp_floor('h', ts, null, '00:00', '-05:00') = '1970-01-01'")
+                    .noLeakCheck().returns("id\n2\n");
+            assertQuery("SELECT id FROM t WHERE timestamp_floor('h', ts, '1970-01-01') = '1970-01-01'")
+                    .noLeakCheck().withPlanContaining("Interval forward scan on: t").returns("id\n1\n");
+        });
+    }
+
+    @Test
     public void testFloorTimezoneFixedOffsetExact() throws Exception {
         assertMemoryLeak(() -> {
             createTzSummer();
