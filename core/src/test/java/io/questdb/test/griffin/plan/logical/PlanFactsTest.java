@@ -165,7 +165,7 @@ public class PlanFactsTest extends AbstractCairoTest {
         sqScan.getOutput().add(0, "ts", ColumnType.TIMESTAMP, true);
         sqScan.getOutput().setTimestampIndex(0);
         final Subquery sq = pools.subqueries.next().of(sqScan, 1, true);
-        Assert.assertEquals(0, sq.getOutputMetadata().getMetadata().getTimestampIndex());
+        Assert.assertEquals(0, sq.getBoundOutput().getTimestampIndex());
 
         final WindowJoinStep step = pools.windowJoinSteps.next();
         step.setSymbolKey(1, 2, null);

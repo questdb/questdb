@@ -909,7 +909,7 @@ public final class FunctionInstantiator implements Mutable {
         }
         if (workerCloneDepth > 0) {
             // A worker clone inherits its owner's sub-query value and never opens the sub-query.
-            return new CursorFunction(cursor.getSubquery().getOutputMetadata());
+            return new CursorFunction(new SubqueryOutputFactory(cursor.getSubquery().getBoundOutput()));
         }
         return new CursorFunction(generateSubquery(cursor, executionContext));
     }

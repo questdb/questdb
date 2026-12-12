@@ -939,7 +939,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
 
     private void optimiseSubquery(Subquery subquery, SqlExecutionContext executionContext) throws SqlException {
         subquery.setRoot(optimiser.optimise(subquery.getRoot(), false, executionContext));
-        assert subquery.getRoot().getOutput().hasColumnTypesOf(subquery.getOutputMetadata().getMetadata())
+        assert subquery.getRoot().getOutput().hasColumnTypesOf(subquery.getBoundOutput())
                 : "optimised sub-query output differs from its bound output";
         host.authorizeColumnAccess(executionContext, subquery.getRoot());
     }

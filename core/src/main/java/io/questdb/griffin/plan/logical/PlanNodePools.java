@@ -465,8 +465,8 @@ public final class PlanNodePools implements Mutable {
             assertCleared(sq.getDepth() == 0
                     && !sq.isStable()
                     && sq.getRoot() == null
-                    && sq.getOutputMetadata().getMetadata().getColumnCount() == 0
-                    && sq.getOutputMetadata().getMetadata().getTimestampIndex() == -1, "Subquery");
+                    && sq.getBoundOutput().getColumnCount() == 0
+                    && sq.getBoundOutput().getTimestampIndex() == -1, "Subquery");
         }
         for (int j = 0, m = Math.min(typePoolPeak, types.getCapacity()); j < m; j++) {
             assertClearedBoundExpression(types.peekQuick(j), "TypeExpression");

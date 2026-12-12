@@ -24,24 +24,18 @@
 
 package io.questdb.griffin.plan.logical;
 
-import io.questdb.cairo.GenericRecordMetadata;
-import io.questdb.cairo.IndexType;
-import io.questdb.cairo.TableColumnMetadata;
-import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.std.Chars;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjectFactory;
 
 /**
  * A sub-query of the statement, shared by every {@link CursorExpression} that reads it: its plan, the first column id
  * the plan does not use, the nesting depth it bound at, whether every evaluation within one execution yields the same
- * rows and, while the statement binds, its bound output as a factory that opens no cursor, which binding builds the
- * sub-query's consumers over.
+ * rows and, while the statement binds, the output it bound to, which a worker clone of a consumer describes the
+ * sub-query by.
  */
 public final class Subquery implements Mutable {
     public static final ObjectFactory<Subquery> FACTORY = Subquery::new;
-    private final OutputMetadataFactory outputMetadata = new OutputMetadataFactory();
+    private final OutputSchema boundOutput = new OutputSchema();
     private int depth;
     private boolean isStable;
     private LogicalPlan root;
@@ -51,18 +45,18 @@ public final class Subquery implements Mutable {
         depth = 0;
         isStable = false;
         root = null;
-        outputMetadata.metadata.clear();
+        boundOutput.clear();
+    }
+
+    /**
+     * The output of the sub-query as it bound, before the optimiser rewrote its plan.
+     */
+    public OutputSchema getBoundOutput() {
+        return boundOutput;
     }
 
     public int getDepth() {
         return depth;
-    }
-
-    /**
-     * The bound output of the sub-query; the factory opens no cursor.
-     */
-    public RecordCursorFactory getOutputMetadata() {
-        return outputMetadata;
     }
 
     public LogicalPlan getRoot() {
@@ -77,40 +71,11 @@ public final class Subquery implements Mutable {
         this.root = root;
         this.depth = depth;
         this.isStable = isStable;
-        outputMetadata.of(root.getOutput());
+        boundOutput.copyFrom(root.getOutput());
         return this;
     }
 
     public void setRoot(LogicalPlan root) {
         this.root = root;
-    }
-
-    private static final class OutputMetadataFactory implements RecordCursorFactory {
-        private final GenericRecordMetadata metadata = new GenericRecordMetadata();
-
-        @Override
-        public RecordMetadata getMetadata() {
-            return metadata;
-        }
-
-        @Override
-        public boolean recordCursorSupportsRandomAccess() {
-            return false;
-        }
-
-        // A consumer that validates this capability while binding is rebuilt over the generated factory, which decides.
-        @Override
-        public boolean supportsPageFrameCursor() {
-            return true;
-        }
-
-        private void of(OutputSchema output) {
-            metadata.clear();
-            for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-                metadata.add(new TableColumnMetadata(Chars.toString(output.getColumnName(i)), output.getColumnType(i),
-                        IndexType.NONE, 0, output.isSymbolTableStatic(i), null));
-            }
-            metadata.setTimestampIndex(output.getTimestampIndex());
-        }
     }
 }

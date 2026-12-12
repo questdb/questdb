@@ -406,6 +406,21 @@ public final class OutputSchema implements Mutable {
     }
 
     /**
+     * Whether {@code that} has the schema's column count and types, in order.
+     */
+    public boolean hasColumnTypesOf(OutputSchema that) {
+        if (that.getColumnCount() != getColumnCount()) {
+            return false;
+        }
+        for (int i = 0, n = getColumnCount(); i < n; i++) {
+            if (that.getColumnType(i) != getColumnType(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Whether {@code metadata} has the schema's column count and types, in order.
      */
     public boolean hasColumnTypesOf(RecordMetadata metadata) {
