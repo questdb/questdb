@@ -565,6 +565,12 @@ public interface TimestampDriver {
     TimestampSampler getTimestampSampler(long interval, char timeUnit, int position) throws SqlException;
 
     /**
+     * Raises the error {@link #getTimestampSampler} raises for {@code interval} units of {@code timeUnit} at
+     * {@code position}, without building the sampler.
+     */
+    void validateTimestampSampler(long interval, char timeUnit, int position) throws SqlException;
+
+    /**
      * Gets the timestamp column type identifier for this driver.
      *
      * @return the timestamp type constant (e.g., {@link ColumnType#TIMESTAMP_MICRO} or {@link ColumnType#TIMESTAMP_NANO} )

@@ -1036,7 +1036,7 @@ final class SampleByBinder {
             position = sampleBy.getPeriodUnitPosition();
         }
         TimestampSamplerFactory.validateStride(timestampType, sampleBy.getStride(), sampleBy.getPeriodUnit(), period.position);
-        TimestampSamplerFactory.getSampleByInstance(ColumnType.getTimestampDriver(timestampType), sampleBy.getStride(),
+        TimestampSamplerFactory.validateSampleByInstance(ColumnType.getTimestampDriver(timestampType), sampleBy.getStride(),
                 sampleBy.getPeriodUnit(), position);
         return sampleByTimestampColumn(input, period.position);
     }
@@ -1072,7 +1072,7 @@ final class SampleByBinder {
         if (isFillPlanned(source)) {
             TimestampSamplerFactory.validateStride(timestampType, sampleBy.getStride(), sampleBy.getPeriodUnit(), period.position);
         }
-        TimestampSamplerFactory.getInstance(ColumnType.getTimestampDriver(bucket.getDataType()), sampleBy.getStride(), sampleBy.getPeriodUnit(),
+        ColumnType.getTimestampDriver(bucket.getDataType()).validateTimestampSampler(sampleBy.getStride(), sampleBy.getPeriodUnit(),
                 sampleBy.getPeriodUnitPosition());
         return bucket;
     }

@@ -28,6 +28,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
+import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.Rnd;
@@ -76,6 +77,48 @@ public class TimestampSamplerFactoryTest {
                 TestUtils.assertEquals("invalid sample value [value=" + (maxInterval + 1) + "]", e.getFlyweightMessage());
             }
         }
+    }
+
+    @Test
+    public void testValidationMatchesSamplerConstruction() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TimestampDriver driver = timestampType.getDriver();
+            final LongList strides = new LongList();
+            for (long stride : new long[]{Numbers.LONG_NULL, Long.MIN_VALUE + 1, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, -1_000, -1, 0, 1,
+                    2, 3, 7, 12, 999, 1_000, 1_001, Integer.MAX_VALUE - 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L, Long.MAX_VALUE - 1, Long.MAX_VALUE}) {
+                strides.add(stride);
+            }
+            for (char unit : new char[]{'U', 'T', 's', 'm', 'h', 'd', 'w'}) {
+                final long maxInterval = Long.MAX_VALUE / driver.from(1, unit);
+                strides.add(maxInterval, maxInterval + 1, -maxInterval, -maxInterval - 1);
+            }
+            int validCount = 0;
+            int invalidCount = 0;
+            for (char unit : new char[]{'n', 'U', 'T', 's', 'm', 'h', 'd', 'w', 'M', 'y', 'x', 'D', 'Y', 'N', 'u', ' '}) {
+                for (int i = 0, n = strides.size(); i < n; i++) {
+                    final long stride = strides.getQuick(i);
+                    final String label = "unit=" + unit + ", stride=" + stride;
+                    final String expected = samplerError(() -> TimestampSamplerFactory.getSampleByInstance(driver, stride, unit, 7));
+                    Assert.assertEquals(label, expected, samplerError(() -> {
+                        TimestampSamplerFactory.validateSampleByInstance(driver, stride, unit, 7);
+                        return null;
+                    }));
+                    if (stride > 0) {
+                        Assert.assertEquals(label, samplerError(() -> TimestampSamplerFactory.getInstance(driver, stride, unit, 11)), samplerError(() -> {
+                            driver.validateTimestampSampler(stride, unit, 11);
+                            return null;
+                        }));
+                    }
+                    if (expected == null) {
+                        validCount++;
+                    } else {
+                        invalidCount++;
+                    }
+                }
+            }
+            Assert.assertTrue(validCount > 100);
+            Assert.assertTrue(invalidCount > 100);
+        });
     }
 
     @Test
@@ -388,5 +431,19 @@ public class TimestampSamplerFactoryTest {
         final TimestampSampler sampler = TimestampSamplerFactory.getInstance(driver, sink, 120);
         Assert.assertNotNull(sampler);
         return sampler;
+    }
+
+    private static String samplerError(SamplerSupplier supplier) {
+        try {
+            supplier.get();
+            return null;
+        } catch (SqlException e) {
+            return e.getPosition() + ": " + e.getFlyweightMessage();
+        }
+    }
+
+    @FunctionalInterface
+    private interface SamplerSupplier {
+        TimestampSampler get() throws SqlException;
     }
 }

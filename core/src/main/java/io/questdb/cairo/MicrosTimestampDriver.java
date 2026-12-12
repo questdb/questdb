@@ -843,6 +843,25 @@ public class MicrosTimestampDriver implements TimestampDriver {
     }
 
     @Override
+    public void validateTimestampSampler(long interval, char timeUnit, int position) throws SqlException {
+        switch (timeUnit) {
+            case 'n', 'U' -> {
+            }
+            case 'T' -> TimestampDriver.samplerBucket(interval, Micros.MILLI_MICROS, position);
+            case 's' -> TimestampDriver.samplerBucket(interval, Micros.SECOND_MICROS, position);
+            case 'm' -> TimestampDriver.samplerBucket(interval, Micros.MINUTE_MICROS, position);
+            case 'h' -> TimestampDriver.samplerBucket(interval, Micros.HOUR_MICROS, position);
+            case 'd' -> TimestampDriver.samplerBucket(interval, Micros.DAY_MICROS, position);
+            case 'w' -> {
+                TimestampDriver.samplerBucket(interval, Micros.WEEK_MICROS, position);
+                TimestampDriver.intSamplerInterval(interval, position);
+            }
+            case 'M', 'y' -> TimestampDriver.intSamplerInterval(interval, position);
+            default -> throw SqlException.$(position, "unsupported interval qualifier");
+        }
+    }
+
+    @Override
     public int getTimestampType() {
         return ColumnType.TIMESTAMP_MICRO;
     }

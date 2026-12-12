@@ -64,15 +64,7 @@ public final class TimestampSamplerFactory {
      * @param position position in SQL text to report error against
      */
     public static TimestampSampler getSampleByInstance(TimestampDriver driver, long stride, char timeUnit, int position) throws SqlException {
-        if (stride == 0) {
-            throw SqlException.$(position, "zero is not a valid sample value");
-        }
-        if (stride < 0 && stride != Numbers.LONG_NULL) {
-            throw SqlException.$(position, "negative interval is not allowed");
-        }
-        if (stride == Numbers.LONG_NULL) {
-            throw SqlException.$(position, "invalid sample value [value=null]");
-        }
+        validateSampleByStride(stride, position);
         return getInstance(driver, stride, timeUnit, position);
     }
 
@@ -105,9 +97,30 @@ public final class TimestampSamplerFactory {
                 || interval % Micros.MICRO_NANOS == 0 || Micros.MICRO_NANOS % interval == 0;
     }
 
+    /**
+     * Raises the error {@link #getSampleByInstance} raises for {@code stride} units of {@code timeUnit} at
+     * {@code position}, without building the sampler.
+     */
+    public static void validateSampleByInstance(TimestampDriver driver, long stride, char timeUnit, int position) throws SqlException {
+        validateSampleByStride(stride, position);
+        driver.validateTimestampSampler(stride, timeUnit, position);
+    }
+
     public static void validateStride(int timestampType, long interval, char timeUnit, int position) throws SqlException {
         if (!isSteppableStride(timestampType, interval, timeUnit)) {
             throw SqlException.$(position, "SAMPLE BY does not support this stride on a microsecond timestamp, use a whole number of microseconds");
+        }
+    }
+
+    private static void validateSampleByStride(long stride, int position) throws SqlException {
+        if (stride == 0) {
+            throw SqlException.$(position, "zero is not a valid sample value");
+        }
+        if (stride < 0 && stride != Numbers.LONG_NULL) {
+            throw SqlException.$(position, "negative interval is not allowed");
+        }
+        if (stride == Numbers.LONG_NULL) {
+            throw SqlException.$(position, "invalid sample value [value=null]");
         }
     }
 }

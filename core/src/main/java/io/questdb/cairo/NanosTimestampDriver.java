@@ -889,6 +889,26 @@ public class NanosTimestampDriver implements TimestampDriver {
     }
 
     @Override
+    public void validateTimestampSampler(long interval, char timeUnit, int position) throws SqlException {
+        switch (timeUnit) {
+            case 'n' -> {
+            }
+            case 'U' -> TimestampDriver.samplerBucket(interval, Nanos.MICRO_NANOS, position);
+            case 'T' -> TimestampDriver.samplerBucket(interval, Nanos.MILLI_NANOS, position);
+            case 's' -> TimestampDriver.samplerBucket(interval, Nanos.SECOND_NANOS, position);
+            case 'm' -> TimestampDriver.samplerBucket(interval, Nanos.MINUTE_NANOS, position);
+            case 'h' -> TimestampDriver.samplerBucket(interval, Nanos.HOUR_NANOS, position);
+            case 'd' -> TimestampDriver.samplerBucket(interval, Nanos.DAY_NANOS, position);
+            case 'w' -> {
+                TimestampDriver.samplerBucket(interval, Nanos.WEEK_NANOS, position);
+                TimestampDriver.intSamplerInterval(interval, position);
+            }
+            case 'M', 'y' -> TimestampDriver.intSamplerInterval(interval, position);
+            default -> throw SqlException.$(position, "unsupported interval qualifier");
+        }
+    }
+
+    @Override
     public int getTimestampType() {
         return ColumnType.TIMESTAMP_NANO;
     }
