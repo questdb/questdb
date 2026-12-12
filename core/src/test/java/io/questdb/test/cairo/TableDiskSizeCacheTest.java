@@ -1281,7 +1281,9 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             assertMemoryLeak(() -> {
                 setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
                 setProperty(PropertyKey.CAIRO_TABLE_STORAGE_CACHE_TTL, 600_000);
-                setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, 16_384);
+                // Releasing the writer truncates to a page boundary. Leave at least one page to release.
+                final long appendPageSize = Math.max(16_384, 2 * Files.PAGE_SIZE);
+                setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, appendPageSize);
                 final long day = 86_400_000_000L;
                 final long t0 = 1_704_067_200_000_000L;
 
@@ -1383,7 +1385,8 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                             restarted.releaseAllWriters();
                         } else {
                             // Uncommitted appends grow column files of 2024-01-05 in place without bumping _txn.
-                            for (int i = 0; i < 4_000; i++) {
+                            final long rows = Math.max(4000, appendPageSize / Long.BYTES);
+                            for (int i = 0; i < rows; i++) {
                                 final TableWriter.Row row = writer.newRow(t0 + 4 * day + 1 + i);
                                 row.putSym(1, "s1");
                                 row.putLong(2, i);
