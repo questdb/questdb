@@ -305,7 +305,7 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             {"dateadd('h', $1, ts)", false, false},
             {"dateadd('h', -1, ts, '+01:00')", true, true},
             {"dateadd('h', -1, ts, 'Europe/London')", false, false},
-            {"timestamp_ceil('h', ts)", true, false},
+            {"timestamp_ceil('h', ts)", true, true},
             {"timestamp_ceil('n', ts)", true, true},
             // runtime-constant text reaches a TIMESTAMP parameter as a TIMESTAMP_NS
             {"timestamp_floor('1h', :t)", true, true},
@@ -321,7 +321,7 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             {"dateadd('h', 1, :t)", false, false},
             {"dateadd('h', -1, :t)", true, true},
             {"dateadd('h', -1, :t, '+01:00')", true, true},
-            {"timestamp_ceil('h', :t)", false, false},
+            {"timestamp_ceil('h', :t)", true, true},
             {"timestamp_ceil('n', :t)", true, true},
     };
     private static final String[] TABLES = {"ia_micro_day", "ia_micro_none", "ia_nano_day", "ia_nano_none"};

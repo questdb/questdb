@@ -1284,6 +1284,75 @@ public class OrderPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampCeilOfDesignatedTimestampElidesSort() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01T10:00:00.000000Z'), ('2024-03-05T00:00:01.000000Z')");
+            assertQuery("SELECT timestamp_ceil('d', ts) + 1000L c FROM t ORDER BY c")
+                    .noLeakCheck()
+                    .timestamp("c")
+                    .expectSize()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [timestamp_ceil('d',ts)+1000L]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t
+                            """)
+                    .returns("""
+                            c
+                            2024-01-02T00:00:00.001000Z
+                            2024-03-06T00:00:00.001000Z
+                            """);
+            execute("CREATE TABLE t_ns (ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_ns VALUES ('2024-01-01T10:20:00.000000000Z'), ('2024-01-01T11:00:00.000000001Z')");
+            assertQuery("SELECT timestamp_ceil('h', ts) c FROM t_ns ORDER BY c DESC")
+                    .noLeakCheck()
+                    .timestampDesc("c")
+                    .expectSize()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [timestamp_ceil('h',ts)]
+                                PageFrame
+                                    Row backward scan
+                                    Frame backward scan on: t_ns
+                            """)
+                    .returns("""
+                            c
+                            2024-01-01T12:00:00.000000000Z
+                            2024-01-01T11:00:00.000000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testTimestampCeilOverUnprovenShiftKeepsSort() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01T10:00:00.000000Z'), ('2024-01-02T10:00:00.000000Z')");
+            assertQuery("SELECT c::LONG v FROM (SELECT timestamp_ceil('d', ts + 9_000_000_000_000_000_000L) c FROM t ORDER BY c)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            VirtualRecord
+                              functions: [c::long]
+                                Encode sort light
+                                  keys: [c]
+                                    VirtualRecord
+                                      functions: [timestamp_ceil('d',ts+9000000000000000000L)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                            """)
+                    .returns("""
+                            v
+                            9001704182400000000
+                            9001704268800000000
+                            """);
+        });
+    }
+
+    @Test
     public void testOuterSortPreservesIntraProjectionAliasOverHiddenSort() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t_alias (a INT)");

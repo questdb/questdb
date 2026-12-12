@@ -121,9 +121,18 @@ public class TimestampCeilFunctionFactory implements FunctionFactory, MonotonicT
     }
 
     @Override
+    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
+        // the ceiling never decreases and saturates at the largest value, so it maps the bounds to the bounds
+        final TimestampDriver.TimestampCeilMethod ceil = ColumnType.getTimestampDriver(call.getDataType())
+                .getTimestampCeilMethod(arguments.constant(call.argumentAt(0)).getChar(null));
+        range.of(ceil.ceil(range.getLo()), ceil.ceil(range.getHi()));
+        return true;
+    }
+
+    @Override
     public boolean preservesTimestampOrder(FunctionExpression call, ConstantArguments arguments) {
         return call.argumentAt(0) instanceof ConstantExpression
-                && preservesOrder(call.argumentAt(1).getDataType(), call.getDataType(), arguments.constant(call.argumentAt(0)).getChar(null));
+                && preservesOrder(call.argumentAt(1).getDataType(), call.getDataType());
     }
 
     private static SqlException invalidUnit(char unit, int position) {
@@ -133,11 +142,12 @@ public class TimestampCeilFunctionFactory implements FunctionFactory, MonotonicT
     }
 
     /**
-     * The {@code preservesTimestampOrder()} of the ceiling to {@code unit} of an argument of {@code argumentType},
-     * returning {@code type}: on nanosecond timestamps, only the nanosecond ceiling cannot overflow.
+     * The {@code preservesTimestampOrder()} of the ceiling of an argument of {@code argumentType}, returning
+     * {@code type}: the ceiling saturates at the largest value instead of wrapping, so it keeps the order of any
+     * argument of its own type.
      */
-    private static boolean preservesOrder(int argumentType, int type, char unit) {
-        return argumentType == type && (ColumnType.isTimestampMicro(type) || unit == 'n');
+    private static boolean preservesOrder(int argumentType, int type) {
+        return argumentType == type;
     }
 
     static class TimestampCeilFunction extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
@@ -174,7 +184,7 @@ public class TimestampCeilFunctionFactory implements FunctionFactory, MonotonicT
 
         @Override
         public boolean preservesTimestampOrder() {
-            return preservesOrder(arg.getType(), getType(), symbol);
+            return preservesOrder(arg.getType(), getType());
         }
 
         @Override
