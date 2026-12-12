@@ -467,10 +467,10 @@ public class WalCustomEventTest extends AbstractCairoTest {
                 walWriter.appendCustomEvent(CUSTOM_TYPE_LONG, mem -> mem.putLong(1L));
             }
 
-            // Bytes 8..63 are neither a known OSS type (0..7) nor a reserved downstream
+            // Bytes 9..63 are neither a known OSS type (0..8) nor a reserved downstream
             // type (64..127): a corrupt type byte in this gap must be a hard read error,
             // not silently surfaced as an unknown/custom event.
-            for (byte corruptType : new byte[]{8, 32, 63}) {
+            for (byte corruptType : new byte[]{9, 32, 63}) {
                 corruptFirstRecordType(tableToken, walId, corruptType);
                 try (Path path = new Path();
                      WalEventReader reader = new WalEventReader(configuration)) {

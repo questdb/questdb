@@ -63,6 +63,7 @@ import java.io.File;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -74,7 +75,6 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.tools.TestUtils.*;
 import static java.util.Arrays.asList;
-import static org.junit.Assert.assertTrue;
 
 public class ServerMainTest extends AbstractBootstrapTest {
 
@@ -818,20 +818,13 @@ public class ServerMainTest extends AbstractBootstrapTest {
                 serverMain.start();
 
                 try (SqlCompiler compiler = serverMain.getEngine().getSqlCompiler()) {
-                    final StringSink actualSink = new StringSink();
-                    printSql(
-                            compiler,
-                            executionContext,
-                            "(show parameters) where property_path not in (" +
-                                    "'cairo.root', 'cairo.sql.copy.root', 'cairo.sql.copy.work.root', " +
-                                    "'cairo.writer.misc.append.page.size', 'line.tcp.io.worker.count', 'cairo.sql.copy.export.root', " +
-                                    "'wal.apply.worker.count', 'export.worker.count', 'mat.view.refresh.worker.count', " +
-                                    "'live.view.refresh.worker.count', 'view.compiler.worker.count', " +
-                                    "'http.export.connection.limit', 'cairo.mat.view.parallel.sql.enabled', 'cairo.timer.shards'" +
-                                    ") order by 1",
-                            actualSink
-                    );
-                    final Set<String> actualProps = new HashSet<>(asList(actualSink.toString().split("\n")));
+                    final String sql = "(show parameters) where property_path not in (" +
+                            "'cairo.root', 'cairo.sql.copy.root', 'cairo.sql.copy.work.root', " +
+                            "'cairo.writer.misc.append.page.size', 'line.tcp.io.worker.count', 'cairo.sql.copy.export.root', " +
+                            "'wal.apply.worker.count', 'export.worker.count', 'mat.view.refresh.worker.count', " +
+                            "'live.view.refresh.worker.count', 'view.compiler.worker.count', " +
+                            "'http.export.connection.limit', 'cairo.mat.view.parallel.sql.enabled', 'cairo.timer.shards'" +
+                            ") order by 1";
 
                     final String[] expectedProps = (
                             "property_path\tenv_var_name\tvalue\tvalue_source\tsensitive\treloadable\n" +
@@ -1363,6 +1356,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                             "cairo.mat.view.refresh.max.clusters\tQDB_CAIRO_MAT_VIEW_REFRESH_MAX_CLUSTERS\t32\tdefault\tfalse\tfalse\n" +
                                             "cairo.mat.view.max.refresh.step\tQDB_CAIRO_MAT_VIEW_MAX_REFRESH_STEP\t31536000000000\tdefault\tfalse\tfalse\n" +
                                             "cairo.mat.view.refresh.intervals.update.period\tQDB_CAIRO_MAT_VIEW_REFRESH_INTERVALS_UPDATE_PERIOD\t15000\tdefault\tfalse\tfalse\n" +
+                                            "cairo.mat.view.refresh.limit.wall.clock.enabled\tQDB_CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED\tfalse\tdefault\tfalse\tfalse\n" +
                                             "cairo.mat.view.refresh.memory.limit.bytes\tQDB_CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES\t0\tdefault\tfalse\ttrue\n" +
                                             "mat.view.refresh.worker.nap.threshold\tQDB_MAT_VIEW_REFRESH_WORKER_NAP_THRESHOLD\t7000\tdefault\tfalse\tfalse\n" +
                                             "mat.view.refresh.worker.affinity\tQDB_MAT_VIEW_REFRESH_WORKER_AFFINITY\t\tdefault\tfalse\tfalse\n" +
@@ -1585,16 +1579,38 @@ public class ServerMainTest extends AbstractBootstrapTest {
                             )
                             .split("\n");
 
-                    final Set<String> missingProps = new HashSet<>();
-                    for (String property : expectedProps) {
-                        if (!actualProps.remove(property)) {
-                            missingProps.add(property);
-                        }
+                    // the header, then the properties as "order by 1" sorts them: a tab ends each property path and
+                    // sorts before every character of a path
+                    final String[] sortedProps = Arrays.copyOfRange(expectedProps, 1, expectedProps.length);
+                    Arrays.sort(sortedProps);
+                    final StringSink expected = new StringSink();
+                    expected.put(expectedProps[0]).put('\n');
+                    for (String property : sortedProps) {
+                        expected.put(property).put('\n');
                     }
-                    assertTrue(
-                            String.format("Missing properties: %s\nExtra properties: %s", missingProps, actualProps),
-                            missingProps.isEmpty() && actualProps.isEmpty()
-                    );
+                    try {
+                        // no memory usage check: it reads process-wide counters per memory tag, which the started
+                        // server's threads change on their own, e.g. NATIVE_HTTP_CONN
+                        new QueryAssertion(serverMain.getEngine(), executionContext, null, sql)
+                                .noLeakCheck()
+                                .noMemoryUsageCheck()
+                                .returns(expected);
+                    } catch (AssertionError e) {
+                        // list only the properties that differ; when none does, the builder's own message names the failed check
+                        final StringSink actualSink = new StringSink();
+                        printSql(compiler, executionContext, sql, actualSink);
+                        final Set<String> actualProps = new HashSet<>(asList(actualSink.toString().split("\n")));
+                        final Set<String> missingProps = new HashSet<>();
+                        for (String property : expectedProps) {
+                            if (!actualProps.remove(property)) {
+                                missingProps.add(property);
+                            }
+                        }
+                        if (missingProps.isEmpty() && actualProps.isEmpty()) {
+                            throw e;
+                        }
+                        throw new AssertionError(String.format("Missing properties: %s\nExtra properties: %s", missingProps, actualProps), e);
+                    }
                 }
             }
         });

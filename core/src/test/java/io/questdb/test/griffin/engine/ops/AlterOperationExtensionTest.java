@@ -112,7 +112,7 @@ public class AlterOperationExtensionTest extends AbstractCairoTest {
                 Assert.assertEquals(AlterOperation.EXTENSION, operation.getCommand());
                 Assert.assertEquals(31, operation.getCommand());
                 Assert.assertFalse(operation.isStructural());
-                Assert.assertNull(operation.matViewInvalidationReason());
+                Assert.assertNull(operation.liveViewInvalidationReason());
                 Assert.assertEquals(12, operation.getTableNamePosition());
                 Assert.assertEquals(tableToken, operation.getTableToken());
             } finally {

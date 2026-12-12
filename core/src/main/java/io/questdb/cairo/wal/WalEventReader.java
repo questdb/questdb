@@ -45,6 +45,13 @@ public class WalEventReader implements Closeable {
     private final MemoryCMR eventIndexMem;
     private final MemoryCMR eventMem;
     private final FilesFacade ff;
+    // The end of the last record of the segment that of(Path, int, int, long) keeps mapped.
+    private long mappedEventSize;
+    // The segment that of(Path, int, int, long) keeps mapped, -1 when none, and the highest segment txn whose record
+    // the mapping covers.
+    private int mappedSegmentId = -1;
+    private long mappedSegmentTxnHi = -1;
+    private int mappedWalId = -1;
 
     public WalEventReader(CairoConfiguration configuration) {
         this.ff = configuration.getFilesFacade();
@@ -62,9 +69,56 @@ public class WalEventReader implements Closeable {
         Misc.free(eventMem);
         // the reader's next user may read the WAL of another table
         eventCursor.setUnknownTypeAccepted(false);
+        mappedWalId = -1;
+        mappedSegmentId = -1;
+        mappedSegmentTxnHi = -1;
     }
 
     public WalEventCursor of(Path path, long segmentTxn) {
+        mappedWalId = -1;
+        return open(path, segmentTxn, false);
+    }
+
+    /**
+     * Opens the record of the transaction of the segment, as {@link #of(Path, long)} does, for a walk that reads many
+     * transactions of a segment: the reader keeps the segment's files mapped until {@link #close()} or a call for
+     * another segment, and a call for a transaction of the same segment that the mapping covers reads the record's
+     * offset from the mapped index instead of opening the files again. The mapping covers the transactions up to the
+     * one it was made for, and up to the segment's last one when its index holds them all, so a walk from the newest
+     * transaction of a segment down opens the segment's files once. The caller closes the reader when the walk ends.
+     *
+     * @param path       the segment's directory
+     * @param walId      the segment's WAL id, which tells the segment apart from the mapped one with segmentId
+     * @param segmentId  the segment's id
+     * @param segmentTxn the transaction within the segment, from 0
+     * @return the cursor at the transaction's record
+     */
+    public WalEventCursor of(Path path, int walId, int segmentId, long segmentTxn) {
+        assert segmentTxn > -1;
+        if (walId == mappedWalId && segmentId == mappedSegmentId && segmentTxn <= mappedSegmentTxnHi) {
+            try {
+                final long offset = readNonNegativeLong(eventIndexMem, segmentTxn * Long.BYTES);
+                if (offset < WALE_HEADER_SIZE || offset >= mappedEventSize) {
+                    throw CairoException.critical(0).put("segment ")
+                            .put(path).put(" does not have txn with id ").put(segmentTxn)
+                            .put(", offset=").put(offset)
+                            .put(", size=").put(mappedEventSize);
+                }
+                eventCursor.openOffset(offset);
+                return eventCursor;
+            } catch (Throwable e) {
+                close();
+                throw e;
+            }
+        }
+        mappedWalId = -1;
+        final WalEventCursor cursor = open(path, segmentTxn, true);
+        mappedWalId = walId;
+        mappedSegmentId = segmentId;
+        return cursor;
+    }
+
+    private WalEventCursor open(Path path, long segmentTxn, boolean isIndexKept) {
         // The reader needs to deal with:
         //   * _event and _event.i truncation.
         //   * mmap-written data which was not persisted to disk and appears as zeros when read back.
@@ -103,6 +157,8 @@ public class WalEventReader implements Closeable {
                 // map until the specific `segmentTxn` we want to read.
                 // N.B. `+ 2` same as above.
                 final long minEventIndexMapSize = (segmentTxn + 2L) * Long.BYTES;
+                // the highest txn whose record the mappings below cover
+                long segmentTxnHi = maxTxn;
 
                 try {
                     eventIndexMem.of(
@@ -129,6 +185,7 @@ public class WalEventReader implements Closeable {
                             CairoConfiguration.O_NONE,
                             Files.POSIX_MADV_RANDOM
                     );
+                    segmentTxnHi = segmentTxn;
                 }
 
                 try {
@@ -151,6 +208,7 @@ public class WalEventReader implements Closeable {
                     if (offset >= WALE_HEADER_SIZE && size < WALE_HEADER_SIZE + Integer.BYTES) {
                         // We curtail the `_event` size to just what we strictly need.
                         size = readNonNegativeLong(eventIndexMem, (segmentTxn + 1L) * Long.BYTES);
+                        segmentTxnHi = segmentTxn;
                     }
 
                     // Case 2: Data is corrupt or was never flushed and is all zeros.
@@ -178,8 +236,12 @@ public class WalEventReader implements Closeable {
                     final long eventMapSize = size + Integer.BYTES;
                     eventMem.extend(eventMapSize);
                     eventCursor.openOffset(offset);
+                    mappedEventSize = size;
+                    mappedSegmentTxnHi = Math.max(segmentTxnHi, segmentTxn);
                 } finally {
-                    Misc.free(eventIndexMem);
+                    if (!isIndexKept) {
+                        Misc.free(eventIndexMem);
+                    }
                 }
             } else {
                 eventCursor.openOffset(-1);

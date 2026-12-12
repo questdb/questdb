@@ -35,6 +35,10 @@ import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.mv.MatViewColumnMapping;
+import io.questdb.cairo.mv.MatViewState;
+import io.questdb.cairo.sql.TableRecordMetadata;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.MemoryFCRImpl;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.cairo.vm.api.MemoryCR;
@@ -50,6 +54,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.DirectString;
 import io.questdb.tasks.TableWriterTask;
+import org.jetbrains.annotations.Nullable;
 
 public class AlterOperation extends AbstractOperation implements Mutable {
     public final static short DO_NOTHING = 0;
@@ -116,9 +121,19 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     private final LongList extraInfo;
     private final ObjCharSequenceList extraStrInfo;
     private CharSequenceList activeExtraStrInfo;
+    // The EXPIRE ROWS predicate, null for none, that the compiler checked a materialized view DROP COLUMN against,
+    // see verifyCompiledState()
+    private String checkedExpiryPredicate;
     private short command;
+    // The column mapping that a materialized view ADD COLUMN's check built from the view's SQL it compiled, null when
+    // that SQL did not compile and for DROP COLUMN, see publishMatViewColumnMapping()
+    private @Nullable MatViewColumnMapping.Summary compiledMatViewColumnMapping;
+    // The sqlDefinitionSeqTxn of the view definition that ADD COLUMN checked against, or -1
+    private long compiledMatViewDefinitionSeqTxn = -1;
     private MemoryFCRImpl deserializeMem;
-    private boolean keepMatViewsValid;
+    private boolean isExpiryPolicyChecked;
+    // a materialized view ADD or DROP COLUMN, see withMatViewColumnChange()
+    private boolean isMatViewColumnChange;
     private long remoteSourceEpoch = 0;
     private long remoteSourceTxn = -1;
 
@@ -185,7 +200,6 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     @Override
     public long apply(MetadataService svc, boolean contextAllowsAnyStructureChanges) throws AlterTableContextException {
         final QueryRegistry queryRegistry = sqlExecutionContext != null ? getCairoEngine().getQueryRegistry() : null;
-        keepMatViewsValid = false;
         long queryId = -1;
         try {
             if (queryRegistry != null) {
@@ -282,9 +296,9 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         directExtraStrInfo.clear();
         activeExtraStrInfo = extraStrInfo;
         extraInfo.clear();
-        keepMatViewsValid = false;
         remoteSourceEpoch = 0;
         remoteSourceTxn = -1;
+        clearCheckedState();
         clearCommandCorrelationId();
     }
 
@@ -301,6 +315,12 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         alterOperation.remoteSourceEpoch = this.remoteSourceEpoch;
         alterOperation.remoteSourceTxn = this.remoteSourceTxn;
         alterOperation.init(this.getCmdType(), this.getCommandName(), this.tableToken, this.getTableId(), this.getTableVersion(), this.tableNamePosition);
+        alterOperation.isExpiryPolicyChecked = this.isExpiryPolicyChecked;
+        alterOperation.checkedExpiryPredicate = this.checkedExpiryPredicate;
+        alterOperation.isMatViewColumnChange = this.isMatViewColumnChange;
+        // the summary is immutable, so the clone shares it
+        alterOperation.compiledMatViewColumnMapping = this.compiledMatViewColumnMapping;
+        alterOperation.compiledMatViewDefinitionSeqTxn = this.compiledMatViewDefinitionSeqTxn;
         return alterOperation;
     }
 
@@ -360,8 +380,36 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         }
     }
 
+    @Override
+    public CharSequence getChangedColumnName(int index) {
+        assert index > -1 && index < getChangedColumnNameCount();
+        // ADD and DROP COLUMN store the column names, RENAME COLUMN the old and the new name of each column
+        return activeExtraStrInfo.getStrA(index);
+    }
+
+    @Override
+    public int getChangedColumnNameCount() {
+        return switch (command) {
+            case ADD_COLUMN, DROP_COLUMN, RENAME_COLUMN -> activeExtraStrInfo.size();
+            default -> 0;
+        };
+    }
+
     public short getCommand() {
         return command;
+    }
+
+    /**
+     * The state of the materialized view that this ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT gives a non-zero limit,
+     * in which the view's WAL writer records the ALTER as it sequences it, see
+     * {@link MatViewState#beginRefreshLimitSequencing()}; null for another command, a limit of 0, an operation without a
+     * context, or a view without a state.
+     */
+    public @Nullable MatViewState getRefreshLimitViewState() {
+        if (command != SET_MAT_VIEW_REFRESH_LIMIT || extraInfo.get(0) == 0 || sqlExecutionContext == null) {
+            return null;
+        }
+        return getCairoEngine().getMatViewStateStore().getViewState(getTableToken());
     }
 
     public long getRemoteSourceEpoch() {
@@ -411,20 +459,14 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     }
 
     @Override
-    public String matViewInvalidationReason() {
-        // Don't invalidate mat views in case when the operation was "harmless".
-        if (keepMatViewsValid) {
-            return null;
-        }
-        // Table rename is not in the list since it's handled by the engine directly. That's because the invalidation
-        // looks up dependent views by table name which has already changed at this point, not directory name.
+    public String liveViewInvalidationReason() {
+        // Only DROP, RENAME and CHANGE COLUMN TYPE can remove or retype a column that a live view reads.
+        // The partition operations commit as non-structural SQL transactions, and the WAL apply job
+        // invalidates no live view for those.
         return switch (command) {
             case DROP_COLUMN -> "drop column operation";
             case RENAME_COLUMN -> "rename column operation";
             case CHANGE_COLUMN_TYPE -> "change column type operation";
-            case DROP_PARTITION -> "drop partition operation";
-            case DETACH_PARTITION -> "detach partition operation";
-            case ATTACH_PARTITION -> "attach partition operation";
             default -> null;
         };
     }
@@ -477,6 +519,44 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         extraStrInfo.strings.add(toTableName);
     }
 
+    /**
+     * Publishes the column mapping of a materialized view ADD or DROP COLUMN in the view's state, for
+     * {@code materialized_views()}. The view's WAL writer calls it once the view's sequencer has taken the change,
+     * which applies to the view from then on, with its metadata, which still has the view's columns before the
+     * change. ADD COLUMN maps the query columns of the view SQL that its check compiled, see
+     * {@link #withMatViewColumnChange}; DROP COLUMN, which compiles no SQL, takes the column out of the mapping that
+     * the view's state holds. A view whose state a concurrent DROP removed is skipped, and any other operation
+     * publishes nothing.
+     *
+     * @param viewMetadata the metadata of the view's WAL writer, before the writer applies the change to itself
+     */
+    public void publishMatViewColumnMapping(TableRecordMetadata viewMetadata) {
+        if (!isMatViewColumnChange) {
+            return;
+        }
+        final MatViewState viewState = getCairoEngine().getMatViewStateStore().getViewState(getTableToken());
+        if (viewState == null) {
+            return;
+        }
+        final CharSequence columnName = getChangedColumnName(0);
+        final long newStructureVersion = viewMetadata.getMetadataVersion() + 1;
+        if (command == ADD_COLUMN) {
+            viewState.updateColumnMappingSummaryOnAddColumn(
+                    compiledMatViewColumnMapping,
+                    compiledMatViewDefinitionSeqTxn,
+                    viewMetadata,
+                    columnName,
+                    newStructureVersion
+            );
+        } else {
+            viewState.updateColumnMappingSummaryOnDropColumn(
+                    viewMetadata,
+                    columnName,
+                    newStructureVersion
+            );
+        }
+    }
+
     @Override
     public void serialize(TableWriterTask event) {
         super.serialize(event);
@@ -527,6 +607,73 @@ public class AlterOperation extends AbstractOperation implements Mutable {
 
     @Override
     public void startAsync() {
+    }
+
+    /**
+     * Throws {@link TableReferenceOutOfDateException} when the materialized view state that the compiler checked
+     * this operation against has changed since. A caller that runs a compiled operation again, as pg-wire does for a
+     * prepared statement, then compiles the statement again and gets the checks and the refusal of a fresh compile.
+     * The WAL apply of the operation cannot repeat these checks: a SET EXPIRE whose policy no longer binds fails
+     * there and suspends the view's WAL, and a DROP COLUMN of a column that the view's EXPIRE ROWS policy reads
+     * leaves a view that no query can read.
+     * <p>
+     * SET EXPIRE checked the columns of its policy at the view's column structure version that
+     * {@link #withCheckedColumnStructureVersion(long)} keeps, and view DROP COLUMN checked the column against the
+     * EXPIRE ROWS policy that {@link #withCheckedExpiryPredicate(String)} keeps. Other operations check nothing here.
+     *
+     * @param columnStructureVersion the column structure version that the table's sequencer is at
+     */
+    public void verifyCompiledState(long columnStructureVersion) {
+        final long checkedColumnStructureVersion = getTableVersion();
+        if (command == SET_EXPIRE && checkedColumnStructureVersion > -1 && checkedColumnStructureVersion != columnStructureVersion) {
+            throw TableReferenceOutOfDateException.of(
+                    getTableToken(),
+                    getTableId(),
+                    getTableId(),
+                    columnStructureVersion,
+                    checkedColumnStructureVersion
+            );
+        }
+        if (isExpiryPolicyChecked) {
+            final String expiryPredicate = getCairoEngine().getMetadataCache().lookupExpiryPolicy(getTableToken()).getPredicate();
+            if (!Chars.equalsNullable(checkedExpiryPredicate, expiryPredicate)) {
+                throw TableReferenceOutOfDateException.ofExpiryPolicyChange(getTableToken());
+            }
+        }
+    }
+
+    /**
+     * Keeps the column structure version of the materialized view's sequencer metadata that the compiler checked
+     * the columns of this SET EXPIRE policy against, see {@link #verifyCompiledState(long)}.
+     */
+    public void withCheckedColumnStructureVersion(long columnStructureVersion) {
+        assert command == SET_EXPIRE;
+        setTableVersion(columnStructureVersion);
+    }
+
+    /**
+     * Keeps the EXPIRE ROWS predicate, null for none, of the materialized view that the compiler checked this
+     * DROP COLUMN against, see {@link #verifyCompiledState(long)}.
+     */
+    public void withCheckedExpiryPredicate(@Nullable String expiryPredicate) {
+        assert command == DROP_COLUMN;
+        isExpiryPolicyChecked = true;
+        checkedExpiryPredicate = expiryPredicate;
+    }
+
+    /**
+     * Marks this ADD or DROP COLUMN as a materialized view's, whose column mapping the view's WAL writer publishes
+     * once the view's sequencer takes the change, see {@link #publishMatViewColumnMapping(TableRecordMetadata)}.
+     *
+     * @param compiledColumnMapping for ADD COLUMN, the mapping that its check built from the view's SQL, null when
+     *                              that SQL did not compile; null for DROP COLUMN
+     * @param definitionSeqTxn      the {@code sqlDefinitionSeqTxn} of the view definition checked by ADD COLUMN, or -1
+     */
+    public void withMatViewColumnChange(@Nullable MatViewColumnMapping.Summary compiledColumnMapping, long definitionSeqTxn) {
+        assert command == ADD_COLUMN || command == DROP_COLUMN;
+        isMatViewColumnChange = true;
+        compiledMatViewColumnMapping = compiledColumnMapping;
+        compiledMatViewDefinitionSeqTxn = definitionSeqTxn;
     }
 
     private void applyAddColumn(MetadataService svc) {
@@ -868,6 +1015,14 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         svc.changeSymbolCapacity(columnName, newCapacity, securityContext);
     }
 
+    private void clearCheckedState() {
+        isExpiryPolicyChecked = false;
+        checkedExpiryPredicate = null;
+        isMatViewColumnChange = false;
+        compiledMatViewColumnMapping = null;
+        compiledMatViewDefinitionSeqTxn = -1;
+    }
+
     private void doApply(MetadataService svc, boolean contextAllowsAnyStructureChanges) {
         switch (command) {
             case ADD_COLUMN:
@@ -937,10 +1092,10 @@ public class AlterOperation extends AbstractOperation implements Mutable {
                 squashPartitions(svc);
                 break;
             case SET_DEDUP_ENABLE:
-                keepMatViewsValid = enableDeduplication(svc, false);
+                enableDeduplication(svc, false);
                 break;
             case SET_DEDUP_ENABLE_WITH_MODE:
-                keepMatViewsValid = enableDeduplication(svc, true);
+                enableDeduplication(svc, true);
                 break;
             case SET_DEDUP_DISABLE:
                 svc.disableDeduplication();
@@ -979,7 +1134,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         }
     }
 
-    private boolean enableDeduplication(MetadataService svc, boolean hasMode) {
+    private void enableDeduplication(MetadataService svc, boolean hasMode) {
         // SET_DEDUP_ENABLE_WITH_MODE carries the dedup mode ahead of the dedup key writer indexes,
         // SET_DEDUP_ENABLE carries the indexes only and implies UPSERT
         final int keyColumnIndexesLo = hasMode ? 1 : 0;
@@ -997,7 +1152,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         for (int i = keyColumnIndexesLo, n = extraInfo.size(); i < n; i++) {
             dedupKeyColumnIndexes.add(extraInfo.getQuick(i));
         }
-        return svc.enableDeduplication(dedupKeyColumnIndexes, dedupMode);
+        svc.enableDeduplication(dedupKeyColumnIndexes, dedupMode);
     }
 
     private ObjList<CharSequence> getAuthColumnNames() {

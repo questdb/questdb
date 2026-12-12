@@ -367,6 +367,9 @@ public class SqlOptimiser implements Mutable {
     // True while optimiseOrderBy() keeps the ORDER BY of every model outside the sub-queries of expressions, see
     // setOrderByKept().
     private boolean isOrderByKept;
+    // While true, rewriteTopLevelLiteralsToFunctions() rejects a bare name in the query's own text that names no
+    // column but a zero-argument function, asking for the parentheses; see setRejectingBareNoArgCalls().
+    private boolean isRejectingBareNoArgCalls;
     // True while the columns of a query propagate in kept-whole mode, see setSubQueryKeptWhole(), and, set by
     // the caller, until optimise() starts.
     private boolean isSubQueryKeptWhole;
@@ -16401,8 +16404,14 @@ public class SqlOptimiser implements Mutable {
     // if columns do not exist. ownText is false for a model from the SQL of a regular view inlined into the
     // query, which always reads such a name as a function call, so the view means the same wherever it is read.
     // In the query's own text a bare name becomes a function call only while allowBareNoArgCalls is true;
-    // otherwise it stays a column reference and fails to resolve when the column does not exist.
-    private void rewriteTopLevelLiteralsToFunctions(IQueryModel model, boolean ownText, boolean allowBareNoArgCalls) {
+    // otherwise it stays a column reference and fails to resolve when the column does not exist. While
+    // isRejectingBareNoArgCalls is set, a bare name in the query's own text that names a zero-argument function
+    // instead fails at once, with the parentheses the call needs in the message.
+    private void rewriteTopLevelLiteralsToFunctions(
+            IQueryModel model,
+            boolean ownText,
+            boolean allowBareNoArgCalls
+    ) throws SqlException {
         if (!model.isOptimisable()) {
             return;
         }
@@ -16422,6 +16431,12 @@ public class SqlOptimiser implements Mutable {
                     if (node.type == LITERAL) {
                         if (nested.getAliasToColumnMap().contains(node.token)) {
                             continue;
+                        }
+
+                        if (ownText && isRejectingBareNoArgCalls
+                                && functionParser.getFunctionFactoryCache().isValidNoArgFunction(node)) {
+                            throw SqlException.$(node.position, node.token).put(" is not a column; write ")
+                                    .put(node.token).put("() to call the function");
                         }
 
                         if ((!ownText || allowBareNoArgCalls)
@@ -18447,6 +18462,15 @@ public class SqlOptimiser implements Mutable {
      */
     void setPivotInValueSource(@Nullable SqlUtil.ViewCompileRecord pivotInValueSource) {
         this.pivotInValueSource = pivotInValueSource;
+    }
+
+    // Makes rewriteTopLevelLiteralsToFunctions() reject each bare name in the query's own text that matches no
+    // column of the query's source but a zero-argument function, until called again with false. The
+    // materialized view statements that require explicit column names compile with it, so that their error asks
+    // for the parentheses rather than reporting a missing column. clear() leaves it as it is: the caller that
+    // sets it resets it.
+    void setRejectingBareNoArgCalls(boolean isRejectingBareNoArgCalls) {
+        this.isRejectingBareNoArgCalls = isRejectingBareNoArgCalls;
     }
 
     /**

@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.ExpiryValidationResult;
@@ -136,7 +137,7 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
     private static final long NO_LAST_RUN = Long.MIN_VALUE;
     private final BytecodeAssembler asm = new BytecodeAssembler();
     private final MicrosecondClock clock;
-    private final EntityColumnFilter columnFilter = new EntityColumnFilter();
+    private final ListColumnFilter columnFilter = new ListColumnFilter();
     // Per-tick snapshot of policied objects, collected under the metadata-cache read lock and then
     // processed AFTER the lock is released (never hold the cache lock during cleanup).
     private final LongList discoveredCleanupIntervals = new LongList();
@@ -615,14 +616,26 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                                 // next partition rebuilds it cleanly (otherwise a non-null factory with a null
                                 // copier would NPE in replacePartition), and the local is freed so it can't leak.
                                 final RecordCursorFactory f = cleanupCompiler.compile(selectSql, sqlExecutionContext).getRecordCursorFactory();
+                                final boolean isSchemaMatching;
                                 try {
-                                    selectTsIndex = f.getMetadata().getColumnIndex(timestampColumnName);
-                                    columnFilter.of(f.getMetadata().getColumnCount());
-                                    survivorCopier = RecordToRowCopierUtils.generateCopier(asm,
-                                            f.getMetadata(), walWriter.getMetadata(), columnFilter, engine.getConfiguration());
+                                    final RecordMetadata fromMeta = f.getMetadata();
+                                    final RecordMetadata writerMeta = walWriter.getMetadata();
+                                    selectTsIndex = fromMeta.getColumnIndex(timestampColumnName);
+                                    isSchemaMatching = buildSurvivorColumnFilter(fromMeta, writerMeta, selectTsIndex);
+                                    if (isSchemaMatching) {
+                                        survivorCopier = RecordToRowCopierUtils.generateCopier(asm,
+                                                fromMeta, writerMeta, columnFilter, engine.getConfiguration());
+                                    }
                                 } catch (Throwable th) {
                                     Misc.free(f);
                                     throw th;
+                                }
+                                if (!isSchemaMatching) {
+                                    Misc.free(f);
+                                    isLastCleanupDeferred = true;
+                                    LOG.info().$("deferred expired-rows compaction; table schema changed concurrently [table=")
+                                            .$safe(tableName).$(", partitionTs=").$ts(timestampDriver, floorTs).I$();
+                                    break;
                                 }
                                 selectFactory = f;
                             }
@@ -655,9 +668,11 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                         break;
                     }
                     // A REPLACE that failed mid-append leaves uncommitted rows in the (reused) writer.
-                    // Free it so those rows are rolled back on close and cannot be committed into the
-                    // NEXT partition's REPLACE_RANGE (which would resurrect them outside the deleted
-                    // range). A fresh writer is acquired on the next REPLACE.
+                    // Free the writer, selectFactory, and survivorCopier so uncommitted rows roll back
+                    // on close and the next partition rebuilds the copier against its fresh writer's
+                    // metadata rather than reusing a stale slot mapping.
+                    selectFactory = Misc.free(selectFactory);
+                    survivorCopier = null;
                     walWriter = Misc.free(walWriter);
                     isLastCleanupFailed = true;
                     LOG.error().$("row-expiry partition cleanup failed [table=").$safe(tableName)
@@ -895,6 +910,24 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
             return ACTION_SKIP;
         }
         return ACTION_UNKNOWN;
+    }
+
+    private boolean buildSurvivorColumnFilter(RecordMetadata fromMeta, RecordMetadata writerMeta, int selectTsIndex) {
+        final int fromColCount = fromMeta.getColumnCount();
+        if (fromColCount != TableUtils.compressColumnCount(writerMeta)) {
+            return false;
+        }
+        columnFilter.clear();
+        for (int c = 0; c < fromColCount; c++) {
+            final int writerIdx = writerMeta.getColumnIndexQuiet(fromMeta.getColumnName(c));
+            if (writerIdx < 0 || writerMeta.getColumnType(writerIdx) != fromMeta.getColumnType(c)) {
+                return false;
+            }
+            // ListColumnFilter stores 1-based column indices.
+            columnFilter.add(writerIdx + 1);
+        }
+        assert columnFilter.getColumnIndexFactored(selectTsIndex) == writerMeta.getTimestampIndex();
+        return true;
     }
 
     private int classifyPartition(
