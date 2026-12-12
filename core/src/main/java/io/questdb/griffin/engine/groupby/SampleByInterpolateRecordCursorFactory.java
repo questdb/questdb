@@ -740,6 +740,9 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
                 gridSampler.setOffset(offset);
             }
             lastBucket = round(timestamp);
+            if (lastBucket == Numbers.LONG_NULL) {
+                throw AbstractNoRecordSampleByCursor.bucketBelowRangeException();
+            }
         }
 
         private void interpolate(int key, long lo, long hi, long x1, long x2) {

@@ -81,6 +81,24 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
     private static final char[] UNITS = {'n', 'U', 'T', 's', 'm', 'h', 'd', 'w', 'M', 'y'};
 
     @Test
+    public void testLinearFillRejectsBucketBelowTimestampRange() throws Exception {
+        assertMemoryLeak(() -> {
+            final long first = Long.MIN_VALUE + 1;
+            final long last = Long.MIN_VALUE + 60 * 86_400_000_000_000L;
+            execute("CREATE TABLE ends AS (SELECT (" + first + "L)::TIMESTAMP_NS ts, 0.0 v "
+                    + "UNION ALL SELECT (" + last + "L)::TIMESTAMP_NS ts, 61.0 v)");
+            // September 1, 1677 falls before the first representable nanosecond.
+            final String query = """
+                    SELECT ts, avg(v) FROM (SELECT * FROM ends ORDER BY ts) TIMESTAMP(ts)
+                    SAMPLE BY 1M FILL(LINEAR) ALIGN TO CALENDAR""";
+            final String error = "SAMPLE BY FILL bucket starts below the smallest timestamp";
+            assertExceptionNoLeakCheck(query + " TIME ZONE '+01:00'", 0, error);
+            assertExceptionNoLeakCheck(query, 0, error);
+            assertQuery("SELECT count() FROM ends").noLeakCheck().expectSize().noRandomAccess().returns("count\n2\n");
+        });
+    }
+
+    @Test
     public void testCeil() throws Exception {
         assertMemoryLeak(() -> {
             for (boolean isNano : new boolean[]{false, true}) {
