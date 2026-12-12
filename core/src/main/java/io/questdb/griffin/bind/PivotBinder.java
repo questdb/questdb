@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionResolver;
@@ -270,7 +271,7 @@ final class PivotBinder implements Mutable {
      * Adds to {@code columns} the IN values that the IN sub-query of {@code column} returns, each once, named by the
      * text of the value.
      */
-    private void addPivotSubqueryValues(ForColumns columns, PivotForColumn column, int combinations, int limit, SqlExecutionContext executionContext)
+    private void addPivotSubqueryValues(ForColumns columns, PivotForColumn column, long combinations, int limit, SqlExecutionContext executionContext)
             throws SqlException {
         final BindScope scope = ctx.scope();
         final ExpressionNode subquery = column.getSelectSubqueryExpr();
@@ -293,18 +294,24 @@ final class PivotBinder implements Mutable {
             pivotValues.clear();
             inKeys.clear();
             scope.resetAliases();
+            final SqlExecutionCircuitBreaker circuitBreaker = executionContext.getCircuitBreaker();
             try (RecordCursor cursor = factory.getCursor(executionContext)) {
                 final Record record = cursor.getRecord();
                 while (cursor.hasNext()) {
+                    circuitBreaker.statefulThrowExceptionIfTripped();
                     final boolean isNull = SqlUtil.printPivotValue(record, metadata, pivotValueSink, position);
-                    final CharacterStoreEntry entry = ctx.characterStore.newEntry();
-                    entry.put(pivotValueSink);
-                    final CharSequence text = entry.toImmutable();
+                    final int textIndex = isNull || isFloating ? -1 : pivotValues.keyIndex(pivotValueSink);
                     // = finds a NULL equal to a NULL, and two floating-point values within its tolerance equal
-                    if (isNull ? hasNull : isFloating ? inKeys.add(value.getDouble(record)) > -1 : !pivotValues.add(text)) {
+                    if (isNull ? hasNull : isFloating ? inKeys.add(value.getDouble(record)) > -1 : textIndex < 0) {
                         continue;
                     }
                     hasNull |= isNull;
+                    final CharacterStoreEntry entry = ctx.characterStore.newEntry();
+                    entry.put(pivotValueSink);
+                    final CharSequence text = entry.toImmutable();
+                    if (textIndex > -1) {
+                        pivotValues.addAtWithBorrowed(textIndex, text);
+                    }
                     final CharSequence alias = SqlUtil.createExprColumnAlias(ctx.characterStore, text, scope.aliases,
                             scope.aliasSequences, configuration.getColumnAliasGeneratedMaxSize(), true);
                     scope.aliases.add(alias);
@@ -792,7 +799,7 @@ final class PivotBinder implements Mutable {
     private int preparePivotValues(QueryModel pivot, ForColumns columns, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<PivotForColumn> forColumns = pivot.getPivotForColumns();
         final int limit = configuration.getSqlPivotMaxProducedColumns();
-        int combinations = 1;
+        long combinations = 1;
         for (int i = 0, n = forColumns.size(); i < n; i++) {
             final PivotForColumn column = forColumns.getQuick(i);
             if (column.isValueList()) {
@@ -815,12 +822,12 @@ final class PivotBinder implements Mutable {
                         .put(", limit is ").put(limit);
             }
         }
-        final int columnCount = combinations * pivot.getPivotGroupByColumns().size();
+        final long columnCount = combinations * pivot.getPivotGroupByColumns().size();
         if (columnCount > limit) {
             throw SqlException.$(pivot.getModelPosition(), "PIVOT produces too many columns: ").put(columnCount)
                     .put(", limit is ").put(limit);
         }
-        return combinations;
+        return (int) combinations;
     }
 
     /**

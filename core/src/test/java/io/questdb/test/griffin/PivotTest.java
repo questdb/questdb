@@ -40,6 +40,7 @@ import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.view.ViewCompilerJob;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.FunctionFactory;
@@ -48,6 +49,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
@@ -63,6 +65,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
+import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
@@ -1136,6 +1139,88 @@ public class PivotTest extends AbstractSqlParserTest {
                     )
                     """)
                     .fails(28, "PIVOT produces too many columns: 12, limit is 10");
+        });
+    }
+
+    @Test
+    public void testPivotInSubqueryChecksCircuitBreakerPerRow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (cat SYMBOL, v LONG)");
+            execute("INSERT INTO t VALUES ('a', 1), ('b', 2)");
+            execute("CREATE TABLE cats AS (SELECT 'a'::SYMBOL c FROM long_sequence(1_000))");
+            final String query = "SELECT * FROM t PIVOT (sum(v) FOR cat IN (SELECT c FROM cats))";
+            final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+            final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+            final TripAtCheckCircuitBreaker tripping = new TripAtCheckCircuitBreaker(500);
+            try {
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
+                try (RecordCursorFactory ignore = select(query)) {
+                    Assert.assertTrue("checks: " + counting.getCheckCount(), counting.getCheckCount() >= 1_000);
+                }
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(tripping);
+                try (RecordCursorFactory ignore = select(query)) {
+                    Assert.fail("the PIVOT compiled past the tripped circuit breaker");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isInterruption());
+                    Assert.assertEquals(500, tripping.getCheckCount());
+                }
+            } finally {
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+            }
+            assertQuery(query)
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            a
+                            1
+                            """);
+        });
+    }
+
+    @Test
+    public void testPivotInSubqueryStoresEachDistinctValueOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (cat VARCHAR, v LONG)");
+            execute("INSERT INTO t VALUES (rpad('a', 1_000, 'x'), 1), ('b', 2)");
+            final String query = "SELECT * FROM t PIVOT (sum(v) FOR cat IN (SELECT rpad('a', 1_000, 'x') FROM long_sequence(2_000)))";
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final CompiledQuery cq = compiler.compile(query, sqlExecutionContext);
+                try (RecordCursorFactory factory = cq.getRecordCursorFactory()) {
+                    Assert.assertEquals(1, factory.getMetadata().getColumnCount());
+                    Assert.assertTrue("capacity: " + compiler.getCharacterStoreCapacity(), compiler.getCharacterStoreCapacity() < 100 * 1_000);
+                } finally {
+                    cq.closeAllButSelect();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPivotMaxProducedColumnsExceededByForCombinationsBeyondInt() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_SQL_PIVOT_MAX_PRODUCED_COLUMNS, Integer.MAX_VALUE);
+            execute("CREATE TABLE t (a LONG, b LONG, c LONG, v LONG)");
+            execute("INSERT INTO t VALUES (1, 1, 1, 10)");
+            final StringBuilder query = new StringBuilder(
+                    "SELECT * FROM t PIVOT (sum(v) FOR a IN (SELECT x FROM long_sequence(2_048)) b IN (SELECT x FROM long_sequence(1_024)) c IN (1"
+            );
+            for (int i = 2; i <= 1_024; i++) {
+                query.append(", ").append(i);
+            }
+            query.append("))");
+            assertQuery(query.toString())
+                    .fails(query.indexOf(" c IN") + 1, "PIVOT produces too many columns: 2147483648, limit is 2147483647");
+        });
+    }
+
+    @Test
+    public void testPivotMaxProducedColumnsExceededByTotalColumnCountBeyondInt() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_SQL_PIVOT_MAX_PRODUCED_COLUMNS, Integer.MAX_VALUE);
+            execute("CREATE TABLE t (a LONG, b LONG, v LONG)");
+            execute("INSERT INTO t VALUES (1, 1, 10)");
+            assertQuery("SELECT * FROM t PIVOT (sum(v), count(v) FOR a IN (SELECT x FROM long_sequence(32_768)) b IN (SELECT x FROM long_sequence(32_768)))")
+                    .fails(16, "PIVOT produces too many columns: 2147483648, limit is 2147483647");
         });
     }
 
@@ -8545,5 +8630,22 @@ public class PivotTest extends AbstractSqlParserTest {
         final var functionFactories = engine.getFunctionFactoryCache().getFactories();
         Assert.assertNull(functionFactories.get("admin_varchar"));
         functionFactories.put("admin_varchar", descriptors);
+    }
+
+    private static final class TripAtCheckCircuitBreaker extends CountingSqlExecutionCircuitBreaker {
+        private final long tripAt;
+
+        private TripAtCheckCircuitBreaker(long tripAt) {
+            super(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+            this.tripAt = tripAt;
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTripped() {
+            super.statefulThrowExceptionIfTripped();
+            if (getCheckCount() >= tripAt) {
+                throw CairoException.queryTimedOut(-1, 1, 0);
+            }
+        }
     }
 }
