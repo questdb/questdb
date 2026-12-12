@@ -475,7 +475,12 @@ final class WindowFactoryGenerator {
                 inputMetadata.getTimestampType(), windowFunctions, anchorable);
         final boolean isMonotone = LiveViewCheckpointFunctionCompiler.isAnchorMonotone(spec.getAnchor(), input);
         final Function function = functionInstantiator.instantiate(spec.getAnchor(), input, inputMetadata, executionContext);
-        return new LiveViewAnchor(Chars.toString(spec.getWindowName()), function, partitionColumnIndexes, isMonotone, checkpointPlan);
+        try {
+            return new LiveViewAnchor(Chars.toString(spec.getWindowName()), function, partitionColumnIndexes, isMonotone, checkpointPlan);
+        } catch (Throwable th) {
+            Misc.free(function, th);
+            throw th;
+        }
     }
 
     /**

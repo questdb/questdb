@@ -1248,12 +1248,19 @@ public final class AggregateFactoryGenerator {
             IntList symbolIndexes,
             SqlExecutionContext executionContext
     ) {
-        if (functions.size() == 0) {
-            functions.add(new CountVectorAggregateFunction(keyKind));
+        try {
+            if (functions.size() == 0) {
+                functions.add(new CountVectorAggregateFunction(keyKind));
+            }
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                functions.getQuick(i).pushValueTypes(columnTypes);
+            }
+        } catch (Throwable th) {
+            Misc.freeObjList(functions, th);
+            Misc.free(base, th);
+            throw th;
         }
-        for (int i = 0, n = functions.size(); i < n; i++) {
-            functions.getQuick(i).pushValueTypes(columnTypes);
-        }
+        // The factory frees the base and the functions when its constructor fails.
         return new GroupByRecordCursorFactory(
                 executionContext.getCairoEngine(), configuration, base, metadata, columnTypes,
                 executionContext.getSharedQueryWorkerCount(), functions, inputKeyIndex, 0, symbolIndexes

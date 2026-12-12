@@ -613,39 +613,47 @@ final class GenerationFrame implements Closeable, Mutable {
         return failure;
     }
 
+    /**
+     * Owns the resource of {@code kind} until the caller commits or releases it; frees it when the frame cannot track
+     * it, so that the caller, which hands it over, never holds it untracked.
+     */
+    private void track(@Nullable Object resource, int kind) {
+        if (resource == null) {
+            return;
+        }
+        final int size = ownedResources.size();
+        try {
+            ownedResourceKinds.add(kind);
+            ownedResources.add(resource);
+        } catch (Throwable th) {
+            ownedResourceKinds.setPos(size);
+            final Throwable failure = freeResource(th, resource, kind);
+            assert failure == th;
+            throw th;
+        }
+    }
+
     int markResources() {
         return ownedResources.size();
     }
 
     <T extends Closeable> @Nullable T own(@Nullable T resource) {
-        if (resource != null) {
-            ownedResources.add(resource);
-            ownedResourceKinds.add(RESOURCE_CLOSEABLE);
-        }
+        track(resource, RESOURCE_CLOSEABLE);
         return resource;
     }
 
     <T extends Closeable> @Nullable ObjList<T> ownList(@Nullable ObjList<T> list) {
-        if (list != null) {
-            ownedResources.add(list);
-            ownedResourceKinds.add(RESOURCE_CLOSEABLE_LIST);
-        }
+        track(list, RESOURCE_CLOSEABLE_LIST);
         return list;
     }
 
     @Nullable ObjList<ObjList<Function>> ownSharedFunctions(@Nullable ObjList<ObjList<Function>> shared) {
-        if (shared != null) {
-            ownedResources.add(shared);
-            ownedResourceKinds.add(RESOURCE_SHARED_FUNC_LISTS);
-        }
+        track(shared, RESOURCE_SHARED_FUNC_LISTS);
         return shared;
     }
 
     <F extends Function> @Nullable ObjList<ObjList<F>> ownWorkers(@Nullable ObjList<ObjList<F>> workers) {
-        if (workers != null) {
-            ownedResources.add(workers);
-            ownedResourceKinds.add(RESOURCE_PER_WORKER_LIST);
-        }
+        track(workers, RESOURCE_PER_WORKER_LIST);
         return workers;
     }
 
@@ -657,7 +665,6 @@ final class GenerationFrame implements Closeable, Mutable {
         ownedResourceKinds.setPos(mark);
     }
 
-    @SuppressWarnings("unchecked")
     @Nullable Throwable releaseResources(int mark, @Nullable Throwable primary) {
         Throwable failure = primary;
         for (int i = ownedResources.size() - 1; i >= mark; i--) {
@@ -666,16 +673,7 @@ final class GenerationFrame implements Closeable, Mutable {
             if (resource == null) {
                 continue;
             }
-            failure = switch (ownedResourceKinds.getQuick(i)) {
-                case RESOURCE_CLOSEABLE -> Misc.freeBestEffort(failure, (Closeable) resource);
-                case RESOURCE_CLOSEABLE_LIST ->
-                        Misc.freeObjListBestEffort(failure, (ObjList<? extends Closeable>) resource);
-                case RESOURCE_PER_WORKER_LIST ->
-                        PerWorkerFunctionList.closePerWorker(failure, (ObjList<? extends ObjList<? extends Function>>) resource);
-                case RESOURCE_SHARED_FUNC_LISTS ->
-                        freeSharedFunctionsBestEffort(failure, (ObjList<ObjList<Function>>) resource);
-                default -> throw new IllegalStateException("unknown resource kind: " + ownedResourceKinds.getQuick(i));
-            };
+            failure = freeResource(failure, resource, ownedResourceKinds.getQuick(i));
         }
         ownedResources.setPos(mark);
         ownedResourceKinds.setPos(mark);
@@ -692,6 +690,18 @@ final class GenerationFrame implements Closeable, Mutable {
                 return;
             }
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static @Nullable Throwable freeResource(@Nullable Throwable failure, Object resource, int kind) {
+        return switch (kind) {
+            case RESOURCE_CLOSEABLE -> Misc.freeBestEffort(failure, (Closeable) resource);
+            case RESOURCE_CLOSEABLE_LIST -> Misc.freeObjListBestEffort(failure, (ObjList<? extends Closeable>) resource);
+            case RESOURCE_PER_WORKER_LIST ->
+                    PerWorkerFunctionList.closePerWorker(failure, (ObjList<? extends ObjList<? extends Function>>) resource);
+            case RESOURCE_SHARED_FUNC_LISTS -> freeSharedFunctionsBestEffort(failure, (ObjList<ObjList<Function>>) resource);
+            default -> throw new IllegalStateException("unknown resource kind: " + kind);
+        };
     }
 
     private static @Nullable Throwable freeSharedFunctionsBestEffort(

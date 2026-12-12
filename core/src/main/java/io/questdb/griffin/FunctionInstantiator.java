@@ -789,11 +789,16 @@ public final class FunctionInstantiator implements Mutable {
                 return new ScalarSubQueryBoundRefFunction(sharedBoundHolders.getQuick(shared));
             }
             final Function function = instantiateSubquery(cursor, input, executionContext);
-            if (cursor.isBoolean()) {
-                return BooleanSubQueryFunction.maybeWrap(function, cursor.getPosition());
+            try {
+                if (cursor.isBoolean()) {
+                    return BooleanSubQueryFunction.maybeWrap(function, cursor.getPosition());
+                }
+                return ColumnType.isTimestamp(cursor.getDataType())
+                        ? new ScalarSubQueryTimestampFunction(function, cursor.getPosition(), cursor.getDataType()) : function;
+            } catch (Throwable th) {
+                Misc.free(function, th);
+                throw th;
             }
-            return ColumnType.isTimestamp(cursor.getDataType())
-                    ? new ScalarSubQueryTimestampFunction(function, cursor.getPosition(), cursor.getDataType()) : function;
         }
         if (expression instanceof BindVariableExpression parameter) {
             final Function function = resolver.createBindVariable(parameter.getPosition(), parameter.getName(), executionContext);

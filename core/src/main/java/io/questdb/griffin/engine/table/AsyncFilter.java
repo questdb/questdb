@@ -99,14 +99,19 @@ public class AsyncFilter implements QuietCloseable {
         this.filter.setFunction(filter);
         this.filter.setPerWorkerFunctions(perWorkerFilters);
         this.filterUsedColumnIndexes = filterUsedColumnIndexes;
+        ObjList<SelectivityStats> stats = null;
         if (slotCount > 0) {
-            perWorkerSelectivityStats = new ObjList<>(slotCount);
-            for (int i = 0; i < slotCount; i++) {
-                perWorkerSelectivityStats.extendAndSet(i, new SelectivityStats());
+            try {
+                stats = new ObjList<>(slotCount);
+                for (int i = 0; i < slotCount; i++) {
+                    stats.extendAndSet(i, new SelectivityStats());
+                }
+            } catch (Throwable th) {
+                close(th);
+                throw th;
             }
-        } else {
-            perWorkerSelectivityStats = null;
         }
+        perWorkerSelectivityStats = stats;
     }
 
     @Override
