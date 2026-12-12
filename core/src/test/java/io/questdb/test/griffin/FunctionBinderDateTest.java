@@ -455,9 +455,13 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 arguments.add(constant("1"));
                 arguments.add(literal("ts"));
                 assertOrderFacts(binder, call("dateadd", arguments), input, 2, 2, false);
-                // An hour added to a nanosecond timestamp may pass the largest one, so the call keeps no order.
+                // The writer accepts nanoseconds through the end of 2261. One hour fits, 101 days do not.
                 arguments.setQuick(2, literal("nt"));
+                assertOrderFacts(binder, call("dateadd", arguments), input, 2, 2, false);
+                arguments.setQuick(0, constant("'d'"));
+                arguments.setQuick(1, constant("101"));
                 assertOrderFacts(binder, call("dateadd", arguments), input, 2, -1, false);
+                arguments.setQuick(0, constant("'h'"));
                 // A stride from a column builds no monotonic timestamp function.
                 arguments.setQuick(1, literal("i"));
                 assertOrderFacts(binder, call("dateadd", arguments), input, -1, -1, false);
@@ -583,8 +587,7 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 final FunctionExpression dateadd = (FunctionExpression) binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
                 assertConversion(dateadd.argumentAt(2), null, ColumnType.STRING, ColumnType.TIMESTAMP_NANO, 16);
                 Assert.assertEquals(ColumnType.TIMESTAMP_NANO, dateadd.getDataType());
-                // An hour added to a nanosecond timestamp may pass the largest one, so the call keeps no order.
-                assertOrderFacts(dateadd, 2, -1, false);
+                assertOrderFacts(dateadd, 2, 2, false);
 
                 // the text of a column converts on every row, with the comparison's reading, where the comparison binds
                 final FunctionExpression column = (FunctionExpression) binder.bind(binary("<", literal("ts"), literal("s", 9)), input, null, sqlExecutionContext);
