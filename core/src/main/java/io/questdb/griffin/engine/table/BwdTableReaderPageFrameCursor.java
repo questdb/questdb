@@ -536,7 +536,7 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     }
 
     private TableReaderPageFrame computeNativeSkipFrame(long partitionLo, long partitionHi, long skipTarget) {
-        final long skipLo = Math.max(partitionLo, partitionHi - skipTarget);
+        final long skipLo = skipTarget >= partitionHi - partitionLo ? partitionLo : partitionHi - skipTarget;
         // Publish no addresses at all rather than the previous frame's: a skip-only frame still reaches
         // PageFrameAddressCache, and a stale-but-plausible address there would read the wrong rows if anything
         // ever navigated to it, whereas a zero address cannot be mistaken for a live one.

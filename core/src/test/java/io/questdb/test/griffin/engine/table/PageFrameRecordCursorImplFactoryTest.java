@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
 import io.questdb.cairo.GenericRecordMetadata;
@@ -57,7 +58,10 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.table.BwdTableReaderPageFrameCursor;
 import io.questdb.griffin.engine.table.ExtraNullColumnCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
@@ -2898,6 +2902,747 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testPaginatedLimitCalculateSizeOverMultiFrameNativePartition() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t SELECT dateadd('m', x::int, '2024-01-01'::timestamp), x FROM long_sequence(20)");
+            execute("ALTER TABLE t ADD COLUMN pad INT");
+            execute("INSERT INTO t SELECT dateadd('m', (20 + x)::int, '2024-01-01'::timestamp), 20 + x, x::int FROM long_sequence(20)");
+
+            final RecordCursor.Counter counter = new RecordCursor.Counter();
+            for (String query : new String[]{
+                    "SELECT * FROM t WHERE ts IN '2024-01-01' LIMIT 75",
+                    "SELECT * FROM t WHERE ts IN '2024-01-01' ORDER BY ts DESC LIMIT 75"
+            }) {
+                try (RecordCursorFactory factory = select(query);
+                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    for (int i = 0; i < 5; i++) {
+                        Assert.assertTrue(cursor.hasNext());
+                    }
+                    counter.clear();
+                    cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                    Assert.assertEquals(query, 35L, counter.get());
+                    Assert.assertFalse(cursor.hasNext());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testReverseLimitFetchFramesResolvedDescendingAndExactCountOnly() throws Exception {
+        assertMemoryLeak(() -> {
+            final int frameRows = 100;
+            final long inexactState = allocInexactFrameState(frameRows);
+            final long baseBuf = Unsafe.malloc((long) frameRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            try {
+                for (int i = 0; i < frameRows; i++) {
+                    Unsafe.getUnsafe().putLong(baseBuf + (long) i * Long.BYTES, 5_000L + i);
+                }
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.setTimestampIndex(0);
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+
+                // 1. Resolved inexact frames (resolved > -1): count-only, bounded ASC (trailing partial),
+                //    bounded DESC (leading), and unbounded.
+                final SyntheticInexactFrame[] resolvedFrames = new SyntheticInexactFrame[]{
+                        new SyntheticInexactFrame(inexactState, 0, frameRows, 0, 30, baseBuf, (long) frameRows * Long.BYTES, 0),
+                        new SyntheticInexactFrame(inexactState, 0, frameRows, 0, 70, baseBuf, (long) frameRows * Long.BYTES, 1)
+                };
+
+                // 1a. Count-only over resolved frames (tailSkip=32 skips frame 0 of 30, takes 5 from frame 1): 0 decodes.
+                try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{30, 70}, new long[]{1_000, 20_000})) {
+                    final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                        @Override
+                        public PartitionFrameDecoder newPartitionFrameDecoder() {
+                            return decoder;
+                        }
+                    };
+                    try (CairoEngine customEngine = new CairoEngine(cfg);
+                         SqlExecutionContextImpl customCtx = new SqlExecutionContextImpl(customEngine, 1);
+                         LimitRecordCursorFactory limitFactory = new LimitRecordCursorFactory(
+                                 syntheticReverseBaseFactory(cfg, metadata, RecordCursorFactory.SCAN_DIRECTION_FORWARD, resolvedFrames, true),
+                                 LongConstant.newInstance(-37),
+                                 LongConstant.newInstance(-32),
+                                 0
+                         )) {
+                        customCtx.with(AllowAllSecurityContext.INSTANCE);
+                        try (RecordCursor cursor = limitFactory.getCursor(customCtx)) {
+                            counter.clear();
+                            cursor.calculateSize(customCtx.getCircuitBreaker(), counter);
+                            Assert.assertEquals(5, counter.get());
+                            Assert.assertEquals(0, decoder.fullCalls + decoder.leadingCalls + decoder.trailingCalls);
+                        }
+                    }
+                }
+
+                // 1b. Bounded ASC over resolved frame (tailSkip=32, take=5 -> needed=7 < resolved=70):
+                //     uses decodeTrailingSubframe, produces trailing partial slice [20_063..20_067], supports recordAt.
+                try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{30, 70}, new long[]{1_000, 20_000})) {
+                    final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                        @Override
+                        public PartitionFrameDecoder newPartitionFrameDecoder() {
+                            return decoder;
+                        }
+                    };
+                    try (CairoEngine customEngine = new CairoEngine(cfg);
+                         SqlExecutionContextImpl customCtx = new SqlExecutionContextImpl(customEngine, 1);
+                         LimitRecordCursorFactory limitFactory = new LimitRecordCursorFactory(
+                                 syntheticReverseBaseFactory(cfg, metadata, RecordCursorFactory.SCAN_DIRECTION_FORWARD, resolvedFrames, true),
+                                 LongConstant.newInstance(-37),
+                                 LongConstant.newInstance(-32),
+                                 0
+                         )) {
+                        customCtx.with(AllowAllSecurityContext.INSTANCE);
+                        try (RecordCursor cursor = limitFactory.getCursor(customCtx)) {
+                            final Record rec = cursor.getRecord();
+                            final long[] rowIds = new long[5];
+                            for (int i = 0; i < 5; i++) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(20_063L + i, rec.getTimestamp(0));
+                                rowIds[i] = rec.getRowId();
+                            }
+                            Assert.assertFalse(cursor.hasNext());
+                            Assert.assertEquals(1, decoder.trailingCalls);
+
+                            final Record recB = cursor.getRecordB();
+                            for (int i = 0; i < 5; i++) {
+                                cursor.recordAt(recB, rowIds[i]);
+                                Assert.assertEquals(20_063L + i, recB.getTimestamp(0));
+                            }
+                        }
+                    }
+                }
+
+                // 1c. Bounded DESC over resolved frame (baseDescending=true, tailSkip=32, take=5 -> needed=7 < 70):
+                //     uses navigateToLeadingRows and emits descending rows [20_006..20_002].
+                try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{30, 70}, new long[]{1_000, 20_000})) {
+                    final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                        @Override
+                        public PartitionFrameDecoder newPartitionFrameDecoder() {
+                            return decoder;
+                        }
+                    };
+                    try (CairoEngine customEngine = new CairoEngine(cfg);
+                         SqlExecutionContextImpl customCtx = new SqlExecutionContextImpl(customEngine, 1);
+                         LimitRecordCursorFactory limitFactory = new LimitRecordCursorFactory(
+                                 syntheticReverseBaseFactory(cfg, metadata, RecordCursorFactory.SCAN_DIRECTION_BACKWARD, resolvedFrames, true),
+                                 LongConstant.newInstance(-37),
+                                 LongConstant.newInstance(-32),
+                                 0
+                         )) {
+                        customCtx.with(AllowAllSecurityContext.INSTANCE);
+                        try (RecordCursor cursor = limitFactory.getCursor(customCtx)) {
+                            final Record rec = cursor.getRecord();
+                            for (int i = 0; i < 5; i++) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(20_006L - i, rec.getTimestamp(0));
+                            }
+                            Assert.assertFalse(cursor.hasNext());
+                            Assert.assertEquals(1, decoder.leadingCalls);
+                        }
+                    }
+                }
+
+                // 1d. Unbounded over resolved frames (tailSkip=0, take=100 >= 30+70):
+                //     hits the !bounded resolved branch and reads all 100 rows in ascending order.
+                try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{30, 70}, new long[]{1_000, 20_000})) {
+                    final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                        @Override
+                        public PartitionFrameDecoder newPartitionFrameDecoder() {
+                            return decoder;
+                        }
+                    };
+                    try (CairoEngine customEngine = new CairoEngine(cfg);
+                         SqlExecutionContextImpl customCtx = new SqlExecutionContextImpl(customEngine, 1);
+                         LimitRecordCursorFactory limitFactory = new LimitRecordCursorFactory(
+                                 syntheticReverseBaseFactory(cfg, metadata, RecordCursorFactory.SCAN_DIRECTION_FORWARD, resolvedFrames, true),
+                                 LongConstant.newInstance(-100),
+                                 null,
+                                 0
+                         )) {
+                        customCtx.with(AllowAllSecurityContext.INSTANCE);
+                        try (RecordCursor cursor = limitFactory.getCursor(customCtx)) {
+                            final Record rec = cursor.getRecord();
+                            for (int i = 0; i < 70; i++) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(20_000L + i, rec.getTimestamp(0));
+                            }
+                            for (int i = 0; i < 30; i++) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(1_000L + i, rec.getTimestamp(0));
+                            }
+                            Assert.assertFalse(cursor.hasNext());
+                            Assert.assertEquals(0, decoder.trailingCalls);
+                            Assert.assertEquals(0, decoder.leadingCalls);
+                        }
+                    }
+                }
+
+                // 2. Unresolved inexact frame count-only in both DESC (countRows leading) and ASC (countRowsTrailing).
+                final SyntheticInexactFrame[] unresolvedFrames = new SyntheticInexactFrame[]{
+                        new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, 0)
+                };
+
+                // 2a. baseDescending == true, bounded count-only -> countRows(frame, 7) (empty projection leading).
+                try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{70}, new long[]{20_000})) {
+                    final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                        @Override
+                        public PartitionFrameDecoder newPartitionFrameDecoder() {
+                            return decoder;
+                        }
+                    };
+                    try (CairoEngine customEngine = new CairoEngine(cfg);
+                         SqlExecutionContextImpl customCtx = new SqlExecutionContextImpl(customEngine, 1);
+                         LimitRecordCursorFactory limitFactory = new LimitRecordCursorFactory(
+                                 syntheticReverseBaseFactory(cfg, metadata, RecordCursorFactory.SCAN_DIRECTION_BACKWARD, unresolvedFrames, true),
+                                 LongConstant.newInstance(-7),
+                                 LongConstant.newInstance(-2),
+                                 0
+                         )) {
+                        customCtx.with(AllowAllSecurityContext.INSTANCE);
+                        try (RecordCursor cursor = limitFactory.getCursor(customCtx)) {
+                            counter.clear();
+                            cursor.calculateSize(customCtx.getCircuitBreaker(), counter);
+                            Assert.assertEquals(5, counter.get());
+                            Assert.assertEquals(1, decoder.emptyProjectionLeadingCalls);
+                            Assert.assertEquals(0, decoder.trailingCalls);
+                        }
+                    }
+                }
+
+                // 2b. baseDescending == false, bounded count-only -> countRowsTrailing(frame, 7).
+                try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{70}, new long[]{20_000})) {
+                    final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                        @Override
+                        public PartitionFrameDecoder newPartitionFrameDecoder() {
+                            return decoder;
+                        }
+                    };
+                    try (CairoEngine customEngine = new CairoEngine(cfg);
+                         SqlExecutionContextImpl customCtx = new SqlExecutionContextImpl(customEngine, 1);
+                         LimitRecordCursorFactory limitFactory = new LimitRecordCursorFactory(
+                                 syntheticReverseBaseFactory(cfg, metadata, RecordCursorFactory.SCAN_DIRECTION_FORWARD, unresolvedFrames, true),
+                                 LongConstant.newInstance(-7),
+                                 LongConstant.newInstance(-2),
+                                 0
+                         )) {
+                        customCtx.with(AllowAllSecurityContext.INSTANCE);
+                        try (RecordCursor cursor = limitFactory.getCursor(customCtx)) {
+                            counter.clear();
+                            cursor.calculateSize(customCtx.getCircuitBreaker(), counter);
+                            Assert.assertEquals(5, counter.get());
+                            Assert.assertEquals(1, decoder.trailingCalls);
+                            Assert.assertEquals(0, decoder.lastProjectionPairCount);
+                        }
+                    }
+                }
+
+                // 3. Exact non-skeleton frames under count-only reverse LIMIT: does not grow frameAddressCache,
+                //    and rewind materializes the exact tail rows.
+                {
+                    final SyntheticInexactFrame[] exactFrames = new SyntheticInexactFrame[]{
+                            new SyntheticInexactFrame(0, 0, frameRows, frameRows, -1, baseBuf, (long) frameRows * Long.BYTES, -1),
+                            new SyntheticInexactFrame(0, 0, frameRows, frameRows, -1, baseBuf, (long) frameRows * Long.BYTES, -1)
+                    };
+                    try (CairoEngine customEngine = new CairoEngine(configuration);
+                         SqlExecutionContextImpl customCtx = new SqlExecutionContextImpl(customEngine, 1);
+                         LimitRecordCursorFactory limitFactory = new LimitRecordCursorFactory(
+                                 syntheticReverseBaseFactory(configuration, metadata, RecordCursorFactory.SCAN_DIRECTION_FORWARD, exactFrames, false),
+                                 LongConstant.newInstance(-107),
+                                 LongConstant.newInstance(-102),
+                                 0
+                         )) {
+                        customCtx.with(AllowAllSecurityContext.INSTANCE);
+                        try (RecordCursor cursor = limitFactory.getCursor(customCtx)) {
+                            counter.clear();
+                            cursor.calculateSize(customCtx.getCircuitBreaker(), counter);
+                            Assert.assertEquals(5, counter.get());
+                            Assert.assertFalse(cursor.hasNext());
+
+                            cursor.toTop();
+                            final Record rec = cursor.getRecord();
+                            for (int i = 0; i < 5; i++) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(5_093L + i, rec.getTimestamp(0));
+                            }
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                    }
+                }
+            } finally {
+                Unsafe.free(baseBuf, (long) frameRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(inexactState, inexactFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testSkipRowsAndReverseLimitDoNotGrowAddressCacheAcrossWideFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            final int frameRows = 100;
+            final int colCount = 64;
+            final int totalFrames = 2_000;
+            final long inexactState = allocInexactFrameState(frameRows);
+            final long baseBuf = Unsafe.malloc((long) frameRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            try {
+                for (int i = 0; i < frameRows; i++) {
+                    Unsafe.getUnsafe().putLong(baseBuf + (long) i * Long.BYTES, 1_000L + i);
+                }
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.setTimestampIndex(0);
+                for (int c = 1; c < colCount; c++) {
+                    metadata.add(new TableColumnMetadata("c" + c, ColumnType.LONG));
+                }
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+
+                // 1. Exact non-skeleton skipRows over 2,000 x 64-col frames (e.g. wide Parquet LIMIT offset, hi):
+                //    only the landing frame enters frameAddressCache.
+                {
+                    final SyntheticInexactFrame[] exactFrames = new SyntheticInexactFrame[totalFrames];
+                    for (int i = 0; i < totalFrames; i++) {
+                        exactFrames[i] = new SyntheticInexactFrame(0, 0, frameRows, frameRows, -1, baseBuf, (long) frameRows * Long.BYTES, -1);
+                    }
+                    try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                            configuration, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
+                        cursor.of(new SyntheticInexactFrameCursor(true, false, colCount, exactFrames), sqlExecutionContext);
+                        final long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                        counter.set((long) (totalFrames - 1) * frameRows + 95);
+                        cursor.skipRows(counter, 10);
+                        final long memDelta = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBefore;
+                        Assert.assertEquals(0, counter.get());
+                        Assert.assertTrue("expected O(C) memory for exact skipRows, got " + memDelta, memDelta <= 16_384L);
+                        int read = 0;
+                        final Record rec = cursor.getRecord();
+                        while (cursor.hasNext()) {
+                            Assert.assertEquals(1_095L + read, rec.getTimestamp(0));
+                            read++;
+                        }
+                        Assert.assertEquals(5, read);
+
+                        // Count-only skipRows(N, 0) after toTop() also allocates 0 extra cache memory.
+                        cursor.toTop();
+                        final long memBeforeCount = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                        counter.set((long) totalFrames * frameRows - 10);
+                        cursor.skipRows(counter, 0);
+                        final long memDeltaCount = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBeforeCount;
+                        Assert.assertEquals(0, counter.get());
+                        Assert.assertEquals(0L, memDeltaCount);
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                }
+
+                // 2. Unresolved inexact skipRows (both landing and count-only maxRowsAfterSkip == 0) over 2,000 x 64-col frames.
+                {
+                    try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{30, 70}, new long[]{1_000, 20_000})) {
+                        final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                            @Override
+                            public PartitionFrameDecoder newPartitionFrameDecoder() {
+                                return decoder;
+                            }
+                        };
+                        final SyntheticInexactFrame[] unresolvedFrames = new SyntheticInexactFrame[totalFrames];
+                        for (int i = 0; i < totalFrames; i++) {
+                            unresolvedFrames[i] = new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, i & 1);
+                        }
+                        final long totalSurvivors = (long) (totalFrames / 2) * (30 + 70);
+                        try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                                cfg, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
+                            cursor.of(new SyntheticInexactFrameCursor(false, true, colCount, unresolvedFrames), sqlExecutionContext);
+
+                            // Count-only skipRows(totalSurvivors, 0) uses 1-slot scratch only.
+                            final long memBeforeCount = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                            counter.set(totalSurvivors);
+                            cursor.skipRows(counter, 0);
+                            final long memDeltaCount = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBeforeCount;
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertTrue("expected O(C) memory for count-only inexact skipRows, got " + memDeltaCount, memDeltaCount <= 16_384L);
+                            Assert.assertFalse(cursor.hasNext());
+
+                            // Landing skipRows near the end: skips 1,999 frames via scratch, caches only landing frame.
+                            cursor.toTop();
+                            final long memBeforeLand = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                            counter.set(totalSurvivors - 5);
+                            cursor.skipRows(counter, 10);
+                            final long memDeltaLand = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBeforeLand;
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertTrue("expected O(C) memory for landing inexact skipRows, got " + memDeltaLand, memDeltaLand <= 16_384L);
+                            final Record rec = cursor.getRecord();
+                            for (int i = 0; i < 5; i++) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(20_065L + i, rec.getTimestamp(0));
+                            }
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                    }
+                }
+
+                // 3. ReverseLimitPageFrameRecordCursor (LIMIT -offset, -tail) over 2,000 unresolved 64-col frames:
+                //    both calculateSize() and hasNext() stay O(C), and calculateSize() -> toTop() -> skipRows() -> hasNext() works.
+                {
+                    try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{30, 70}, new long[]{1_000, 20_000})) {
+                        final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                            @Override
+                            public PartitionFrameDecoder newPartitionFrameDecoder() {
+                                return decoder;
+                            }
+                        };
+                        final SyntheticInexactFrame[] reverseFrames = new SyntheticInexactFrame[totalFrames];
+                        for (int i = 0; i < totalFrames; i++) {
+                            reverseFrames[i] = new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, i & 1);
+                        }
+                        final long totalSurvivors = (long) (totalFrames / 2) * (30 + 70);
+                        // Skip almost all rows from the tail (1,999 frames skipped), take 5 rows from frame 1999 (window 1 -> 70 survivors).
+                        final long tailSkip = totalSurvivors - 5;
+                        final AbstractRecordCursorFactory baseFactory = new AbstractRecordCursorFactory(metadata) {
+                            @Override
+                            public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+                                final PageFrameRecordCursorImpl c = new PageFrameRecordCursorImpl(
+                                        cfg, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null);
+                                c.of(new SyntheticInexactFrameCursor(false, true, colCount, reverseFrames), executionContext);
+                                return c;
+                            }
+
+                            @Override
+                            public PageFrameCursor getPageFrameCursor(SqlExecutionContext executionContext, int order) {
+                                return new SyntheticInexactFrameCursor(false, true, colCount, reverseFrames);
+                            }
+
+                            @Override
+                            public int getScanDirection() {
+                                return SCAN_DIRECTION_FORWARD;
+                            }
+
+                            @Override
+                            public boolean recordCursorSupportsRandomAccess() {
+                                return true;
+                            }
+
+                            @Override
+                            public boolean supportsPageFrameCursor() {
+                                return true;
+                            }
+
+                            @Override
+                            public boolean supportsReversePageFrameScan() {
+                                return true;
+                            }
+                        };
+
+                        try (CairoEngine customEngine = new CairoEngine(cfg);
+                             SqlExecutionContextImpl customCtx = new SqlExecutionContextImpl(customEngine, 1);
+                             LimitRecordCursorFactory limitFactory = new LimitRecordCursorFactory(
+                                     baseFactory,
+                                     LongConstant.newInstance(-(tailSkip + 5)),
+                                     LongConstant.newInstance(-tailSkip),
+                                     0
+                             )) {
+                            customCtx.with(AllowAllSecurityContext.INSTANCE);
+                            try (RecordCursor cursor = limitFactory.getCursor(customCtx)) {
+                                // First: count-only via calculateSize()
+                                final long memBeforeCount = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                                counter.clear();
+                                cursor.calculateSize(customCtx.getCircuitBreaker(), counter);
+                                final long memDeltaCount = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBeforeCount;
+                                Assert.assertEquals(5, counter.get());
+                                Assert.assertEquals(5, cursor.size());
+                                Assert.assertFalse(cursor.hasNext());
+                                Assert.assertTrue("expected O(C) memory for reverse limit calculateSize, got " + memDeltaCount, memDeltaCount <= 16_384L);
+
+                                // Rewind after count-only, skip 2, then read remaining 3 rows.
+                                cursor.toTop();
+                                counter.set(2);
+                                cursor.skipRows(counter, 10);
+                                Assert.assertEquals(0, counter.get());
+                                final long memBeforeRead = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                                final Record rec = cursor.getRecord();
+                                for (int i = 0; i < 3; i++) {
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertEquals(20_002L + i, rec.getTimestamp(0));
+                                }
+                                Assert.assertFalse(cursor.hasNext());
+                                final long memDeltaRead = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - memBeforeRead;
+                                Assert.assertTrue("expected O(C) memory for reverse limit hasNext, got " + memDeltaRead, memDeltaRead <= 16_384L);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                Unsafe.free(baseBuf, (long) frameRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(inexactState, inexactFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testSkipRowsRewindAfterSpeculativeUnresolvedFrameSkipped() throws Exception {
+        assertMemoryLeak(() -> {
+            final int frameRows = 16;
+            final long inexactState = allocInexactFrameState(frameRows);
+            final long baseBuf = Unsafe.malloc((long) frameRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            try {
+                for (int i = 0; i < frameRows; i++) {
+                    Unsafe.getUnsafe().putLong(baseBuf + (long) i * Long.BYTES, 20_000L + i);
+                }
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.setTimestampIndex(0);
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+
+                // 1. Whole-window resolution: F0 (declared=16, surviving=4) starts unresolved (-1) and
+                //    resolves to 4 during Pass 1's speculative decode. On Pass 2, F0 is skipped via its
+                //    resolved count without taking slot 0; F1 must not alias F0's 4-row buffer at slot 0.
+                //    Pass 3 then reuses F1 cleanly from slot 0 with zero extra decodes.
+                for (boolean exactLandingFrame : new boolean[]{false, true}) {
+                    final long[] resolvedF0 = {-1L};
+                    final int[] currentWindow = {-1};
+                    try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{4, 16}, new long[]{1_000, 20_000}) {
+                        @Override
+                        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi) {
+                            final long res = super.decodeSubframe(buffers, rowLo, rowHi);
+                            if (currentWindow[0] == 0) {
+                                resolvedF0[0] = 4;
+                            }
+                            return res;
+                        }
+
+                        @Override
+                        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows) {
+                            final long res = super.decodeSubframe(buffers, rowLo, rowHi, maxRows);
+                            if (currentWindow[0] == 0) {
+                                resolvedF0[0] = 4;
+                            }
+                            return res;
+                        }
+
+                        @Override
+                        public void prepareWindow(
+                                int windowIndex,
+                                DirectIntList projectionPairs,
+                                int primaryColumnCount,
+                                long baseViewsAddress,
+                                int baseViewCount,
+                                long baseDedupSortVersion,
+                                long memoryTrackerAddress
+                        ) {
+                            currentWindow[0] = windowIndex;
+                            super.prepareWindow(
+                                    windowIndex,
+                                    projectionPairs,
+                                    primaryColumnCount,
+                                    baseViewsAddress,
+                                    baseViewCount,
+                                    baseDedupSortVersion,
+                                    memoryTrackerAddress
+                            );
+                        }
+                    }) {
+                        final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                            @Override
+                            public PartitionFrameDecoder newPartitionFrameDecoder() {
+                                return decoder;
+                            }
+                        };
+                        final PageFrame f0 = new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, 0) {
+                            @Override
+                            public long getResolvedRowCount() {
+                                return resolvedF0[0];
+                            }
+                        };
+                        final PageFrame f1 = exactLandingFrame
+                                ? new SyntheticInexactFrame(0, 0, frameRows, frameRows, -1, baseBuf, (long) frameRows * Long.BYTES, -1)
+                                : new SyntheticInexactFrame(inexactState, 0, frameRows, 0, 16, baseBuf, (long) frameRows * Long.BYTES, 1);
+
+                        try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                                cfg, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
+                            cursor.of(new SyntheticInexactFrameCursor(f0, f1), sqlExecutionContext);
+
+                            // Pass 1: F0 speculatively cached at slot 0 (resolves to 4 <= 14) and dropped;
+                            // F1 lands directly at slot 0.
+                            counter.set(14);
+                            cursor.skipRows(counter, 2);
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertEquals(4L, resolvedF0[0]);
+                            final Record rec = cursor.getRecord();
+                            Assert.assertTrue(cursor.hasNext());
+                            final long rowId0 = rec.getRowId();
+                            Assert.assertEquals(20_010L, rec.getTimestamp(0));
+                            Assert.assertTrue(cursor.hasNext());
+                            final long rowId1 = rec.getRowId();
+                            Assert.assertEquals(20_011L, rec.getTimestamp(0));
+                            Assert.assertFalse(cursor.hasNext());
+
+                            // Pass 2: F0 is skipped via its resolved count; F1 hits slot 0 with zero decodes
+                            // and Pass 1 rowIds stay valid for recordAt().
+                            decoder.resetCounts();
+                            cursor.toTop();
+                            counter.set(14);
+                            cursor.skipRows(counter, 2);
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(20_010L, rec.getTimestamp(0));
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(20_011L, rec.getTimestamp(0));
+                            Assert.assertFalse(cursor.hasNext());
+                            Assert.assertEquals(0, decoder.fullCalls + decoder.leadingCalls);
+
+                            final Record recB = cursor.getRecordB();
+                            cursor.recordAt(recB, rowId0);
+                            Assert.assertEquals(20_010L, recB.getTimestamp(0));
+                            cursor.recordAt(recB, rowId1);
+                            Assert.assertEquals(20_011L, recB.getTimestamp(0));
+
+                            // Pass 3: repeat walk still reuses slot 0 with zero decodes.
+                            decoder.resetCounts();
+                            cursor.toTop();
+                            counter.set(14);
+                            cursor.skipRows(counter, 2);
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(20_010L, rec.getTimestamp(0));
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(20_011L, rec.getTimestamp(0));
+                            Assert.assertFalse(cursor.hasNext());
+                            Assert.assertEquals(0, decoder.fullCalls + decoder.leadingCalls);
+                        }
+                    }
+                }
+
+                // 2. Sub-window frame (always returns resolved == -1 across passes, e.g. interval cut):
+                //    every rewind counts F0 via scratch without disturbing slot 0 (F1), and Pass 1
+                //    rowIds remain valid for recordAt() across rewinds.
+                try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{4, 16}, new long[]{1_000, 20_000})) {
+                    final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                        @Override
+                        public PartitionFrameDecoder newPartitionFrameDecoder() {
+                            return decoder;
+                        }
+                    };
+                    final PageFrame f0 = new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, 0);
+                    final PageFrame f1 = new SyntheticInexactFrame(inexactState, 0, frameRows, 0, 16, baseBuf, (long) frameRows * Long.BYTES, 1);
+                    try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                            cfg, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
+                        cursor.of(new SyntheticInexactFrameCursor(f0, f1), sqlExecutionContext);
+                        final Record rec = cursor.getRecord();
+                        final Record recB = cursor.getRecordB();
+                        long pass1RowId0 = -1;
+                        long pass1RowId1 = -1;
+                        for (int pass = 0; pass < 3; pass++) {
+                            if (pass > 0) {
+                                decoder.resetCounts();
+                                cursor.toTop();
+                            }
+                            counter.set(14);
+                            cursor.skipRows(counter, 2);
+                            Assert.assertEquals(0, counter.get());
+                            Assert.assertTrue(cursor.hasNext());
+                            if (pass == 0) {
+                                pass1RowId0 = rec.getRowId();
+                            }
+                            Assert.assertEquals(20_010L, rec.getTimestamp(0));
+                            Assert.assertTrue(cursor.hasNext());
+                            if (pass == 0) {
+                                pass1RowId1 = rec.getRowId();
+                            }
+                            Assert.assertEquals(20_011L, rec.getTimestamp(0));
+                            Assert.assertFalse(cursor.hasNext());
+                            if (pass > 0) {
+                                // F0 counted via empty-projection scratch; F1 reused from slot 0 with 0 full-projection decodes.
+                                Assert.assertEquals(0, decoder.fullProjectionFullCalls + decoder.fullProjectionLeadingCalls);
+                                cursor.recordAt(recB, pass1RowId0);
+                                Assert.assertEquals(20_010L, recB.getTimestamp(0));
+                                cursor.recordAt(recB, pass1RowId1);
+                                Assert.assertEquals(20_011L, recB.getTimestamp(0));
+                            }
+                        }
+                    }
+                }
+
+                // 3. Fail-closed on mid-loop exception: throwing after F0 is added at slot 0 must force
+                //    the next walk after toTop() to drop the cache rather than alias slot 0.
+                {
+                    final long[] resolvedF0 = {-1L};
+                    final boolean[] shouldFail = {true};
+                    final int[] currentWindow = {-1};
+                    try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{4, 16}, new long[]{1_000, 20_000}) {
+                        @Override
+                        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi) {
+                            if (currentWindow[0] == 0 && shouldFail[0]) {
+                                shouldFail[0] = false;
+                                resolvedF0[0] = 4;
+                                throw CairoException.nonCritical().put("simulated decode failure");
+                            }
+                            return super.decodeSubframe(buffers, rowLo, rowHi);
+                        }
+
+                        @Override
+                        public void prepareWindow(
+                                int windowIndex,
+                                DirectIntList projectionPairs,
+                                int primaryColumnCount,
+                                long baseViewsAddress,
+                                int baseViewCount,
+                                long baseDedupSortVersion,
+                                long memoryTrackerAddress
+                        ) {
+                            currentWindow[0] = windowIndex;
+                            super.prepareWindow(
+                                    windowIndex,
+                                    projectionPairs,
+                                    primaryColumnCount,
+                                    baseViewsAddress,
+                                    baseViewCount,
+                                    baseDedupSortVersion,
+                                    memoryTrackerAddress
+                            );
+                        }
+                    }) {
+                        final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                            @Override
+                            public PartitionFrameDecoder newPartitionFrameDecoder() {
+                                return decoder;
+                            }
+                        };
+                        final PageFrame f0 = new SyntheticInexactFrame(inexactState, 0, frameRows, 0, -1, baseBuf, (long) frameRows * Long.BYTES, 0) {
+                            @Override
+                            public long getResolvedRowCount() {
+                                return resolvedF0[0];
+                            }
+                        };
+                        final PageFrame f1 = new SyntheticInexactFrame(inexactState, 0, frameRows, 0, 16, baseBuf, (long) frameRows * Long.BYTES, 1);
+                        try (PageFrameRecordCursorImpl cursor = new PageFrameRecordCursorImpl(
+                                cfg, metadata, new PageFrameRowCursorFactory(ORDER_ASC), true, null)) {
+                            cursor.of(new SyntheticInexactFrameCursor(f0, f1), sqlExecutionContext);
+                            counter.set(14);
+                            try {
+                                cursor.skipRows(counter, 2);
+                                Assert.fail("expected simulated decode failure");
+                            } catch (CairoException expected) {
+                                TestUtils.assertContains(expected.getFlyweightMessage(), "simulated decode failure");
+                            }
+
+                            cursor.toTop();
+                            counter.set(14);
+                            cursor.skipRows(counter, 2);
+                            Assert.assertEquals(0, counter.get());
+                            final Record rec = cursor.getRecord();
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(20_010L, rec.getTimestamp(0));
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(20_011L, rec.getTimestamp(0));
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                    }
+                }
+            } finally {
+                Unsafe.free(baseBuf, (long) frameRows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(inexactState, inexactFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
     private static final int INEXACT_HEADER_LONGS = 13;
 
     private static long allocInexactFrameState(long rows) {
@@ -2925,6 +3670,50 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
 
     private static long inexactFrameStateBytes() {
         return (INEXACT_HEADER_LONGS + 2L * PartitionFrameState.SUMMARY_LONGS) * Long.BYTES;
+    }
+
+    private static AbstractRecordCursorFactory syntheticReverseBaseFactory(
+            CairoConfiguration cfg,
+            RecordMetadata metadata,
+            int scanDirection,
+            PageFrame[] frames,
+            boolean hasInexact
+    ) {
+        final int order = scanDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
+        return new AbstractRecordCursorFactory(metadata) {
+            @Override
+            public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+                final PageFrameRecordCursorImpl c = new PageFrameRecordCursorImpl(
+                        cfg, metadata, new PageFrameRowCursorFactory(order), true, null);
+                c.of(new SyntheticInexactFrameCursor(false, hasInexact, metadata.getColumnCount(), frames), executionContext);
+                return c;
+            }
+
+            @Override
+            public PageFrameCursor getPageFrameCursor(SqlExecutionContext executionContext, int frameOrder) {
+                return new SyntheticInexactFrameCursor(false, hasInexact, metadata.getColumnCount(), frames);
+            }
+
+            @Override
+            public int getScanDirection() {
+                return scanDirection;
+            }
+
+            @Override
+            public boolean recordCursorSupportsRandomAccess() {
+                return true;
+            }
+
+            @Override
+            public boolean supportsPageFrameCursor() {
+                return true;
+            }
+
+            @Override
+            public boolean supportsReversePageFrameScan() {
+                return true;
+            }
+        };
     }
 
     private static class SyntheticInexactFrame implements PageFrame {
@@ -3142,6 +3931,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         int lastMaxRows;
         int lastProjectionPairCount = -1;
         int leadingCalls;
+        int trailingCalls;
         private int activeWindow;
         private int lastConsumedInput = -1;
         private int lastDecodedRows;
@@ -3217,6 +4007,28 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         }
 
         @Override
+        public long decodeTrailingSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows, boolean retainRuns) {
+            trailingCalls++;
+            final int requested = rowHi - rowLo;
+            final int total = survivors[activeWindow];
+            lastDecodedRows = Math.min(total, maxRows);
+            lastConsumedInput = lastDecodedRows < maxRows ? requested : Math.min(requested, lastDecodedRows * 2);
+            final int startIdx = total - lastDecodedRows;
+            if (lastProjectionPairCount != 0) {
+                final int cols = Math.max(1, lastProjectionPairCount);
+                viewBuf.clear();
+                for (int c = 0; c < cols; c++) {
+                    viewBuf.add(lastDecodedRows > 0 ? dataAddrs[activeWindow] + (long) startIdx * Long.BYTES : 0);
+                    viewBuf.add((long) lastDecodedRows * Long.BYTES);
+                    viewBuf.add(0);
+                    viewBuf.add(0);
+                }
+                buffers.installExternalColumnViews(0, viewBuf.getAddress(), cols);
+            }
+            return nextResource++;
+        }
+
+        @Override
         public long decodedInputRowCount(long resource) {
             return lastConsumedInput;
         }
@@ -3265,6 +4077,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         void resetCounts() {
             fullCalls = 0;
             leadingCalls = 0;
+            trailingCalls = 0;
             emptyProjectionFullCalls = 0;
             emptyProjectionLeadingCalls = 0;
             fullProjectionFullCalls = 0;

@@ -348,7 +348,8 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         final boolean isCachedWalkRepeated = requestedSkip > 0
                 ? frameCount == 0 && cachedSkipWalkFrameCount == 0 && requestedSkip == cachedSkipWalkTarget
                 : cachedSkipWalkTarget == NO_SKIP_WALK;
-        final boolean hasFramesOfAnotherWalk = !isCachedWalkRepeated && frameAddressCache.getFrameCount() > frameCount;
+        final boolean isCountOnlySkip = postSkipMaxRows == 0 && filter == null && !rowCursorFactory.isUsingIndex();
+        final boolean hasFramesOfAnotherWalk = !isCountOnlySkip && !isCachedWalkRepeated && frameAddressCache.getFrameCount() > frameCount;
 
         // Use slow path when:
         // - filter is present (need to evaluate each row)
@@ -409,56 +410,83 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
             return;
         }
         // Record this skip walk so a later walk can tell whether the cached frames match its cut.
-        cachedSkipWalkFrameCount = frameCount;
-        cachedSkipWalkTarget = skipTarget;
+        // A count-only skip (maxRowsAfterSkip == 0) never writes to frameAddressCache, so it leaves
+        // any prior walk's cached layout intact.
+        // Mark the walk non-reusable until the loop completes so a mid-loop exception forces the
+        // next walk to drop any partial speculative entry rather than alias frameMemoryPool.
+        final int skipStartFrameCount = frameCount;
+        if (maxRowsAfterSkip != 0) {
+            cachedSkipWalkFrameCount = -1;
+            cachedSkipWalkTarget = skipTarget;
+        }
         PageFrame pageFrame;
         PageFrameMemory landingMemory = null;
         long landingFrameSize = 0;
-        while ((pageFrame = frameCursor.next(skipTarget)) != null) {
+        while ((pageFrame = frameCursor.next(maxRowsAfterSkip == 0 ? Long.MAX_VALUE : skipTarget)) != null) {
             landingMemory = null;
             // Consult the breaker on each frame so a skip across many partitions or pruned parquet row
             // groups stays cancellable, matching hasNext().
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
             long frameSize = pageFrame.getPartitionHi() - pageFrame.getPartitionLo();
-            // A skip-only skeleton stands for a span the scan discards, so it must not take a slot in the
-            // address cache: it carries no addresses, and its span is cut where the skip landed rather than
-            // where a readable scan cuts a frame. The cache indexes frames by their position in the scan and
-            // keeps the first entry it is given for an index, so a skeleton parked at an index would either
-            // serve its own zero addresses to a later readable scan, or push every frame after it onto the
-            // index of a different frame. Only the frames the scan goes on to read are numbered here.
-            if (!pageFrame.isSkipSkeleton()) {
-                frameAddressCache.add(frameCount++, pageFrame);
-            } else {
-                assert frameSize <= skipTarget : "skip skeleton overshot the skip target [frameSize=" + frameSize
+            if (pageFrame.isSkipSkeleton()) {
+                assert maxRowsAfterSkip == 0 || frameSize <= skipTarget : "skip skeleton overshot the skip target [frameSize=" + frameSize
                         + ", skipTarget=" + skipTarget + ']';
             }
 
             // Only inexact frames whose row count no reader resolved before need decode
-            // to determine how many rows the skip consumes.
+            // to determine how many rows the skip consumes. Skipped and count-only frames
+            // never enter frameAddressCache; only the landing frame is registered.
             if (!pageFrame.isExactRowCount()) {
                 final long resolved = pageFrame.getResolvedRowCount();
                 if (resolved > -1) {
                     frameSize = resolved;
                 } else if (skipTarget >= frameSize) {
-                    frameSize = frameMemoryPool.countRows(frameCount - 1);
+                    frameSize = frameMemoryPool.countRows(pageFrame);
                 } else if (maxRowsAfterSkip == 0) {
                     assert isEntity;
                     assert skipTarget <= Integer.MAX_VALUE;
-                    frameSize = frameMemoryPool.countRows(frameCount - 1, (int) skipTarget);
-                } else if (canClamp && maxRowsAfterSkip < frameSize - skipTarget) {
-                    final long needed = skipTarget + maxRowsAfterSkip;
-                    assert needed <= Integer.MAX_VALUE;
-                    landingMemory = frameMemoryPool.navigateToLeadingRows(frameCount - 1, (int) needed);
-                    frameSize = landingMemory.getRowCount();
+                    frameSize = frameMemoryPool.countRows(pageFrame, (int) skipTarget);
+                } else if (frameCount < frameAddressCache.getFrameCount()
+                        && !frameAddressCache.describesCachedFrame(frameCount, pageFrame)) {
+                    // Repeated skip walk over an unresolved frame that never caches a resolved
+                    // count (e.g. a sub-window): slot frameCount already holds pass 1's landing
+                    // frame, so count this skipped frame via scratch without aliasing that slot.
+                    frameSize = frameMemoryPool.countRows(pageFrame);
                 } else {
-                    landingMemory = frameMemoryPool.navigateTo(frameCount - 1);
+                    frameAddressCache.add(frameCount++, pageFrame);
+                    if (canClamp && maxRowsAfterSkip < frameSize - skipTarget) {
+                        final long needed = skipTarget + maxRowsAfterSkip;
+                        assert needed <= Integer.MAX_VALUE;
+                        landingMemory = frameMemoryPool.navigateToLeadingRows(frameCount - 1, (int) needed);
+                    } else {
+                        landingMemory = frameMemoryPool.navigateTo(frameCount - 1);
+                    }
                     frameSize = landingMemory.getRowCount();
                 }
             }
             if (frameSize > skipTarget) {
+                if (maxRowsAfterSkip == 0) {
+                    assert isEntity;
+                    rowCount.dec(skipTarget);
+                    rowCursor = Misc.free(rowCursor);
+                    isExhausted = true;
+                    return;
+                }
+                if (landingMemory == null) {
+                    assert !pageFrame.isSkipSkeleton();
+                    frameAddressCache.add(frameCount++, pageFrame);
+                }
                 landingFrameSize = frameSize;
                 rowCount.dec(skipTarget);
                 break;
+            }
+            if (landingMemory != null && skipStartFrameCount == 0) {
+                // Speculatively cached unresolved frame at slot 0 deduplicated to <= skipTarget.
+                // Nothing has been yielded yet, so drop it now and keep slot 0 for the real
+                // landing frame: Pass 1 and Pass 2 then assign identical ordinals, keeping
+                // Pass 1 rowIds valid for recordAt() across rewinds and letting Pass 2 hit
+                // the cached landing frame directly.
+                resetFrameCache();
             }
             rowCount.dec(frameSize);
             skipTarget -= frameSize;
@@ -468,6 +496,9 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
                 isExhausted = true;
                 return;
             }
+        }
+        if (maxRowsAfterSkip != 0) {
+            cachedSkipWalkFrameCount = skipStartFrameCount;
         }
 
         // page frame is null when table has no partitions so there's nothing to skip
