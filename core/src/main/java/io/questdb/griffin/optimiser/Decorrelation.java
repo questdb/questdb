@@ -382,7 +382,8 @@ final class Decorrelation implements OptimiserPass {
         try {
             LogicalPlan source = decorrelateSource(node, base, consumer);
             collectChainOuterIds(source, chainBase, chainOuterBase, deferredBase);
-            source = satisfyOuterColumns(source, chainBase, chainOuterBase, isBodyTop, isBranch, base, deferredBase);
+            source = satisfyOuterColumns(source, chainBase, chainOuterBase, isBodyTop && !(node instanceof SetOperationPlan), isBranch, base,
+                    deferredBase);
             if (source instanceof JoinPlan join) {
                 keys.keyDeferredInputs(join, deferredBase, base);
                 compensation.compensateDrivenInputs(join, drivenBase, consumer);
@@ -435,8 +436,9 @@ final class Decorrelation implements OptimiserPass {
      * Decorrelates each branch of the set operation and joins it, when it lacks an outer column the operation reads, to
      * the domain of those columns, keyed on its own, see {@link DecorrelationDomains#joinMissing}: the left branch before
      * the right one, which then reads that domain. Both end with one column per outer column, which the operation's
-     * output carries hidden. When the operation releases its right branch before it reads the left one, see
-     * {@link PlanToFactoryRules#isRightReleasedFirst}, the domains the right branch builds serve only that branch.
+     * output carries hidden, under the type of the outer column, see {@link #restoreOuterTypes}. When the operation
+     * releases its right branch before it reads the left one, see {@link PlanToFactoryRules#isRightReleasedFirst}, the
+     * domains the right branch builds serve only that branch.
      */
     private LogicalPlan decorrelateSetOperation(SetOperationPlan operation, int base) throws SqlException {
         final int enclosingOperation = domains.beginOperation(operation);
@@ -460,16 +462,20 @@ final class Decorrelation implements OptimiserPass {
             final OutputSchema leftOutput = operation.getLeft().getOutput();
             SetOperationCasts.recordCasts(operation);
             final boolean isStaticAllowed = !operation.getOperation().isUnion() && !operation.isCastRequired();
-            for (int i = output.getColumnCount(), k = 0, n = leftOutput.getColumnCount(); i < n; i++, k++) {
+            final int hiddenBase = output.getColumnCount();
+            boolean isWidened = false;
+            for (int i = hiddenBase, k = 0, n = leftOutput.getColumnCount(); i < n; i++, k++) {
                 final int columnId = context.newColumnId();
-                output.add(columnId, leftOutput.getColumnName(i), operation.getCastTypes().getQuick(i), false);
+                final int type = operation.getCastTypes().getQuick(i);
+                output.add(columnId, leftOutput.getColumnName(i), type, false);
                 output.setSymbolTableStatic(
                         output.getColumnCount() - 1,
                         isStaticAllowed && leftOutput.isSymbolTableStatic(i)
                 );
+                isWidened |= type != leftOutput.getColumnType(i);
                 mapping.push(domains.outerIds().getQuick(k), columnId);
             }
-            return operation;
+            return isWidened ? restoreOuterTypes(operation, hiddenBase) : operation;
         } finally {
             domains.endOperation(enclosingOperation);
         }
@@ -950,16 +956,51 @@ final class Decorrelation implements OptimiserPass {
     }
 
     /**
+     * A projection over the set operation that reads each hidden column from {@code hiddenBase} on as the type of the
+     * outer column it carries, the type of its left branch column: the operation casts each column to the type it
+     * shares with the right branch, STRING for the SYMBOL columns of a UNION, while the readers above the operation
+     * read the outer column under its own type. The projection defines each column of the operation under the id the
+     * operation defined it under, which the operation gives up for a fresh one.
+     */
+    private ProjectPlan restoreOuterTypes(SetOperationPlan operation, int hiddenBase) throws SqlException {
+        final int position = operation.getPosition();
+        final OutputSchema output = operation.getOutput();
+        final OutputSchema leftOutput = operation.getLeft().getOutput();
+        final ProjectPlan project = planNodes.projects.next().of(operation, position);
+        final OutputSchema projected = project.getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final int columnId = output.getColumnId(i);
+            final int operationId = context.newColumnId();
+            output.setColumnId(i, operationId);
+            if (operation.getRequestedOrderColumnId() == columnId) {
+                operation.setRequestedOrder(operationId, operation.getRequestedOrderDirection());
+            }
+            final int type = output.getColumnType(i);
+            final int outerType = leftOutput.getColumnType(i);
+            final BoundExpression column = context.column(operationId, type, position);
+            if (i < hiddenBase || type == outerType) {
+                project.getExpressions().add(column);
+                projected.addColumnAs(output, i, columnId, output.getColumnName(i), output.isVisible(i), output.getColumnQualifier(i));
+            } else {
+                project.getExpressions().add(context.bindCall("cast", position, column, planNodes.types.next().of(outerType, position), output));
+                projected.add(columnId, output.getColumnName(i), outerType, false);
+            }
+        }
+        projected.setTimestampIndex(output.getTimestampIndex());
+        return project;
+    }
+
+    /**
      * Satisfies the outer columns the block chain reads and the mapping does not: by WHERE equalities when
      * the block allows it, otherwise by a domain joined to the block source. A set-operation branch allows it only
      * when it restores its values over no rows, see {@link ScalarCompensation#isScalarChain}, from a domain that
      * covers every outer column the operation reads; so does the domain of any other branch that its WHERE
      * equalities key on each of those columns, see {@link DecorrelationDomains#coverOperation}.
      */
-    private LogicalPlan satisfyOuterColumns(LogicalPlan source, int chainBase, int chainOuterBase, boolean isBodyTop, boolean isBranch, int base,
+    private LogicalPlan satisfyOuterColumns(LogicalPlan source, int chainBase, int chainOuterBase, boolean isLiftableBlock, boolean isBranch, int base,
                                             int deferredBase) throws SqlException {
         FilterPlan filter = null;
-        boolean isLiftable = isBodyTop && !(source instanceof SetOperationPlan);
+        boolean isLiftable = isLiftableBlock;
         for (int i = chainBase, n = chain.size(); i < n; i++) {
             final LogicalPlan node = chain.getQuick(i);
             if (node instanceof FilterPlan f && filter == null) {

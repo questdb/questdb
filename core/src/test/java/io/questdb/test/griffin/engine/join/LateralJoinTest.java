@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.join;
 
 import io.questdb.ParanoiaState;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -8537,6 +8538,75 @@ public class LateralJoinTest extends AbstractCairoTest {
             final String tooDeep = "SELECT x FROM " + m + " q ORDER BY ts";
             assertException(tooDeep, tooDeep.lastIndexOf("CROSS JOIN LATERAL"), "statement is too complex to plan [copiedPlanNodes=20001, max=20000]");
             assertQuery(nested).noLeakCheck().noRandomAccess().sizeMayVary().returns(expected);
+        });
+    }
+
+    @Test
+    public void testLateralSetOperationKeepsSymbolOuterColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, s SYMBOL)");
+            execute("CREATE TABLE u1 (a INT, s SYMBOL)");
+            execute("CREATE TABLE u2 (a INT, s SYMBOL)");
+            execute("INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, NULL), (4, 'w')");
+            execute("INSERT INTO u1 VALUES (10, 'x'), (11, 'y'), (12, NULL)");
+            execute("INSERT INTO u2 VALUES (20, 'x'), (21, 'z')");
+            final String[][] cases = {
+                    {
+                            "SELECT a x FROM u1 WHERE u1.s = t.s UNION ALL SELECT a x FROM u2 WHERE u2.s = t.s",
+                            "id\tx\to\n1\t10\tx\n1\t20\tx\n2\t11\ty\n3\t12\t\n"
+                    },
+                    {
+                            "SELECT a x FROM u1 WHERE u1.s = t.s UNION ALL SELECT a x FROM u2 WHERE u2.s = t.s UNION ALL SELECT a + 100 x FROM u1 WHERE u1.s = t.s",
+                            "id\tx\to\n1\t10\tx\n1\t20\tx\n1\t110\tx\n2\t11\ty\n2\t111\ty\n3\t12\t\n3\t112\t\n"
+                    },
+                    {
+                            "SELECT a x FROM u1 WHERE u1.s = t.s UNION SELECT a - 10 x FROM u2 WHERE u2.s = t.s",
+                            "id\tx\to\n1\t10\tx\n2\t11\ty\n3\t12\t\n"
+                    },
+                    {
+                            "SELECT a::LONG x FROM u1 WHERE u1.s = t.s EXCEPT SELECT a x FROM u2 WHERE u2.s = t.s",
+                            "id\tx\to\n1\t10\tx\n2\t11\ty\n3\t12\t\n"
+                    },
+                    {
+                            "SELECT a x FROM u1 WHERE u1.s = t.s INTERSECT SELECT a - 10 x FROM u2 WHERE u2.s = t.s",
+                            "id\tx\to\n1\t10\tx\n"
+                    },
+            };
+            // QuestDB compares a NULL symbol equal to a NULL symbol, so the row of t with a NULL s matches 12 of u1
+            for (String[] c : cases) {
+                final String sql = "SELECT t.id, lat.x, lat.o FROM t CROSS JOIN LATERAL (SELECT x, t.s o FROM (" + c[0] + ")) lat ORDER BY 1, 2";
+                assertQuery(sql).noLeakCheck().sizeMayVary().returns(c[1]);
+                try (RecordCursorFactory factory = select(sql)) {
+                    Assert.assertEquals(sql, ColumnType.SYMBOL, factory.getMetadata().getColumnType(2));
+                }
+            }
+            assertQuery("""
+                    SELECT t.id, lat.x, lat.o FROM t LEFT JOIN LATERAL (
+                        SELECT x, t.s o FROM (SELECT a x FROM u1 WHERE u1.s = t.s UNION ALL SELECT a x FROM u2 WHERE u2.s = t.s)
+                    ) lat ON true ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\tx\to
+                            1\t10\tx
+                            1\t20\tx
+                            2\t11\ty
+                            3\t12\t
+                            4\tnull\t
+                            """);
+            assertQuery("""
+                    SELECT t.id, lat.x FROM t CROSS JOIN LATERAL (
+                        SELECT a x FROM u1 WHERE u1.s = t.s UNION ALL SELECT a x FROM u2 WHERE u2.s = t.s
+                    ) lat WHERE t.s = 'x' ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            id\tx
+                            1\t10
+                            1\t20
+                            """);
         });
     }
 

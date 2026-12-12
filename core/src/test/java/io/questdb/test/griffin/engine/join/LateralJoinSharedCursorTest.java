@@ -1780,12 +1780,30 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: trades
                                         Hash
-                                            Union All
-                                                SelectedRecord
-                                                    Hash Left Outer Join Light
-                                                      condition: j.id=i.id
-                                                      filter: false
-                                                        Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_c<id
+                                            VirtualRecord
+                                              functions: [id,__qdb_outer_ref__0_s::symbol,__qdb_outer_ref__0_c]
+                                                Union All
+                                                    SelectedRecord
+                                                        Hash Left Outer Join Light
+                                                          condition: j.id=i.id
+                                                          filter: false
+                                                            Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_c<id
+                                                                Hash Join Light
+                                                                  condition: __qdb_outer_ref__0_s=sym
+                                                                  symbolKeyJoin: true
+                                                                    PageFrame
+                                                                        Row forward scan
+                                                                        Frame forward scan on: items
+                                                                    Hash
+                                                                        GroupBy vectorized: false
+                                                                          keys: [__qdb_outer_ref__0_s,__qdb_outer_ref__0_c]
+                                                                            SelectedRecord
+                                                                                (Shared)
+                                                                                  source: g
+                                                            Hash
+                                                                Empty table
+                                                    SelectedRecord
+                                                        Filter filter: __qdb_outer_ref__0_1.__qdb_outer_ref__0_c<id
                                                             Hash Join Light
                                                               condition: __qdb_outer_ref__0_s=sym
                                                               symbolKeyJoin: true
@@ -1793,29 +1811,13 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                                                     Row forward scan
                                                                     Frame forward scan on: items
                                                                 Hash
-                                                                    GroupBy vectorized: false
-                                                                      keys: [__qdb_outer_ref__0_s,__qdb_outer_ref__0_c]
-                                                                        SelectedRecord
-                                                                            (Shared)
-                                                                              source: g
-                                                        Hash
-                                                            Empty table
-                                                SelectedRecord
-                                                    Filter filter: __qdb_outer_ref__0_1.__qdb_outer_ref__0_c<id
-                                                        Hash Join Light
-                                                          condition: __qdb_outer_ref__0_s=sym
-                                                          symbolKeyJoin: true
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: items
-                                                            Hash
-                                                                SelectedRecord
-                                                                    (Shared)
-                                                                        GroupBy vectorized: false
-                                                                          keys: [__qdb_outer_ref__0_s,__qdb_outer_ref__0_c]
-                                                                            SelectedRecord
-                                                                                (Shared)
-                                                                                  source: g
+                                                                    SelectedRecord
+                                                                        (Shared)
+                                                                            GroupBy vectorized: false
+                                                                              keys: [__qdb_outer_ref__0_s,__qdb_outer_ref__0_c]
+                                                                                SelectedRecord
+                                                                                    (Shared)
+                                                                                      source: g
                             """.formatted(outerGroupBy))
                     .returns("""
                             s\tid
@@ -1847,8 +1849,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining(" ".repeat(40) + "(Shared)\n" + " ".repeat(44) + "GroupBy vectorized: false\n"
-                            + " ".repeat(46) + "keys: [__qdb_outer_ref__1_s,__qdb_outer_ref__1_id]")
+                    .withPlanContaining(" ".repeat(44) + "(Shared)\n" + " ".repeat(48) + "GroupBy vectorized: false\n"
+                            + " ".repeat(50) + "keys: [__qdb_outer_ref__1_s,__qdb_outer_ref__1_id]")
                     .returns("""
                             s\tid\tw
                             a\t3\t1
@@ -2090,28 +2092,30 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: p
                                         Hash
-                                            Union All
-                                                SelectedRecord
-                                                    Hash Join
-                                                      condition: __qdb_outer_ref__0_s=s
-                                                      symbolKeyJoin: true
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: pa
-                                                        Hash
-                                                            PostingIndex op: distinct on: __qdb_outer_ref__0_s
-                                                                Frame forward scan on: p
-                                                SelectedRecord
-                                                    Hash Join
-                                                      condition: __qdb_outer_ref__0_s=s
-                                                      symbolKeyJoin: true
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: pb
-                                                        Hash
-                                                            SelectedRecord
+                                            VirtualRecord
+                                              functions: [v,__qdb_outer_ref__0_s::symbol]
+                                                Union All
+                                                    SelectedRecord
+                                                        Hash Join
+                                                          condition: __qdb_outer_ref__0_s=s
+                                                          symbolKeyJoin: true
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: pa
+                                                            Hash
                                                                 PostingIndex op: distinct on: __qdb_outer_ref__0_s
                                                                     Frame forward scan on: p
+                                                    SelectedRecord
+                                                        Hash Join
+                                                          condition: __qdb_outer_ref__0_s=s
+                                                          symbolKeyJoin: true
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: pb
+                                                            Hash
+                                                                SelectedRecord
+                                                                    PostingIndex op: distinct on: __qdb_outer_ref__0_s
+                                                                        Frame forward scan on: p
                             """)
                     .returns("""
                             id\tv
