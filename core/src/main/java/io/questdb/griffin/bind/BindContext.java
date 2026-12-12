@@ -788,6 +788,16 @@ final class BindContext implements Mutable {
         return alias != null ? alias : model.getColumns().getQuick(index).getAst().token;
     }
 
+    /**
+     * Resets what binding a stand-alone expression fills, the function binder's temporaries and the row-count
+     * classifications, without ending the statement's retention window.
+     */
+    void resetExpressions() {
+        functionBinder.reset();
+        rowCountAnswers.clear();
+        rowCountCalls.clear();
+    }
+
     SelectOverrides selectOverrides(QueryModel model) {
         SelectOverrides overrides = selectOverrides.get(model);
         if (overrides == null) {

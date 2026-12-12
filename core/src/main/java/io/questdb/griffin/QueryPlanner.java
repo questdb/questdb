@@ -188,6 +188,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             scopes.enter(subqueryDepth);
             scopes.clearCurrent();
             isWindowContextPushed = pushSubqueryWindowContext(executionContext);
+            assert binder.getParserCallback() != null : "sub-query binds outside a statement that set the parser callback";
             subqueryRoot = binder.bind(model, binder.getParserCallback(), executionContext);
         } finally {
             scopes.enter(depth);
@@ -855,16 +856,17 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     /**
-     * The function a stand-alone expression of a statement instantiates once its sub-queries optimise, see
-     * {@link #bindStatementExpression(ExpressionNode, RecordMetadata, int, SqlExecutionContext)}.
+     * The function a stand-alone expression of a statement instantiates, see
+     * {@link #bindStatementExpression(ExpressionNode, RecordMetadata, int, SqlExecutionContext)}. The parser rejects a
+     * sub-query in an expression outside a query, see {@link ExpressionTreeBuilder}, so binding plans no sub-query and
+     * records no key.
      */
     private Function instantiateStatementExpression(ExpressionNode expression, RecordMetadata metadata, int preferredType,
                                                     SqlExecutionContext executionContext) throws SqlException {
+        final int keyMark = binder.keyMark();
         final BoundExpression bound = binder.bindExpression(expression, expressionScope, preferredType, executionContext);
-        optimiseSubqueries(0, executionContext);
-        for (int i = 0, n = subqueries.size(); i < n; i++) {
-            optimiser.planAccessPaths(subqueries.getQuick(i).getRoot(), codeGenerator.getGenerationDepth(), false, executionContext);
-        }
+        assert subqueries.size() == 0 : "statement expression bound a sub-query";
+        assert binder.keyMark() == keyMark : "statement expression bound a key";
         return functionInstantiator.instantiate(bound, expressionScope, metadata, executionContext);
     }
 

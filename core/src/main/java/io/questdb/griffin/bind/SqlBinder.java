@@ -312,7 +312,7 @@ public final class SqlBinder implements Mutable {
      * Resets function-binder temporaries without ending the statement's retention window.
      */
     public void resetExpressions() {
-        ctx.functionBinder.reset();
+        ctx.resetExpressions();
     }
 
     private void resetScratch() {
