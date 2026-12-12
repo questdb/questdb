@@ -8602,6 +8602,37 @@ public class LateralJoinTest extends AbstractCairoTest {
                             return c != Numbers.LONG_NULL;
                         }
                 );
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.r, lat.c FROM t LEFT JOIN LATERAL (SELECT count() + rnd_int(1, 100, 0) r, count() c FROM u WHERE u.k = t.k LIMIT 1) lat ON lat.r > 50",
+                        (id, k, r, c) -> {
+                            Assert.assertEquals(r == Numbers.LONG_NULL, c == Numbers.LONG_NULL);
+                            if (c != Numbers.LONG_NULL) {
+                                Assert.assertTrue(r > 50);
+                                Assert.assertEquals(k < 3 ? 3 : 0, c);
+                                Assert.assertTrue(r - c >= 1 && r - c <= 100);
+                            }
+                            return c != Numbers.LONG_NULL;
+                        }
+                );
+                assertRandomLateralRows(
+                        "SELECT t.id, t.k, lat.c, lat.c c2 FROM t LEFT JOIN LATERAL (SELECT count() c FROM u WHERE u.k = t.k LIMIT 0, t.k * 0 + rnd_int(0, 1, 0)) lat ON true",
+                        (id, k, c, c2) -> {
+                            Assert.assertEquals(c, c2);
+                            if (c != Numbers.LONG_NULL) {
+                                Assert.assertEquals(k < 3 ? 3 : 0, c);
+                            }
+                            return c != Numbers.LONG_NULL;
+                        }
+                );
+                final StringBuilder stable = new StringBuilder("id\tr\tr2\n");
+                for (int id = 1; id <= 50; id++) {
+                    final int count = id % 5 < 3 ? 3 : 0;
+                    stable.append(id).append('\t').append(count).append('\t').append(count).append('\n');
+                }
+                assertQuery("SELECT t.id, lat.r, lat.r2 FROM t LEFT JOIN LATERAL (SELECT a.r, a.r + 0 r2 FROM w CROSS JOIN (SELECT count() r FROM u WHERE u.k = t.k) a) lat ON true ORDER BY 1")
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns(stable);
                 // the lifted value reads the outer id, so the ON condition and the projection would each compute it
                 final String lifted = "SELECT t.id, t.k, lat.v, lat.w FROM t LEFT JOIN LATERAL (SELECT u.k + t.id + rnd_int(1, 100, 0) v, u.k::LONG w FROM u WHERE u.k = t.k) lat ON lat.v > 60";
                 final int[] matches = new int[51];
