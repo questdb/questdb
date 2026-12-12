@@ -507,6 +507,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @TestOnly
+    int getSelectOverrideCapacity() {
+        return binder.getSelectOverrideCapacity();
+    }
+
+    @TestOnly
     int getSelectOverridePoolSize() {
         return binder.getSelectOverridePoolSize();
     }

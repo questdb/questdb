@@ -141,6 +141,8 @@ final class BindContext implements Mutable {
     private final BoolList rowCountAnswers = new BoolList();
     // the calls classifyRowCount() classified in this compile
     private final ObjList<ExpressionNode> rowCountCalls = new ObjList<>();
+    // the room the map of the select overrides needed in its recent statements, see trimSelectOverrides()
+    private final RetainedCapacity retainedSelectOverrideMapCapacity;
     // the select overrides that the pool keeps once its statement ends, see trimSelectOverrides()
     private final RetainedCapacity retainedSelectOverrides = new RetainedCapacity(MIN_RETAINED_SELECT_OVERRIDES);
     private final BindScopeStack scopes;
@@ -157,6 +159,8 @@ final class BindContext implements Mutable {
     // the most select overrides that a binding of the statement took from the pool
     private int peakSelectOverrideCount;
     private int selectOverrideCount;
+    // the room the map of the select overrides had when its statement began
+    private int selectOverrideMapStartCapacity;
 
     /**
      * The context of the planner's binder; the statement's preparations, the expression rewriter and the function
@@ -194,6 +198,8 @@ final class BindContext implements Mutable {
         this.planReadIds = planReadIds;
         this.functionFactoryCache = functionParser.getFunctionFactoryCache();
         this.functionBinder = new FunctionBinder(this, functionParser.getFunctionResolver(), subqueryCompiler, traverseAlgo, temporaries);
+        this.retainedSelectOverrideMapCapacity = new RetainedCapacity(selectOverrides.capacity());
+        this.selectOverrideMapStartCapacity = selectOverrides.capacity();
     }
 
     @Override
@@ -226,6 +232,11 @@ final class BindContext implements Mutable {
      */
     static QueryModel groupingBlock(QueryModel model, QueryModel source) {
         return source.isPivot() ? model : source;
+    }
+
+    // The room a statement needed from a collection it emptied: the room it grew the collection to, or none.
+    static int grown(int capacity, int startCapacity) {
+        return capacity > startCapacity ? capacity : 0;
     }
 
     static SqlException groupingCallOutsideGroupingSets(ExpressionNode call) {
@@ -806,6 +817,19 @@ final class BindContext implements Mutable {
         rowCountCalls.clear();
     }
 
+    /**
+     * Returns the largest room, in entries, that the map of the select overrides or a list or set of a pooled override
+     * keeps.
+     */
+    @TestOnly
+    int getSelectOverrideCapacity() {
+        int capacity = selectOverrides.capacity();
+        for (int i = 0, n = selectOverridePool.size(); i < n; i++) {
+            capacity = Math.max(capacity, selectOverridePool.getQuick(i).capacity());
+        }
+        return capacity;
+    }
+
     @TestOnly
     int getSelectOverridePoolSize() {
         return selectOverridePool.size();
@@ -902,12 +926,9 @@ final class BindContext implements Mutable {
     }
 
     /**
-     * Rejects the first key recorded from {@code mark} on that a map key cannot hold, see {@link #addKey}, at the
-     * expression that computes it. Runs once the statement those keys belong to has bound.
-     */
-    /**
-     * Ends the statement of the select override pool, which keeps as many overrides as its recent statements took, see
-     * {@link RetainedCapacity}, and at least {@link #MIN_RETAINED_SELECT_OVERRIDES}. Runs after {@link #clear()}.
+     * Ends the statement of the select overrides. The pool keeps as many overrides as its recent statements took, see
+     * {@link RetainedCapacity}, and at least {@link #MIN_RETAINED_SELECT_OVERRIDES}; the map of the overrides and the
+     * lists and set of each override keep the room their recent statements grew them to. Runs after {@link #clear()}.
      */
     void trimSelectOverrides() {
         final int retained = retainedSelectOverrides.endUse(peakSelectOverrideCount);
@@ -915,8 +936,21 @@ final class BindContext implements Mutable {
         if (selectOverridePool.size() > retained) {
             selectOverridePool.remove(retained, selectOverridePool.size() - 1);
         }
+        for (int i = 0, n = selectOverridePool.size(); i < n; i++) {
+            selectOverridePool.getQuick(i).trim();
+        }
+        final int mapCapacity = selectOverrides.capacity();
+        final int retainedMapCapacity = retainedSelectOverrideMapCapacity.endUse(grown(mapCapacity, selectOverrideMapStartCapacity));
+        if (mapCapacity > retainedMapCapacity) {
+            selectOverrides.clearAndTrim(retainedMapCapacity);
+        }
+        selectOverrideMapStartCapacity = selectOverrides.capacity();
     }
 
+    /**
+     * Rejects the first key recorded from {@code mark} on that a map key cannot hold, see {@link #addKey}, at the
+     * expression that computes it. Runs once the statement those keys belong to has bound.
+     */
     void validateKeys(int mark) throws SqlException {
         if (unsupportedKeys.size() > mark) {
             throw SqlException.$(unsupportedKeys.getQuick(mark + 1), "key type is not supported: ").put(ColumnType.nameOf(unsupportedKeys.getQuick(mark)));
@@ -1091,12 +1125,24 @@ final class BindContext implements Mutable {
         final LowerCaseCharSequenceHashSet aliasSet = new LowerCaseCharSequenceHashSet();
         final ObjList<CharSequence> aliases = new ObjList<>();
         final ObjList<ExpressionNode> asts = new ObjList<>();
+        // the room each collection needed in the recent statements of the override, see trim()
+        private final RetainedCapacity retainedAliasSetCapacity = new RetainedCapacity(aliasSet.capacity());
+        private final RetainedCapacity retainedAliasesCapacity = new RetainedCapacity(aliases.capacity());
+        private final RetainedCapacity retainedAstsCapacity = new RetainedCapacity(asts.capacity());
+        // the room each collection had when its statement began
+        private int aliasSetStartCapacity = aliasSet.capacity();
+        private int aliasesStartCapacity = aliases.capacity();
+        private int astsStartCapacity = asts.capacity();
 
         @Override
         public void clear() {
             aliasSet.clear();
             aliases.clear();
             asts.clear();
+        }
+
+        int capacity() {
+            return Math.max(aliasSet.capacity(), Math.max(aliases.capacity(), asts.capacity()));
         }
 
         void ensureAliases(QueryModel model) {
@@ -1126,6 +1172,20 @@ final class BindContext implements Mutable {
                     asts.add(columns.getQuick(i).getAst());
                 }
             }
+        }
+
+        // Ends the statement of the emptied override: each collection keeps the room its recent statements grew it to.
+        void trim() {
+            final int aliasSetCapacity = aliasSet.capacity();
+            final int retainedAliasSet = retainedAliasSetCapacity.endUse(grown(aliasSetCapacity, aliasSetStartCapacity));
+            if (aliasSetCapacity > retainedAliasSet) {
+                aliasSet.clearAndTrim(retainedAliasSet);
+            }
+            aliasSetStartCapacity = aliasSet.capacity();
+            aliases.clearAndTrim(retainedAliasesCapacity.endUse(grown(aliases.capacity(), aliasesStartCapacity)));
+            aliasesStartCapacity = aliases.capacity();
+            asts.clearAndTrim(retainedAstsCapacity.endUse(grown(asts.capacity(), astsStartCapacity)));
+            astsStartCapacity = asts.capacity();
         }
     }
 }

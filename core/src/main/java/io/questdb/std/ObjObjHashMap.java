@@ -32,6 +32,7 @@ import java.util.Iterator;
 
 public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>, Mutable {
     private static final int MIN_INITIAL_CAPACITY = 16;
+    private final int initialCapacity;
     private final EntryIterator iterator = new EntryIterator();
     private final double loadFactor;
     private int capacity;
@@ -52,6 +53,7 @@ public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>,
     private ObjObjHashMap(int initialCapacity, double loadFactor) {
         assert loadFactor > 0 && loadFactor < 1.0;
         this.capacity = Math.max(initialCapacity, MIN_INITIAL_CAPACITY);
+        this.initialCapacity = capacity;
         this.loadFactor = loadFactor;
         keys = (K[]) new Object[Numbers.ceilPow2((int) (this.capacity / loadFactor))];
         values = (V[]) new Object[keys.length];
@@ -59,11 +61,35 @@ public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>,
         free = capacity;
     }
 
+    /**
+     * Returns how many entries the map holds before it grows.
+     */
+    public int capacity() {
+        return capacity;
+    }
+
     public final void clear() {
         free = capacity;
         Arrays.fill(keys, null);
         // like remove(), let go of the values, which a map that lives on would otherwise keep reachable
         Arrays.fill(values, null);
+    }
+
+    /**
+     * Empties the map, and gives it back its initial capacity when it has room for more than
+     * {@code maxRetainedCapacity} entries, so that a map one large use grew does not keep that memory.
+     */
+    @SuppressWarnings("unchecked")
+    public void clearAndTrim(int maxRetainedCapacity) {
+        if (capacity > maxRetainedCapacity) {
+            capacity = initialCapacity;
+            keys = (K[]) new Object[Numbers.ceilPow2((int) (capacity / loadFactor))];
+            values = (V[]) new Object[keys.length];
+            mask = keys.length - 1;
+            free = capacity;
+        } else {
+            clear();
+        }
     }
 
     public boolean excludes(K key) {

@@ -1095,6 +1095,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return planner.getReferencedColumnsCapacity();
     }
 
+    /**
+     * Returns the largest room, in entries, that the map of the binder's select overrides or a list or set of a
+     * pooled override keeps.
+     */
+    @TestOnly
+    public int getSelectOverrideCapacity() {
+        return planner.getSelectOverrideCapacity();
+    }
+
     @TestOnly
     public int getSelectOverridePoolSize() {
         return planner.getSelectOverridePoolSize();

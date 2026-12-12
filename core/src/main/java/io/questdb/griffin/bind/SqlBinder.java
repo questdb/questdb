@@ -302,6 +302,11 @@ public final class SqlBinder implements Mutable {
     }
 
     @TestOnly
+    public int getSelectOverrideCapacity() {
+        return ctx.getSelectOverrideCapacity();
+    }
+
+    @TestOnly
     public int getSelectOverridePoolSize() {
         return ctx.getSelectOverridePoolSize();
     }

@@ -492,13 +492,33 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 }
                 sql.put("SELECT \"a.b\" FROM (SELECT ").put(i).put(" AS \"a.b\")");
             }
+            final int columnCount = 1_000;
+            final StringSink wideSql = new StringSink();
+            wideSql.put("SELECT ");
+            for (int i = 0; i < columnCount; i++) {
+                wideSql.put(i > 0 ? ", " : "").put("\"a.b").put(i).put('"');
+            }
+            wideSql.put(" FROM (SELECT ");
+            for (int i = 0; i < columnCount; i++) {
+                wideSql.put(i > 0 ? ", " : "").put(i).put(" AS \"a.b").put(i).put('"');
+            }
+            wideSql.put(')');
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final int floor = compiler.getSelectOverrideCapacity();
                 compileAndClose(compiler, sql);
                 Assert.assertEquals(branchCount, compiler.getSelectOverridePoolSize());
+                Assert.assertTrue(compiler.getSelectOverrideCapacity() >= branchCount);
                 compiler.clear();
                 Assert.assertEquals(branchCount, compiler.getSelectOverridePoolSize());
+                Assert.assertTrue(compiler.getSelectOverrideCapacity() >= branchCount);
+                compileAndClose(compiler, wideSql);
+                final int peak = compiler.getSelectOverrideCapacity();
+                Assert.assertTrue(peak >= columnCount);
+                compiler.clear();
+                Assert.assertEquals(peak, compiler.getSelectOverrideCapacity());
                 clearPastRetention(compiler);
                 Assert.assertEquals(MIN_RETAINED_SELECT_OVERRIDES, compiler.getSelectOverridePoolSize());
+                Assert.assertEquals(floor, compiler.getSelectOverrideCapacity());
 
                 assertQuery("SELECT \"a.b\" FROM (SELECT 7 AS \"a.b\") UNION ALL SELECT \"a.b\" FROM (SELECT 8 AS \"a.b\")")
                         .withCompiler(compiler)

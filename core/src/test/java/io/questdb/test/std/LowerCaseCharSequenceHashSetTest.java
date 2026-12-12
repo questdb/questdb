@@ -58,6 +58,34 @@ public class LowerCaseCharSequenceHashSetTest {
     }
 
     @Test
+    public void testClearAndTrim() {
+        final LowerCaseCharSequenceHashSet set = new LowerCaseCharSequenceHashSet();
+        Assert.assertEquals(16, set.capacity());
+        for (int i = 0; i < 1_000; i++) {
+            set.add("K" + i);
+        }
+        final int capacity = set.capacity();
+        Assert.assertTrue(capacity >= 1_000);
+        set.clearAndTrim(capacity);
+        Assert.assertEquals(0, set.size());
+        Assert.assertEquals(capacity, set.capacity());
+        Assert.assertTrue(set.excludes("k5"));
+        for (int i = 0; i < 1_000; i++) {
+            set.add("K" + i);
+        }
+        set.clearAndTrim(capacity - 1);
+        Assert.assertEquals(0, set.size());
+        Assert.assertEquals(16, set.capacity());
+        Assert.assertTrue(set.excludes("k5"));
+        for (int i = 0; i < 100; i++) {
+            Assert.assertTrue(set.add("V" + i));
+        }
+        Assert.assertEquals(100, set.size());
+        Assert.assertTrue(set.contains("v99"));
+        Assert.assertFalse(set.contains("k99"));
+    }
+
+    @Test
     public void testSaturation() {
         final int N = 10_000;
         final Rnd rnd = new Rnd();

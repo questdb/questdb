@@ -146,6 +146,34 @@ public class ObjObjHashMapTest {
     }
 
     @Test
+    public void testClearAndTrim() {
+        final ObjObjHashMap<String, String> map = new ObjObjHashMap<>(16);
+        Assert.assertEquals(16, map.capacity());
+        for (int i = 0; i < 1_000; i++) {
+            map.put("k" + i, "v" + i);
+        }
+        final int capacity = map.capacity();
+        Assert.assertTrue(capacity >= 1_000);
+        map.clearAndTrim(capacity);
+        Assert.assertEquals(0, map.size());
+        Assert.assertEquals(capacity, map.capacity());
+        Assert.assertNull(map.get("k5"));
+        for (int i = 0; i < 1_000; i++) {
+            map.put("k" + i, "v" + i);
+        }
+        map.clearAndTrim(capacity - 1);
+        Assert.assertEquals(0, map.size());
+        Assert.assertEquals(16, map.capacity());
+        Assert.assertNull(map.get("k5"));
+        for (int i = 0; i < 100; i++) {
+            map.put("n" + i, "w" + i);
+        }
+        Assert.assertEquals(100, map.size());
+        Assert.assertEquals("w99", map.get("n99"));
+        Assert.assertNull(map.get("k99"));
+    }
+
+    @Test
     public void testClearReleasesValues() {
         final ObjObjHashMap<Integer, Object> map = new ObjObjHashMap<>();
         // more values than the initial capacity, so that the map rehashes
