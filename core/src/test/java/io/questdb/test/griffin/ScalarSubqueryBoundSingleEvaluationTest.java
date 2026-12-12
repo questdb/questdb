@@ -32,6 +32,8 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
+import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampDriftFactory;
 import io.questdb.mp.WorkerPool;
@@ -100,6 +102,124 @@ public class ScalarSubqueryBoundSingleEvaluationTest extends AbstractCairoTest {
 
     // Both BETWEEN bounds prune AND both are read from the shared holder in the residual (rendered
     // twice as scalar_subquery_bound), rather than re-opening the two sub-queries independently.
+    // The predicate pushed into both branches of the EXCEPT carries the same sub-query node. Only the scan with a
+    // designated timestamp prunes by the bound and publishes it; the branch without one opens its own sub-query
+    // rather than reading the other scan's bound, which EXCEPT reads before the publishing branch opens.
+    @Test
+    public void testBranchWithoutDesignatedTimestampOpensItsOwnSubQuery() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            createUndesignatedTable();
+            final String sql = "SELECT * FROM (SELECT ts, v FROM t EXCEPT SELECT ts, v FROM tn) " +
+                    "WHERE dateadd('d', 1, ts) >= (SELECT max(b) FROM bounds)";
+            assertSqlCursors(
+                    "SELECT * FROM (SELECT ts, v FROM t EXCEPT SELECT ts, v FROM tn) " +
+                            "WHERE dateadd('d', 1, ts) >= '2020-06-02T00:00:00.000000Z'",
+                    sql
+            );
+            assertQuery(sql)
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv
+                            2020-06-02T00:00:00.000000Z\t2
+                            2020-06-03T00:00:00.000000Z\t3
+                            """);
+            assertQuery(sql).assertsPlan("""
+                    Except
+                        Async Filter workers: 1
+                          filter: dateadd('d',1,ts)>=scalar_subquery_bound
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: t
+                                  intervals: [("2020-06-01T00:00:00.000000Z","294247-01-09T04:00:54.775807Z")]
+                        Hash
+                            Async Filter workers: 1
+                              filter: dateadd('d',1,ts) [thread-safe] >= cursor\s
+                                Async Group By workers: 1
+                                  vectorized: true
+                                  values: [max(b)]
+                                  filter: null
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: bounds
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: tn
+                    """);
+        });
+    }
+
+    // Each designated branch prunes by, and its residual reads, the bound its own scan publishes; the branch
+    // without a designated timestamp between them opens its own sub-query.
+    @Test
+    public void testDesignatedBranchesShareOnlyTheirOwnBound() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            createUndesignatedTable();
+            execute("CREATE TABLE td (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO td VALUES ('2020-05-31T00:00:00.000000Z', 7), ('2020-06-04T00:00:00.000000Z', 8)");
+            final String sql = "SELECT * FROM (SELECT ts, v FROM t UNION ALL SELECT ts, v FROM tn UNION ALL SELECT ts, v FROM td) " +
+                    "WHERE dateadd('d', 1, ts) >= (SELECT max(b) FROM bounds)";
+            assertSqlCursors(
+                    "SELECT * FROM (SELECT ts, v FROM t UNION ALL SELECT ts, v FROM tn UNION ALL SELECT ts, v FROM td) " +
+                            "WHERE dateadd('d', 1, ts) >= '2020-06-02T00:00:00.000000Z'",
+                    sql
+            );
+            assertQuery(sql)
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tv
+                            2020-06-01T00:00:00.000000Z\t1
+                            2020-06-02T00:00:00.000000Z\t2
+                            2020-06-03T00:00:00.000000Z\t3
+                            2020-06-01T00:00:00.000000Z\t1
+                            2020-06-04T00:00:00.000000Z\t8
+                            """);
+            assertQuery(sql).assertsPlanContaining(
+                    "Interval forward scan on: t\n",
+                    "filter: dateadd('d',1,ts) [thread-safe] >= cursor",
+                    "Interval forward scan on: td\n"
+            );
+        });
+    }
+
+    // The first conjunct declines its sub-query bound, which waits for the residual of the scan; the sub-query of the
+    // second conjunct then fails to compile. The scan frees the declined sub-query when it ends, and the statement
+    // compiles and returns the rows of the literal-bound query once the fault is gone.
+    @Test
+    public void testDeclinedBoundFreedWhenScanFailsBeforeResidual() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String sql = """
+                    SELECT ts, v FROM t
+                    WHERE dateadd('h', 1, ts) >= (SELECT max(b) FROM bounds WHERE test_fault())
+                      AND timestamp_ceil('M', ts) >= (SELECT max(b) FROM bounds WHERE test_throwing_filter())
+                    """;
+            TestThrowingFilterFunctionFactory.reset(0);
+            TestFaultFunctionFactory.armToFailAfterCompiles(0);
+            try {
+                assertException(sql, 82, "test_fault: injected compile failure");
+                Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+                Assert.assertTrue(TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get() > 0);
+                Assert.assertEquals(TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get(), TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+            } finally {
+                TestFaultFunctionFactory.disarm();
+            }
+            assertSqlCursors(
+                    "SELECT ts, v FROM t WHERE timestamp_ceil('M', ts) >= '2020-06-02T00:00:00.000000Z' " +
+                            "AND dateadd('h', 1, ts) >= '2020-06-02T00:00:00.000000Z'",
+                    sql
+            );
+            assertQuery(sql)
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tv
+                            2020-06-02T00:00:00.000000Z\t2
+                            2020-06-03T00:00:00.000000Z\t3
+                            """);
+        });
+    }
+
     @Test
     public void testMonotonicBetweenBoundsShareValueWithResidual() throws Exception {
         assertMemoryLeak(() -> {
@@ -521,6 +641,11 @@ public class ScalarSubqueryBoundSingleEvaluationTest extends AbstractCairoTest {
                 "('2020-06-03T00:00:00.000000Z', 3)", executionContext);
         engine.execute("CREATE TABLE bounds (b TIMESTAMP)", executionContext);
         engine.execute("INSERT INTO bounds VALUES ('2020-06-01T00:00:00.000000Z'), ('2020-06-02T00:00:00.000000Z')", executionContext);
+    }
+
+    private void createUndesignatedTable() throws Exception {
+        execute("CREATE TABLE tn (ts TIMESTAMP, v INT)");
+        execute("INSERT INTO tn VALUES ('2020-06-01T00:00:00.000000Z', 1), ('2020-05-30T00:00:00.000000Z', 9)");
     }
 
     private void createTables() throws Exception {

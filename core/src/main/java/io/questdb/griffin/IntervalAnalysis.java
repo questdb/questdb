@@ -178,7 +178,7 @@ public final class IntervalAnalysis implements Mutable {
         }
 
         @Override
-        public Function instantiateTimestampCursor(CursorExpression cursor, SqlExecutionContext executionContext) {
+        public Function instantiateTimestampCursor(CursorExpression cursor, OutputSchema input, SqlExecutionContext executionContext) {
             return placeholder();
         }
 
@@ -220,12 +220,12 @@ public final class IntervalAnalysis implements Mutable {
         }
 
         @Override
-        public Function parkDeclinedBound(BoundExpression bound, Function function) {
+        public Function parkDeclinedBound(BoundExpression bound, OutputSchema input, Function function) {
             return function;
         }
 
         @Override
-        public void publishScalarBound(BoundExpression bound, Function function) {
+        public void publishScalarBound(BoundExpression bound, OutputSchema input, Function function) {
         }
 
         private void clear() {

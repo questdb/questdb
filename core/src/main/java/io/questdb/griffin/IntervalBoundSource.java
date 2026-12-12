@@ -40,7 +40,10 @@ public interface IntervalBoundSource {
 
     Function instantiate(BoundExpression expression, OutputSchema input, SqlExecutionContext executionContext) throws SqlException;
 
-    Function instantiateTimestampCursor(CursorExpression cursor, SqlExecutionContext executionContext) throws SqlException;
+    /**
+     * The function of a sub-query bound of a predicate over {@code input}, the output of the scan the extraction prunes.
+     */
+    Function instantiateTimestampCursor(CursorExpression cursor, OutputSchema input, SqlExecutionContext executionContext) throws SqlException;
 
     /**
      * Inverts {@code io} through the monotonic chain of the operand, whose function is {@code head}, onto the
@@ -60,12 +63,13 @@ public interface IntervalBoundSource {
                                   long hiValue, boolean isBetween, boolean isNullBoundMatching, TimestampDriver timestampDriver);
 
     /**
-     * Hands a sub-query bound the extraction declined to the residual, which adopts it; returns what is left to free.
+     * Hands a sub-query bound the extraction declined to the residual over {@code input}, which adopts it; returns what
+     * is left to free.
      */
-    Function parkDeclinedBound(BoundExpression bound, Function function);
+    Function parkDeclinedBound(BoundExpression bound, OutputSchema input, Function function);
 
     /**
-     * Lets later consumers of a sub-query bound read the value its pruning bound publishes.
+     * Lets later consumers of a sub-query bound over {@code input} read the value its pruning bound publishes.
      */
-    void publishScalarBound(BoundExpression bound, Function function);
+    void publishScalarBound(BoundExpression bound, OutputSchema input, Function function);
 }

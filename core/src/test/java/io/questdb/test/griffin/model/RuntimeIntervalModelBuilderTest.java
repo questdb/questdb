@@ -1552,7 +1552,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         }
 
         @Override
-        public Function instantiateTimestampCursor(CursorExpression cursor, SqlExecutionContext executionContext) {
+        public Function instantiateTimestampCursor(CursorExpression cursor, OutputSchema input, SqlExecutionContext executionContext) {
             throw new UnsupportedOperationException();
         }
 
@@ -1573,12 +1573,12 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         }
 
         @Override
-        public Function parkDeclinedBound(BoundExpression bound, Function function) {
+        public Function parkDeclinedBound(BoundExpression bound, OutputSchema input, Function function) {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public void publishScalarBound(BoundExpression bound, Function function) {
+        public void publishScalarBound(BoundExpression bound, OutputSchema input, Function function) {
             throw new UnsupportedOperationException();
         }
     }

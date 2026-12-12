@@ -59,8 +59,8 @@ public final class InstantiatedIntervalBounds implements IntervalBoundSource {
     }
 
     @Override
-    public Function instantiateTimestampCursor(CursorExpression cursor, SqlExecutionContext executionContext) throws SqlException {
-        final Function function = instantiator.instantiateSubquery(cursor, executionContext);
+    public Function instantiateTimestampCursor(CursorExpression cursor, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
+        final Function function = instantiator.instantiateSubquery(cursor, input, executionContext);
         try {
             return ColumnType.isTimestamp(cursor.getDataType())
                     ? new ScalarSubQueryTimestampFunction(function, cursor.getPosition(), cursor.getDataType())
@@ -114,9 +114,9 @@ public final class InstantiatedIntervalBounds implements IntervalBoundSource {
     }
 
     @Override
-    public Function parkDeclinedBound(BoundExpression bound, Function function) {
+    public Function parkDeclinedBound(BoundExpression bound, OutputSchema input, Function function) {
         if (bound instanceof CursorExpression cursor && function instanceof ScalarSubQueryTimestampFunction owner) {
-            instantiator.parkSubquery(cursor, owner.releaseCursorFunction());
+            instantiator.parkSubquery(cursor, input, owner.releaseCursorFunction());
             owner.close();
             return null;
         }
@@ -124,11 +124,11 @@ public final class InstantiatedIntervalBounds implements IntervalBoundSource {
     }
 
     @Override
-    public void publishScalarBound(BoundExpression bound, Function function) {
+    public void publishScalarBound(BoundExpression bound, OutputSchema input, Function function) {
         if (bound instanceof CursorExpression cursor && function instanceof ScalarSubQueryTimestampFunction owner) {
             final ScalarTimestampBoundHolder holder = new ScalarTimestampBoundHolder(owner.getType());
             owner.setPublishHolder(holder);
-            instantiator.shareScalarBound(cursor, holder);
+            instantiator.shareScalarBound(cursor, input, holder);
         }
     }
 }

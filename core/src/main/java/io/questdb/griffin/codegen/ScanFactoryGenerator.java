@@ -29,6 +29,7 @@ import io.questdb.MessageBus;
 import io.questdb.ParanoiaState;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
 import io.questdb.cairo.GenericRecordMetadata;
@@ -253,6 +254,26 @@ final class ScanFactoryGenerator {
     /**
      * Filters the base, the scan the generator placed at {@code placementLo}, see {@link GenerationFrame#placeScan}.
      */
+    /**
+     * Ends the interval extraction of the scan, which the scan's factory holds the result of: clears the extractor and
+     * frees the declined sub-query bounds the residual of the scan did not adopt, see
+     * {@link FunctionInstantiator#releaseParkedSubqueries}.
+     */
+    private RecordCursorFactory endExtraction(GenerationFrame frame, ScanPlan scan, RecordCursorFactory factory) {
+        Throwable failure = Misc.clearBestEffort(null, frame.intervals);
+        failure = functionInstantiator.releaseParkedSubqueries(failure, scan.getOutput());
+        if (failure != null) {
+            Misc.free(factory, failure);
+            CairoException.rethrowCleanupFailure(failure);
+        }
+        return factory;
+    }
+
+    private void endExtraction(GenerationFrame frame, ScanPlan scan, Throwable primary) {
+        Misc.clear(frame.intervals, primary);
+        functionInstantiator.releaseParkedSubqueries(primary, scan.getOutput());
+    }
+
     private RecordCursorFactory filterScan(GenerationFrame frame, RecordCursorFactory base, ScanPlan scan, BoundExpression residual,
                                            @Nullable PreparedFilter stolenFilter, int placementLo, SqlExecutionContext executionContext)
             throws SqlException {
@@ -713,10 +734,10 @@ final class ScanFactoryGenerator {
             factory = scan.getTableToken().isLiveView() && residual != null
                     ? filterScan(frame, scanFactory, scan, residual, stolenFilter, placementLo, executionContext) : scanFactory;
         } catch (Throwable th) {
-            Misc.clear(frame.intervals, th);
+            endExtraction(frame, scan, th);
             throw th;
         }
-        return SqlCodeGenerator.clearAfter(frame.intervals, factory);
+        return endExtraction(frame, scan, factory);
     }
 
     RecordCursorFactory generateFunctionSource(FunctionSourcePlan plan, SqlExecutionContext executionContext) throws SqlException {
@@ -765,10 +786,10 @@ final class ScanFactoryGenerator {
             }
             factory = generateScan(frame, scan, executionContext, scanIntervals, latest, null);
         } catch (Throwable th) {
-            Misc.clear(frame.intervals, th);
+            endExtraction(frame, scan, th);
             throw th;
         }
-        return SqlCodeGenerator.clearAfter(frame.intervals, factory);
+        return endExtraction(frame, scan, factory);
     }
 
     /**
@@ -791,10 +812,10 @@ final class ScanFactoryGenerator {
             //noinspection resource
             factory = generatePostingDistinctScan(aggregate, scan, scanIntervals, table);
         } catch (Throwable th) {
-            Misc.clear(frame.intervals, th);
+            endExtraction(frame, scan, th);
             throw th;
         }
-        return SqlCodeGenerator.clearAfter(frame.intervals, factory);
+        return endExtraction(frame, scan, factory);
     }
 
     RecordCursorFactory generateScan(GenerationFrame frame, ScanPlan scan, SqlExecutionContext executionContext) throws SqlException {

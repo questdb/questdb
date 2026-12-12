@@ -328,7 +328,7 @@ public final class IntervalExtractor implements Mutable {
     }
 
     private Function boundFunction(BoundExpression bound, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
-        return bound instanceof CursorExpression cursor ? bounds.instantiateTimestampCursor(cursor, executionContext)
+        return bound instanceof CursorExpression cursor ? bounds.instantiateTimestampCursor(cursor, input, executionContext)
                 : runtimeBound(bound, input, executionContext);
     }
 
@@ -568,7 +568,7 @@ public final class IntervalExtractor implements Mutable {
                 intersectBound(value, isLower != negated, isStrict != negated);
             }
         } else if (isCursorBound || (bound.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0) {
-            final Function function = isCursorBound ? bounds.instantiateTimestampCursor((CursorExpression) bound, executionContext)
+            final Function function = isCursorBound ? bounds.instantiateTimestampCursor((CursorExpression) bound, input, executionContext)
                     : runtimeBound(bound, input, executionContext);
             if (isExclusion) {
                 intervals.subtractEquals(function, bound.getPosition());
@@ -933,9 +933,9 @@ public final class IntervalExtractor implements Mutable {
                     head, loFunction, loFunction != null ? loAdjustment : 0, loValue,
                     hiFunction, hiFunction != null ? hiAdjustment : 0, hiValue, isBetween, negated, driver
             );
-            bounds.publishScalarBound(lo, loFunction);
+            bounds.publishScalarBound(lo, input, loFunction);
             if (hi != lo) {
-                bounds.publishScalarBound(hi, hiFunction);
+                bounds.publishScalarBound(hi, input, hiFunction);
             }
             head = loFunction = hiFunction = null;
             intervals.intersectMonotonicTimestamp(inverter);
@@ -951,8 +951,8 @@ public final class IntervalExtractor implements Mutable {
             Throwable closeFailure = Misc.freeBestEffort(failure, head);
             // The retained residual adopts a declined sub-query bound instead of generating it again.
             if (failure == null) {
-                loFunction = bounds.parkDeclinedBound(lo, loFunction);
-                hiFunction = hi == lo ? null : bounds.parkDeclinedBound(hi, hiFunction);
+                loFunction = bounds.parkDeclinedBound(lo, input, loFunction);
+                hiFunction = hi == lo ? null : bounds.parkDeclinedBound(hi, input, hiFunction);
             }
             closeFailure = Misc.freeBestEffort(closeFailure, loFunction);
             if (hiFunction != loFunction) {

@@ -140,12 +140,16 @@ public final class FunctionInstantiator implements Mutable {
     private final GenericRecordMetadata nullProbeMetadata = new GenericRecordMetadata();
     private final VirtualRecord nullProbeRecord;
     private final OutputSchema nullProbeSchema;
+    // A declined sub-query bound waits for the residual of its scan, whose output is its scope, to adopt it.
     private final ObjList<CursorExpression> parkedCursors = new ObjList<>();
+    private final ObjList<OutputSchema> parkedScopes = new ObjList<>();
     private final ObjList<Function> parkedSubqueries = new ObjList<>();
     private final ExpressionVisitor nullProbeColumns = this::addNullProbeColumn;
     private final FunctionResolver resolver;
+    // A pruning bound publishes its value to the consumers of the same sub-query over the output of its scan only.
     private final ObjList<CursorExpression> sharedBoundCursors = new ObjList<>();
     private final ObjList<ScalarTimestampBoundHolder> sharedBoundHolders = new ObjList<>();
+    private final ObjList<OutputSchema> sharedBoundScopes = new ObjList<>();
     private final SubqueryCompiler subqueryCompiler;
     private boolean hasOversizedInstantiationFrame;
     private LongObjHashMap<TableColumnMetadata> nullProbeColumnMetadata = new LongObjHashMap<>();
@@ -277,6 +281,7 @@ public final class FunctionInstantiator implements Mutable {
         Throwable failure = Misc.freeObjListBestEffort(null, parkedSubqueries);
         parkedSubqueries.clear();
         parkedCursors.clear();
+        parkedScopes.clear();
         if (isEndOfStatement) {
             instantiations.clear();
             if (hasOversizedInstantiationFrame) {
@@ -291,6 +296,7 @@ public final class FunctionInstantiator implements Mutable {
         }
         sharedBoundCursors.clear();
         sharedBoundHolders.clear();
+        sharedBoundScopes.clear();
         nullProbeMetadata.clear();
         failure = Misc.freeObjListBestEffort(failure, nullProbeConstants);
         nullProbeConstants.clear();
@@ -370,6 +376,13 @@ public final class FunctionInstantiator implements Mutable {
         } finally {
             workerCloneDepth = cloneDepth;
         }
+    }
+
+    /**
+     * The mark of the scalar bounds the scans generated so far share, which {@link #releaseSharedBounds} takes.
+     */
+    public int getSharedBoundMark() {
+        return sharedBoundCursors.size();
     }
 
     /**
@@ -576,6 +589,36 @@ public final class FunctionInstantiator implements Mutable {
      * Validates an UPDATE assignment expression against {@code targetType} and returns the type the converted
      * assignment produces, without leaving any constructed function open.
      */
+    /**
+     * Frees the declined sub-query bounds that the residual of the scan whose output is {@code scope} did not adopt;
+     * returns {@code failure} with any failure to free them folded in.
+     */
+    public @Nullable Throwable releaseParkedSubqueries(@Nullable Throwable failure, OutputSchema scope) {
+        for (int i = parkedScopes.size() - 1; i >= 0; i--) {
+            if (parkedScopes.getQuick(i) == scope) {
+                final Function subquery = parkedSubqueries.getQuick(i);
+                parkedCursors.remove(i);
+                parkedScopes.remove(i);
+                parkedSubqueries.remove(i);
+                failure = Misc.freeBestEffort(failure, subquery);
+            }
+        }
+        return failure;
+    }
+
+    /**
+     * Ends the sharing of the scalar bounds the scans shared since {@code mark}, see {@link #getSharedBoundMark}: the
+     * generation that built the scans and their consumers is over.
+     */
+    public void releaseSharedBounds(int mark) {
+        assert mark <= sharedBoundCursors.size() : "shared scalar bounds released out of order";
+        if (mark < sharedBoundCursors.size()) {
+            sharedBoundCursors.setPos(mark);
+            sharedBoundHolders.setPos(mark);
+            sharedBoundScopes.setPos(mark);
+        }
+    }
+
     public int resolveUpdateAssignmentType(
             BoundExpression expression,
             int targetType,
@@ -663,6 +706,15 @@ public final class FunctionInstantiator implements Mutable {
         return (flags & BoundExpression.CONSTANT) != 0 ? BoundExpression.CONSTANT : flags & BoundExpression.RUNTIME_CONSTANT;
     }
 
+    private static int indexOf(ObjList<CursorExpression> cursors, ObjList<OutputSchema> scopes, CursorExpression cursor, OutputSchema scope) {
+        for (int i = 0, n = cursors.size(); i < n; i++) {
+            if (cursors.getQuick(i) == cursor && scopes.getQuick(i) == scope) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     private static boolean isThreadSafe(ObjList<? extends Function> functions) {
         for (int i = 0, n = functions.size(); i < n; i++) {
             if (!functions.getQuick(i).isThreadSafe()) {
@@ -685,10 +737,10 @@ public final class FunctionInstantiator implements Mutable {
         return targetType == ColumnType.SYMBOL && function instanceof NullConstant ? SymbolConstant.NULL : function;
     }
 
-    private boolean hasSharedBoundArgument(FunctionExpression call) {
+    private boolean hasSharedBoundArgument(FunctionExpression call, OutputSchema input) {
         if (sharedBoundCursors.size() > 0) {
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                if (call.argumentAt(i) instanceof CursorExpression cursor && sharedBoundCursors.indexOf(cursor) >= 0) {
+                if (call.argumentAt(i) instanceof CursorExpression cursor && indexOf(sharedBoundCursors, sharedBoundScopes, cursor, input) >= 0) {
                     return true;
                 }
             }
@@ -732,11 +784,11 @@ public final class FunctionInstantiator implements Mutable {
             return Constants.getTypeConstant(dataType);
         }
         if (expression instanceof CursorExpression cursor) {
-            final int shared = sharedBoundCursors.indexOf(cursor);
+            final int shared = indexOf(sharedBoundCursors, sharedBoundScopes, cursor, input);
             if (shared >= 0) {
                 return new ScalarSubQueryBoundRefFunction(sharedBoundHolders.getQuick(shared));
             }
-            final Function function = instantiateSubquery(cursor, executionContext);
+            final Function function = instantiateSubquery(cursor, input, executionContext);
             if (cursor.isBoolean()) {
                 return BooleanSubQueryFunction.maybeWrap(function, cursor.getPosition());
             }
@@ -779,7 +831,7 @@ public final class FunctionInstantiator implements Mutable {
                 frame.positions.setQuick(i, call.getArgumentPosition(i));
             }
             FunctionFactoryDescriptor overload = call.getOverload();
-            final boolean hasSharedBound = hasSharedBoundArgument(call);
+            final boolean hasSharedBound = hasSharedBoundArgument(call, input);
             if (hasSharedBound) {
                 FunctionResolver.wrapRuntimeConstants(frame.functions);
                 overload = sharedBoundOverload(overload);
@@ -963,11 +1015,12 @@ public final class FunctionInstantiator implements Mutable {
         throw new IllegalStateException("shared scalar bound has no timestamp overload");
     }
 
-    Function instantiateSubquery(CursorExpression cursor, SqlExecutionContext executionContext) throws SqlException {
-        final int parked = parkedCursors.indexOf(cursor);
+    Function instantiateSubquery(CursorExpression cursor, OutputSchema scope, SqlExecutionContext executionContext) throws SqlException {
+        final int parked = indexOf(parkedCursors, parkedScopes, cursor, scope);
         if (parked >= 0) {
             final Function function = parkedSubqueries.getQuick(parked);
             parkedCursors.remove(parked);
+            parkedScopes.remove(parked);
             parkedSubqueries.remove(parked);
             return function;
         }
@@ -979,12 +1032,14 @@ public final class FunctionInstantiator implements Mutable {
     }
 
     /**
-     * The next consumer of the cursor adopts this generated sub-query.
+     * The next consumer of the cursor over the output of the scan {@code scope} adopts this generated sub-query; the
+     * scan frees it when it ends unadopted, see {@link #releaseParkedSubqueries}.
      */
-    void parkSubquery(CursorExpression cursor, Function subquery) {
-        final int index = parkedCursors.indexOf(cursor);
+    void parkSubquery(CursorExpression cursor, OutputSchema scope, Function subquery) {
+        final int index = indexOf(parkedCursors, parkedScopes, cursor, scope);
         if (index < 0) {
             parkedCursors.add(cursor);
+            parkedScopes.add(scope);
             parkedSubqueries.add(subquery);
         } else {
             final Function previous = parkedSubqueries.getQuick(index);
@@ -994,12 +1049,15 @@ public final class FunctionInstantiator implements Mutable {
     }
 
     /**
-     * Later consumers of the cursor read the value its pruning bound publishes once per execution.
+     * Later consumers of the cursor over the output of the scan {@code scope} read the value its pruning bound
+     * publishes once per execution, until the generation that built the scan releases the bound, see
+     * {@link #releaseSharedBounds}.
      */
-    void shareScalarBound(CursorExpression cursor, ScalarTimestampBoundHolder holder) {
-        final int index = sharedBoundCursors.indexOf(cursor);
+    void shareScalarBound(CursorExpression cursor, OutputSchema scope, ScalarTimestampBoundHolder holder) {
+        final int index = indexOf(sharedBoundCursors, sharedBoundScopes, cursor, scope);
         if (index < 0) {
             sharedBoundCursors.add(cursor);
+            sharedBoundScopes.add(scope);
             sharedBoundHolders.add(holder);
         } else {
             sharedBoundHolders.setQuick(index, holder);

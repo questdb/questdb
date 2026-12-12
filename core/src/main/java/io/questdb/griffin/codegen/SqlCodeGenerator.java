@@ -233,6 +233,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         final GenerationFrame frame = generationFrames.getQuick(generationDepth++);
         usedFrameCount = Math.max(usedFrameCount, generationDepth);
+        final int sharedBoundMark = functionInstantiator.getSharedBoundMark();
         boolean isFrozen = false;
         try {
             if (!root.isPhysicalFrozen()) {
@@ -248,6 +249,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             throw th;
         } finally {
             try {
+                functionInstantiator.releaseSharedBounds(sharedBoundMark);
                 if (isFrozen) {
                     root.unfreezePhysicalProperties();
                 }
