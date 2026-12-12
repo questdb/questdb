@@ -1026,6 +1026,44 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFloorTimezoneNamedMicrosecond() throws Exception {
+        assertMemoryLeak(() -> {
+            createTzSummer();
+            // British Summer Time moves the 12:30 UTC row to 13:30 local.
+            assertQuery("SELECT price FROM tz WHERE timestamp_floor('U', timestamp, null, '00:00', 'Europe/London') = '2022-07-15T13:30:00Z'")
+                    .withPlanContaining("Interval forward scan on: tz")
+                    .withPlanNotContaining("filter:")
+                    .returns("price\n2.0\n");
+        });
+    }
+
+    @Test
+    public void testFloorTimezoneNamedNanoNearMaxOverflow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tn (id INT, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tn VALUES (1, '2261-12-31T10:00:00Z')");
+            // The next 10-hour boundary falls outside the nanosecond range.
+            assertQuery("SELECT id FROM tn WHERE timestamp_floor('10h', ts, null, '00:00', 'Europe/London') <= '2262-04-11T20:00:00Z'")
+                    .withPlanContaining("filter:")
+                    .returns("id\n1\n");
+        });
+    }
+
+    @Test
+    public void testFloorTimezoneRuntimeEpochOrigin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('1970-01-01T04:59:00Z')");
+            bindVariableService.setStr("zone", "America/New_York");
+            // Local time precedes the epoch. A seven-minute stride needs daylight saving gap checks.
+            assertQuery("SELECT timestamp_floor('7m', ts, '1970-01-01', '00:00', :zone) bucket FROM t")
+                    .expectSize()
+                    .withPlanContaining("timestamp_floor('7m',ts,'1970-01-01T00:00:00.000Z','00:00',:zone::string)")
+                    .returns("bucket\n1970-01-01T00:00:00.000000Z\n");
+        });
+    }
+
+    @Test
     public void testFloorTimezoneSpringForwardSuperset() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tz (price DOUBLE, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY;");

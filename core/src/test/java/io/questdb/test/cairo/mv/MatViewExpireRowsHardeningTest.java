@@ -60,6 +60,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.ops.CreateMatViewOperation;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.Chars;
 import io.questdb.std.Misc;
@@ -570,6 +571,22 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
                     "cannot materialize view 'lv_blocked': source materialized view 'mv_scalar' has an active EXPIRE ROWS policy"
             );
             Assert.assertNull(engine.getTableTokenIfExists("lv_blocked"));
+        });
+    }
+
+    @Test
+    public void testExpiryPredicatePositionAcrossPlanners() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String sql = "CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS WHEN   v < 2";
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (boolean isLegacy : new boolean[]{true, false}) {
+                    setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, Boolean.toString(isLegacy));
+                    try (CreateMatViewOperation op = (CreateMatViewOperation) compiler.compile(sql, sqlExecutionContext).getOperation()) {
+                        Assert.assertEquals(sql.indexOf(isLegacy ? "mv" : "v < 2"), op.getCreateTableOperation().getExpiryPredicatePosition());
+                    }
+                }
+            }
         });
     }
 

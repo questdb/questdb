@@ -24,8 +24,12 @@
 
 package io.questdb.test.griffin.engine.functions.date;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.engine.functions.columns.TimestampColumn;
+import io.questdb.griffin.engine.functions.date.TimestampFloorOffsetFunction;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class TimestampFloorFromFunctionFactoryTest extends AbstractCairoTest {
@@ -412,6 +416,15 @@ public class TimestampFloorFromFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrderRequiresPositiveWeekStride() {
+        // SQL rejects zero strides at bind time. Direct callers can still ask the function about order.
+        final TimestampColumn ts = TimestampColumn.newInstance(0, ColumnType.TIMESTAMP_NANO);
+        try (TimestampFloorOffsetFunction floor = new TimestampFloorOffsetFunction("timestamp_floor", ts, 'w', 0, 0, ColumnType.TIMESTAMP_NANO)) {
+            Assert.assertFalse(floor.preservesTimestampOrder());
+        }
+    }
+
+    @Test
     public void testSecondsFloorWithStride() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("select timestamp_floor('6s', '2016-02-10T16:18:22.862145Z', '2016-02-10T00:00:00Z')")
@@ -444,6 +457,12 @@ public class TimestampFloorFromFunctionFactoryTest extends AbstractCairoTest {
                             2016-02-10T00:00:00.000000000Z
                             """);
         });
+    }
+
+    @Test
+    public void testUnsupportedOriginUnit() {
+        Assert.assertNull(ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO).getTimestampFloorFromOriginMethod('?'));
+        Assert.assertNull(ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO).getTimestampFloorFromOriginMethod('?'));
     }
 
     @Test

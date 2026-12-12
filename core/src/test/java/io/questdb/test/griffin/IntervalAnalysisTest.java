@@ -263,6 +263,10 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             {"timestamp_floor('1h', ts, '1969-12-31T23:00:00.000000Z')", false, false},
             {"timestamp_floor('1w', ts, '2024-01-01T00:00:00.000000Z')", true, true},
             {"timestamp_floor('1w', ts, null)", true, false},
+            // A LONG expression drops the input precision. The floor cannot claim timestamp order.
+            {"timestamp_floor('1h', ts::LONG, '1970-01-01')", false, false},
+            {"timestamp_floor_utc('1h', ts::LONG, null, '00:00', 'America/New_York')", false, false},
+            {"timestamp_floor_utc('1h', ts, '1970-01-01', '00:00', 'America/New_York')", false, false},
             {"timestamp_floor_utc('1h', ts, null, '00:00', null)", true, true},
             {"timestamp_floor_utc('1h', ts, null, '00:15', null)", true, true},
             {"timestamp_floor_utc('1h', ts, null, '-00:15', null)", false, false},
