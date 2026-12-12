@@ -82,6 +82,28 @@ public class SqlSetGenerationOwnershipTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMergeCastRegenerationFailureClosesEveryBranchOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                fixture.table("ts", ColumnType.TIMESTAMP_MICRO, "k", ColumnType.INT).timestamp(0).isTimestampOrdered = true;
+                final OwnershipFixture.TableSpec failingClose = fixture.table("ts", ColumnType.TIMESTAMP_MICRO, "k", ColumnType.INT).timestamp(0);
+                failingClose.isTimestampOrdered = true;
+                fixture.table("ts", ColumnType.TIMESTAMP_MICRO, "k", ColumnType.LONG).timestamp(0).isTimestampOrdered = true;
+                final String sql = "SELECT k FROM (owned_table(0) UNION ALL owned_table(1) UNION ALL owned_table(2)) ORDER BY ts";
+                try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                    final TextPlanSink sink = new TextPlanSink();
+                    sink.of(factory, sqlExecutionContext);
+                    TestUtils.assertContains(sink.getSink(), "branches: 3");
+                    Assert.assertEquals(ColumnType.LONG, factory.getMetadata().getColumnType(0));
+                }
+                failingClose.closeFailure = new RuntimeException("input close");
+                fixture.assertMetadataFaultSweep(compiler, sqlExecutionContext, sql);
+            }
+        });
+    }
+
+    @Test
     public void testMetadataFailureClosesAllInputsWithoutMaskingPrimary() throws Exception {
         assertMemoryLeak(() -> {
             try (OwnershipFixture fixture = new OwnershipFixture(engine);

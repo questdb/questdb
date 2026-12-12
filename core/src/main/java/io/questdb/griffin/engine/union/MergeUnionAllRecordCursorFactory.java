@@ -165,7 +165,12 @@ public class MergeUnionAllRecordCursorFactory extends AbstractSetRecordCursorFac
         return false;
     }
 
+    /**
+     * Hands the branches, their positions and their cast functions over to the returned state, which owns them from
+     * then on. A failure leaves them with this factory, which frees them as it closes.
+     */
     MergeUnionAllRecordCursorFactoryBuilder.OperandState detachOperands() {
+        mergeCursor = Misc.free(mergeCursor);
         final MergeUnionAllRecordCursorFactoryBuilder.OperandState state =
                 new MergeUnionAllRecordCursorFactoryBuilder.OperandState(
                         sourceFactories,
@@ -175,7 +180,6 @@ public class MergeUnionAllRecordCursorFactory extends AbstractSetRecordCursorFac
         sourceFactories = null;
         sourcePositions = null;
         castFunctions = null;
-        mergeCursor = Misc.free(mergeCursor);
         return state;
     }
 

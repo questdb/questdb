@@ -43,6 +43,10 @@ public final class MergeUnionAllRecordCursorFactoryBuilder {
     private MergeUnionAllRecordCursorFactoryBuilder() {
     }
 
+    /**
+     * Builds the N-way merge of the two operands. The builder owns the operands and their cast functions from entry:
+     * the result owns them, or the builder frees each of them once before it rethrows.
+     */
     public static MergeUnionAllRecordCursorFactory build(
             RecordMetadata metadata,
             RecordCursorFactory factoryA,
@@ -55,24 +59,35 @@ public final class MergeUnionAllRecordCursorFactoryBuilder {
             CastFunctionFactory castFunctionFactory,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        OperandState operandsA = null;
-        OperandState operandsB = null;
+        final OperandState operandsA;
         try {
             operandsA = take(factoryA, positionA, castFunctionsA, metadata, castFunctionFactory, executionContext);
-            factoryA = null;
-            castFunctionsA = null;
+        } catch (Throwable th) {
+            Misc.free(factoryB, th);
+            Misc.freeObjList(castFunctionsB, th);
+            throw th;
+        }
+        final OperandState operandsB;
+        try {
             operandsB = take(factoryB, positionB, castFunctionsB, metadata, castFunctionFactory, executionContext);
-            factoryB = null;
-            castFunctionsB = null;
-
+        } catch (Throwable th) {
+            close(operandsA, th);
+            throw th;
+        }
+        try {
+            // reserve the capacity first, so that moving the operands of B over allocates nothing and cannot fail
+            // with each operand in both lists
+            final int count = operandsA.factories.size() + operandsB.factories.size();
+            operandsA.factories.checkCapacity(count);
+            operandsA.positions.checkCapacity(count);
+            operandsA.castFunctions.checkCapacity(count);
             operandsA.factories.addAll(operandsB.factories);
             operandsA.positions.addAll(operandsB.positions);
             operandsA.castFunctions.addAll(operandsB.castFunctions);
             operandsB.factories.clear();
             operandsB.positions.clear();
             operandsB.castFunctions.clear();
-
-            final MergeUnionAllRecordCursorFactory result = new MergeUnionAllRecordCursorFactory(
+            return new MergeUnionAllRecordCursorFactory(
                     metadata,
                     operandsA.factories,
                     operandsA.positions,
@@ -80,25 +95,17 @@ public final class MergeUnionAllRecordCursorFactoryBuilder {
                     metadata.getTimestampIndex(),
                     isAscending
             );
-            operandsA = null;
-            return result;
         } catch (Throwable th) {
-            close(operandsA);
-            close(operandsB);
-            Misc.free(factoryA);
-            Misc.free(factoryB);
-            Misc.freeObjList(castFunctionsA);
-            Misc.freeObjList(castFunctionsB);
+            close(operandsA, th);
+            close(operandsB, th);
             throw th;
         }
     }
 
-    private static void close(OperandState state) {
-        if (state != null) {
-            Misc.freeObjList(state.factories);
-            for (int i = 0, n = state.castFunctions.size(); i < n; i++) {
-                Misc.freeObjList(state.castFunctions.getQuick(i));
-            }
+    private static void close(OperandState state, Throwable primary) {
+        Misc.freeObjList(state.factories, primary);
+        for (int i = 0, n = state.castFunctions.size(); i < n; i++) {
+            Misc.freeObjList(state.castFunctions.getQuick(i), primary);
         }
     }
 
@@ -115,6 +122,12 @@ public final class MergeUnionAllRecordCursorFactoryBuilder {
         return true;
     }
 
+    /**
+     * The operands of {@code factory}: the branches of a merge it flattens, with their casts rebuilt against
+     * {@code targetMetadata} when the merge's column types differ from it, or {@code factory} itself with
+     * {@code edgeCastFunctions}. take() owns {@code factory} and {@code edgeCastFunctions} from entry: the operand state
+     * it returns owns what it keeps, and take() frees the rest, and everything before it rethrows.
+     */
     private static OperandState take(
             RecordCursorFactory factory,
             int position,
@@ -123,51 +136,50 @@ public final class MergeUnionAllRecordCursorFactoryBuilder {
             CastFunctionFactory castFunctionFactory,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        if (factory instanceof UnionSymbolCastRecordCursorFactory symbolCastFactory
-                && symbolCastFactory.getBaseFactory() instanceof MergeUnionAllRecordCursorFactory) {
-            final RecordCursorFactory detachedBase = symbolCastFactory.detachBase();
-            try {
+        try {
+            if (factory instanceof UnionSymbolCastRecordCursorFactory symbolCastFactory
+                    && symbolCastFactory.getBaseFactory() instanceof MergeUnionAllRecordCursorFactory) {
+                factory = symbolCastFactory.detachBase();
                 Misc.free(symbolCastFactory);
-            } catch (Throwable th) {
-                Misc.free(detachedBase);
-                throw th;
             }
-            factory = detachedBase;
-        }
-
-        if (factory instanceof MergeUnionAllRecordCursorFactory mergeFactory) {
-            final RecordMetadata sourceMetadata = mergeFactory.getMetadata();
-            final OperandState state = mergeFactory.detachOperands();
-            Misc.free(mergeFactory);
-            try {
-                if (hasSameColumnTypes(sourceMetadata, targetMetadata)) {
-                    Misc.freeObjList(edgeCastFunctions);
+            if (factory instanceof MergeUnionAllRecordCursorFactory mergeFactory) {
+                final RecordMetadata sourceMetadata = mergeFactory.getMetadata();
+                final OperandState state = mergeFactory.detachOperands();
+                try {
+                    factory = null;
+                    Misc.free(mergeFactory);
+                    if (!hasSameColumnTypes(sourceMetadata, targetMetadata)) {
+                        for (int i = 0, n = state.factories.size(); i < n; i++) {
+                            final ObjList<Function> castFunctions = state.castFunctions.getQuick(i);
+                            state.castFunctions.setQuick(i, null);
+                            Misc.freeObjList(castFunctions);
+                            state.castFunctions.setQuick(i, castFunctionFactory.generate(
+                                    executionContext,
+                                    targetMetadata,
+                                    state.factories.getQuick(i).getMetadata(),
+                                    state.positions.getQuick(i)
+                            ));
+                        }
+                    }
+                    final ObjList<Function> unusedCastFunctions = edgeCastFunctions;
+                    edgeCastFunctions = null;
+                    Misc.freeObjList(unusedCastFunctions);
                     return state;
+                } catch (Throwable th) {
+                    close(state, th);
+                    throw th;
                 }
-
-                for (int i = 0, n = state.factories.size(); i < n; i++) {
-                    Misc.freeObjList(state.castFunctions.getQuick(i));
-                    state.castFunctions.setQuick(i, castFunctionFactory.generate(
-                            executionContext,
-                            targetMetadata,
-                            state.factories.getQuick(i).getMetadata(),
-                            state.positions.getQuick(i)
-                    ));
-                }
-                Misc.freeObjList(edgeCastFunctions);
-                return state;
-            } catch (Throwable th) {
-                close(state);
-                Misc.freeObjList(edgeCastFunctions);
-                throw th;
             }
+            final OperandState state = new OperandState();
+            state.factories.add(factory);
+            state.positions.add(position);
+            state.castFunctions.add(edgeCastFunctions);
+            return state;
+        } catch (Throwable th) {
+            Misc.free(factory, th);
+            Misc.freeObjList(edgeCastFunctions, th);
+            throw th;
         }
-
-        final OperandState state = new OperandState();
-        state.factories.add(factory);
-        state.positions.add(position);
-        state.castFunctions.add(edgeCastFunctions);
-        return state;
     }
 
     @FunctionalInterface
