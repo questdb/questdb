@@ -231,6 +231,74 @@ JNIEXPORT jint JNICALL Java_io_questdb_network_Net_connectAddrInfo
     return res;
 }
 
+JNIEXPORT jint JNICALL Java_io_questdb_network_Net_connectAddrInfoTimeout
+        (JNIEnv *e, jclass cl, jint fd, jlong lpAddrInfo, jint timeoutMillis) {
+    struct addrinfo *addr = (struct addrinfo *) lpAddrInfo;
+    SOCKET s = (SOCKET) fd;
+
+    // non-blocking before connect() so it returns WSAEWOULDBLOCK instead of waiting for the OS connect timeout
+    u_long mode = 1;
+    if (ioctlsocket(s, FIONBIO, &mode) != 0) {
+        SaveLastError();
+        return -1;
+    }
+
+    int res = connect(s, addr->ai_addr, (int) addr->ai_addrlen);
+    if (res == 0) {
+        return 0;
+    }
+    if (WSAGetLastError() != WSAEWOULDBLOCK) {
+        SaveLastError();
+        return -1;
+    }
+
+    fd_set writefds, exceptfds;
+    FD_ZERO(&writefds);
+    FD_ZERO(&exceptfds);
+    FD_SET(s, &writefds);
+    FD_SET(s, &exceptfds);
+
+    // a negative timeval makes select() fail with WSAEINVAL
+    long budget_millis = timeoutMillis > 0 ? timeoutMillis : 0;
+    struct timeval tv;
+    tv.tv_sec = budget_millis / 1000L;
+    tv.tv_usec = (budget_millis % 1000L) * 1000L;
+
+    // Winsock reports a failed non-blocking connect through the exception set
+    int sel = select(0, NULL, &writefds, &exceptfds, &tv);
+    if (sel == 0) {
+        WSASetLastError(WSAETIMEDOUT);
+        SaveLastError();
+        return com_questdb_network_Net_ECONNTIMEOUT;
+    }
+    if (sel == SOCKET_ERROR) {
+        SaveLastError();
+        return -1;
+    }
+
+    int so_error = 0;
+    int len = sizeof(so_error);
+    if (FD_ISSET(s, &exceptfds) || !FD_ISSET(s, &writefds)) {
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *) &so_error, &len) != 0) {
+            SaveLastError();
+            return -1;
+        }
+        WSASetLastError(so_error != 0 ? so_error : WSAECONNREFUSED);
+        SaveLastError();
+        return -1;
+    }
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *) &so_error, &len) != 0) {
+        SaveLastError();
+        return -1;
+    }
+    if (so_error != 0) {
+        WSASetLastError(so_error);
+        SaveLastError();
+        return -1;
+    }
+    return 0;
+}
+
 JNIEXPORT void JNICALL Java_io_questdb_network_Net_listen
         (JNIEnv *e, jclass cl, jint fd, jint backlog) {
     listen((SOCKET) fd, backlog);

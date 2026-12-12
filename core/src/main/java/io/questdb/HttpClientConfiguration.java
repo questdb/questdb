@@ -33,10 +33,20 @@ import io.questdb.network.NetworkFacade;
 import io.questdb.network.NetworkFacadeImpl;
 import io.questdb.network.SelectFacade;
 import io.questdb.network.SelectFacadeImpl;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.function.BooleanSupplier;
 
 public interface HttpClientConfiguration {
     default boolean fixBrokenConnection() {
         return true;
+    }
+
+    /**
+     * TCP connect budget in milliseconds; 0 keeps the blocking connect bounded only by the OS.
+     */
+    default int getConnectTimeout() {
+        return 0;
     }
 
     HttpClientCookieHandlerFactory getCookieHandlerFactory();
@@ -57,6 +67,16 @@ public interface HttpClientConfiguration {
         return Integer.MAX_VALUE;
     }
 
+    /**
+     * Largest response body the client accepts, fixed-length or chunked. A negative value keeps
+     * the legacy default: fixed-length bodies are capped at the larger of
+     * {@link #getInitialRequestBufferSize()} and {@link #getResponseBufferSize()}, and chunked
+     * bodies are unbounded.
+     */
+    default long getMaxResponseBodySize() {
+        return -1;
+    }
+
     default NetworkFacade getNetworkFacade() {
         return NetworkFacadeImpl.INSTANCE;
     }
@@ -73,11 +93,32 @@ public interface HttpClientConfiguration {
         return "/settings";
     }
 
+    /**
+     * When it returns true, the client aborts the current wait with a stopped {@code HttpClientException}.
+     */
+    default @Nullable BooleanSupplier getStopCheck() {
+        return null;
+    }
+
+    /**
+     * Longest single socket wait, in milliseconds, between two {@link #getStopCheck()} polls.
+     */
+    default int getStopCheckIntervalMillis() {
+        return 200;
+    }
+
     default int getTimeout() {
         return 600_000;
     }
 
     default int getWaitQueueCapacity() {
         return 4;
+    }
+
+    /**
+     * When true, the client rejects a response that ends only when the server closes the connection.
+     */
+    default boolean isBoundedResponseFramingRequired() {
+        return false;
     }
 }

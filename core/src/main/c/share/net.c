@@ -43,6 +43,7 @@
 #include "sysutil.h"
 #include <poll.h>
 #include <stdint.h>
+#include <time.h>
 #ifndef __APPLE__
 #include <sys/un.h>
 #endif
@@ -552,6 +553,83 @@ JNIEXPORT jint JNICALL Java_io_questdb_network_Net_connectAddrInfo
 
     result = connect((int) fd, addr->ai_addr, (int) addr->ai_addrlen);
     return handleEintrInConnect(fd, result);
+}
+
+// Waits up to timeout_millis for an in-progress non-blocking connect on fd to finish. Returns 0 on success,
+// -1 on failure with errno set, or com_questdb_network_Net_ECONNTIMEOUT with errno = ETIMEDOUT on expiry.
+static jint awaitConnectComplete(int fd, jint timeout_millis) {
+    // One fixed deadline: an EINTR storm can only shrink the remaining time, never extend it.
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    int64_t budget_millis = timeout_millis > 0 ? timeout_millis : 0;
+    deadline.tv_sec += (time_t) (budget_millis / 1000);
+    deadline.tv_nsec += (long) ((budget_millis % 1000) * 1000000L);
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000L;
+    }
+
+    for (;;) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t remaining_ns = (int64_t) (deadline.tv_sec - now.tv_sec) * 1000000000LL
+                               + (int64_t) (deadline.tv_nsec - now.tv_nsec);
+        if (remaining_ns <= 0) {
+            errno = ETIMEDOUT;
+            return com_questdb_network_Net_ECONNTIMEOUT;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+
+        // round up so a sub-millisecond remainder still polls instead of timing out early
+        int rc = poll(&pfd, 1, (int) ((remaining_ns + 999999LL) / 1000000LL));
+        if (rc > 0) {
+            // POLLOUT also signals a refused connect; SO_ERROR is the authoritative result
+            int so_error = 0;
+            socklen_t len = sizeof(so_error);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) < 0) {
+                return -1;
+            }
+            if (so_error != 0) {
+                errno = so_error;
+                return -1;
+            }
+            return 0;
+        }
+        if (rc == 0) {
+            errno = ETIMEDOUT;
+            return com_questdb_network_Net_ECONNTIMEOUT;
+        }
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+}
+
+JNIEXPORT jint JNICALL Java_io_questdb_network_Net_connectAddrInfoTimeout
+        (JNIEnv *e, jclass cl, jint fd, jlong lpAddrInfo, jint timeoutMillis) {
+    struct addrinfo *addr = (struct addrinfo *) lpAddrInfo;
+
+    // non-blocking before connect() so it returns EINPROGRESS instead of waiting for the OS connect timeout
+    int flags = fcntl((int) fd, F_GETFL, 0);
+    if (flags < 0) {
+        return -1;
+    }
+    if (fcntl((int) fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return -1;
+    }
+
+    int result = connect((int) fd, addr->ai_addr, (int) addr->ai_addrlen);
+    if (result == 0) {
+        return 0;
+    }
+    if (errno == EINPROGRESS || errno == EINTR || errno == EWOULDBLOCK) {
+        return awaitConnectComplete((int) fd, timeoutMillis);
+    }
+    return -1;
 }
 
 JNIEXPORT void JNICALL Java_io_questdb_network_Net_freeAddrInfo0

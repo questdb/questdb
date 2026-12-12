@@ -24,6 +24,8 @@
 
 package io.questdb;
 
+import org.jetbrains.annotations.Nullable;
+
 public class TelemetryConfigurationWrapper implements TelemetryConfiguration {
     private final TelemetryConfiguration configuration;
 
@@ -49,6 +51,86 @@ public class TelemetryConfigurationWrapper implements TelemetryConfiguration {
     @Override
     public int getQueueCapacity() {
         return configuration.getQueueCapacity();
+    }
+
+    @Override
+    public int getSendConnectTimeoutMillis() {
+        return configuration.getSendConnectTimeoutMillis();
+    }
+
+    @Override
+    public long getSendConsoleWindowMicros() {
+        return configuration.getSendConsoleWindowMicros();
+    }
+
+    @Override
+    public @Nullable TelemetryEndpoint getSendEndpoint() {
+        return configuration.getSendEndpoint();
+    }
+
+    @Override
+    public long getSendFirstDelayMaxMicros() {
+        return configuration.getSendFirstDelayMaxMicros();
+    }
+
+    @Override
+    public long getSendFirstDelayMinMicros() {
+        return configuration.getSendFirstDelayMinMicros();
+    }
+
+    @Override
+    public long getSendHeartbeatIntervalMicros() {
+        return configuration.getSendHeartbeatIntervalMicros();
+    }
+
+    @Override
+    public long getSendInitialBackoffMicros() {
+        return configuration.getSendInitialBackoffMicros();
+    }
+
+    @Override
+    public long getSendIntervalJitterMicros() {
+        return configuration.getSendIntervalJitterMicros();
+    }
+
+    @Override
+    public long getSendIntervalMicros() {
+        return configuration.getSendIntervalMicros();
+    }
+
+    @Override
+    public long getSendMaxBackoffMicros() {
+        return configuration.getSendMaxBackoffMicros();
+    }
+
+    @Override
+    public int getSendMaxRequestBodyBytes() {
+        return configuration.getSendMaxRequestBodyBytes();
+    }
+
+    @Override
+    public int getSendMaxResponseBodyBytes() {
+        return configuration.getSendMaxResponseBodyBytes();
+    }
+
+    @Override
+    public long getSendQueryTimeoutMillis() {
+        return configuration.getSendQueryTimeoutMillis();
+    }
+
+    @Override
+    public int getSendRequestTimeoutMillis() {
+        return configuration.getSendRequestTimeoutMillis();
+    }
+
+    @Override
+    public int getSendStopCheckIntervalMillis() {
+        return configuration.getSendStopCheckIntervalMillis();
+    }
+
+    @Override
+    public int getSendTlsTimeoutMillis() {
+        return configuration.getSendTlsTimeoutMillis();
     }
 
     @Override

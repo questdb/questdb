@@ -25,6 +25,7 @@
 package io.questdb.cutlass.http.client;
 
 import io.questdb.HttpClientConfiguration;
+import io.questdb.cutlass.http.HttpConstants;
 import io.questdb.cutlass.http.HttpHeaderParser;
 import io.questdb.cutlass.http.HttpKeywords;
 import io.questdb.log.Log;
@@ -33,6 +34,7 @@ import io.questdb.network.IOOperation;
 import io.questdb.network.NetworkFacade;
 import io.questdb.network.Socket;
 import io.questdb.network.SocketFactory;
+import io.questdb.network.SocketReadinessWaiter;
 import io.questdb.network.TlsSessionInitFailedException;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
@@ -45,6 +47,7 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.str.DirectUtf8String;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
@@ -55,31 +58,46 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.net.HttpURLConnection;
+import java.util.function.BooleanSupplier;
 
 import static io.questdb.cutlass.http.HttpConstants.*;
-import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 public abstract class HttpClient implements QuietCloseable {
     private static final String HEADER_CONTENT_LENGTH = "Content-Length: ";
+    private static final String HTTP_NOT_MODIFIED = String.valueOf(HttpURLConnection.HTTP_NOT_MODIFIED);
     private static final String HTTP_NO_CONTENT = String.valueOf(HttpURLConnection.HTTP_NO_CONTENT);
     private static final Log LOG = LogFactory.getLog(HttpClient.class);
+    // longest single poll; also keeps kqueue's timespec conversion in range
+    private static final int MAX_POLL_SLICE_MILLIS = 60_000;
     protected final NetworkFacade nf;
     protected final Socket socket;
+    private final int connectTimeout;
     private final HttpClientCookieHandler cookieHandler;
     private final ObjectPool<DirectUtf8String> csPool = new ObjectPool<>(DirectUtf8String.FACTORY, 64);
     private final int defaultTimeout;
     private final boolean fixBrokenConnection;
+    private final boolean isBoundedResponseFramingRequired;
     private final int maxBufferSize;
+    private final long maxChunkedResponseBodySize;
+    private final long maxFixedResponseBodySize;
     private final Request request = new Request();
     private final ResponseHeaders responseHeaders;
     private final int responseParserBufSize;
+    private final @Nullable BooleanSupplier stopCheck;
+    private final int stopCheckIntervalMillis;
+    // a method reference held in a field, so a TLS connect does not allocate a capturing lambda
+    private final SocketReadinessWaiter tlsHandshakeWaiter = this::waitForTlsHandshake;
     private long bufLo;
     private int bufferSize;
     private long contentStart = -1;
     private CharSequence host;
+    // reused for DNS lookups so a connect does not allocate
+    private Path hostPath;
+    private boolean isTlsHandshakeBounded;
     private int port;
     private long ptr = bufLo;
     private long responseParserBufLo;
+    private long tlsHandshakeDeadlineNanos;
 
     public HttpClient(HttpClientConfiguration configuration, SocketFactory socketFactory) {
         this.nf = configuration.getNetworkFacade();
@@ -96,12 +114,21 @@ public abstract class HttpClient implements QuietCloseable {
         final int requestBufSize = configuration.getInitialRequestBufferSize();
         final int responseBufSize = configuration.getResponseBufferSize();
         Socket socket = null;
+        Path hostPath = null;
         long requestBuf = 0;
         long responseBuf = 0;
         try {
             this.socket = socket = socketFactory.newInstance(nf, LOG);
             this.defaultTimeout = configuration.getTimeout();
             this.cookieHandler = configuration.getCookieHandlerFactory().getInstance();
+            this.connectTimeout = configuration.getConnectTimeout();
+            final long maxResponseBodySize = configuration.getMaxResponseBodySize();
+            this.maxFixedResponseBodySize = maxResponseBodySize < 0 ? Math.max(requestBufSize, responseBufSize) : maxResponseBodySize;
+            this.maxChunkedResponseBodySize = maxResponseBodySize < 0 ? Long.MAX_VALUE : maxResponseBodySize;
+            this.stopCheck = configuration.getStopCheck();
+            this.stopCheckIntervalMillis = Math.max(1, configuration.getStopCheckIntervalMillis());
+            this.isBoundedResponseFramingRequired = configuration.isBoundedResponseFramingRequired();
+            this.hostPath = hostPath = new Path(255, MemoryTag.NATIVE_DEFAULT);
             this.bufferSize = requestBufSize;
             this.maxBufferSize = configuration.getMaximumRequestBufferSize();
             this.responseParserBufSize = responseBufSize;
@@ -122,6 +149,7 @@ public abstract class HttpClient implements QuietCloseable {
             if (requestBuf != 0) {
                 this.bufLo = Unsafe.free(requestBuf, requestBufSize, MemoryTag.NATIVE_DEFAULT);
             }
+            this.hostPath = Misc.free(hostPath);
             Misc.free(socket, th);
             throw th;
         }
@@ -130,6 +158,87 @@ public abstract class HttpClient implements QuietCloseable {
     @Override
     public void close() {
         closeBase();
+    }
+
+    /**
+     * Connects to {@code host:port} unless the client already holds a live connection to it, which it reuses.
+     * A connection to another endpoint is closed first.
+     *
+     * @param connectTimeout TCP connect budget in milliseconds; 0 or less waits as long as the OS does
+     * @param tlsTimeout     TLS handshake budget in milliseconds; negative waits without a deadline
+     */
+    public void connect(CharSequence host, int port, int connectTimeout, int tlsTimeout) {
+        checkStopped();
+        if (!socket.isClosed()) {
+            if (Chars.equalsIgnoreCaseNc(host, this.host) && port == this.port
+                    && (!fixBrokenConnection || !nf.testConnection(socket.getFd(), 0, 0))) {
+                return;
+            }
+            disconnect();
+        }
+
+        // resolve the name into the reused path first, so a failure here cannot leak a socket
+        final Path hostPath = this.hostPath.of(host);
+        final long fd = nf.socketTcp(true);
+        if (fd < 0) {
+            throw HttpClientException.instance("could not allocate a file descriptor [errno=").put(nf.errno()).put(']');
+        }
+        if (nf.setTcpNoDelay(fd, true) < 0) {
+            final int errno = nf.errno();
+            LOG.info().$("could not turn off Nagle's algorithm [fd=").$(fd).$(", errno=").$(errno).I$();
+        }
+        socket.of(fd);
+
+        nf.configureKeepAlive(fd);
+        final long addrInfo = nf.getAddrInfo(hostPath.$(), port);
+        if (addrInfo == -1) {
+            disconnect();
+            throw HttpClientException.instance("could not resolve host [host=").put(host).put(']');
+        }
+
+        final int rc = connectTimeout > 0
+                ? nf.connectAddrInfoTimeout(fd, addrInfo, connectTimeout)
+                : nf.connectAddrInfo(fd, addrInfo);
+        if (rc != 0) {
+            final int errno = nf.errno();
+            nf.freeAddrInfo(addrInfo);
+            disconnect();
+            final HttpClientException e = HttpClientException.instance("could not connect to host [host=").put(host)
+                    .put(", port=").put(port)
+                    .put(", errno=").put(errno)
+                    .put(']');
+            throw rc == NetworkFacade.CONNECT_TIMEOUT ? e.flagAsTimeout() : e;
+        }
+        nf.freeAddrInfo(addrInfo);
+
+        try {
+            if (nf.configureNonBlocking(fd) < 0) {
+                final int errno = nf.errno();
+                throw HttpClientException.instance("could not configure socket to be non-blocking [fd=").put(fd)
+                        .put(", errno=").put(errno)
+                        .put(']');
+            }
+            // the TLS handshake waits on the poller, so the socket must be registered first
+            setupIoWait();
+            if (socket.supportsTls()) {
+                isTlsHandshakeBounded = tlsTimeout >= 0;
+                tlsHandshakeDeadlineNanos = deadlineNanos(tlsTimeout);
+                try {
+                    socket.startTlsSession(host, tlsHandshakeWaiter);
+                } catch (TlsSessionInitFailedException e) {
+                    final int errno = nf.errno();
+                    throw HttpClientException.instance("could not start TLS session [fd=").put(fd)
+                            .put(", error=").put(e.getFlyweightMessage())
+                            .put(", errno=").put(errno)
+                            .put(']');
+                }
+            }
+        } catch (Throwable th) {
+            disconnect();
+            throw th;
+        }
+        this.host = host;
+        this.port = port;
     }
 
     public void disconnect() {
@@ -142,7 +251,7 @@ public abstract class HttpClient implements QuietCloseable {
     }
 
     public Request newRequest(CharSequence host, int port) {
-        if (!Chars.equalsNc(host, this.host) || port != this.port) {
+        if (!Chars.equalsIgnoreCaseNc(host, this.host) || port != this.port) {
             // Can't reuse the existing connection, if any.
             socket.close();
         }
@@ -179,30 +288,39 @@ public abstract class HttpClient implements QuietCloseable {
                 responseParserBufLo = 0;
             }
             responseHeaders.free();
+            hostPath = Misc.free(hostPath);
+        }
+    }
+
+    private static long deadlineNanos(int timeoutMillis) {
+        return timeoutMillis >= 0 ? System.nanoTime() + timeoutMillis * 1_000_000L : 0;
+    }
+
+    private void checkStopped() {
+        if (stopCheck != null && stopCheck.getAsBoolean()) {
+            throw HttpClientException.instance("stopped").flagAsStopped();
         }
     }
 
     private int dieIfNegative(int byteCount) {
         if (byteCount < 0) {
-            throw new HttpClientException("peer disconnect [errno=").errno(nf.errno()).put(']');
+            throw HttpClientException.instance("peer disconnect [errno=").put(nf.errno()).put(']');
         }
         return byteCount;
     }
 
     private int dieIfNotPositive(int byteCount) {
-        if (byteCount < 0) {
-            throw new HttpClientException("peer disconnect [errno=").errno(nf.errno()).put(']');
-        }
+        dieIfNegative(byteCount);
         if (byteCount == 0) {
-            throw new HttpClientException("timed out [errno=").errno(nf.errno()).put(']');
+            throw HttpClientException.instance("timed out [errno=").put(nf.errno()).put(']').flagAsTimeout();
         }
         return byteCount;
     }
 
     private void growBuffer(long requiredSize) {
         if (requiredSize > maxBufferSize) {
-            throw new HttpClientException("transaction is too large, either flush more frequently or " +
-                    "increase buffer size \"max_buf_size\" [maxBufferSize=")
+            throw HttpClientException.instance("transaction is too large, either flush more frequently or " +
+                            "increase buffer size \"max_buf_size\" [maxBufferSize=")
                     .putSize(maxBufferSize)
                     .put(", transactionSize=")
                     .putSize(requiredSize)
@@ -222,38 +340,34 @@ public abstract class HttpClient implements QuietCloseable {
     }
 
     private int recvOrDie(long lo, int len, int timeout) {
-        long startTimeNanos = System.nanoTime();
-        int n = dieIfNegative(socket.recv(lo, len));
+        return recvOrDieUntil(lo, len, deadlineNanos(timeout), timeout >= 0);
+    }
 
-        if (n == 0) {
-            ioWait(remainingTime(timeout, startTimeNanos), IOOperation.READ);
-            n = dieIfNegative(socket.recv(lo, len));
+    private int recvOrDieUntil(long lo, int len, long deadlineNanos, boolean isBounded) {
+        while (true) {
+            final int n = dieIfNegative(socket.recv(lo, len));
+            if (n > 0) {
+                return n;
+            }
+            // a TLS socket may hold input the fd no longer signals; read it before waiting
+            if (!socket.hasBufferedInput()) {
+                ioWaitUntil(deadlineNanos, isBounded, IOOperation.READ);
+            }
         }
-        return n;
     }
 
-    private int recvOrDie(long addr, int timeout) {
-        return recvOrDie(addr, (int) (responseParserBufSize - (addr - responseParserBufLo)), timeout);
-    }
-
-    private int remainingTime(int timeoutMillis, long startTimeNanos) {
-        timeoutMillis -= (int) NANOSECONDS.toMillis(System.nanoTime() - startTimeNanos);
-        if (timeoutMillis <= 0) {
-            throw new HttpClientException("timed out [errno=").errno(nf.errno()).put(']');
-        }
-        return timeoutMillis;
-    }
-
-    private int sendOrDie(long lo, int len, int timeoutMillis) {
-        long startTimeNanos = System.nanoTime();
-        ioWait(timeoutMillis, IOOperation.WRITE);
+    private int sendOrDie(long lo, int len, long deadlineNanos, boolean isBounded) {
+        ioWaitUntil(deadlineNanos, isBounded, IOOperation.WRITE);
         int n = dieIfNotPositive(socket.send(lo, len));
         while (socket.wantsTlsWrite()) {
-            timeoutMillis = remainingTime(timeoutMillis, startTimeNanos);
-            ioWait(timeoutMillis, IOOperation.WRITE);
+            ioWaitUntil(deadlineNanos, isBounded, IOOperation.WRITE);
             dieIfNegative(socket.tlsIO(Socket.WRITE_FLAG));
         }
         return n;
+    }
+
+    private void waitForTlsHandshake(int ioOperation) {
+        ioWaitUntil(tlsHandshakeDeadlineNanos, isTlsHandshakeBounded, ioOperation);
     }
 
     /**
@@ -276,19 +390,43 @@ public abstract class HttpClient implements QuietCloseable {
         }
     }
 
-    protected void dieWaiting(int n) {
-        if (n == 1) {
-            return;
+    /**
+     * Waits until the socket is ready for {@code op}, the deadline passes or the stop check fires. The poller
+     * only ever sees positive slices: macOS and Windows reject negative timeouts, and slicing lets the stop
+     * check run while the wait has no deadline.
+     */
+    protected final void ioWaitUntil(long deadlineNanos, boolean isBounded, int op) {
+        while (true) {
+            checkStopped();
+            int sliceMillis;
+            if (isBounded) {
+                final long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    throw HttpClientException.instance("timed out [errno=").put(nf.errno()).put(']').flagAsTimeout();
+                }
+                // round up so a sub-millisecond remainder still waits instead of spinning
+                sliceMillis = (int) Math.min((remainingNanos + 999_999L) / 1_000_000L, MAX_POLL_SLICE_MILLIS);
+                if (stopCheck != null) {
+                    sliceMillis = Math.min(sliceMillis, stopCheckIntervalMillis);
+                }
+            } else {
+                sliceMillis = stopCheck != null ? stopCheckIntervalMillis : MAX_POLL_SLICE_MILLIS;
+            }
+            final int n = ioWaitOnce(sliceMillis, op);
+            if (n > 0) {
+                return;
+            }
+            if (n < 0) {
+                throw HttpClientException.instance("queue error [errno=").put(nf.errno()).put(']');
+            }
         }
-
-        if (n == 0) {
-            throw new HttpClientException("timed out [errno=").put(nf.errno()).put(']');
-        }
-
-        throw new HttpClientException("queue error [errno=").put(nf.errno()).put(']');
     }
 
-    protected abstract void ioWait(int timeout, int op);
+    /**
+     * Polls the socket once for {@code op}; {@code timeout} is always positive. Returns the poller's ready
+     * count: positive when ready, 0 when the slice expired, negative on error.
+     */
+    protected abstract int ioWaitOnce(int timeout, int op);
 
     protected abstract void setupIoWait();
 
@@ -329,7 +467,7 @@ public abstract class HttpClient implements QuietCloseable {
 
         @Override
         protected int recvOrDie(long bufLo, long bufHi, int timeout) {
-            return HttpClient.this.recvOrDie(bufLo, timeout);
+            return HttpClient.this.recvOrDie(bufLo, (int) (bufHi - bufLo), timeout);
         }
     }
 
@@ -600,17 +738,7 @@ public abstract class HttpClient implements QuietCloseable {
          */
         public ResponseHeaders send(CharSequence host, int port, int timeout) {
             assert state == STATE_URL_DONE || state == STATE_QUERY || state == STATE_HEADER || state == STATE_CONTENT;
-            if (socket == null || socket.isClosed()) {
-                connect(host, port);
-            } else if (fixBrokenConnection && nf.testConnection(socket.getFd(), 0, 0)) {
-                socket.close();
-                connect(host, port);
-            } else if (!Chars.equalsNc(host, HttpClient.this.host) || (port != HttpClient.this.port)) {
-                socket.close();
-                connect(host, port);
-                HttpClient.this.host = host;
-                HttpClient.this.port = port;
-            }
+            HttpClient.this.connect(host, port, connectTimeout, timeout);
 
             if (state == STATE_URL_DONE || state == STATE_QUERY) {
                 putAsciiInternal(" HTTP/1.1").putEOL();
@@ -623,7 +751,7 @@ public abstract class HttpClient implements QuietCloseable {
                 sendHeaderAndContent(Integer.MAX_VALUE, timeout);
             } else {
                 eol();
-                doSend(bufLo, ptr, timeout);
+                doSend(bufLo, ptr, deadlineNanos(timeout), timeout >= 0);
             }
             responseHeaders.clear();
             return responseHeaders;
@@ -637,10 +765,7 @@ public abstract class HttpClient implements QuietCloseable {
             if (state != STATE_CONTENT || contentStart == -1) {
                 throw new IllegalStateException("No content to send");
             }
-            if (socket == null || socket.isClosed()) {
-                connect(host, port);
-            }
-
+            HttpClient.this.connect(host, port, connectTimeout, timeout);
             sendHeaderAndContent(maxContentLen, timeout);
         }
 
@@ -720,59 +845,12 @@ public abstract class HttpClient implements QuietCloseable {
             }
         }
 
-        private void connect(CharSequence host, int port) {
-            long fd = nf.socketTcp(true);
-            if (fd < 0) {
-                throw new HttpClientException("could not allocate a file descriptor").errno(nf.errno());
-            }
-            if (nf.setTcpNoDelay(fd, true) < 0) {
-                LOG.info().$("could not turn off Nagle's algorithm [fd=").$(fd)
-                        .$(", errno=").$(nf.errno()).I$();
-            }
-            socket.of(fd);
-
-            nf.configureKeepAlive(fd);
-            long addrInfo = nf.getAddrInfo(host, port);
-            if (addrInfo == -1) {
-                disconnect();
-                throw new HttpClientException("could not resolve host ").put("[host=").put(host).put("]");
-            }
-
-            if (nf.connectAddrInfo(fd, addrInfo) != 0) {
-                int errno = nf.errno();
-                nf.freeAddrInfo(addrInfo);
-                disconnect();
-                throw new HttpClientException("could not connect to host ").put("[host=").put(host).put(", port=").put(port).put(", errno=").put(errno).put(']');
-            }
-            nf.freeAddrInfo(addrInfo);
-
-            if (nf.configureNonBlocking(fd) < 0) {
-                int errno = nf.errno();
-                disconnect();
-                throw new HttpClientException("could not configure socket to be non-blocking [fd=").put(fd).put(", errno=").put(errno).put(']');
-            }
-
-            if (socket.supportsTls()) {
-                try {
-                    socket.startTlsSession(host);
-                } catch (TlsSessionInitFailedException e) {
-                    int errno = nf.errno();
-                    disconnect();
-                    throw new HttpClientException("could not start TLS session [fd=").put(fd)
-                            .put(", error=").put(e.getFlyweightMessage())
-                            .put(", errno=").put(errno)
-                            .put(']');
-                }
-            }
-            setupIoWait();
-        }
-
-        private void doSend(long lo, long hi, int timeoutMillis) {
+        private void doSend(long lo, long hi, long deadlineNanos, boolean isBounded) {
             int len = (int) (hi - lo);
             if (len > 0) {
                 long p = lo;
                 do {
-                    final int sent = sendOrDie(p, len, timeoutMillis);
+                    final int sent = sendOrDie(p, len, deadlineNanos, isBounded);
                     if (sent > 0) {
                         p += sent;
                         len -= sent;
@@ -934,11 +1012,11 @@ public abstract class HttpClient implements QuietCloseable {
                 headerHi = contentStart;
             }
 
-            // Send header.
-            doSend(bufLo, headerHi, timeout);
-
-            // Send content.
-            doSend(contentStart, contentStart + Math.min(hi - contentStart, maxContentLen), timeout);
+            // header and content share one deadline
+            final long deadlineNanos = deadlineNanos(timeout);
+            final boolean isBounded = timeout >= 0;
+            doSend(bufLo, headerHi, deadlineNanos, isBounded);
+            doSend(contentStart, contentStart + Math.min(hi - contentStart, maxContentLen), deadlineNanos, isBounded);
         }
     }
 
@@ -946,6 +1024,7 @@ public abstract class HttpClient implements QuietCloseable {
         private final AbstractChunkedResponse chunkedResponse;
         private final int defaultTimeout;
         private final AbstractResponse response;
+        private Response activeResponse;
 
         public ResponseHeaders(
                 int defaultTimeout,
@@ -973,30 +1052,31 @@ public abstract class HttpClient implements QuietCloseable {
         }
 
         public void await(int timeout) {
+            if (!isIncomplete()) {
+                activeResponseOrDie();
+                return;
+            }
+            // one deadline for the whole head, however slowly it arrives
+            final long deadlineNanos = deadlineNanos(timeout);
+            final boolean isBounded = timeout >= 0;
             int totalBytesReceived = 0;
             long unprocessedLo = responseParserBufLo;
             while (isIncomplete()) {
-                final int len = recvOrDie(responseParserBufLo + totalBytesReceived, timeout);
-                if (len > 0) {
-                    totalBytesReceived += len;
-                    unprocessedLo = parse(unprocessedLo, responseParserBufLo + totalBytesReceived, false, true);
-                    if (!isIncomplete()) {
-                        if (isChunked()) {
-                            chunkedResponse.begin(unprocessedLo, responseParserBufLo + totalBytesReceived);
-                        } else {
-                            long contentLength = getContentLength();
-                            if (contentLength > bufferSize) {
-                                throw new HttpClientException("insufficient http client buffer size: " + contentLength);
-                            }
-                            response.begin(unprocessedLo, responseParserBufLo + totalBytesReceived, contentLength);
-                        }
-                        final Utf8Sequence statusCode = getStatusCode();
-                        if (statusCode != null && Utf8s.equalsNcAscii(HTTP_NO_CONTENT, getStatusCode())) {
-                            incomplete = false;
-                        }
-                    }
+                final int len = recvOrDieUntil(
+                        responseParserBufLo + totalBytesReceived,
+                        responseParserBufSize - totalBytesReceived,
+                        deadlineNanos,
+                        isBounded
+                );
+                totalBytesReceived += len;
+                unprocessedLo = parse(unprocessedLo, responseParserBufLo + totalBytesReceived, false, true);
+                if (isIncomplete()) {
+                    // the parser copied every byte it consumed, so the receive buffer can start over
+                    totalBytesReceived = 0;
+                    unprocessedLo = responseParserBufLo;
                 }
             }
+            beginResponse(unprocessedLo, responseParserBufLo + totalBytesReceived);
 
             if (cookieHandler != null) {
                 cookieHandler.processCookies(this);
@@ -1007,6 +1087,7 @@ public abstract class HttpClient implements QuietCloseable {
         public void clear() {
             super.clear();
             csPool.clear();
+            activeResponse = null;
         }
 
         // Note: we don't free parser memory here.
@@ -1018,17 +1099,52 @@ public abstract class HttpClient implements QuietCloseable {
         }
 
         public Response getResponse() {
-            if (isChunked()) {
-                return chunkedResponse;
-            }
-            return response;
+            return activeResponseOrDie();
         }
 
         public boolean isChunked() {
-            if (isIncomplete()) {
-                throw new HttpClientException("http response headers not yet received");
+            return activeResponseOrDie() == chunkedResponse;
+        }
+
+        private Response activeResponseOrDie() {
+            if (activeResponse == null) {
+                if (isIncomplete()) {
+                    throw HttpClientException.instance("http response headers not yet received");
+                }
+                throw HttpClientException.instance("http response not available");
             }
-            return HttpKeywords.isChunked(getHeader(HEADER_TRANSFER_ENCODING));
+            return activeResponse;
+        }
+
+        private void beginResponse(long lo, long hi) {
+            activeResponse = null;
+            // RFC 9112 6.3: 204 and 304 never carry a body, regardless of Transfer-Encoding or Content-Length
+            final Utf8Sequence statusCode = getStatusCode();
+            if (statusCode != null && (Utf8s.equalsNcAscii(HTTP_NO_CONTENT, statusCode) || Utf8s.equalsNcAscii(HTTP_NOT_MODIFIED, statusCode))) {
+                response.begin(lo, hi, 0, maxFixedResponseBodySize);
+                activeResponse = response;
+                return;
+            }
+            if (HttpKeywords.isChunked(getHeader(HEADER_TRANSFER_ENCODING))) {
+                chunkedResponse.begin(lo, hi, maxChunkedResponseBodySize);
+                activeResponse = chunkedResponse;
+                return;
+            }
+            final long contentLength = getContentLength();
+            if (getHeader(HttpConstants.HEADER_CONTENT_LENGTH) != null) {
+                if (contentLength < 0) {
+                    throw HttpClientException.instance("negative Content-Length [contentLength=").put(contentLength).put(']');
+                }
+                response.begin(lo, hi, contentLength, maxFixedResponseBodySize);
+                activeResponse = response;
+                return;
+            }
+            if (isBoundedResponseFramingRequired) {
+                throw HttpClientException.instance("response missing Content-Length and Transfer-Encoding: chunked");
+            }
+            // close-delimited body: legacy behavior reads none of it
+            response.begin(lo, hi, contentLength, maxFixedResponseBodySize);
+            activeResponse = response;
         }
 
         private void free() {
@@ -1043,7 +1159,7 @@ public abstract class HttpClient implements QuietCloseable {
 
         @Override
         protected int recvOrDie(long bufLo, long bufHi, int timeout) {
-            return HttpClient.this.recvOrDie(bufLo, timeout);
+            return HttpClient.this.recvOrDie(bufLo, (int) (bufHi - bufLo), timeout);
         }
     }
 }

@@ -44,6 +44,14 @@ public interface Socket extends QuietCloseable {
      */
     long getFd();
 
+    /**
+     * Returns true when the socket holds decrypted or undecrypted input that the next {@link #recv(long, int)}
+     * can return without waiting for the network.
+     */
+    default boolean hasBufferedInput() {
+        return isMorePlaintextBuffered();
+    }
+
     boolean isClosed();
 
     /**
@@ -113,6 +121,15 @@ public interface Socket extends QuietCloseable {
      * @throws TlsSessionInitFailedException if the call fails.
      */
     void startTlsSession(@Nullable CharSequence peerName) throws TlsSessionInitFailedException;
+
+    /**
+     * Starts a TLS session on a non-blocking socket. The handshake calls {@code waiter} whenever it cannot make
+     * progress until the socket becomes readable or writable; the waiter enforces the caller's deadline.
+     */
+    default void startTlsSession(@Nullable CharSequence peerName, SocketReadinessWaiter waiter)
+            throws TlsSessionInitFailedException {
+        startTlsSession(peerName);
+    }
 
     /**
      * @return true if the socket support TLS encryption; false otherwise.

@@ -43,6 +43,9 @@ import static io.questdb.std.Files.toOsFd;
 
 public final class Net {
 
+    // matches com_questdb_network_Net_ECONNTIMEOUT in net.h
+    public static final int CONNECT_TIMEOUT = -3;
+
     @SuppressWarnings("unused")
     public static final int EOTHERDISCONNECT = -2;
     @SuppressWarnings("unused")
@@ -136,6 +139,15 @@ public final class Net {
 
     public static int connectAddrInfo(long fd, long lpAddrInfo) {
         return connectAddrInfo(toOsFd(fd), lpAddrInfo);
+    }
+
+    /**
+     * Connects a socket without blocking past {@code timeoutMillis}; leaves the socket non-blocking.
+     *
+     * @return 0 on success, {@link #CONNECT_TIMEOUT} when the budget expires, -1 on error (errno set)
+     */
+    public static int connectAddrInfoTimeout(long fd, long lpAddrInfo, int timeoutMillis) {
+        return connectAddrInfoTimeout(toOsFd(fd), lpAddrInfo, timeoutMillis);
     }
 
     public static void dump(long buffer, int len) {
@@ -384,6 +396,8 @@ public final class Net {
     private native static int connect(int fd, long sockaddr);
 
     private native static int connectAddrInfo(int fd, long lpAddrInfo);
+
+    private native static int connectAddrInfoTimeout(int fd, long lpAddrInfo, int timeoutMillis);
 
     private static native void freeAddrInfo0(long pAddrInfo);
 

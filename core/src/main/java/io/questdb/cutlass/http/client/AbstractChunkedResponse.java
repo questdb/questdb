@@ -35,6 +35,8 @@ import io.questdb.std.str.DirectUtf8String;
  */
 public abstract class AbstractChunkedResponse implements Response, Fragment {
     private final static int CRLF_LEN = 2;
+    // 15 significant hex digits stay below 2^60, so a chunk size can never wrap a long
+    private static final int MAX_CHUNK_SIZE_HEX_DIGITS = 15;
     private static final int STATE_CHUNK_DATA = 1;
     private static final int STATE_CHUNK_DATA_END = 2;
     private static final int STATE_CHUNK_SIZE = 0;
@@ -43,12 +45,15 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
     private final DirectUtf8String chunkSize = new DirectUtf8String();
     private final int defaultTimeout;
     long available;
+    // declared chunk sizes so far, checked against maxResponseBodySize
+    long bytesReceived;
     long consumed = 0;
     long dataAddr;
     boolean endOfChunk;
     long size;
     private long dataHi;
     private long dataLo;
+    private long maxResponseBodySize = Long.MAX_VALUE;
     private boolean receive = true;
     private int state = STATE_CHUNK_SIZE;
 
@@ -62,6 +67,9 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
     public AbstractChunkedResponse(long bufLo, long bufHi, int defaultTimeout) {
         this.bufLo = bufLo;
         this.bufHi = bufHi;
+        this.dataLo = bufLo;
+        this.dataHi = bufLo;
+        this.dataAddr = bufLo;
         this.defaultTimeout = defaultTimeout;
     }
 
@@ -72,8 +80,22 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
      * @param hi the high address of the data
      */
     public void begin(long lo, long hi) {
+        begin(lo, hi, Long.MAX_VALUE);
+    }
+
+    /**
+     * Begins processing a new chunked body.
+     *
+     * @param lo                  the low address of the data
+     * @param hi                  the high address of the data
+     * @param maxResponseBodySize the largest total of chunk sizes the body may declare
+     */
+    public void begin(long lo, long hi, long maxResponseBodySize) {
+        this.maxResponseBodySize = maxResponseBodySize;
+        this.bytesReceived = 0;
         this.dataLo = lo;
         this.dataHi = hi;
+        this.dataAddr = lo;
         this.state = STATE_CHUNK_SIZE;
         this.receive = hi == lo;
         this.endOfChunk = false;
@@ -92,12 +114,22 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
         return dataAddr;
     }
 
+    /**
+     * Returns the next body fragment, or null after the last chunk. A non-negative {@code timeout} bounds the
+     * whole call; a negative one waits without a deadline.
+     */
     @Override
     public Fragment recv(int timeout) {
+        final boolean isBounded = timeout >= 0;
+        final long deadlineNanos = isBounded ? System.nanoTime() + timeout * 1_000_000L : 0;
         while (true) {
             if (receive || dataLo == dataHi) {
                 compactBuffer();
-                dataHi += recvOrDie(dataHi, bufHi, timeout);
+                if (dataHi == bufHi) {
+                    // a full buffer without a complete chunk-size line would ask the socket for 0 bytes forever
+                    throw HttpClientException.instance("malformed chunk size");
+                }
+                dataHi += recvOrDie(dataHi, bufHi, isBounded ? AbstractResponse.remainingMillisOrDie(deadlineNanos) : timeout);
             }
             long p; // moving data pointer for scanning buffer
             switch (state) {
@@ -115,7 +147,7 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
                                     res = p - CRLF_LEN;
                                     break;
                                 } else {
-                                    throw new HttpClientException("malformed chunk size");
+                                    throw HttpClientException.instance("malformed chunk size");
                                 }
                             } else {
                                 // CRLF at chunk size is incomplete, we have to
@@ -129,15 +161,24 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
                     if (res != -1) {
                         // at this stage we consumed the chunk size end (CRLF)
                         chunkSize.of(dataLo, res + 1);
+                        if (isChunkSizeTooLong(chunkSize)) {
+                            throw HttpClientException.instance("malformed chunk size");
+                        }
                         try {
                             size = Numbers.parseHexLong(chunkSize.asAsciiCharSequence());
-                            consumed = 0;
-                            // consume data buffer ignoring chunk size value and its furniture
-                            state = STATE_CHUNK_DATA;
-                            dataLo = res + CRLF_LEN + 1;
                         } catch (NumericException e) {
-                            throw new HttpClientException("malformed chunk size");
+                            throw HttpClientException.instance("malformed chunk size");
                         }
+                        if (size > maxResponseBodySize - bytesReceived) {
+                            throw HttpClientException.instance("response body exceeds the limit [maxResponseBodySize=")
+                                    .put(maxResponseBodySize)
+                                    .put(']');
+                        }
+                        bytesReceived += size;
+                        consumed = 0;
+                        // consume data buffer ignoring chunk size value and its furniture
+                        state = STATE_CHUNK_DATA;
+                        dataLo = res + CRLF_LEN + 1;
 
                         // fall thru the switch to process remaining data buffer
                     } else {
@@ -197,14 +238,14 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
                             }
                             break;
                         } else {
-                            throw new HttpClientException("malformed chunk");
+                            throw HttpClientException.instance("malformed chunk");
                         }
                     } else {
                         receive = true;
                     }
                     break;
                 default:
-                    throw new HttpClientException("internal error [state=" + state + ']');
+                    throw HttpClientException.instance("internal error [state=").put(state).put(']');
             }
         }
     }
@@ -212,6 +253,15 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
     @Override
     public Fragment recv() {
         return recv(defaultTimeout);
+    }
+
+    private static boolean isChunkSizeTooLong(DirectUtf8String chunkSize) {
+        final int n = chunkSize.size();
+        int i = 0;
+        while (i < n && chunkSize.byteAt(i) == '0') {
+            i++;
+        }
+        return n - i > MAX_CHUNK_SIZE_HEX_DIGITS;
     }
 
     private void compactBuffer() {

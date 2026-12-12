@@ -28,6 +28,7 @@ import io.questdb.log.Log;
 import io.questdb.std.str.LPSZ;
 
 public interface NetworkFacade {
+    int CONNECT_TIMEOUT = Net.CONNECT_TIMEOUT;
 
     void abortAccept(long fd);
 
@@ -56,6 +57,14 @@ public interface NetworkFacade {
     int connect(long fd, long pSockaddr);
 
     int connectAddrInfo(long fd, long pAddrInfo);
+
+    /**
+     * Connects within {@code timeoutMillis}. Returns 0 on success, {@link #CONNECT_TIMEOUT} on expiry and a
+     * negative value on error. The default ignores the timeout, so custom facades keep their behavior.
+     */
+    default int connectAddrInfoTimeout(long fd, long pAddrInfo, int timeoutMillis) {
+        return connectAddrInfo(fd, pAddrInfo);
+    }
 
     int errno();
 

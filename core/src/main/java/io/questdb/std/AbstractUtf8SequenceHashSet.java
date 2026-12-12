@@ -52,7 +52,8 @@ public abstract class AbstractUtf8SequenceHashSet implements Mutable {
         free = capacity = this.initialCapacity;
 
         final int len = Numbers.ceilPow2((int) (capacity / loadFactor));
-        keys = new Utf8String[len];
+        // Utf8Sequence[] so subclasses may store keys that are not heap Utf8String instances
+        keys = new Utf8Sequence[len];
         hashCodes = new int[len];
         mask = len - 1;
     }
