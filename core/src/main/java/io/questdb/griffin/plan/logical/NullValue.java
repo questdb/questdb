@@ -321,7 +321,8 @@ public final class NullValue {
     private static boolean isValueKept(short from, short to) {
         return switch (from) {
             case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> switch (to) {
-                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> integerRank(from) <= integerRank(to);
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG ->
+                        integerRank(from) <= integerRank(to);
                 case ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DATE, ColumnType.TIMESTAMP -> true;
                 default -> false;
             };

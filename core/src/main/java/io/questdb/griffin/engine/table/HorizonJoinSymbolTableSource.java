@@ -68,7 +68,8 @@ class HorizonJoinSymbolTableSource implements SymbolTableSource {
         int sourceColumnIndex = columnIndices[columnIndex];
         return switch (source) {
             case HorizonJoinRecord.SOURCE_MASTER -> masterSource.newSymbolTable(sourceColumnIndex);
-            case HorizonJoinRecord.SOURCE_SLAVE -> NullIncludingSymbolTable.wrapOwned(slaveSource.newSymbolTable(sourceColumnIndex));
+            case HorizonJoinRecord.SOURCE_SLAVE ->
+                    NullIncludingSymbolTable.wrapOwned(slaveSource.newSymbolTable(sourceColumnIndex));
             // Sequence source (long_sequence) doesn't have symbols
             default -> null;
         };

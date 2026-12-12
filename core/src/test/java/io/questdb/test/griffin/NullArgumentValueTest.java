@@ -315,7 +315,8 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                                     }
                                     function.init(EMPTY_SYMBOL_TABLES, sqlExecutionContext);
                                     isTrue = function.getBool(row);
-                                } catch (SqlException | ImplicitCastException | CairoException | UnsupportedOperationException e) {
+                                } catch (SqlException | ImplicitCastException | CairoException |
+                                         UnsupportedOperationException e) {
                                     // no binding accepts the call
                                     continue;
                                 } finally {

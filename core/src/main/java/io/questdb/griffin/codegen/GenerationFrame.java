@@ -696,10 +696,12 @@ final class GenerationFrame implements Closeable, Mutable {
     private static @Nullable Throwable freeResource(@Nullable Throwable failure, Object resource, int kind) {
         return switch (kind) {
             case RESOURCE_CLOSEABLE -> Misc.freeBestEffort(failure, (Closeable) resource);
-            case RESOURCE_CLOSEABLE_LIST -> Misc.freeObjListBestEffort(failure, (ObjList<? extends Closeable>) resource);
+            case RESOURCE_CLOSEABLE_LIST ->
+                    Misc.freeObjListBestEffort(failure, (ObjList<? extends Closeable>) resource);
             case RESOURCE_PER_WORKER_LIST ->
                     PerWorkerFunctionList.closePerWorker(failure, (ObjList<? extends ObjList<? extends Function>>) resource);
-            case RESOURCE_SHARED_FUNC_LISTS -> freeSharedFunctionsBestEffort(failure, (ObjList<ObjList<Function>>) resource);
+            case RESOURCE_SHARED_FUNC_LISTS ->
+                    freeSharedFunctionsBestEffort(failure, (ObjList<ObjList<Function>>) resource);
             default -> throw new IllegalStateException("unknown resource kind: " + kind);
         };
     }

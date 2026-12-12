@@ -1004,7 +1004,8 @@ public final class LogicalPlans {
                         }
                     }
                 }
-                case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, SortPlan _, WindowPlan _ -> input = plan.inputAt(0);
+                case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, SortPlan _, WindowPlan _ ->
+                        input = plan.inputAt(0);
                 default -> {
                     return false;
                 }
@@ -1833,7 +1834,8 @@ public final class LogicalPlans {
                     }
                     return;
                 }
-                case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, SortPlan _, WindowPlan _ -> input = plan.inputAt(0);
+                case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, SortPlan _, WindowPlan _ ->
+                        input = plan.inputAt(0);
                 default -> {
                     return;
                 }
