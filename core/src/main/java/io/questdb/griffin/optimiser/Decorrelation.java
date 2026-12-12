@@ -974,13 +974,11 @@ final class Decorrelation implements OptimiserPass {
         final OutputSchema leftOutput = operation.getLeft().getOutput();
         final ProjectPlan project = planNodes.projects.next().of(operation, position);
         final OutputSchema projected = project.getOutput();
+        assert operation.getRequestedOrderColumnId() == -1 : "order planning precedes decorrelation";
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             final int columnId = output.getColumnId(i);
             final int operationId = context.newColumnId();
             output.setColumnId(i, operationId);
-            if (operation.getRequestedOrderColumnId() == columnId) {
-                operation.setRequestedOrder(operationId, operation.getRequestedOrderDirection());
-            }
             final int type = output.getColumnType(i);
             final int outerType = leftOutput.getColumnType(i);
             final BoundExpression column = context.column(operationId, type, position);

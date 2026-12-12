@@ -8677,6 +8677,10 @@ public class LateralJoinTest extends AbstractCairoTest {
                             "SELECT a x FROM u1 WHERE u1.s = t.s INTERSECT SELECT a - 10 x FROM u2 WHERE u2.s = t.s",
                             "id\tx\to\n1\t10\tx\n"
                     },
+                    {
+                            "SELECT a x FROM u1 WHERE u1.s = t.s AND u1.a > t.id UNION ALL SELECT a x FROM u2 WHERE u2.s = t.s AND u2.a > t.id + 15",
+                            "id\tx\to\n1\t10\tx\n1\t20\tx\n2\t11\ty\n3\t12\t\n"
+                    },
             };
             // QuestDB compares a NULL symbol equal to a NULL symbol, so the row of t with a NULL s matches 12 of u1
             for (String[] c : cases) {
