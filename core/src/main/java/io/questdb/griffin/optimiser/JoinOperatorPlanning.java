@@ -80,7 +80,9 @@ import org.jetbrains.annotations.Nullable;
 final class JoinOperatorPlanning implements Mutable {
     private final OptimiserContext context;
     private final BoundExpressionRewriter.ConjunctTest keepResidualConjunct;
+    private final IntList keyClasses = new IntList();
     private final IntHashSet keyColumnIds = new IntHashSet();
+    private final IntList keyTranslations = new IntList();
     private final OrderProof proof;
     private final RowCopyPlanning rowCopyPlanning;
     private final IntList undecidedInputIndexes = new IntList();
@@ -554,6 +556,7 @@ final class JoinOperatorPlanning implements Mutable {
         for (int i = 0, n = slaves.size(); i < n; i++) {
             final HorizonJoinSlave slave = slaves.getQuick(i);
             slave.setKeyCheck(planKeyLookups(slave.getKeys(), master));
+            JoinKey.planSymbolKeyTranslations(slave.getKeys(), master, slave.getInput().getOutput(), keyClasses, keyTranslations);
         }
     }
 
@@ -612,6 +615,9 @@ final class JoinOperatorPlanning implements Mutable {
                 case SPLICE -> validateSplice(join, i, step);
                 case CROSS, INNER, LEFT_OUTER, RIGHT_OUTER, FULL_OUTER, OUTER_CROSS, UNNEST -> {
                 }
+            }
+            if (step.getKeys().size() > 0) {
+                JoinKey.planSymbolKeyTranslations(step.getKeys(), masterOutput, slave.getOutput(), keyClasses, keyTranslations);
             }
             step.setMatchFilter(PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual());
             step.setFilterAlgorithm(joinFilterAlgorithm(step));

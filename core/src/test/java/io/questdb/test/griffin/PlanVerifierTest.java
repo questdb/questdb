@@ -49,6 +49,7 @@ import io.questdb.griffin.plan.logical.HashJoinAggregation;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinGraph;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
@@ -1282,6 +1283,83 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 horizon.getSlaves().getQuick(0).setKeyCheck(null);
                 assertAccessPathsFail(plan, PlanVerifier.JOIN_KEY_LOOKUP, "HorizonJoinPlan");
             }
+        });
+    }
+
+    @Test
+    public void testJoinKeyTranslationContradictsKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE kt_a (ts TIMESTAMP, s SYMBOL, str STRING) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE kt_b (ts TIMESTAMP, s SYMBOL, str STRING) TIMESTAMP(ts) PARTITION BY DAY");
+            assertPlannedChoiceContradicts("SELECT * FROM kt_a a JOIN kt_b b ON a.s = b.s", JoinPlan.class, join -> {
+                final JoinKey key = join.getOrderedInputs().getQuick(1).getKeys().getQuick(0);
+                Assert.assertTrue(key.isSymbolKeyTranslated());
+                key.setSymbolKeyTranslated(false);
+            }, PlanVerifier.JOIN_KEY_TRANSLATION);
+            assertPlannedChoiceContradicts("SELECT * FROM kt_a a JOIN kt_b b ON a.s = b.str", JoinPlan.class, join -> {
+                final JoinKey key = join.getOrderedInputs().getQuick(1).getKeys().getQuick(0);
+                Assert.assertFalse(key.isSymbolKeyTranslated());
+                key.setSymbolKeyTranslated(true);
+            }, PlanVerifier.JOIN_KEY_TRANSLATION);
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile("SELECT count() FROM kt_a a HORIZON JOIN kt_b b ON (a.s = b.s) LIST (0s) AS h",
+                            sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final JoinKey key = find(plan, HorizonJoinPlan.class).getSlaves().getQuick(0).getKeys().getQuick(0);
+                Assert.assertTrue(key.isSymbolKeyTranslated());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                key.setSymbolKeyTranslated(false);
+                assertAccessPathsFail(plan, PlanVerifier.JOIN_KEY_TRANSLATION, "HorizonJoinPlan");
+            }
+        });
+    }
+
+    @Test
+    public void testJoinKeyTranslationFollowsKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE kt_a (ts TIMESTAMP, s SYMBOL, s2 SYMBOL, v VARCHAR, str STRING) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE kt_b (ts TIMESTAMP, s SYMBOL, s2 SYMBOL, v VARCHAR, str STRING) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO kt_a VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'x', 'p', 'x', 'p'),
+                        ('2024-01-01T00:00:01.000000Z', 'y', 'q', 'q', 'y')""");
+            execute("""
+                    INSERT INTO kt_b VALUES
+                        ('2024-01-01T00:00:00.500000Z', 'y', 'q', 'y', 'x'),
+                        ('2024-01-01T00:00:01.500000Z', 'x', 'x', 'x', 'q')""");
+            assertKeyTranslations("SELECT a.ts, b.ts FROM kt_a a JOIN kt_b b ON a.s = b.s ORDER BY a.ts", "true", """
+                    ts\tts1
+                    2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:01.500000Z
+                    2024-01-01T00:00:01.000000Z\t2024-01-01T00:00:00.500000Z
+                    """);
+            assertKeyTranslations("SELECT a.ts, b.ts FROM kt_a a JOIN kt_b b ON a.s = b.s AND a.s2 = b.s2 ORDER BY a.ts", "true,true", """
+                    ts\tts1
+                    2024-01-01T00:00:01.000000Z\t2024-01-01T00:00:00.500000Z
+                    """);
+            assertKeyTranslations("SELECT a.ts, b.ts FROM kt_a a JOIN kt_b b ON a.s = b.v ORDER BY a.ts", "false", """
+                    ts\tts1
+                    2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:01.500000Z
+                    2024-01-01T00:00:01.000000Z\t2024-01-01T00:00:00.500000Z
+                    """);
+            assertKeyTranslations("SELECT a.ts, b.ts FROM kt_a a JOIN kt_b b ON a.s = b.s AND a.s2 = b.str ORDER BY a.ts", "true,false", """
+                    ts\tts1
+                    """);
+            assertKeyTranslations("SELECT a.ts, b.ts FROM kt_a a JOIN kt_b b ON a.s = b.str ORDER BY a.ts", "false", """
+                    ts\tts1
+                    2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.500000Z
+                    """);
+            assertKeyTranslations("SELECT a.ts, b.ts FROM kt_a a JOIN kt_a b ON a.s = b.s ORDER BY a.ts", "false", """
+                    ts\tts1
+                    2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z
+                    2024-01-01T00:00:01.000000Z\t2024-01-01T00:00:01.000000Z
+                    """);
+            assertKeyTranslations("SELECT a.ts, b.ts FROM kt_a a LT JOIN kt_b b ON (s) ORDER BY a.ts", "true", """
+                    ts\tts1
+                    2024-01-01T00:00:00.000000Z\t
+                    2024-01-01T00:00:01.000000Z\t2024-01-01T00:00:00.500000Z
+                    """);
         });
     }
 
@@ -2838,6 +2916,20 @@ public class PlanVerifierTest extends AbstractCairoTest {
         }
     }
 
+    private <T extends LogicalPlan> void assertPlannedChoiceContradicts(String sql, Class<T> type, PlanChange<T> change, String invariant) throws Exception {
+        try (
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+        ) {
+            final LogicalPlan plan = compiler.getPlanForTesting();
+            final T node = find(plan, type);
+            Assert.assertNotNull(node);
+            verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            change.apply(node);
+            assertAccessPathsFail(plan, invariant, type.getSimpleName());
+        }
+    }
+
     private <T extends LogicalPlan> void assertAlgorithmContradicts(String sql, Class<T> type, PlanChange<T> change, String invariant) throws Exception {
         try (
                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
@@ -2849,6 +2941,28 @@ public class PlanVerifierTest extends AbstractCairoTest {
             verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             change.apply(node);
             assertFails(plan, invariant, type.getSimpleName());
+        }
+    }
+
+    private void assertKeyTranslations(String sql, String translations, String expected) throws Exception {
+        try (
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+        ) {
+            final JoinPlan join = find(compiler.getPlanForTesting(), JoinPlan.class);
+            Assert.assertNotNull(join);
+            final ObjList<JoinKey> keys = join.getOrderedInputs().getQuick(1).getKeys();
+            final StringBuilder sink = new StringBuilder();
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                if (i > 0) {
+                    sink.append(',');
+                }
+                sink.append(keys.getQuick(i).isSymbolKeyTranslated());
+            }
+            Assert.assertEquals(sql, translations, sink.toString());
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                assertCursorTwoPass(expected, cursor, factory.getMetadata());
+            }
         }
     }
 

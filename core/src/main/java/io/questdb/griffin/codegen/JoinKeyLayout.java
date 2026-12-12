@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.codegen;
 
+import io.questdb.ParanoiaState;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
@@ -43,6 +44,7 @@ import io.questdb.griffin.engine.join.VarcharToSymbolJoinKeyMapping;
 import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.std.BitSet;
+import io.questdb.std.BoolList;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -65,6 +67,11 @@ final class JoinKeyLayout implements Mutable {
     final IntList masterIndexes;
     final ListColumnFilter slaveColumns;
     final IntList slaveIndexes;
+    /**
+     * Whether the join compares each key by translated symbol key, see {@link JoinKey#isSymbolKeyTranslated}, at the
+     * position of its columns in {@link #masterIndexes} and {@link #slaveIndexes}.
+     */
+    final BoolList translations = new BoolList();
     private final BitSet masterStringAsVarchar = new BitSet();
     private final BitSet masterSymbolAsString;
     private final IntList masterSymbolColumns;
@@ -226,67 +233,10 @@ final class JoinKeyLayout implements Mutable {
     }
 
     /**
-     * Creates the key sinks of the single key whose master value the mapping translates onto the static symbol table
-     * of its slave column, so both sides write the slave's symbol key as an INT.
+     * Derives into {@link #symbolKeyFlags} which key pairs compare as INT symbol keys from the factories, the rule
+     * {@link JoinKey#planSymbolKeyTranslations} applies to the plan.
      */
-    private void prepareSymbolMappingSinks(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata slaveMetadata, SymbolJoinKeyMapping mapping) {
-        slaveSymbolAsString.unset(slaveColumns.getColumnIndexFactored(0));
-        keyTypes.clear();
-        keyTypes.add(ColumnType.INT);
-        masterSymbolKeys = null;
-        slaveSymbolKeys = null;
-        symbolKeyMapping = mapping;
-        masterSink = new SymbolKeyMappingRecordCopier(mapping);
-        slaveSink = createSlaveSink(configuration, asm, slaveMetadata);
-    }
-
-    /**
-     * Whether the recorded mapping of each key agrees with the factories, see {@link JoinKey.Mapping}: a key whose
-     * columns share a symbol table pairs two SYMBOL columns of a join that may share them, {@code isSymbolTableShareable},
-     * and of a join that maps master values onto the static symbol tables of its slave, {@code isSlaveSymbolKeyMapped},
-     * every other key maps exactly when its slave column is a SYMBOL with a static symbol table and its master column a
-     * SYMBOL, STRING or VARCHAR.
-     */
-    boolean hasMappingsOf(RecordMetadata masterMetadata, RecordMetadata slaveMetadata, boolean isSymbolTableShareable, boolean isSlaveSymbolKeyMapped) {
-        for (int k = 0, n = mappings.size(); k < n; k++) {
-            final int masterType = masterMetadata.getColumnType(masterIndexes.getQuick(k));
-            final int slaveIndex = slaveIndexes.getQuick(k);
-            final int slaveType = slaveMetadata.getColumnType(slaveIndex);
-            final JoinKey.Mapping mapping = mappings.getQuick(k);
-            if (mapping == JoinKey.Mapping.SHARED_SYMBOL_TABLE) {
-                if (!isSymbolTableShareable || masterType != ColumnType.SYMBOL || slaveType != ColumnType.SYMBOL) {
-                    return false;
-                }
-            } else if (mapping != (isSlaveSymbolKeyMapped && slaveType == ColumnType.SYMBOL && slaveMetadata.isSymbolTableStatic(slaveIndex)
-                    ? slaveSymbolKeyMapping(masterType) : JoinKey.Mapping.VALUE)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Drops the keys, so the layout lays out none.
-     */
-    void clearKeys() {
-        masterIndexes.clear();
-        slaveIndexes.clear();
-        mappings.clear();
-    }
-
-    /**
-     * Converts SYMBOL-SYMBOL join key pairs from string-based comparison to integer-based
-     * comparison using SymbolTranslatingRecord. For each SYMBOL-SYMBOL pair where both
-     * sides currently write the symbol as a string (i.e., pairs that share no symbol table), this method:
-     * <ul>
-     *   <li>Unsets the symbol-as-string conversion of the master and the slave column</li>
-     *   <li>Changes the keyTypes entry from STRING to INT</li>
-     *   <li>Collects master/slave column indices into {@link #masterSymbolKeys} and {@link #slaveSymbolKeys},
-     *   which stay null when no pair converts</li>
-     * </ul>
-     * Must be called before the key sinks are created.
-     */
-    void convertSymbolKeysToInt(RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
+    private void deriveSymbolKeyFlags(RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
         final int keyCount = slaveColumns.getColumnCount();
         symbolKeyFlags.setAll(keyCount, 0);
         for (int k = 0; k < keyCount; k++) {
@@ -337,6 +287,88 @@ final class JoinKeyLayout implements Mutable {
                             break;
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /**
+     * Creates the key sinks of the single key whose master value the mapping translates onto the static symbol table
+     * of its slave column, so both sides write the slave's symbol key as an INT.
+     */
+    private void prepareSymbolMappingSinks(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata slaveMetadata, SymbolJoinKeyMapping mapping) {
+        slaveSymbolAsString.unset(slaveColumns.getColumnIndexFactored(0));
+        keyTypes.clear();
+        keyTypes.add(ColumnType.INT);
+        masterSymbolKeys = null;
+        slaveSymbolKeys = null;
+        symbolKeyMapping = mapping;
+        masterSink = new SymbolKeyMappingRecordCopier(mapping);
+        slaveSink = createSlaveSink(configuration, asm, slaveMetadata);
+    }
+
+    /**
+     * Whether the recorded mapping of each key agrees with the factories, see {@link JoinKey.Mapping}: a key whose
+     * columns share a symbol table pairs two SYMBOL columns of a join that may share them, {@code isSymbolTableShareable},
+     * and of a join that maps master values onto the static symbol tables of its slave, {@code isSlaveSymbolKeyMapped},
+     * every other key maps exactly when its slave column is a SYMBOL with a static symbol table and its master column a
+     * SYMBOL, STRING or VARCHAR.
+     */
+    boolean hasMappingsOf(RecordMetadata masterMetadata, RecordMetadata slaveMetadata, boolean isSymbolTableShareable, boolean isSlaveSymbolKeyMapped) {
+        for (int k = 0, n = mappings.size(); k < n; k++) {
+            final int masterType = masterMetadata.getColumnType(masterIndexes.getQuick(k));
+            final int slaveIndex = slaveIndexes.getQuick(k);
+            final int slaveType = slaveMetadata.getColumnType(slaveIndex);
+            final JoinKey.Mapping mapping = mappings.getQuick(k);
+            if (mapping == JoinKey.Mapping.SHARED_SYMBOL_TABLE) {
+                if (!isSymbolTableShareable || masterType != ColumnType.SYMBOL || slaveType != ColumnType.SYMBOL) {
+                    return false;
+                }
+            } else if (mapping != (isSlaveSymbolKeyMapped && slaveType == ColumnType.SYMBOL && slaveMetadata.isSymbolTableStatic(slaveIndex)
+                    ? slaveSymbolKeyMapping(masterType) : JoinKey.Mapping.VALUE)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Drops the keys, so the layout lays out none.
+     */
+    void clearKeys() {
+        masterIndexes.clear();
+        slaveIndexes.clear();
+        mappings.clear();
+        translations.clear();
+    }
+
+    /**
+     * Converts SYMBOL-SYMBOL join key pairs from string-based comparison to integer-based
+     * comparison using SymbolTranslatingRecord. For each pair the plan records as translated,
+     * see {@link JoinKey#isSymbolKeyTranslated}, which under {@link ParanoiaState#PLAN_PARANOIA_MODE}
+     * must agree with the factories, see {@link #deriveSymbolKeyFlags}, this method:
+     * <ul>
+     *   <li>Unsets the symbol-as-string conversion of the master and the slave column</li>
+     *   <li>Changes the keyTypes entry from STRING to INT</li>
+     *   <li>Collects master/slave column indices into {@link #masterSymbolKeys} and {@link #slaveSymbolKeys},
+     *   which stay null when no pair converts</li>
+     * </ul>
+     * Must be called before the key sinks are created.
+     */
+    void convertSymbolKeysToInt(RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
+        final int keyCount = slaveColumns.getColumnCount();
+        if (ParanoiaState.PLAN_PARANOIA_MODE) {
+            deriveSymbolKeyFlags(masterMetadata, slaveMetadata);
+            for (int k = 0; k < keyCount; k++) {
+                if ((symbolKeyFlags.getQuick(k) == 1) != translations.get(k)) {
+                    throw new AssertionError("planned symbol key translation differs from the factories");
+                }
+            }
+        } else {
+            symbolKeyFlags.setAll(keyCount, 0);
+            for (int k = 0; k < keyCount; k++) {
+                if (translations.get(k)) {
+                    symbolKeyFlags.setQuick(k, 1);
                 }
             }
         }

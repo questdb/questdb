@@ -109,6 +109,19 @@ final class PhysicalChoiceVerifier {
         return hasKeyCheck == (keyCheck != null);
     }
 
+    /**
+     * Whether the keys of a join step record the symbol key translations {@link JoinKey#planSymbolKeyTranslations}
+     * derives from the master output {@code master} and the slave output {@code slave}, or, before operator planning
+     * plans them, {@code isPlanned}, none.
+     */
+    private static boolean areSymbolKeyTranslationsPlanned(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, boolean isPlanned) {
+        boolean isTranslated = false;
+        for (int k = 0, n = keys.size(); k < n; k++) {
+            isTranslated |= keys.getQuick(k).isSymbolKeyTranslated();
+        }
+        return !isPlanned && !isTranslated || JoinKey.areSymbolKeyTranslationsPlanned(keys, master, slave, new IntList(), new IntList());
+    }
+
     private static boolean areTemporalTimestampsDesignated(JoinPlan join) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         for (int i = 1, n = ordered.size(); i < n; i++) {
@@ -631,6 +644,9 @@ final class PhysicalChoiceVerifier {
             if (!areKeyLookupsPlanned(slave.getKeys(), horizon.getMaster().getOutput(), isPlanned, slave.getKeyCheck())) {
                 return PlanVerifier.JOIN_KEY_LOOKUP;
             }
+            if (!areSymbolKeyTranslationsPlanned(slave.getKeys(), horizon.getMaster().getOutput(), slave.getInput().getOutput(), isPlanned)) {
+                return PlanVerifier.JOIN_KEY_TRANSLATION;
+            }
         }
         for (int i = 0, n = horizon.getSlaves().size(); isPlanned && i < n; i++) {
             if (isUnsatisfied(PhysicalProperties.supportsHorizonSlaveTimeFrameCursor(horizon.getSlaves().getQuick(i).getInput()), true)) {
@@ -689,6 +705,10 @@ final class PhysicalChoiceVerifier {
         if (position > 0 && !areKeyLookupsPlanned(step.getKeys(), join.getOrderedInputs().getQuick(position - 1).getOutput(),
                 joinType == JoinKind.ASOF || joinType == JoinKind.LT, step.getKeyCheck())) {
             return PlanVerifier.JOIN_KEY_LOOKUP;
+        }
+        if (position > 0 && step.getKeys().size() > 0 && !areSymbolKeyTranslationsPlanned(step.getKeys(), join.getOrderedInputs().getQuick(position - 1).getOutput(),
+                step.getInput().getOutput(), isPlanned)) {
+            return PlanVerifier.JOIN_KEY_TRANSLATION;
         }
         if ((step.getNullKeyCheck() != null) != PlanToFactoryRules.isMasterNullKeyChecked(step)
                 || (step.getSlaveNullKeyCheck() != null) != PlanToFactoryRules.isSlaveNullKeyChecked(step)) {
