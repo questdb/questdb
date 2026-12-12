@@ -613,6 +613,52 @@ public class IntervalFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInCrossPrecisionInterval() throws Exception {
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE x (id INT, ts #TIMESTAMP, c #TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", timestampType.getTypeName());
+            if (timestampType == TestTimestampType.MICRO) {
+                execute("""
+                        INSERT INTO x VALUES
+                            (1, '1970-01-01T00:00:00.000000Z', '1970-01-01T00:00:00.000000Z'),
+                            (2, '1970-01-01T00:00:00.000001Z', '1970-01-01T00:00:00.000001Z'),
+                            (3, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                            (4, '2024-01-01T00:00:00.000001Z', '2024-01-01T00:00:00.000001Z'),
+                            (5, '2024-01-01T00:00:00.000002Z', '2024-01-01T00:00:00.000002Z')
+                        """);
+                // a TIMESTAMP_NS interval reads a microsecond timestamp as the nanoseconds it widens to
+                assertCrossPrecisionInterval("2024-01-01T00:00:00.000000100Z", "2024-01-01T00:00:00.000000900Z", "", "1\n2\n3\n4\n5\n");
+                assertCrossPrecisionInterval("2024-01-01T00:00:00.000000001Z", "2024-01-01T00:00:00.000001999Z", "4\n", "1\n2\n3\n5\n");
+                assertCrossPrecisionInterval("2024-01-01T00:00:00.000000000Z", "2024-01-01T00:00:00.000002000Z", "3\n4\n5\n", "1\n2\n");
+                assertCrossPrecisionInterval("2024-01-01T00:00:00.000000999Z", "2024-01-01T00:00:00.000001001Z", "4\n", "1\n2\n3\n5\n");
+                assertCrossPrecisionInterval("1969-12-31T23:59:59.999999500Z", "1969-12-31T23:59:59.999999999Z", "", "1\n2\n3\n4\n5\n");
+                assertCrossPrecisionInterval("1969-12-31T23:59:59.999998500Z", "1970-01-01T00:00:00.000000999Z", "1\n", "2\n3\n4\n5\n");
+                assertCrossPrecisionInterval("1970-01-01T00:00:00.000000001Z", "1970-01-01T00:00:00.000001000Z", "2\n", "1\n3\n4\n5\n");
+                // a NULL bound makes a NULL interval, which holds no timestamp
+                assertCrossPrecisionInterval(null, "2024-01-01T00:00:00.000001000Z", "", "1\n2\n3\n4\n5\n");
+                assertCrossPrecisionInterval("2024-01-01T00:00:00.000001000Z", null, "", "1\n2\n3\n4\n5\n");
+            } else {
+                execute("""
+                        INSERT INTO x VALUES
+                            (1, '1970-01-01T00:00:00.000000000Z', '1970-01-01T00:00:00.000000000Z'),
+                            (2, '2024-01-01T00:00:00.000000999Z', '2024-01-01T00:00:00.000000999Z'),
+                            (3, '2024-01-01T00:00:00.000001000Z', '2024-01-01T00:00:00.000001000Z'),
+                            (4, '2024-01-01T00:00:00.000001001Z', '2024-01-01T00:00:00.000001001Z'),
+                            (5, '2200-01-01T00:00:00.000000000Z', '2200-01-01T00:00:00.000000000Z')
+                        """);
+                // a TIMESTAMP interval widens to nanoseconds exactly
+                assertCrossPrecisionInterval("2024-01-01T00:00:00.000001Z", "2024-01-01T00:00:00.000001Z", "3\n", "1\n2\n4\n5\n");
+                assertCrossPrecisionInterval("1970-01-01T00:00:00.000000Z", "2024-01-01T00:00:00.000001Z", "1\n2\n3\n", "4\n5\n");
+                assertCrossPrecisionInterval("2024-01-01T00:00:00.000002Z", "2200-01-01T00:00:00.000000Z", "5\n", "1\n2\n3\n4\n");
+                assertCrossPrecisionInterval(null, "2024-01-01T00:00:00.000001Z", "", "1\n2\n3\n4\n5\n");
+                assertCrossPrecisionInterval("2024-01-01T00:00:00.000001Z", null, "", "1\n2\n3\n4\n5\n");
+                // a TIMESTAMP that TIMESTAMP_NS cannot hold fails the comparison, as it fails every other one
+                assertCrossPrecisionIntervalFails("1600-01-01T00:00:00.000000Z", "2025-01-01T00:00:00.000000Z", "inconvertible value: -11676096000000000 [TIMESTAMP -> TIMESTAMP_NS]");
+                assertCrossPrecisionIntervalFails("2024-01-01T00:00:00.000000Z", "3000-01-01T00:00:00.000000Z", "inconvertible value: 32503680000000000 [TIMESTAMP -> TIMESTAMP_NS]");
+            }
+        });
+    }
+
+    @Test
     public void testInDateListCoveredElementOverMaxIntervals() throws Exception {
         // The later element of each list holds more intervals than the cap (1,024), and they never
         // touch, but they all lie in the first element's day. With no time zone, expanding day
@@ -3468,6 +3514,42 @@ public class IntervalFilterTest extends AbstractCairoTest {
             }
         } finally {
             sqlExecutionContext.setJitMode(callerJitMode);
+        }
+    }
+
+    // Expects the rows of IN and NOT IN an interval of the other timestamp precision from lo to hi, written as a
+    // constant and as bind variables, over the designated ts, whose interval scan the bounds narrow or widen, and over
+    // the non-designated c, which holds the same values and compares them row by row.
+    private void assertCrossPrecisionInterval(String lo, String hi, String inIds, String notInIds) throws Exception {
+        final String otherType = timestampType == TestTimestampType.MICRO ? "TIMESTAMP_NS" : "TIMESTAMP";
+        bindVariableService.clear();
+        bindVariableService.setStr(0, lo);
+        bindVariableService.setStr(1, hi);
+        final String[] intervals = {
+                "interval(" + quote(lo) + "::" + otherType + ", " + quote(hi) + "::" + otherType + ')',
+                "interval($1::" + otherType + ", $2::" + otherType + ')'
+        };
+        for (String interval : intervals) {
+            for (String column : new String[]{"ts", "c"}) {
+                assertQuery("SELECT id FROM x WHERE " + column + " IN " + interval + " ORDER BY id").noLeakCheck().returns("id\n" + inIds);
+                assertQuery("SELECT id FROM x WHERE " + column + " NOT IN " + interval + " ORDER BY id").noLeakCheck().returns("id\n" + notInIds);
+            }
+        }
+    }
+
+    private static String quote(String text) {
+        return text != null ? "'" + text + "'" : "NULL";
+    }
+
+    private void assertCrossPrecisionIntervalFails(String lo, String hi, String message) throws Exception {
+        bindVariableService.clear();
+        bindVariableService.setStr(0, lo);
+        bindVariableService.setStr(1, hi);
+        for (String interval : new String[]{"interval('" + lo + "'::TIMESTAMP, '" + hi + "'::TIMESTAMP)", "interval($1::TIMESTAMP, $2::TIMESTAMP)"}) {
+            for (String column : new String[]{"ts", "c"}) {
+                assertExceptionNoLeakCheck("SELECT id FROM x WHERE " + column + " IN " + interval, -1, message);
+                assertExceptionNoLeakCheck("SELECT id FROM x WHERE " + column + " NOT IN " + interval, -1, message);
+            }
         }
     }
 

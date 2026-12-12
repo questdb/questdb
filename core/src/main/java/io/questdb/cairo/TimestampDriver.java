@@ -187,7 +187,9 @@ public interface TimestampDriver {
     long endOfDay(long start);
 
     /**
-     * Adjusts an interval to be consistency with the driver's timestampType.
+     * Converts an interval of {@code intervalType} to the driver's precision, keeping exactly the timestamps of the
+     * driver's precision that the interval holds: narrowing rounds the start up and the end down, and widening fails
+     * with {@link ImplicitCastException} on a bound the driver's precision cannot hold, as converting the bound fails.
      *
      * @param interval     the interval to fix/adjust
      * @param intervalType the type of interval being processed

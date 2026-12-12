@@ -263,10 +263,12 @@ public class MicrosTimestampDriver implements TimestampDriver {
     @Override
     public Interval fixInterval(Interval interval, int intervalType) {
         if (intervalType == ColumnType.INTERVAL_TIMESTAMP_NANO) {
+            // a microsecond timestamp is in the interval when the nanoseconds it widens to are, so the interval keeps
+            // the microseconds from the first one at or after its start to the last one at or before its end
             long lo = interval.getLo();
             long hi = interval.getHi();
-            lo = (lo == Numbers.LONG_NULL ? lo : lo / Micros.MICRO_NANOS);
-            hi = (hi == Numbers.LONG_NULL ? hi : hi / Micros.MICRO_NANOS);
+            lo = (lo == Numbers.LONG_NULL ? lo : Numbers.ceilDiv(lo, Micros.MICRO_NANOS));
+            hi = (hi == Numbers.LONG_NULL ? hi : Math.floorDiv(hi, Micros.MICRO_NANOS));
             interval.of(lo, hi);
         }
         return interval;

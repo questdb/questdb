@@ -28,6 +28,7 @@ import io.questdb.ParanoiaState;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
@@ -731,8 +732,15 @@ public final class IntervalExtractor implements Mutable {
             SqlExecutionContext executionContext
     ) throws SqlException {
         if (bound instanceof ConstantExpression constant) {
-            final Interval fixed = ColumnType.getTimestampDriver(timestampType)
-                    .fixInterval(interval.of(constant.getLongValue(), constant.getIntervalHi()), constant.getDataType());
+            final Interval fixed;
+            try {
+                fixed = ColumnType.getTimestampDriver(timestampType)
+                        .fixInterval(interval.of(constant.getLongValue(), constant.getIntervalHi()), constant.getDataType());
+            } catch (ImplicitCastException e) {
+                // the filter compares each row with the bound the timestamp cannot hold, and fails as that comparison
+                // fails
+                return predicate;
+            }
             if (negated) {
                 intervals.subtractInterval(fixed.getLo(), fixed.getHi());
             } else {
