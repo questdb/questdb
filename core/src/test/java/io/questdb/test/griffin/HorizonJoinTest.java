@@ -89,6 +89,42 @@ public class HorizonJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsOfJoinMatchesNullHorizonSlaveSymbol() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE hn_trades (ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO hn_trades VALUES ('2024-01-01T00:00:00Z', 'A'), ('2024-01-01T00:00:02Z', 'B')");
+            execute("CREATE TABLE hn_quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO hn_quotes VALUES ('2024-01-01T00:00:01Z', 'A', 1.0)");
+            execute("CREATE TABLE hn_probes (ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO hn_probes VALUES ('2024-01-01T00:00:05Z', NULL), ('2024-01-01T00:00:06Z', 'A'), ('2024-01-01T00:00:07Z', 'B')");
+            // no quote precedes the trade at 00:00:00, so its horizon reads NULL from the quote's symbol column, whose
+            // own table holds no NULL; the probe with a NULL symbol matches that row
+            final String[] horizons = {
+                    "SELECT h.timestamp ts, q.sym, count() cnt FROM hn_trades t HORIZON JOIN hn_quotes q LIST (0s) AS h ORDER BY ts",
+                    "SELECT h.timestamp ts, q.sym, count() cnt FROM hn_trades t HORIZON JOIN hn_quotes q HORIZON JOIN hn_quotes r LIST (0s) AS h ORDER BY ts",
+                    "SELECT h.timestamp ts, q.sym, 1L cnt FROM hn_trades t HORIZON JOIN hn_quotes q LIST (0s) AS h ORDER BY ts",
+                    "SELECT h.timestamp ts, q.sym, 1L cnt FROM hn_trades t HORIZON JOIN hn_quotes q HORIZON JOIN hn_quotes r LIST (0s) AS h ORDER BY ts"
+            };
+            final String expected = """
+                    ts\tsym\tcnt
+                    2024-01-01T00:00:05.000000Z\t\t1
+                    2024-01-01T00:00:06.000000Z\tA\t1
+                    2024-01-01T00:00:07.000000Z\tB\tnull
+                    """;
+            for (String horizon : horizons) {
+                execute("CREATE TABLE hn_ref AS (" + horizon + ") TIMESTAMP(ts)");
+                for (boolean isParallel : new boolean[]{false, true}) {
+                    sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                    final String sql = "SELECT p.ts, p.sym, s.cnt FROM hn_probes p ASOF JOIN ((" + horizon + ") TIMESTAMP(ts)) s ON (sym)";
+                    assertQuery(sql).noLeakCheck().noRandomAccess().expectSize().timestamp("ts").returns(expected);
+                    assertSqlCursors("SELECT p.ts, p.sym, s.cnt FROM hn_probes p ASOF JOIN hn_ref s ON (sym)", sql);
+                }
+                execute("DROP TABLE hn_ref");
+            }
+        });
+    }
+
+    @Test
     public void testAsyncHorizonTimestampOverflowDuringInitialization() throws Exception {
         assertAsyncHorizonTimestampOverflow(Long.MAX_VALUE, 1, false);
     }

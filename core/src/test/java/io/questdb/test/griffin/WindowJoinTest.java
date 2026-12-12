@@ -329,6 +329,36 @@ public class WindowJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsOfJoinMatchesNullSymbolOfEmptyWindow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE wn_trades (ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO wn_trades VALUES ('2024-01-01T00:00:00Z', 'A'), ('2024-01-01T00:00:02Z', 'B')");
+            execute("CREATE TABLE wn_quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO wn_quotes VALUES ('2024-01-01T00:00:01Z', 'A', 1.0)");
+            execute("CREATE TABLE wn_probes (ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO wn_probes VALUES ('2024-01-01T00:00:05Z', NULL), ('2024-01-01T00:00:06Z', 'A'), ('2024-01-01T00:00:07Z', 'B')");
+            // a window join that matches no row reads NULL from first(sym) in every row; the probe with a NULL symbol
+            // matches the latest of them
+            final String window = "SELECT t.ts, count() c, first(q.sym) sym FROM wn_trades t WINDOW JOIN wn_quotes q ON (1 = 0) "
+                    + "RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW";
+            execute("CREATE TABLE wn_ref AS (" + window + ") TIMESTAMP(ts)");
+            final String expected = """
+                    ts\tsym\tc
+                    2024-01-01T00:00:05.000000Z\t\t0
+                    2024-01-01T00:00:06.000000Z\tA\tnull
+                    2024-01-01T00:00:07.000000Z\tB\tnull
+                    """;
+            final String reference = "SELECT p.ts, p.sym, s.c FROM wn_probes p ASOF JOIN wn_ref s ON (sym)";
+            final String fast = "SELECT p.ts, p.sym, s.c FROM wn_probes p ASOF JOIN (" + window + ") s ON (sym)";
+            assertQuery(fast).noRandomAccess().expectSize().timestamp("ts").withPlanContaining("AsOf Join Fast").returns(expected);
+            assertSqlCursors(reference, fast);
+            final String light = "SELECT p.ts, p.sym, s.c FROM wn_probes p ASOF JOIN ((" + window + ") WHERE c >= 0) s ON (sym)";
+            assertQuery(light).noRandomAccess().expectSize().timestamp("ts").withPlanContaining("AsOf Join Light").returns(expected);
+            assertSqlCursors(reference, light);
+        });
+    }
+
+    @Test
     public void testBasicWindowJoin() throws Exception {
         assertMemoryLeak(() -> {
             prepareTable();

@@ -37,6 +37,7 @@ import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.NullRecord;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -46,6 +47,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.async.UnorderedPageFrameReducer;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
 import io.questdb.griffin.PlanSink;
@@ -402,6 +404,8 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
         private final ObjList<Function> nonGroupByFunctions;
         private final IntList allNullColumns;
         private final int keyColumnCount;
+        // A grouping set that leaves a key out reads NULL in it, so a SYMBOL column's table contains NULL.
+        private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
         private final int setCount;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private UnorderedPageFrameSequence<AsyncGroupingSetsAtom> frameSequence;
@@ -445,9 +449,15 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
                 } finally {
                     mapCursor = null;
                     isOpen = false;
+                    nullSymbolTables.clear();
                     super.close();
                 }
             }
+        }
+
+        @Override
+        public SymbolTable getSymbolTable(int columnIndex) {
+            return NullIncludingSymbolTable.wrapBorrowed(super.getSymbolTable(columnIndex), columnIndex, nullSymbolTables);
         }
 
         @Override
@@ -465,6 +475,11 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
                 }
             }
             return false;
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return NullIncludingSymbolTable.wrapOwned(super.newSymbolTable(columnIndex));
         }
 
         @Override

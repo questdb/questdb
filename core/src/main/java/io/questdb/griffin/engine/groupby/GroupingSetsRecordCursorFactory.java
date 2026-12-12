@@ -36,11 +36,13 @@ import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -262,6 +264,8 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
         private final GroupByFunctionsUpdater groupByFunctionsUpdater;
         private final ObjList<GroupingFunction> groupingFunctions;
         private final RecordSink mapSink;
+        // A grouping set that leaves a key out reads NULL in it, so a SYMBOL column's table contains NULL.
+        private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
         private final ObjList<IntList> nulledColumnsPerSet;
         private final ObjList<NullingRecord> nullingRecords;
         private final int keyColumnCount;
@@ -340,6 +344,7 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
                 }
                 Misc.free(allocator);
                 Misc.clearObjList(groupByFunctions);
+                nullSymbolTables.clear();
                 Throwable failure = null;
                 try {
                     super.close();
@@ -349,6 +354,11 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
                 failure = Function.cursorClosedBestEffort(failure, keyFunctions);
                 CairoException.rethrowCleanupFailure(failure);
             }
+        }
+
+        @Override
+        public SymbolTable getSymbolTable(int columnIndex) {
+            return NullIncludingSymbolTable.wrapBorrowed(super.getSymbolTable(columnIndex), columnIndex, nullSymbolTables);
         }
 
         @Override
@@ -365,6 +375,11 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
                 }
             }
             return false;
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return NullIncludingSymbolTable.wrapOwned(super.newSymbolTable(columnIndex));
         }
 
         public void of(RecordCursor managedCursor, SqlExecutionContext executionContext) throws SqlException {

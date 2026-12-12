@@ -26,7 +26,6 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.EmptySymbolMapReader;
 import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -496,7 +495,7 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public StaticSymbolTable getSymbolTable(int columnIndex) {
-            return columnIndex < columnSplit ? baseCursor.getSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
+            return columnIndex < columnSplit ? baseCursor.getSymbolTable(columnIndex) : ExtraNullColumnRecordCursor.NULL_SYMBOL_TABLE;
         }
 
         @Override
@@ -521,7 +520,7 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
-            return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
+            return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : ExtraNullColumnRecordCursor.NULL_SYMBOL_TABLE;
         }
 
         @Override
@@ -695,7 +694,7 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public StaticSymbolTable getSymbolTable(int columnIndex) {
-            return columnIndex < columnSplit ? baseCursor.getSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
+            return columnIndex < columnSplit ? baseCursor.getSymbolTable(columnIndex) : ExtraNullColumnRecordCursor.NULL_SYMBOL_TABLE;
         }
 
         @Override
@@ -715,7 +714,7 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
-            return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
+            return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : ExtraNullColumnRecordCursor.NULL_SYMBOL_TABLE;
         }
 
         @Override

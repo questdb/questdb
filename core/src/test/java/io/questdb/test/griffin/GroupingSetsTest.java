@@ -119,6 +119,37 @@ public class GroupingSetsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsOfJoinMatchesRolledUpNullSymbol() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE gs_trades (ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO gs_trades VALUES ('2024-01-01T00:00:01Z', 'A'), ('2024-01-01T00:00:02Z', 'B')");
+            execute("CREATE TABLE gs_probes (ts TIMESTAMP, sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO gs_probes VALUES ('2024-01-01T00:00:05Z', NULL), ('2024-01-01T00:00:06Z', 'A'), ('2024-01-01T00:00:07Z', 'B')");
+            // the total row of the ROLLUP reads NULL from the symbol key, whose table holds no NULL; the probe with a
+            // NULL symbol matches it
+            final String rollup = "SELECT max(ts) ts, sym, count() cnt FROM gs_trades GROUP BY ROLLUP(sym) ORDER BY ts";
+            execute("CREATE TABLE gs_ref AS (" + rollup + ") TIMESTAMP(ts)");
+            final String sql = "SELECT p.ts, p.sym, s.cnt FROM gs_probes p ASOF JOIN ((" + rollup + ") TIMESTAMP(ts)) s ON (sym)";
+            for (int i = 0; i < 2; i++) {
+                sqlExecutionContext.setParallelGroupByEnabled(i == 1);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .timestamp("ts")
+                        .withPlanContaining(i == 1 ? "Async Group By" : "GroupBy vectorized: false")
+                        .returns("""
+                                ts\tsym\tcnt
+                                2024-01-01T00:00:05.000000Z\t\t2
+                                2024-01-01T00:00:06.000000Z\tA\t1
+                                2024-01-01T00:00:07.000000Z\tB\t1
+                                """);
+                assertSqlCursors("SELECT p.ts, p.sym, s.cnt FROM gs_probes p ASOF JOIN gs_ref s ON (sym)", sql);
+            }
+        });
+    }
+
+    @Test
     public void testAsyncGroupingSets() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (a INT, b INT, v DOUBLE)");
