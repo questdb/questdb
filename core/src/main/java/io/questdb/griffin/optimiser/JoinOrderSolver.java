@@ -597,9 +597,7 @@ final class JoinOrderSolver implements Mutable {
         }
         final IntList constraints = graph.getOrderingConstraints();
         for (int i = 0, n = constraints.size(); i < n; i += 2) {
-            if (!joinTypes.getQuick(constraints.getQuick(i + 1)).isBarrier()) {
-                addParent(constraints.getQuick(i), constraints.getQuick(i + 1));
-            }
+            addParent(constraints.getQuick(i), constraints.getQuick(i + 1));
         }
         linkDependencies();
         if (topologicalOrder() == Integer.MAX_VALUE) {

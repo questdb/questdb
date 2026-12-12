@@ -11966,6 +11966,66 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWideOuterJoinChainPastOrderSearchBound() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE c (k INT, j INT)");
+            execute("INSERT INTO c VALUES (1, 1)");
+            // each FULL step NULL-extends both sides, as t(i).k > t(i - 1).k never holds on one row, and each INNER step
+            // then drops every row, as either its key or its residual reads a NULL-extended column: the chain ends with
+            // one row of its last input after a FULL step and with no row after an INNER step; the cursors of 160 joins
+            // keep more native memory after close than the check allows a single cursor
+            // 80 parentless inputs and 159 inputs take 80 * 80 * 159 search steps, within the bound of 2^20
+            assertQuery(wideOuterJoinChain(159))
+                    .noMemoryUsageCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            n\tc0\tc157\tc158
+                            0\t0\t0\t0
+                            """);
+            // 81 parentless inputs and 160 inputs would take 81 * 81 * 160 steps, past the bound
+            assertQuery(wideOuterJoinChain(160))
+                    .noMemoryUsageCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            n\tc0\tc158\tc159
+                            1\t0\t0\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testWideOuterJoinsWithResidualsPastOrderSearchBound() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, j INT)");
+            execute("CREATE TABLE b (k INT, j INT)");
+            execute("CREATE TABLE c (k INT, j INT)");
+            execute("CREATE TABLE d (k INT, j INT)");
+            execute("CREATE TABLE one (z INT)");
+            execute("INSERT INTO a VALUES (1, 1), (3, 0), (0, 2)");
+            execute("INSERT INTO b VALUES (2, 1), (0, 5)");
+            execute("INSERT INTO c VALUES (2, 0), (0, 0)");
+            execute("INSERT INTO d VALUES (2, 2), (2, 4)");
+            execute("INSERT INTO one VALUES (0)");
+            // a FULL JOIN b keeps (1, 2), (0, 2), (3, null) and (null, 0); the INNER step drops the rows without b.k
+            // or a.j; the LEFT step matches d.j < a.j + b.j for a.k = 0 alone
+            final String expected = """
+                    ak\tbk\tck\tdk\tdj
+                    0\t2\t2\t2\t2
+                    1\t2\t2\tnull\tnull
+                    """;
+            final String reference = wideOuterJoinsWithResiduals(0);
+            assertQuery(reference).returns(expected);
+            // 50 single-row CROSS inputs before the FULL step and 50 before the LEFT step leave about 103 parentless
+            // inputs in 104 inputs, past the bound of the order search
+            final String wide = wideOuterJoinsWithResiduals(50);
+            assertQuery(wide).returns(expected);
+            assertSqlCursors(reference, wide);
+        });
+    }
+
+    @Test
     public void testWideJoinPastOrderSearchBoundKeepsWrittenOrder() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (a INT)");
@@ -12118,6 +12178,32 @@ public class JoinTest extends AbstractCairoTest {
             }
         }
         return projection.append(from).append(filter).toString();
+    }
+
+    private static String wideOuterJoinChain(int inputCount) {
+        final StringBuilder query = new StringBuilder("SELECT count() n, count(t0.k) c0, count(t").append(inputCount - 2)
+                .append(".k) c").append(inputCount - 2).append(", count(t").append(inputCount - 1).append(".k) c")
+                .append(inputCount - 1).append(" FROM c t0");
+        for (int i = 1; i < inputCount; i++) {
+            if (i % 2 == 1) {
+                query.append(" FULL JOIN c t").append(i).append(" ON t").append(i).append(".k > t").append(i - 1).append(".k");
+            } else {
+                query.append(" JOIN c t").append(i).append(" ON t").append(i).append(".k = t").append(i - 1).append(".k AND t").append(i - 2).append(".j > 0");
+            }
+        }
+        return query.toString();
+    }
+
+    private static String wideOuterJoinsWithResiduals(int fillerCount) {
+        final StringBuilder query = new StringBuilder("SELECT a.k ak, b.k bk, c.k ck, d.k dk, d.j dj FROM a");
+        for (int i = 0; i < fillerCount; i++) {
+            query.append(" CROSS JOIN one f").append(i);
+        }
+        query.append(" FULL JOIN b ON b.k > a.k JOIN c ON c.k = b.k AND a.j > 0");
+        for (int i = fillerCount; i < 2 * fillerCount; i++) {
+            query.append(" CROSS JOIN one f").append(i);
+        }
+        return query.append(" LEFT JOIN d ON d.k = c.k AND d.j < a.j + b.j ORDER BY ak").toString();
     }
 
     private static void wideJoinKeyedInput(StringBuilder plan, int keyed) {
