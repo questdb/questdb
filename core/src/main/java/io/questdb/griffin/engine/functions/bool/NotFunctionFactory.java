@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.ComparisonFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -60,6 +61,14 @@ public class NotFunctionFactory implements FunctionFactory {
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
+    }
+
+    /**
+     * The negation of the argument.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.not(argValues.getQuick(0));
     }
 
     @Override

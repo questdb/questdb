@@ -36,16 +36,27 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.functions.cast.CastDateToTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class EqTimestampFunctionFactory implements FunctionFactory {
 
     @Override
     public int getComparedTimestampIndex(int index) {
         return 1 - index;
+    }
+
+    /**
+     * NULL equals NULL and no other value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.equality(argValues);
     }
 
     @Override

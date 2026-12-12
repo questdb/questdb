@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -58,6 +59,14 @@ public class EqGeoHashStrFunctionFactory extends EqGeoHashGeoHashFunctionFactory
             CastStrToGeoHashFunctionFactory.parseGeoHash(str, position, bits);
         }
         return null;
+    }
+
+    /**
+     * Text may parse to the NULL geohash, the empty text for one.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.UNKNOWN;
     }
 
     @Override

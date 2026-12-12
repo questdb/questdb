@@ -28,17 +28,12 @@ import io.questdb.ParanoiaState;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
-import io.questdb.cairo.EmptySymbolMapReader;
 import io.questdb.cairo.GenericRecordMetadata;
-import io.questdb.cairo.ImplicitCastException;
-import io.questdb.cairo.IndexType;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
@@ -90,22 +85,18 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
-import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.RequirementFact;
-import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
-import io.questdb.std.LongObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.RetainedCapacity;
@@ -117,34 +108,14 @@ import org.jetbrains.annotations.Nullable;
  * input layout, evaluates constant calls for the binder, and generates sub-queries on demand.
  */
 public final class FunctionInstantiator implements Mutable {
-    private static final String NULL_PROBE_COLUMN = "null_probe";
-    private static final int NULL_PROBE_REJECTED_FLAGS = BoundExpression.RUNTIME_CONSTANT | BoundExpression.NON_DETERMINISTIC | BoundExpression.RANDOM;
-    // An empty static symbol table for every NULL probe column, whose only key is the NULL key.
-    private static final SymbolTableSource NULL_PROBE_SYMBOL_TABLES = new SymbolTableSource() {
-        @Override
-        public SymbolTable getSymbolTable(int columnIndex) {
-            return EmptySymbolMapReader.INSTANCE;
-        }
-
-        @Override
-        public SymbolTable newSymbolTable(int columnIndex) {
-            return EmptySymbolMapReader.INSTANCE;
-        }
-    };
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
     // the arguments the function of a call discards, see FunctionFactory.markDiscardedArguments()
     private final BitSet discardedArguments = new BitSet(BitSet.BITS_PER_WORD);
     private final ObjectPool<InstantiationArguments> instantiations;
-    private final ObjList<Function> nullProbeConstants = new ObjList<>(1);
-    private final ObjList<String> nullProbeNames = new ObjList<>();
-    private final GenericRecordMetadata nullProbeMetadata = new GenericRecordMetadata();
-    private final VirtualRecord nullProbeRecord;
-    private final OutputSchema nullProbeSchema;
     // A declined sub-query bound waits for the residual of its scan, whose output is its scope, to adopt it.
     private final ObjList<CursorExpression> parkedCursors = new ObjList<>();
     private final ObjList<OutputSchema> parkedScopes = new ObjList<>();
     private final ObjList<Function> parkedSubqueries = new ObjList<>();
-    private final ExpressionVisitor nullProbeColumns = this::addNullProbeColumn;
     private final FunctionResolver resolver;
     // A pruning bound publishes its value to the consumers of the same sub-query over the output of its scan only.
     private final ObjList<CursorExpression> sharedBoundCursors = new ObjList<>();
@@ -152,20 +123,15 @@ public final class FunctionInstantiator implements Mutable {
     private final ObjList<OutputSchema> sharedBoundScopes = new ObjList<>();
     private final SubqueryCompiler subqueryCompiler;
     private boolean hasOversizedInstantiationFrame;
-    private LongObjHashMap<TableColumnMetadata> nullProbeColumnMetadata = new LongObjHashMap<>();
     private int workerCloneDepth;
 
     /**
      * Instantiates bound expressions for the planner; a query generates at the nesting depth the scope stack enters.
-     * The NULL probe schema is borrowed for single predicates only.
      */
-    public FunctionInstantiator(SubqueryCompiler subqueryCompiler, FunctionResolver resolver, OutputSchema nullProbeSchema,
-                                int minRetainedInstantiations) {
+    public FunctionInstantiator(SubqueryCompiler subqueryCompiler, FunctionResolver resolver, int minRetainedInstantiations) {
         this.subqueryCompiler = subqueryCompiler;
         this.instantiations = new ObjectPool<>(InstantiationArguments::new, 8, minRetainedInstantiations);
         this.resolver = resolver;
-        this.nullProbeSchema = nullProbeSchema;
-        this.nullProbeRecord = new VirtualRecord(nullProbeConstants);
     }
 
     /**
@@ -297,20 +263,6 @@ public final class FunctionInstantiator implements Mutable {
         sharedBoundCursors.clear();
         sharedBoundHolders.clear();
         sharedBoundScopes.clear();
-        nullProbeMetadata.clear();
-        failure = Misc.freeObjListBestEffort(failure, nullProbeConstants);
-        nullProbeConstants.clear();
-        if (isEndOfStatement) {
-            nullProbeSchema.clearAndTrim();
-            if (nullProbeColumnMetadata.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
-                nullProbeColumnMetadata = new LongObjHashMap<>();
-            }
-            if (nullProbeNames.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
-                nullProbeNames.restoreInitialCapacity();
-            }
-        } else {
-            nullProbeSchema.clear();
-        }
         workerCloneDepth = 0;
         CairoException.rethrowCleanupFailure(failure);
     }
@@ -548,44 +500,6 @@ public final class FunctionInstantiator implements Mutable {
     }
 
     /**
-     * True when the predicate is false on the row whose every column it reads is NULL, as the row a join NULL-extends:
-     * it reads at least one column, and every part of it that reads no column folds to a compile-time constant, so the
-     * answer holds for every execution. A bind variable, a runtime constant, a random or non-deterministic call, a
-     * sub-query and an outer column reference fail it.
-     */
-    public boolean isNullRejecting(BoundExpression predicate, SqlExecutionContext executionContext) {
-        nullProbeSchema.clear();
-        nullProbeMetadata.clear();
-        nullProbeConstants.clear();
-        Function function = null;
-        final int mark = instantiations.getPos();
-        Throwable primary = null;
-        try {
-            if (!predicate.walk(nullProbeColumns) || nullProbeSchema.getColumnCount() == 0) {
-                return false;
-            }
-            function = instantiateNew(predicate, nullProbeSchema, nullProbeMetadata, executionContext);
-            function.init(NULL_PROBE_SYMBOL_TABLES, executionContext);
-            return !function.getBool(nullProbeRecord);
-        } catch (CairoException | ImplicitCastException | SqlException | UnsupportedOperationException e) {
-            return false;
-        } catch (Throwable th) {
-            primary = th;
-            throw th;
-        } finally {
-            instantiations.rewind(mark);
-            Throwable failure = Misc.freeBestEffort(primary, function);
-            failure = Misc.freeObjListBestEffort(failure, nullProbeConstants);
-            nullProbeConstants.clear();
-            nullProbeMetadata.clear();
-            nullProbeSchema.clear();
-            if (primary == null) {
-                CairoException.rethrowCleanupFailure(failure);
-            }
-        }
-    }
-
-    /**
      * Validates an UPDATE assignment expression against {@code targetType} and returns the type the converted
      * assignment produces, without leaving any constructed function open.
      */
@@ -637,44 +551,6 @@ public final class FunctionInstantiator implements Mutable {
             return fromType;
         }
         return FunctionResolver.hasImplicitCast(fromType, targetType) ? targetType : fromType;
-    }
-
-    /**
-     * Gives each column the predicate reads its own NULL probe column, and stops at a part that may take another value
-     * in another execution, see {@link #isNullRejecting}.
-     */
-    private TreeWalk addNullProbeColumn(BoundExpression expression) {
-        switch (expression) {
-            case ColumnExpression column -> {
-                if (nullProbeSchema.getColumnIndexById(column.getColumnId()) < 0) {
-                    final int index = nullProbeSchema.getColumnCount();
-                    final int type = column.getDataType();
-                    if (nullProbeNames.size() == index) {
-                        nullProbeNames.add(NULL_PROBE_COLUMN + index);
-                    }
-                    final String name = nullProbeNames.getQuick(index);
-                    final long metadataKey = Numbers.encodeLowHighInts(type, index);
-                    TableColumnMetadata metadata = nullProbeColumnMetadata.get(metadataKey);
-                    if (metadata == null) {
-                        metadata = new TableColumnMetadata(name, type, IndexType.NONE, 0, false, null);
-                        nullProbeColumnMetadata.put(metadataKey, metadata);
-                    }
-                    nullProbeSchema.add(column.getColumnId(), name, type, true);
-                    nullProbeMetadata.add(metadata);
-                    nullProbeConstants.add(Constants.getNullConstant(type));
-                }
-                return TreeWalk.CONTINUE;
-            }
-            case ConstantExpression _, TypeExpression _ -> {
-                return TreeWalk.SKIP_CHILDREN;
-            }
-            case FunctionExpression call -> {
-                return (call.getFunctionFlags() & NULL_PROBE_REJECTED_FLAGS) == 0 ? TreeWalk.CONTINUE : TreeWalk.STOP;
-            }
-            default -> {
-                return TreeWalk.STOP;
-            }
-        }
     }
 
     /**

@@ -32,11 +32,30 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.ComparisonFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class LtIPv4FunctionFactory implements FunctionFactory {
+    /**
+     * NULL is greater or less than, or equal to, NULL alone.
+     */
+    @Override
+    public int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.negatedOrdering(argValues);
+    }
+
+    /**
+     * No NULL is less or greater than another value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.ordering(argValues);
+    }
+
     @Override
     public String getSignature() {
         return "<(XX)";

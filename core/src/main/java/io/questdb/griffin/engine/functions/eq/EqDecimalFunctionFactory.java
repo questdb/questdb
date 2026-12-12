@@ -35,6 +35,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.lt.CompareDecimal128Function;
 import io.questdb.griffin.engine.functions.lt.CompareDecimal256Function;
 import io.questdb.griffin.engine.functions.lt.CompareDecimal64Function;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
@@ -43,6 +45,14 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
 public class EqDecimalFunctionFactory implements FunctionFactory {
+
+    /**
+     * NULL equals NULL and no other value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.equality(argValues);
+    }
 
     @Override
     public String getSignature() {

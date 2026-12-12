@@ -42,6 +42,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.LongHashSet;
 import io.questdb.std.Misc;
@@ -106,6 +107,14 @@ public final class InIPv4FunctionFactory implements FunctionFactory {
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
+    }
+
+    /**
+     * NULL is in a list that holds NULL, and in no other list.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.membership(argValues);
     }
 
     @Override

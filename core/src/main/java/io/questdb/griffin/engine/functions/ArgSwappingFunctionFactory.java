@@ -118,6 +118,36 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         return variant == delegate ? this : new ArgSwappingFunctionFactory(signature.substring(0, signature.indexOf('(')), variant);
     }
 
+    /**
+     * The value of the negation of the delegate's call over the arguments in the opposite order.
+     */
+    @Override
+    public int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        swapBoundArgs(args);
+        swapArgTypes(argValues);
+        try {
+            return delegate.getNegatedNullArgumentValue(args, argValues);
+        } finally {
+            swapBoundArgs(args);
+            swapArgTypes(argValues);
+        }
+    }
+
+    /**
+     * The value of the delegate's call over the arguments in the opposite order.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        swapBoundArgs(args);
+        swapArgTypes(argValues);
+        try {
+            return delegate.getNullArgumentValue(args, argValues);
+        } finally {
+            swapBoundArgs(args);
+            swapArgTypes(argValues);
+        }
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         swapArgTypes(argTypes);

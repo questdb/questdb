@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.BitSet;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -71,6 +72,30 @@ public interface FunctionFactory {
             BindCallContext bindContext
     ) throws SqlException {
         return isRowSelecting() ? BoundExpression.ROW_SELECTING : 0;
+    }
+
+    /**
+     * The value of a call over arguments of which the optimiser knows only the {@link NullValue} each holds on a row
+     * whose every column they read is NULL, or {@link NullValue#UNKNOWN} when the value depends on more than that. A
+     * NULL-propagating function, see {@link #isNullPropagating()}, returns NULL when any argument is NULL; every other
+     * factory declares nothing unless it overrides this. The optimiser decides from it whether a filter drops the rows
+     * a join NULL-extends.
+     *
+     * @param args      the bound arguments of the call, which the factory may reorder only while it runs
+     * @param argValues the {@link NullValue} of each argument, in the order of {@code args}
+     */
+    default int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return isNullPropagating() && NullValue.isAnyNull(argValues) ? NullValue.NULL : NullValue.UNKNOWN;
+    }
+
+    /**
+     * The value of the negation of a call of a boolean function, see
+     * {@link io.questdb.griffin.engine.functions.NegatingFunctionFactory}, over arguments of the {@link NullValue}
+     * values: the negation of {@link #getNullArgumentValue} unless the negated function treats NULL on its own, as a
+     * comparison for order, which no NULL satisfies negated or not, does.
+     */
+    default int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.not(getNullArgumentValue(args, argValues));
     }
 
     /**

@@ -119,6 +119,22 @@ public class NegatingFunctionFactory implements FunctionFactory {
         return variant == delegate ? this : new NegatingFunctionFactory(signature.substring(0, signature.indexOf('(')), variant);
     }
 
+    /**
+     * The value of the delegate's call, negated.
+     */
+    @Override
+    public int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return delegate.getNullArgumentValue(args, argValues);
+    }
+
+    /**
+     * The value of the negation of the delegate's call, see {@link FunctionFactory#getNegatedNullArgumentValue}.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return delegate.getNegatedNullArgumentValue(args, argValues);
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;

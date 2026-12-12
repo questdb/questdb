@@ -28,7 +28,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.CallBinder;
 import io.questdb.griffin.FunctionFactory;
-import io.questdb.griffin.FunctionInstantiator;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TableFunctionSources;
@@ -36,17 +36,23 @@ import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
+import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -58,22 +64,26 @@ import org.jetbrains.annotations.Nullable;
  * the whole statement, see {@link #hasSharedSources()}, which {@link #clear()} forgets when the statement starts.
  */
 final class OptimiserContext implements Mutable {
+    private static final int NULL_PROBE_REJECTED_FLAGS = BoundExpression.RUNTIME_CONSTANT | BoundExpression.NON_DETERMINISTIC | BoundExpression.RANDOM;
     private final CallBinder callBinder;
     private final TableFunctionSources functionSources;
-    private final FunctionInstantiator instantiator;
+    private final ExpressionVisitor nullProbeGate = this::checkNullProbe;
+    // per nesting depth, the arguments of a call and their NullValue, see nullValueOf()
+    private final ObjList<ObjList<BoundExpression>> nullValueArgs = new ObjList<>();
+    private final ObjList<IntList> nullValues = new ObjList<>();
     private final BoundExpressionRewriter rewriter;
     private final PlanNodePools planNodes;
     private final PlanTables planTables;
     private int copiedPlanNodes;
     private SqlExecutionContext executionContext;
     private boolean hasSharedSources;
+    private boolean isNullProbeColumnRead;
     private boolean isParallelGroupByEnabled;
     private boolean isTimestampRequired;
 
     OptimiserContext(
             BoundExpressionRewriter rewriter,
             CallBinder callBinder,
-            FunctionInstantiator instantiator,
             TableFunctionSources functionSources,
             PlanNodePools planNodes,
             PlanTables planTables
@@ -82,7 +92,6 @@ final class OptimiserContext implements Mutable {
         this.planTables = planTables;
         this.rewriter = rewriter;
         this.callBinder = callBinder;
-        this.instantiator = instantiator;
         this.functionSources = functionSources;
     }
 
@@ -96,6 +105,10 @@ final class OptimiserContext implements Mutable {
         hasSharedSources = false;
         isParallelGroupByEnabled = false;
         isTimestampRequired = false;
+        if (nullValues.size() > OutputSchema.MAX_RETAINED_CAPACITY) {
+            nullValues.clear();
+            nullValueArgs.clear();
+        }
     }
 
     /**
@@ -167,10 +180,6 @@ final class OptimiserContext implements Mutable {
         return executionContext;
     }
 
-    FunctionInstantiator getInstantiator() {
-        return instantiator;
-    }
-
     TableFunctionSources getFunctionSources() {
         return functionSources;
     }
@@ -187,11 +196,15 @@ final class OptimiserContext implements Mutable {
     }
 
     /**
-     * Whether the predicate drops every row whose columns it reads are all NULL, see
-     * {@link FunctionInstantiator#isNullRejecting}.
+     * Whether the predicate is false on the row whose every column it reads is NULL, as the row a join NULL-extends:
+     * it reads at least one column, every part of it that reads no column is a compile-time constant, so the answer
+     * holds for every execution, and the {@link NullValue} the factories of its calls declare, see
+     * {@link FunctionFactory#getNullArgumentValue}, is false on that row. A bind variable, a runtime constant, a random
+     * or non-deterministic call, a sub-query and an outer column reference fail it.
      */
     boolean isNullRejecting(BoundExpression predicate) {
-        return instantiator.isNullRejecting(predicate, executionContext);
+        isNullProbeColumnRead = false;
+        return predicate.walk(nullProbeGate) && isNullProbeColumnRead && nullValueOf(predicate, 0) == NullValue.FALSE;
     }
 
     boolean isBoundCallPreserved(FunctionExpression call, OutputSchema input) {
@@ -323,5 +336,75 @@ final class OptimiserContext implements Mutable {
 
     ColumnExpression columnAt(OutputSchema output, int index, int position) {
         return column(output.getColumnId(index), output.getColumnType(index), position);
+    }
+
+    /**
+     * Records whether the predicate reads a column, and stops at a part that may take another value in another
+     * execution, see {@link #isNullRejecting}.
+     */
+    private TreeWalk checkNullProbe(BoundExpression expression) {
+        switch (expression) {
+            case ColumnExpression _ -> {
+                isNullProbeColumnRead = true;
+                return TreeWalk.CONTINUE;
+            }
+            case ConstantExpression _, TypeExpression _ -> {
+                return TreeWalk.SKIP_CHILDREN;
+            }
+            case FunctionExpression call -> {
+                return (call.getFunctionFlags() & NULL_PROBE_REJECTED_FLAGS) == 0 ? TreeWalk.CONTINUE : TreeWalk.STOP;
+            }
+            default -> {
+                return TreeWalk.STOP;
+            }
+        }
+    }
+
+    /**
+     * The type the parameter of the overload at {@code index} reads, or the type of the argument for a parameter of
+     * any type.
+     */
+    private static int parameterType(FunctionFactoryDescriptor overload, int index, BoundExpression argument) {
+        final int count = overload.getSigArgCount();
+        if (count == 0) {
+            return argument.getDataType();
+        }
+        final int typeWithFlags = overload.getArgTypeWithFlags(Math.min(index, count - 1));
+        final short tag = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
+        return FunctionFactoryDescriptor.isArray(typeWithFlags) || tag == ColumnType.VAR_ARG ? argument.getDataType() : tag;
+    }
+
+    /**
+     * The {@link NullValue} of the expression on the row whose every column it reads is NULL; {@code depth} is the
+     * nesting of the expression in the predicate, which picks the scratch lists of its arguments.
+     */
+    private int nullValueOf(BoundExpression expression, int depth) {
+        return switch (expression) {
+            case ColumnExpression column -> NullValue.ofNullColumn(column.getDataType());
+            case ConstantExpression constant -> NullValue.of(constant);
+            case FunctionExpression call -> {
+                while (nullValueArgs.size() <= depth) {
+                    nullValueArgs.add(new ObjList<>());
+                    nullValues.add(new IntList());
+                }
+                final int count = call.getArgumentCount();
+                final IntList values = nullValues.getQuick(depth);
+                values.clear();
+                final FunctionFactoryDescriptor overload = call.getOverload();
+                for (int i = 0; i < count; i++) {
+                    final BoundExpression argument = call.argumentAt(i);
+                    values.add(NullValue.asParameter(nullValueOf(argument, depth + 1), argument.getDataType(), parameterType(overload, i, argument)));
+                }
+                final ObjList<BoundExpression> args = nullValueArgs.getQuick(depth);
+                args.clear();
+                for (int i = 0; i < count; i++) {
+                    args.add(call.argumentAt(i));
+                }
+                final int value = overload.getFactory().getNullArgumentValue(args, values);
+                args.clear();
+                yield value;
+            }
+            default -> NullValue.UNKNOWN;
+        };
     }
 }

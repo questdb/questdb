@@ -158,7 +158,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
                     expressionRewriter, functionInstantiator, functionSources, temporaries);
             this.binder = newBinder(functionParser, scopes, expressionRewriter, functionInstantiator);
             this.optimiser = new SqlOptimiser(configuration, characterStore, functionParser.getFunctionFactoryCache(), planNodePools,
-                    temporaries, planReadIds, expressionRewriter, binder.getCallBinder(), functionInstantiator, functionSources, planTables);
+                    temporaries, planReadIds, expressionRewriter, binder.getCallBinder(), functionSources, planTables);
         } catch (Throwable th) {
             close();
             throw th;
@@ -920,8 +920,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     private FunctionInstantiator newFunctionInstantiator(FunctionParser parser) {
-        return new FunctionInstantiator(this, parser.getFunctionResolver(), temporaries.scope,
-                planNodePools.minRetainedExpressions);
+        return new FunctionInstantiator(this, parser.getFunctionResolver(), planNodePools.minRetainedExpressions);
     }
 
     /**

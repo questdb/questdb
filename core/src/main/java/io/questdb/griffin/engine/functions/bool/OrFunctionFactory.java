@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -67,6 +68,14 @@ public class OrFunctionFactory implements FunctionFactory {
     @Override
     public int getResultType(IntList argTypes) {
         return ResultTypes.booleanConnective(argTypes.getQuick(0), argTypes.getQuick(1));
+    }
+
+    /**
+     * True when either argument is true, false when both are false.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return argValues.contains(NullValue.TRUE) ? NullValue.TRUE : argValues.getQuick(0) == NullValue.FALSE && argValues.getQuick(1) == NullValue.FALSE ? NullValue.FALSE : NullValue.UNKNOWN;
     }
 
     @Override

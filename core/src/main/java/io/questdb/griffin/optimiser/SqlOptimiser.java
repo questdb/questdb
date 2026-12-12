@@ -30,7 +30,6 @@ import io.questdb.griffin.CallBinder;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.FunctionFactoryCache;
-import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TableFunctionSources;
@@ -123,7 +122,6 @@ public final class SqlOptimiser implements Mutable {
             PlanReadIds planReadIds,
             BoundExpressionRewriter rewriter,
             CallBinder callBinder,
-            FunctionInstantiator instantiator,
             TableFunctionSources functionSources,
             PlanTables planTables
     ) {
@@ -139,7 +137,7 @@ public final class SqlOptimiser implements Mutable {
         this.tmpSchema = temporaries.scope;
         final IntIntHashMap substitution = temporaries.idMap;
         final UniqueColumnNames takenNames = temporaries.uniqueNames;
-        context = new OptimiserContext(rewriter, callBinder, instantiator, functionSources, planNodes, planTables);
+        context = new OptimiserContext(rewriter, callBinder, functionSources, planNodes, planTables);
         final ObjectPool<ConstantExpression> constants = planNodes.constants;
         final ObjectPool<FilterPlan> filters = planNodes.filters;
         final ObjectPool<LimitPlan> limits = planNodes.limits;

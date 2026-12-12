@@ -36,7 +36,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.HashJoinAggregation;
 import io.questdb.griffin.plan.logical.LogicalPlan;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntList;
@@ -63,7 +62,7 @@ final class HashJoinGroupByTestSupport {
     }
 
     static FunctionInstantiator instantiator(SqlCompilerImpl compiler, FunctionResolver resolver) {
-        return new FunctionInstantiator(compiler.getSubqueryCompilerForTesting(), resolver, new OutputSchema(), 4);
+        return new FunctionInstantiator(compiler.getSubqueryCompilerForTesting(), resolver, 4);
     }
 
     static int sourceColumn(LogicalPlan input, int columnId) {
