@@ -528,6 +528,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @TestOnly
+    long getTransitiveJoinStepCount() {
+        return optimiser.getTransitiveJoinStepCount();
+    }
+
+    @TestOnly
     long getWindowCallComparisonCount() {
         return optimiser.getWindowCallComparisonCount();
     }

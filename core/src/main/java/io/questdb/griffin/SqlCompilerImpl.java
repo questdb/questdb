@@ -1127,6 +1127,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public long getTransitiveJoinStepCount() {
+        return planner.getTransitiveJoinStepCount();
+    }
+
+    @TestOnly
     public int getViewLexerCapacity() {
         return parser.getViewLexerCapacity();
     }

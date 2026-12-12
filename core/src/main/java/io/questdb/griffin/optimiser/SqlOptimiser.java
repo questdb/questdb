@@ -81,6 +81,7 @@ public final class SqlOptimiser implements Mutable {
     private final AccessPathPlanning accessPathPlanning;
     private final IntHashSet columnIds;
     private final OptimiserContext context;
+    private final FilterPushdown filterPushdown;
     private final OperatorPlanning operatorPlanning;
     private final ObjList<OptimiserPass> passes = new ObjList<>(16);
     private final ColumnExpression tmpColumn = new ColumnExpression();
@@ -153,7 +154,7 @@ public final class SqlOptimiser implements Mutable {
         final ProjectionMerge projectionMerge = new ProjectionMerge(context, tmpProjectionIds);
         passes.add(new SumNormalisation(context, characterStore, takenNames, tmpKeys, columnIds, substitution, tmpSlaveKeys, tmpIndexes, tmpValues));
         passes.add(new AggregateRewrite(context, projectionMerge, tmpProjection, tmpColumn, tmpKeys));
-        final FilterPushdown filterPushdown = new FilterPushdown(context, aggregateInputOrder, tmpExpressions, filters, tmpColumnMap,
+        filterPushdown = new FilterPushdown(context, aggregateInputOrder, tmpExpressions, filters, tmpColumnMap,
                 tmpSlaveKeys, tmpValues, tmpPairs, tmpConjuncts);
         passes.add(filterPushdown);
         // Inlining copies a source after placement moved its filters into it.
@@ -188,6 +189,11 @@ public final class SqlOptimiser implements Mutable {
         if (verifier != null) {
             verifier.clear();
         }
+    }
+
+    @TestOnly
+    public long getTransitiveJoinStepCount() {
+        return filterPushdown.getTransitiveJoinStepCount();
     }
 
     @TestOnly

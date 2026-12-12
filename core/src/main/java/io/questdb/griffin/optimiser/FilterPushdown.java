@@ -68,6 +68,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.datetime.microtime.Micros;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Pushes join filters into join inputs and filters down the plan, derives transitive filters over
@@ -125,6 +126,8 @@ final class FilterPushdown implements OptimiserPass {
         }
         return TreeWalk.CONTINUE;
     };
+    // the join steps the derivations of transitive filters read, see firstDerivedFilterStep()
+    private long transitiveJoinStepCount;
     private JoinPlan walkedJoin;
     private int walkedJoinOrdinal;
     private final ExpressionVisitor joinSourceFinder = expression -> {
@@ -213,6 +216,7 @@ final class FilterPushdown implements OptimiserPass {
         nullRejectingCopies.clear();
         nullRejectingCopySources.clear();
         pushedSetOperation = null;
+        transitiveJoinStepCount = 0;
         unqualifiedStep = null;
         walkedJoin = null;
     }
@@ -220,6 +224,11 @@ final class FilterPushdown implements OptimiserPass {
     @Override
     public String getName() {
         return "filter placement";
+    }
+
+    @TestOnly
+    long getTransitiveJoinStepCount() {
+        return transitiveJoinStepCount;
     }
 
     /**
@@ -674,10 +683,10 @@ final class FilterPushdown implements OptimiserPass {
         }
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         // Only original facts are consulted; a derived slave filter cannot pin another key.
-        for (int i = 0, n = join.getInputs().size(); i < n; i++) {
-            final JoinInput slave = join.getInputs().getQuick(i);
-            if (slave.getJoinType() == JoinKind.SPLICE
-                    || !LogicalPlans.canPushJoinFilterPast(ordered, ordered.indexOf(slave), ordered.size() - 1, true)) {
+        for (int i = firstDerivedFilterStep(ordered), n = ordered.size(); i < n; i++) {
+            final JoinInput slave = ordered.getQuick(i);
+            transitiveJoinStepCount++;
+            if (slave.getJoinType() == JoinKind.SPLICE) {
                 continue;
             }
             for (int k = 0, count = slave.getKeys().size(); k < count; k++) {
@@ -717,6 +726,22 @@ final class FilterPushdown implements OptimiserPass {
                 deriveTransitiveFilters(join, predicate);
             }
         }
+    }
+
+    /**
+     * The first ordered position of the join steps whose inputs a derived filter, which rejects NULL, can filter: each
+     * such step's filter moves past every later step, see {@link LogicalPlans#canPushJoinFilterPast}. A single walk
+     * back from the last step finds it, so that a derivation reads each step a bounded number of times however wide
+     * the join is.
+     */
+    private int firstDerivedFilterStep(ObjList<JoinInput> ordered) {
+        for (int i = ordered.size() - 1; i > 0; i--) {
+            transitiveJoinStepCount++;
+            if (!LogicalPlans.canPushJoinFilterPast(ordered, i - 1, i, true)) {
+                return i;
+            }
+        }
+        return 0;
     }
 
     /**

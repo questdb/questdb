@@ -43,6 +43,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.join.CrossJoinRecordCursorFactory;
@@ -11932,6 +11933,39 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWideJoinDerivesPushedFiltersInLinearSteps() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String table : new String[]{"wa", "wb", "wc"}) {
+                execute("CREATE TABLE " + table + " (a INT)");
+                execute("INSERT INTO " + table + " VALUES (1)");
+            }
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (int inputCount : new int[]{150, 300}) {
+                    try (RecordCursorFactory ignore = compiler.compile(wideJoinWithPushedFacts(inputCount, 1), sqlExecutionContext).getRecordCursorFactory()) {
+                        // the join's own derivation and one per fact of the outer filter each read every step twice:
+                        // to find the first step that takes derived filters, then to derive them
+                        Assert.assertEquals(inputCount * (2L * inputCount - 1), compiler.getTransitiveJoinStepCount());
+                    }
+                }
+            }
+            assertQuery(wideJoinWithPushedFacts(60, 1))
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            1
+                            """);
+            assertQuery(wideJoinWithPushedFacts(60, 2))
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+        });
+    }
+
+    @Test
     public void testWideJoinPastOrderSearchBoundKeepsWrittenOrder() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (a INT)");
@@ -12070,6 +12104,20 @@ public class JoinTest extends AbstractCairoTest {
             wideJoinKeyedInput(plan, keyed);
         }
         return plan.toString();
+    }
+
+    private static String wideJoinWithPushedFacts(int inputCount, int value) {
+        final StringBuilder projection = new StringBuilder("SELECT count() FROM (SELECT t0.a a0");
+        final StringBuilder from = new StringBuilder(" FROM wa t0");
+        final StringBuilder filter = new StringBuilder(") x WHERE a1 = ").append(value);
+        for (int i = 1; i < inputCount; i++) {
+            projection.append(", t").append(i).append(".a a").append(i);
+            from.append(" JOIN w").append("abc".charAt(i % 3)).append(" t").append(i).append(" ON t").append(i).append(".a = t").append(i - 1).append(".a");
+            if (i > 1) {
+                filter.append(" AND a").append(i).append(" = ").append(value);
+            }
+        }
+        return projection.append(from).append(filter).toString();
     }
 
     private static void wideJoinKeyedInput(StringBuilder plan, int keyed) {
