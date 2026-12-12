@@ -58,17 +58,17 @@ public class TimestampCeilFloorFunctionFactoryTest extends BaseFunctionFactoryTe
     }
 
     @Test
-    public void testCeilInvertsTheWrappingTopBucket() throws Exception {
+    public void testCeilInvertsTheSaturatedTopBucket() throws Exception {
         assertMemoryLeak(() -> {
-            // ceil(t) = floor(t) + S. The top bucket [topFloor, MAX], topFloor = floor(MAX / S) * S, rounds past MAX and
-            // wraps to wrapped = topFloor + S - 2^64, less than one bucket above Long.MIN_VALUE; the lowest whole bucket starts at
+            // ceil(t) = floor(t) + S. The top bucket [topFloor, MAX], topFloor = floor(MAX / S) * S, rounds past MAX,
+            // so its ceiling saturates at MAX. MIN + 1 = -MAX lies in the bucket below -topFloor, whose ceiling is
             // -topFloor.
             // micros 'd': S = 86_400_000_000, topFloor = 106_751_991 * S
-            assertCeilTopBucket(ColumnType.TIMESTAMP_MICRO, 'd', 86_400_000_000L, 9_223_372_022_400_000_000L, -9_223_371_964_909_551_616L);
+            assertCeilTopBucket(ColumnType.TIMESTAMP_MICRO, 'd', 86_400_000_000L, 9_223_372_022_400_000_000L);
             // micros 'h': S = 3_600_000_000, topFloor = 2_562_047_788 * S
-            assertCeilTopBucket(ColumnType.TIMESTAMP_MICRO, 'h', 3_600_000_000L, 9_223_372_036_800_000_000L, -9_223_372_033_309_551_616L);
+            assertCeilTopBucket(ColumnType.TIMESTAMP_MICRO, 'h', 3_600_000_000L, 9_223_372_036_800_000_000L);
             // nanos 'm': S = 60_000_000_000, topFloor = 153_722_867 * S
-            assertCeilTopBucket(ColumnType.TIMESTAMP_NANO, 'm', 60_000_000_000L, 9_223_372_020_000_000_000L, -9_223_371_993_709_551_616L);
+            assertCeilTopBucket(ColumnType.TIMESTAMP_NANO, 'm', 60_000_000_000L, 9_223_372_020_000_000_000L);
 
             // weeks start on Mondays, not at multiples of their width from the epoch, so no interval inverts them
             try (Function ceil = parseCeil(ColumnType.TIMESTAMP_MICRO, 'w')) {
@@ -282,29 +282,43 @@ public class TimestampCeilFloorFunctionFactoryTest extends BaseFunctionFactoryTe
             record.value = t;
             final long value = ceil.getTimestamp(record);
             final boolean isMatched = value != NULL && (lo == NULL || value >= lo) && value <= hi;
-            final boolean isInverted = (expectedLo == NULL || t >= expectedLo) && t <= expectedHi;
+            final boolean isInverted = (expectedLo == NULL || t >= expectedLo) && t <= expectedHi && expectedHi != NULL;
             Assert.assertEquals(bounds + " at " + t, isMatched, isInverted);
         }
     }
 
-    private static void assertCeilTopBucket(int timestampType, char unit, long width, long topFloor, long wrapped) throws SqlException {
-        final long lowestFloor = -topFloor;
-        // the function's own ceiling decides each probe; the probes stay above Long.MIN_VALUE's calendar year, where
-        // the day ceiling stops adding whole days
-        final long[] probes = {-width - 1, -width, -1, 0, 1, topFloor - width, topFloor - 1, topFloor, MAX - 1, MAX};
+    private static void assertCeilTopBucket(int timestampType, char unit, long width, long topFloor) throws SqlException {
+        final long[] probes = {
+                NULL + 1, NULL + 2, -topFloor - 1, -topFloor, -width - 1, -width, -1, 0, 1,
+                topFloor - width, topFloor - 1, topFloor, MAX - 1, MAX
+        };
         try (Function ceil = parseCeil(timestampType, unit)) {
-            // the interval holds the wrapped ceiling of the top bucket and reaches up to it
-            assertCeilInvert(ceil, wrapped, MAX, MonotonicTimestampFunction.EXACT, lowestFloor, MAX, probes);
+            final ProbeRecord record = new ProbeRecord();
+            record.value = NULL + 1;
+            Assert.assertEquals(-topFloor, ceil.getTimestamp(record));
+            record.value = topFloor - 1;
+            Assert.assertEquals(topFloor, ceil.getTimestamp(record));
+            for (long t : new long[]{topFloor, MAX - 1, MAX}) {
+                record.value = t;
+                Assert.assertEquals(MAX, ceil.getTimestamp(record));
+            }
+
             assertCeilInvert(ceil, NULL, MAX, MonotonicTimestampFunction.EXACT, NULL, MAX, probes);
-            assertCeilInvert(ceil, NULL, topFloor, MonotonicTimestampFunction.EXACT, NULL, MAX, probes);
-            // the interval holds the wrapped ceiling but stops below the top bucket: two disjoint ranges
-            assertCeilInvert(ceil, NULL, topFloor - 1, MonotonicTimestampFunction.NONE, 0, 0, probes);
-            assertCeilInvert(ceil, wrapped, topFloor - 1, MonotonicTimestampFunction.NONE, 0, 0, probes);
-            // the interval misses the wrapped ceiling, which leaves the top bucket out
-            assertCeilInvert(ceil, wrapped + 1, MAX, MonotonicTimestampFunction.EXACT, lowestFloor, topFloor - 1, probes);
-            assertCeilInvert(ceil, NULL, wrapped - 1, MonotonicTimestampFunction.EXACT, NULL, lowestFloor - 1, probes);
-            // away from both ends the preimage of [0, MAX] starts a bucket below 0, whose ceiling is 0
-            assertCeilInvert(ceil, 0, MAX, MonotonicTimestampFunction.EXACT, -width, topFloor - 1, probes);
+            // only an unbounded hi holds the saturated ceiling of the top bucket
+            assertCeilInvert(ceil, 0, MAX, MonotonicTimestampFunction.EXACT, -width, MAX, probes);
+            assertCeilInvert(ceil, NULL, MAX - 1, MonotonicTimestampFunction.EXACT, NULL, topFloor - 1, probes);
+            assertCeilInvert(ceil, NULL, topFloor, MonotonicTimestampFunction.EXACT, NULL, topFloor - 1, probes);
+            assertCeilInvert(ceil, topFloor + 1, MAX, MonotonicTimestampFunction.EXACT, topFloor, MAX, probes);
+            assertCeilInvert(ceil, MAX, MAX, MonotonicTimestampFunction.EXACT, topFloor, MAX, probes);
+            assertCeilInvert(ceil, topFloor + 1, MAX - 1, MonotonicTimestampFunction.EXACT, topFloor, topFloor - 1, probes);
+            // at the bottom, the bucket start below lo lies below the long range and lets every value through
+            assertCeilInvert(ceil, NULL + 1, MAX, MonotonicTimestampFunction.EXACT, NULL, MAX, probes);
+            assertCeilInvert(ceil, -topFloor, MAX - 1, MonotonicTimestampFunction.EXACT, NULL, topFloor - 1, probes);
+            assertCeilInvert(ceil, -topFloor + 1, MAX, MonotonicTimestampFunction.EXACT, -topFloor, MAX, probes);
+            assertCeilInvert(ceil, NULL, -topFloor, MonotonicTimestampFunction.EXACT, NULL, -topFloor - 1, probes);
+            // no ceiling lies at or below hi
+            assertCeilInvert(ceil, NULL, -topFloor - 1, MonotonicTimestampFunction.EXACT, MAX, NULL, probes);
+            assertCeilInvert(ceil, NULL, NULL + 1, MonotonicTimestampFunction.EXACT, MAX, NULL, probes);
         }
     }
 

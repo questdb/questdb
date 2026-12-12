@@ -275,6 +275,31 @@ public class CommonUtils {
     }
 
     /**
+     * Returns the first point of the grid {@code k * width} after {@code value}, or {@link Long#MAX_VALUE} when
+     * that point lies beyond it. The value must not be NULL.
+     */
+    public static long ceilToGrid(long value, long width) {
+        return ceilWithStep(value, width - Math.floorMod(value, width));
+    }
+
+    /**
+     * Returns the first point of the grid {@code origin + k * width} after {@code value}, or
+     * {@link Long#MAX_VALUE} when that point lies beyond it, so the result never wraps and never falls
+     * below the value. The value must not be NULL.
+     */
+    public static long ceilToGrid(long value, long width, long origin) {
+        return ceilWithStep(value, width - gridRemainder(value, width, origin));
+    }
+
+    /**
+     * Returns {@code value + step} for a positive {@code step}, or {@link Long#MAX_VALUE} when the sum
+     * lies beyond it.
+     */
+    public static long ceilWithStep(long value, long step) {
+        return value > Long.MAX_VALUE - step ? Long.MAX_VALUE : value + step;
+    }
+
+    /**
      * Returns the UTC start of the bucket at a local grid line of a {@code timestamp_floor_utc} grid. A sub-day
      * stride converts with the zone's standard offset. A longer stride starts its bucket at the first instant at
      * which the local wall clock reads the line or later: the line itself on a normal day, the transition when
@@ -285,6 +310,31 @@ public class CommonUtils {
             return localGridLine - tzRules.getStandardOffset();
         }
         return tzRules.getFirstInstantAtOrAfter(localGridLine);
+    }
+
+    /**
+     * Returns the latest point of the grid {@code k * width} at or before {@code value}, or NULL when that
+     * point lies below the smallest non-NULL value, so the result never wraps.
+     */
+    public static long floorToGrid(long value, long width) {
+        return floorWithRemainder(value, Math.floorMod(value, width));
+    }
+
+    /**
+     * Returns the latest point of the grid {@code origin + k * width} at or before {@code value}, or NULL when
+     * that point lies below the smallest non-NULL value. Neither the shift by the origin nor the subtraction
+     * overflows.
+     */
+    public static long floorToGrid(long value, long width, long origin) {
+        return floorWithRemainder(value, gridRemainder(value, width, origin));
+    }
+
+    /**
+     * Returns {@code value - remainder} for a non-negative {@code remainder}, or NULL when the difference lies
+     * below the smallest non-NULL value.
+     */
+    public static long floorWithRemainder(long value, long remainder) {
+        return value < Long.MIN_VALUE + 1 + remainder ? Numbers.LONG_NULL : value - remainder;
     }
 
     /**
@@ -409,6 +459,18 @@ public class CommonUtils {
      * @param year of timestamp
      * @return difference in the days from the start of the year (January 1st) and the first ISO week
      */
+    /**
+     * Returns {@code floorMod(value - origin, width)} without overflowing when the value and the origin lie
+     * further apart than the long range.
+     */
+    public static long gridRemainder(long value, long width, long origin) {
+        final long shifted = value - origin;
+        if (((value ^ origin) & (value ^ shifted)) < 0) {
+            return Math.floorMod(Math.floorMod(value, width) - Math.floorMod(origin, width), width);
+        }
+        return Math.floorMod(shifted, width);
+    }
+
     public static int getIsoYearDayOffset(int year) {
         int dayOfTheWeekOfEndOfPreviousYear = Micros.getDayOfTheWeekOfEndOfYear(year - 1);
         return ((dayOfTheWeekOfEndOfPreviousYear <= 3) ? 0 : 7) - dayOfTheWeekOfEndOfPreviousYear;

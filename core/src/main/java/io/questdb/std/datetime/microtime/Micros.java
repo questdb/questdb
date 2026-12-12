@@ -63,6 +63,11 @@ public final class Micros {
     private static final long[] MIN_MONTH_OF_YEAR_MICROS = new long[12];
     private static final long YEAR_MICROS_LEAP = 366 * DAY_MICROS;
     public static final int EPOCH_YEAR_0 = getYear(0);
+    // the year of the smallest non-NULL value, whose start lies below the long range
+    private static final int MIN_YEAR = getYear(Long.MIN_VALUE + 1);
+    private static final long MIN_YEAR_END = yearMicros(MIN_YEAR + 1, CommonUtils.isLeapYear(MIN_YEAR + 1));
+    // the Monday before the epoch, where the week grid starts
+    private static final long WEEK_ORIGIN = -3 * DAY_MICROS;
 
     private Micros() {
     }
@@ -167,16 +172,11 @@ public final class Micros {
     }
 
     public static long ceilDD(long micros) {
-        int y = getYear(micros);
-        boolean l = CommonUtils.isLeapYear(y);
-        int m = getMonthOfYear(micros, y, l);
-        return yearMicros(y, l)
-                + monthOfYearMicros(m, l)
-                + (getDayOfMonth(micros, y, m, l)) * DAY_MICROS;
+        return CommonUtils.ceilToGrid(micros, DAY_MICROS);
     }
 
     public static long ceilHH(long micros) {
-        return floorHH(micros) + HOUR_MICROS;
+        return CommonUtils.ceilToGrid(micros, HOUR_MICROS);
     }
 
     public static long ceilMC(long micros) {
@@ -184,20 +184,19 @@ public final class Micros {
     }
 
     public static long ceilMI(long micros) {
-        return floorMI(micros) + MINUTE_MICROS;
+        return CommonUtils.ceilToGrid(micros, MINUTE_MICROS);
     }
 
     public static long ceilMM(long micros) {
-        int y = getYear(micros);
-        boolean l = CommonUtils.isLeapYear(y);
-        int m = getMonthOfYear(micros, y, l);
-        return yearMicros(y, l)
-                + monthOfYearMicros(m, l)
-                + (CommonUtils.getDaysPerMonth(m, l)) * DAY_MICROS;
+        final int y = getYear(micros);
+        final boolean l = CommonUtils.isLeapYear(y);
+        final long position = yearPosition(micros, y, l);
+        final int m = monthOfYearPosition(position, l);
+        return CommonUtils.ceilWithStep(micros, (m < 12 ? monthOfYearMicros(m + 1, l) : yearLength(l)) - position);
     }
 
     public static long ceilMS(long micros) {
-        return floorMS(micros) + MILLI_MICROS;
+        return CommonUtils.ceilToGrid(micros, MILLI_MICROS);
     }
 
     public static long ceilNS(long micros) {
@@ -205,19 +204,17 @@ public final class Micros {
     }
 
     public static long ceilSS(long micros) {
-        return floorSS(micros) + SECOND_MICROS;
+        return CommonUtils.ceilToGrid(micros, SECOND_MICROS);
     }
 
     public static long ceilWW(long micros) {
-        return floorWW(micros) + WEEK_MICROS;
+        return CommonUtils.ceilToGrid(micros, WEEK_MICROS, WEEK_ORIGIN);
     }
 
     public static long ceilYYYY(long micros) {
-        int y = getYear(micros);
-        boolean l = CommonUtils.isLeapYear(y);
-        return yearMicros(y, l)
-                + monthOfYearMicros(12, l)
-                + (DAYS_PER_MONTH[11]) * DAY_MICROS;
+        final int y = getYear(micros);
+        final boolean l = CommonUtils.isLeapYear(y);
+        return CommonUtils.ceilWithStep(micros, yearLength(l) - yearPosition(micros, y, l));
     }
 
     public static long endOfYear(int year) {
@@ -234,18 +231,15 @@ public final class Micros {
      * @return given timestamp floored to the first day of the century with time set to 00:00:00.000
      */
     public static long floorCentury(long micros) {
-        int year = getYear(micros);
-        int centuryFirstYear = (((year + 99) / 100) * 100) - 99;
-        boolean leapYear = CommonUtils.isLeapYear(centuryFirstYear);
-        return yearMicros(centuryFirstYear, leapYear);
+        return yearStart(Math.floorDiv(getYear(micros) - 1, 100) * 100 + 1);
     }
 
     public static long floorDD(long micros) {
-        return micros - getTimeMicros(micros);
+        return CommonUtils.floorToGrid(micros, DAY_MICROS);
     }
 
     public static long floorDD(long micros, int stride) {
-        return micros - getTimeMicros(micros, stride);
+        return CommonUtils.floorToGrid(micros, stride * DAY_MICROS);
     }
 
     public static long floorDD(long micros, int stride, long offset) {
@@ -255,7 +249,7 @@ public final class Micros {
         if (micros < offset) {
             return offset;
         }
-        return micros - getTimeMicros(micros, stride, offset);
+        return CommonUtils.floorToGrid(micros, stride * DAY_MICROS, offset);
     }
 
     /**
@@ -268,8 +262,7 @@ public final class Micros {
      * @return given timestamp floored to Monday of the same week and time set to 00:00:00.000Z
      */
     public static long floorDOW(long micros) {
-        long l = previousOrSameDayOfWeek(micros, 1);
-        return floorDD(l);
+        return floorWW(micros);
     }
 
     /**
@@ -282,18 +275,15 @@ public final class Micros {
      * @return given timestamp floored to the first day of the decade with time set to 00:00:00.000
      */
     public static long floorDecade(long micros) {
-        int year = getYear(micros);
-        int decadeFirstYear = (year / 10) * 10;
-        boolean leapYear = CommonUtils.isLeapYear(decadeFirstYear);
-        return yearMicros(decadeFirstYear, leapYear);
+        return yearStart(Math.floorDiv(getYear(micros), 10) * 10);
     }
 
     public static long floorHH(long micros) {
-        return micros - getRemainderMicros(micros, HOUR_MICROS);
+        return CommonUtils.floorToGrid(micros, HOUR_MICROS);
     }
 
     public static long floorHH(long micros, int stride) {
-        return micros - getRemainderMicros(micros, stride * HOUR_MICROS);
+        return CommonUtils.floorToGrid(micros, stride * HOUR_MICROS);
     }
 
     public static long floorHH(long micros, int stride, long offset) {
@@ -303,7 +293,7 @@ public final class Micros {
         if (micros < offset) {
             return offset;
         }
-        return micros - getRemainderMicros(micros - offset, stride * HOUR_MICROS);
+        return CommonUtils.floorToGrid(micros, stride * HOUR_MICROS, offset);
     }
 
     public static long floorMC(long micros) {
@@ -318,7 +308,7 @@ public final class Micros {
      * @return floored value.
      */
     public static long floorMC(long micros, int stride) {
-        return micros - getRemainderMicros(micros, stride);
+        return CommonUtils.floorToGrid(micros, stride);
     }
 
     public static long floorMC(long micros, int stride, long offset) {
@@ -328,15 +318,15 @@ public final class Micros {
         if (micros < offset) {
             return offset;
         }
-        return micros - getRemainderMicros(micros - offset, stride);
+        return CommonUtils.floorToGrid(micros, stride, offset);
     }
 
     public static long floorMI(long micros) {
-        return micros - getRemainderMicros(micros, MINUTE_MICROS);
+        return CommonUtils.floorToGrid(micros, MINUTE_MICROS);
     }
 
     public static long floorMI(long micros, int stride) {
-        return micros - getRemainderMicros(micros, stride * MINUTE_MICROS);
+        return CommonUtils.floorToGrid(micros, stride * MINUTE_MICROS);
     }
 
     public static long floorMI(long micros, int stride, long offset) {
@@ -346,13 +336,14 @@ public final class Micros {
         if (micros < offset) {
             return offset;
         }
-        return micros - getRemainderMicros(micros - offset, stride * MINUTE_MICROS);
+        return CommonUtils.floorToGrid(micros, stride * MINUTE_MICROS, offset);
     }
 
     public static long floorMM(long micros) {
-        int y = getYear(micros);
-        boolean l = CommonUtils.isLeapYear(y);
-        return yearMicros(y, l) + monthOfYearMicros(getMonthOfYear(micros, y, l), l);
+        final int y = getYear(micros);
+        final boolean l = CommonUtils.isLeapYear(y);
+        final long position = yearPosition(micros, y, l);
+        return CommonUtils.floorWithRemainder(micros, position - monthOfYearMicros(monthOfYearPosition(position, l), l));
     }
 
     @SuppressWarnings("unused")
@@ -376,16 +367,16 @@ public final class Micros {
         // positions within the month, so it never builds a bucket start after the value, which could overflow.
         final int offsetYear = getYear(offset);
         final boolean isOffsetLeap = CommonUtils.isLeapYear(offsetYear);
-        final int offsetMonth = getMonthOfYear(offset, offsetYear, isOffsetLeap);
+        final long offsetPosition = yearPosition(offset, offsetYear, isOffsetLeap);
+        final int offsetMonth = monthOfYearPosition(offsetPosition, isOffsetLeap);
         // inlined getDayOfMonth(), as in Nanos.floorMM(long, int, long), where the call measured slower in the
         // TIMESTAMP_NS month floor benchmark
-        final int offsetDay = (int) ((offset - yearMicros(offsetYear, isOffsetLeap)
-                - monthOfYearMicros(offsetMonth, isOffsetLeap)) / DAY_MICROS) + 1;
+        final int offsetDay = (int) ((offsetPosition - monthOfYearMicros(offsetMonth, isOffsetLeap)) / DAY_MICROS) + 1;
         final long offsetTime = getTimeMicros(offset);
         final int year = getYear(micros);
         final boolean isLeap = CommonUtils.isLeapYear(year);
-        final long yearStart = yearMicros(year, isLeap);
-        final int month = getMonthOfYear(micros, year, isLeap);
+        final long position = yearPosition(micros, year, isLeap);
+        final int month = monthOfYearPosition(position, isLeap);
         final long months = 12L * (year - offsetYear) + month - offsetMonth;
         final long monthsPastBucket = months % stride;
         final long monthsToAdd = months - monthsPastBucket;
@@ -393,16 +384,14 @@ public final class Micros {
             return offset;
         }
         if (monthsPastBucket == 0) {
-            final long monthStart = yearStart + monthOfYearMicros(month, isLeap);
+            final long monthPosition = position - monthOfYearMicros(month, isLeap);
             final long bucketInMonth = (Math.min(offsetDay, CommonUtils.getDaysPerMonth(month, isLeap)) - 1)
                     * DAY_MICROS + offsetTime;
-            if (bucketInMonth <= micros - monthStart) {
-                return monthStart + bucketInMonth;
+            if (bucketInMonth <= monthPosition) {
+                return micros - (monthPosition - bucketInMonth);
             }
         } else {
-            final long bucketStart = monthBucketStart(
-                    year, isLeap, yearStart, month - monthsPastBucket, offsetDay, offsetTime
-            );
+            final long bucketStart = monthBucketStart(year, month - monthsPastBucket, offsetDay, offsetTime);
             if (bucketStart <= micros) {
                 return bucketStart;
             }
@@ -410,28 +399,26 @@ public final class Micros {
         if (monthsToAdd == stride) {
             return offset;
         }
-        return monthBucketStart(year, isLeap, yearStart, month - monthsPastBucket - stride, offsetDay, offsetTime);
+        return monthBucketStart(year, month - monthsPastBucket - stride, offsetDay, offsetTime);
     }
 
     public static long floorMM(long micros, int stride) {
         final int y0 = getYear(micros);
         final boolean l0 = CommonUtils.isLeapYear(y0);
-        final int m0 = getMonthOfYear(micros, y0, l0);
+        final int m0 = monthOfYearPosition(yearPosition(micros, y0, l0), l0);
         final long mdiff = 12L * (y0 - EPOCH_YEAR_0) + (m0 - 1);
 
         final long m = Math.floorDiv(mdiff, stride) * stride;
         final int y = EPOCH_YEAR_0 + (int) Math.floorDiv(m, 12);
-        final int mm = Math.floorMod(m, 12);
-        final boolean l = CommonUtils.isLeapYear(y);
-        return yearMicros(y, l) + (mm > 0 ? monthOfYearMicros(mm + 1, l) : 0);
+        return monthStart(y, CommonUtils.isLeapYear(y), Math.floorMod(m, 12) + 1);
     }
 
     public static long floorMS(long micros) {
-        return micros - getRemainderMicros(micros, MILLI_MICROS);
+        return CommonUtils.floorToGrid(micros, MILLI_MICROS);
     }
 
     public static long floorMS(long micros, int stride) {
-        return micros - getRemainderMicros(micros, stride * MILLI_MICROS);
+        return CommonUtils.floorToGrid(micros, stride * MILLI_MICROS);
     }
 
     public static long floorMS(long micros, int stride, long offset) {
@@ -441,7 +428,7 @@ public final class Micros {
         if (micros < offset) {
             return offset;
         }
-        return micros - getRemainderMicros(micros - offset, stride * MILLI_MICROS);
+        return CommonUtils.floorToGrid(micros, stride * MILLI_MICROS, offset);
     }
 
     /**
@@ -454,10 +441,7 @@ public final class Micros {
      * @return given timestamp floored to the first day of the millennia with time set to 00:00:00.000
      */
     public static long floorMillennium(long micros) {
-        int year = getYear(micros);
-        int millenniumFirstYear = (((year + 999) / 1000) * 1000) - 999;
-        boolean leapYear = CommonUtils.isLeapYear(millenniumFirstYear);
-        return yearMicros(millenniumFirstYear, leapYear);
+        return yearStart(Math.floorDiv(getYear(micros) - 1, 1000) * 1000 + 1);
     }
 
     public static long floorNS(long micros) {
@@ -465,8 +449,7 @@ public final class Micros {
     }
 
     public static long floorNS(long micros, int stride) {
-        final long nanos = micros * MICRO_NANOS;
-        return (nanos - getRemainderMicros(nanos, stride)) / MICRO_NANOS;
+        return floorNanosGrid(micros, stride, 0);
     }
 
     public static long floorNS(long micros, int stride, long offset) {
@@ -476,8 +459,7 @@ public final class Micros {
         if (micros < offset) {
             return offset;
         }
-        final long nanos = micros * MICRO_NANOS;
-        return (nanos - getRemainderMicros((micros - offset) * MICRO_NANOS, stride)) / MICRO_NANOS;
+        return floorNanosGrid(micros, stride, offset);
     }
 
     /**
@@ -490,20 +472,19 @@ public final class Micros {
      * @return given timestamp floored to the first day of the quarter with time set to 00:00:00.000Z
      */
     public static long floorQuarter(long micros) {
-        int year = getYear(micros);
-        boolean leapYear = CommonUtils.isLeapYear(year);
-        int monthOfYear = getMonthOfYear(micros, year, leapYear);
-        int q = (monthOfYear - 1) / 3;
-        int month = (3 * q) + 1;
-        return yearMicros(year, leapYear) + monthOfYearMicros(month, leapYear);
+        final int y = getYear(micros);
+        final boolean l = CommonUtils.isLeapYear(y);
+        final long position = yearPosition(micros, y, l);
+        final int quarterMonth = 3 * ((monthOfYearPosition(position, l) - 1) / 3) + 1;
+        return CommonUtils.floorWithRemainder(micros, position - monthOfYearMicros(quarterMonth, l));
     }
 
     public static long floorSS(long micros) {
-        return micros - getRemainderMicros(micros, SECOND_MICROS);
+        return CommonUtils.floorToGrid(micros, SECOND_MICROS);
     }
 
     public static long floorSS(long micros, int stride) {
-        return micros - getRemainderMicros(micros, stride * SECOND_MICROS);
+        return CommonUtils.floorToGrid(micros, stride * SECOND_MICROS);
     }
 
     public static long floorSS(long micros, int stride, long offset) {
@@ -513,7 +494,7 @@ public final class Micros {
         if (micros < offset) {
             return offset;
         }
-        return micros - getRemainderMicros(micros - offset, stride * SECOND_MICROS);
+        return CommonUtils.floorToGrid(micros, stride * SECOND_MICROS, offset);
     }
 
     public static long floorWW(long micros) {
@@ -521,16 +502,7 @@ public final class Micros {
     }
 
     public static long floorWW(long micros, int stride) {
-        // Epoch 1 Jan 1970 is a Thursday.
-        // Shift 3 days to find offset in the week.
-        long weekOffset = (micros + 3 * Micros.DAY_MICROS) % (stride * WEEK_MICROS);
-        if (weekOffset < 0) {
-            // Floor value must be always below or equal to the original value.
-            // If offset is negative, we need to add stride to it so that the result is
-            // Monday before the original value.
-            weekOffset += stride * WEEK_MICROS;
-        }
-        return micros - weekOffset;
+        return CommonUtils.floorToGrid(micros, stride * WEEK_MICROS, WEEK_ORIGIN);
     }
 
     public static long floorWW(long micros, int stride, long offset) {
@@ -540,23 +512,16 @@ public final class Micros {
         if (micros < offset) {
             return offset;
         }
-        long numWeeksToAdd = getWeeksBetween(offset, micros);
-        long modulo = numWeeksToAdd % stride;
-        if (numWeeksToAdd < 1) {
-            return offset;
-        } else {
-            return addWeeks(offset, (int) (numWeeksToAdd - modulo));
-        }
+        return CommonUtils.floorToGrid(micros, stride * WEEK_MICROS, offset);
     }
 
     public static long floorYYYY(long micros) {
         final int y = getYear(micros);
-        return yearMicros(y, CommonUtils.isLeapYear(y));
+        return CommonUtils.floorWithRemainder(micros, yearPosition(micros, y, CommonUtils.isLeapYear(y)));
     }
 
     public static long floorYYYY(long micros, int stride) {
-        final int y = EPOCH_YEAR_0 + Math.floorDiv(getYear(micros) - EPOCH_YEAR_0, stride) * stride;
-        return yearMicros(y, CommonUtils.isLeapYear(y));
+        return yearStart(EPOCH_YEAR_0 + Math.floorDiv(getYear(micros) - EPOCH_YEAR_0, stride) * stride);
     }
 
     @SuppressWarnings("unused")
@@ -578,11 +543,11 @@ public final class Micros {
         // the value.
         final int offsetYear = getYear(offset);
         final boolean isOffsetLeap = CommonUtils.isLeapYear(offsetYear);
-        final int offsetMonth = getMonthOfYear(offset, offsetYear, isOffsetLeap);
+        final long offsetPosition = yearPosition(offset, offsetYear, isOffsetLeap);
+        final int offsetMonth = monthOfYearPosition(offsetPosition, isOffsetLeap);
         // inlined getDayOfMonth(), as in Nanos.floorMM(long, int, long), where the call measured slower in the
         // TIMESTAMP_NS month floor benchmark
-        final int offsetDay = (int) ((offset - yearMicros(offsetYear, isOffsetLeap)
-                - monthOfYearMicros(offsetMonth, isOffsetLeap)) / DAY_MICROS) + 1;
+        final int offsetDay = (int) ((offsetPosition - monthOfYearMicros(offsetMonth, isOffsetLeap)) / DAY_MICROS) + 1;
         final long offsetTime = getTimeMicros(offset);
         final int year = getYear(micros);
         final int years = year - offsetYear;
@@ -593,12 +558,12 @@ public final class Micros {
         }
         if (yearsPastBucket == 0) {
             final boolean isLeap = CommonUtils.isLeapYear(year);
-            final long yearStart = yearMicros(year, isLeap);
+            final long position = yearPosition(micros, year, isLeap);
             final long bucketInYear = monthOfYearMicros(offsetMonth, isLeap)
                     + (Math.min(offsetDay, CommonUtils.getDaysPerMonth(offsetMonth, isLeap)) - 1) * DAY_MICROS
                     + offsetTime;
-            if (bucketInYear <= micros - yearStart) {
-                return yearStart + bucketInYear;
+            if (bucketInYear <= position) {
+                return micros - (position - bucketInYear);
             }
         } else {
             final long bucketStart = yearBucketStart(year - yearsPastBucket, offsetMonth, offsetDay, offsetTime);
@@ -785,22 +750,7 @@ public final class Micros {
      * @return month of year
      */
     public static int getMonthOfYear(long micros, int year, boolean leap) {
-        int i = (int) (((micros - yearMicros(year, leap)) / 1000) >> 10);
-        return leap
-                ? ((i < 182 * 84375)
-                   ? ((i < 91 * 84375)
-                      ? ((i < 31 * 84375) ? 1 : (i < 60 * 84375) ? 2 : 3)
-                      : ((i < 121 * 84375) ? 4 : (i < 152 * 84375) ? 5 : 6))
-                   : ((i < 274 * 84375)
-                      ? ((i < 213 * 84375) ? 7 : (i < 244 * 84375) ? 8 : 9)
-                      : ((i < 305 * 84375) ? 10 : (i < 335 * 84375) ? 11 : 12)))
-                : ((i < 181 * 84375)
-                   ? ((i < 90 * 84375)
-                      ? ((i < 31 * 84375) ? 1 : (i < 59 * 84375) ? 2 : 3)
-                      : ((i < 120 * 84375) ? 4 : (i < 151 * 84375) ? 5 : 6))
-                   : ((i < 273 * 84375)
-                      ? ((i < 212 * 84375) ? 7 : (i < 243 * 84375) ? 8 : 9)
-                      : ((i < 304 * 84375) ? 10 : (i < 334 * 84375) ? 11 : 12)));
+        return monthOfYearPosition(micros - yearMicros(year, leap), leap);
     }
 
     public static long getMonthsBetween(long a, long b) {
@@ -1180,38 +1130,80 @@ public final class Micros {
         return getRemainderMicros(micros, DAY_MICROS);
     }
 
-    private static long getTimeMicros(long micros, int strideDays) {
-        return getRemainderMicros(micros, strideDays * DAY_MICROS);
-    }
-
-    private static long getTimeMicros(long micros, int strideDays, long offset) {
-        return getRemainderMicros(micros - offset, strideDays * DAY_MICROS);
-    }
-
     // Returns the bucket start in the given month of the year; a zero or negative monthOfYear refers to a month
     // of an earlier year. The day is clamped to the last day of a shorter month.
-    private static long monthBucketStart(
-            int year,
-            boolean isLeap,
-            long yearStart,
-            long monthOfYear,
-            int day,
-            long time
-    ) {
+    private static long monthBucketStart(int year, long monthOfYear, int day, long time) {
         if (monthOfYear > 0) {
-            final int month = (int) monthOfYear;
-            return yearStart + monthOfYearMicros(month, isLeap)
-                    + (Math.min(day, CommonUtils.getDaysPerMonth(month, isLeap)) - 1) * DAY_MICROS + time;
+            return yearBucketStart(year, (int) monthOfYear, day, time);
         }
         final long monthIndex = 12L * year + monthOfYear - 1;
         final int bucketYear = (int) Math.floorDiv(monthIndex, 12);
-        final int bucketMonth = (int) Math.floorMod(monthIndex, 12) + 1;
-        return toMicros(bucketYear, CommonUtils.isLeapYear(bucketYear), bucketMonth, day) + time;
+        return yearBucketStart(bucketYear, (int) Math.floorMod(monthIndex, 12) + 1, day, time);
     }
 
-    // Returns the start of the bucket in the given year, with the day clamped to the length of the month.
+    // Returns the start of the bucket in the given year, with the day clamped to the length of the month. The
+    // callers' buckets start at or after the origin, so the sum is in range even when the start of MIN_YEAR,
+    // which lies below the long range, wraps.
     private static long yearBucketStart(int year, int month, int day, long time) {
-        return toMicros(year, CommonUtils.isLeapYear(year), month, day) + time;
+        final boolean isLeap = CommonUtils.isLeapYear(year);
+        final long yearStart = year != MIN_YEAR ? yearMicros(year, isLeap) : MIN_YEAR_END - yearLength(isLeap);
+        return yearStart + monthOfYearMicros(month, isLeap)
+                + (Math.min(day, CommonUtils.getDaysPerMonth(month, isLeap)) - 1) * DAY_MICROS + time;
+    }
+
+    // Returns floorMod(micros - origin, stride nanoseconds) in nanoseconds removed from the value, rounding the
+    // nanosecond result toward zero as the division of the nanosecond floor by MICRO_NANOS does.
+    private static long floorNanosGrid(long micros, int stride, long origin) {
+        final long nanosRemainder = Math.floorMod(CommonUtils.gridRemainder(micros, stride, origin) * MICRO_NANOS, stride);
+        final long remainder = nanosRemainder / MICRO_NANOS;
+        return CommonUtils.floorWithRemainder(
+                micros,
+                nanosRemainder % MICRO_NANOS != 0 && micros > remainder ? remainder + 1 : remainder
+        );
+    }
+
+    private static int monthOfYearPosition(long position, boolean leap) {
+        final int i = (int) ((position / 1000) >> 10);
+        return leap
+                ? ((i < 182 * 84375)
+                   ? ((i < 91 * 84375)
+                      ? ((i < 31 * 84375) ? 1 : (i < 60 * 84375) ? 2 : 3)
+                      : ((i < 121 * 84375) ? 4 : (i < 152 * 84375) ? 5 : 6))
+                   : ((i < 274 * 84375)
+                      ? ((i < 213 * 84375) ? 7 : (i < 244 * 84375) ? 8 : 9)
+                      : ((i < 305 * 84375) ? 10 : (i < 335 * 84375) ? 11 : 12)))
+                : ((i < 181 * 84375)
+                   ? ((i < 90 * 84375)
+                      ? ((i < 31 * 84375) ? 1 : (i < 59 * 84375) ? 2 : 3)
+                      : ((i < 120 * 84375) ? 4 : (i < 151 * 84375) ? 5 : 6))
+                   : ((i < 273 * 84375)
+                      ? ((i < 212 * 84375) ? 7 : (i < 243 * 84375) ? 8 : 9)
+                      : ((i < 304 * 84375) ? 10 : (i < 334 * 84375) ? 11 : 12)));
+    }
+
+    // Returns the start of the month, or NULL when it lies below the smallest non-NULL value.
+    private static long monthStart(int year, boolean leap, int month) {
+        if (year > MIN_YEAR) {
+            return yearMicros(year, leap) + monthOfYearMicros(month, leap);
+        }
+        if (year < MIN_YEAR) {
+            return Numbers.LONG_NULL;
+        }
+        return CommonUtils.floorWithRemainder(MIN_YEAR_END, yearLength(leap) - monthOfYearMicros(month, leap));
+    }
+
+    private static long yearLength(boolean leap) {
+        return leap ? YEAR_MICROS_LEAP : YEAR_MICROS_NONLEAP;
+    }
+
+    // Returns the position of the value in its year. The start of MIN_YEAR lies below the long range, so there
+    // the position counts back from the end of the year.
+    private static long yearPosition(long micros, int year, boolean leap) {
+        return year != MIN_YEAR ? micros - yearMicros(year, leap) : micros - MIN_YEAR_END + yearLength(leap);
+    }
+
+    private static long yearStart(int year) {
+        return monthStart(year, CommonUtils.isLeapYear(year), 1);
     }
 
     static {

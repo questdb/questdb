@@ -472,6 +472,35 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         return new RuntimeConstDstGapAwareFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, timezoneFunc, timezonePos, timestampType);
     }
 
+    // Floors the timestamp on the local grid of a fixed time zone offset. A local time below the long range floors
+    // to NULL, and one above it floors as the largest value does. The UTC result of a local floor that lies below
+    // the smallest non-NULL value is NULL, and one beyond the largest value is the largest value.
+    private static long floorAtFixedOffset(
+            long timestamp,
+            long tzOffset,
+            TimestampDriver.TimestampFloorWithOffsetMethod floorFunc,
+            int stride,
+            long effectiveOffset,
+            boolean returnUtc
+    ) {
+        long local = timestamp + tzOffset;
+        if (((timestamp ^ local) & (tzOffset ^ local)) < 0 || local == Numbers.LONG_NULL) {
+            if (tzOffset < 0) {
+                return Numbers.LONG_NULL;
+            }
+            local = Long.MAX_VALUE;
+        }
+        final long result = floorFunc.floor(local, stride, effectiveOffset);
+        if (!returnUtc || result == Numbers.LONG_NULL) {
+            return result;
+        }
+        final long utc = result - tzOffset;
+        if (((result ^ tzOffset) & (result ^ utc)) < 0 || utc == Numbers.LONG_NULL) {
+            return tzOffset > 0 ? Numbers.LONG_NULL : Long.MAX_VALUE;
+        }
+        return utc;
+    }
+
     private static boolean floorPreimageShifted(
             Interval io,
             TimestampDriver timestampDriver,
@@ -527,14 +556,18 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
     // that falls in a spring-forward gap back to the previous line.
     private static long floorWithTz(long timestamp, TimeZoneRules tzRules, TimestampDriver.TimestampFloorWithOffsetMethod floorFunc, int stride, long effectiveOffset, boolean returnUtc, char unit) {
         if (returnUtc) {
-            final long local = CommonUtils.floorUtcToLocal(tzRules, timestamp, unit);
-            return CommonUtils.floorLocalToUtc(tzRules, floorFunc.floor(local, stride, effectiveOffset), unit);
+            if (CommonUtils.isSubDayUnit(unit)) {
+                // a sub-day stride converts both ways with the standard offset
+                return floorAtFixedOffset(timestamp, tzRules.getStandardOffset(), floorFunc, stride, effectiveOffset, true);
+            }
+            final long local = floorFunc.floor(CommonUtils.floorUtcToLocal(tzRules, timestamp, unit), stride, effectiveOffset);
+            return local != Numbers.LONG_NULL ? CommonUtils.floorLocalToUtc(tzRules, local, unit) : Numbers.LONG_NULL;
         }
         if (!CommonUtils.isSubDayUnit(unit)) {
             return floorFunc.floor(CommonUtils.floorUtcToLocal(tzRules, timestamp, unit), stride, effectiveOffset);
         }
-        final long result = floorFunc.floor(timestamp + tzRules.getOffset(timestamp), stride, effectiveOffset);
-        final long gapDuration = tzRules.getDstGapOffset(result);
+        final long result = floorAtFixedOffset(timestamp, tzRules.getOffset(timestamp), floorFunc, stride, effectiveOffset, false);
+        final long gapDuration = result != Numbers.LONG_NULL ? tzRules.getDstGapOffset(result) : 0;
         return gapDuration != 0 ? floorFunc.floor(result - gapDuration, stride, effectiveOffset) : result;
     }
 
@@ -715,7 +748,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                 return cachedResult;
             }
             if (timestamp != Numbers.LONG_NULL) {
-                return bucketWidth > 0
+                return isCacheable(timestamp)
                         ? floorUtcAndCache(timestamp, tzRules, effectiveOffset, unit)
                         : floorWithTz(timestamp, tzRules, floorFunc, stride, effectiveOffset, returnUtc, unit);
             }
@@ -807,9 +840,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         public final long getTimestamp(Record rec) {
             final long timestamp = tsFunc.getTimestamp(rec);
             if (timestamp != Numbers.LONG_NULL) {
-                final long localTimestamp = timestamp + tzOffset;
-                long result = floorFunc.floor(localTimestamp, stride, effectiveOffset);
-                return returnUtc ? result - tzOffset : result;
+                return floorAtFixedOffset(timestamp, tzOffset, floorFunc, stride, effectiveOffset, returnUtc);
             }
             return Numbers.LONG_NULL;
         }
@@ -903,7 +934,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                 return cachedResult;
             }
             if (timestamp != Numbers.LONG_NULL) {
-                return bucketWidth > 0
+                return isCacheable(timestamp)
                         ? floorUtcAndCache(timestamp, tzRules, effectiveOffset, unit)
                         : floorWithTz(timestamp, tzRules, floorFunc, stride, effectiveOffset, returnUtc, unit);
             }
@@ -1012,9 +1043,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                 if (tzRules != null) {
                     return floorWithTz(timestamp, tzRules, floorFunc, stride, effectiveOffset, returnUtc, unit);
                 }
-                final long localTimestamp = timestamp + tzOffset;
-                long result = floorFunc.floor(localTimestamp, stride, effectiveOffset);
-                return returnUtc ? result - tzOffset : result;
+                return floorAtFixedOffset(timestamp, tzOffset, floorFunc, stride, effectiveOffset, returnUtc);
             }
             return Numbers.LONG_NULL;
         }
@@ -1137,9 +1166,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                 if (tzRules != null) {
                     return floorWithTz(timestamp, tzRules, floorFunc, stride, effectiveOffset, returnUtc, unit);
                 }
-                final long localTimestamp = timestamp + tzOffset;
-                long result = floorFunc.floor(localTimestamp, stride, effectiveOffset);
-                return returnUtc ? result - tzOffset : result;
+                return floorAtFixedOffset(timestamp, tzOffset, floorFunc, stride, effectiveOffset, returnUtc);
             }
             return Numbers.LONG_NULL;
         }
@@ -1344,9 +1371,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         public final long getTimestamp(Record rec) {
             final long timestamp = tsFunc.getTimestamp(rec);
             if (timestamp != Numbers.LONG_NULL) {
-                final long localTimestamp = timestamp + tzOffset;
-                long result = floorFunc.floor(localTimestamp, stride, effectiveOffset);
-                return returnUtc ? result - tzOffset : result;
+                return floorAtFixedOffset(timestamp, tzOffset, floorFunc, stride, effectiveOffset, returnUtc);
             }
             return Numbers.LONG_NULL;
         }
@@ -1451,9 +1476,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                 if (tzRules != null) {
                     return floorWithTz(timestamp, tzRules, floorFunc, stride, effectiveOffset, returnUtc, unit);
                 }
-                final long localTimestamp = timestamp + tzOffset;
-                long result = floorFunc.floor(localTimestamp, stride, effectiveOffset);
-                return returnUtc ? result - tzOffset : result;
+                return floorAtFixedOffset(timestamp, tzOffset, floorFunc, stride, effectiveOffset, returnUtc);
             }
             return Numbers.LONG_NULL;
         }

@@ -657,11 +657,15 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
                     "(1, '2024-06-15T12:00:00.000000000Z')," +
                     "(2, '2261-12-31T08:00:00.000000000Z');");
             // the '2262-04-11' bound sits within one day of the nano domain max (2262-04-11T23:47:16Z),
-            // so rounding it up to the next day overflows; both rows satisfy the predicate, so a
-            // wrapped interval must not drop them
+            // so the next day starts past the max and every timestamp floors to the bound or below
             assertQuery("SELECT * FROM tn WHERE date_trunc('day', ts) <= '2262-04-11'")
                     .timestamp("ts")
-                    .withPlanContaining("Frame forward scan on: tn")
+                    .withPlan("""
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: tn
+                                  intervals: [("MIN","MAX")]
+                            """)
                     .returns("""
                             price\tts
                             1.0\t2024-06-15T12:00:00.000000000Z
@@ -674,11 +678,12 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     public void testDateTruncDayOverflowLower() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
-            // a bound a hair below the type maximum overflows the floor inverse; it must fall
-            // back to a row filter rather than prune with a wrapped interval
+            // no day starts between a bound a hair below the type maximum and the maximum
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) >= 9223372036854775806")
                     .timestamp("timestamp")
-                    .withPlanContaining("Frame forward scan on: trades")
+                    .withPlan("""
+                            Empty table
+                            """)
                     .returns("price\ttimestamp\n");
         });
     }
@@ -687,10 +692,15 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     public void testDateTruncDayOverflowUpper() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
-            // the predicate is true for every row; a wrapped inverse must not silently drop them
+            // every day starts below a bound a hair below the type maximum
             assertQuery("SELECT * FROM trades WHERE date_trunc('day', timestamp) < 9223372036854775806")
                     .timestamp("timestamp")
-                    .withPlanContaining("Frame forward scan on: trades")
+                    .withPlan("""
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: trades
+                                  intervals: [("MIN","MAX")]
+                            """)
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -707,7 +717,12 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
             createTrades();
             assertQuery("SELECT * FROM trades WHERE date_trunc('month', timestamp) < 9223372036854775806")
                     .timestamp("timestamp")
-                    .withPlanContaining("Frame forward scan on: trades")
+                    .withPlan("""
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: trades
+                                  intervals: [("MIN","MAX")]
+                            """)
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
@@ -1702,16 +1717,15 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
     public void testTimestampCeilNearMaxBound() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
-            // ceil rounds the top partial bucket past the domain max, wrapping to a low value that an
-            // open lower bound matches; the end reaches the top bucket, so every timestamp matches and
-            // the predicate leaves no row filter
+            // the ceiling of the top partial bucket saturates at the domain max, above the bound, so the
+            // interval stops below that bucket and the predicate leaves no row filter
             assertQuery("SELECT * FROM trades WHERE timestamp_ceil('d', timestamp) <= 9223372036854775806")
                     .timestamp("timestamp")
                     .withPlan("""
                             PageFrame
                                 Row forward scan
                                 Interval forward scan on: trades
-                                  intervals: [("MIN","MAX")]
+                                  intervals: [("MIN","294247-01-09T23:59:59.999999Z")]
                             """)
                     .returns("""
                             price\ttimestamp

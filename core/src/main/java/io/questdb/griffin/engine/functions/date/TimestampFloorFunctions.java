@@ -157,18 +157,18 @@ final class TimestampFloorFunctions {
             long hi = io.getHi();
             if (lo != Numbers.LONG_NULL && floor.floor(lo) != lo) {
                 final long c = ceil.ceil(lo);
-                if (c < lo) {
-                    return NONE;
+                if (c == Long.MAX_VALUE) {
+                    // the ceiling saturates: no bucket starts at or after lo
+                    io.of(Long.MAX_VALUE, Numbers.LONG_NULL);
+                    return EXACT;
                 }
                 lo = c;
             }
             if (hi != Long.MAX_VALUE) {
-                // ceil is the identity for the smallest unit (us/ns), where the bucket is one tick
+                // ceil is the identity for the smallest unit (us/ns), where the bucket is one tick, and
+                // saturates when hi lies in the bucket that reaches past the largest value
                 final long c = ceil.ceil(hi);
-                if (c < hi) {
-                    return NONE;
-                }
-                hi = c == hi ? hi : c - 1;
+                hi = c == hi || c == Long.MAX_VALUE ? c : c - 1;
             }
             io.of(lo, hi);
             return EXACT;

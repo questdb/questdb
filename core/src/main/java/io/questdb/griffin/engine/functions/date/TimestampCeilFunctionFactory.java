@@ -205,38 +205,26 @@ public class TimestampCeilFunctionFactory implements FunctionFactory, MonotonicT
             }
             final long lo = io.getLo();
             final long hi = io.getHi();
-            // ceil rounds the top bucket, [topFloor, Long.MAX_VALUE], past the domain max, wrapping to
-            // wrappedCeil near Long.MIN_VALUE, and that bucket matches whenever the interval holds wrappedCeil
-            final long topFloor = Math.floorDiv(Long.MAX_VALUE, fixedSize) * fixedSize;
-            final long wrappedCeil = topFloor + fixedSize;
-            final boolean isTopBucketMatched = wrappedCeil != Numbers.LONG_NULL
-                    && (lo == Numbers.LONG_NULL || lo <= wrappedCeil)
-                    && wrappedCeil <= hi;
             long invertedLo = Numbers.LONG_NULL;
             if (lo != Numbers.LONG_NULL) {
+                // a bucket start below the long range lets every value through
                 final long ql = Numbers.ceilDiv(lo, fixedSize) - 1;
-                if (mulOverflows(ql, fixedSize)) {
-                    return NONE;
+                if (!mulOverflows(ql, fixedSize)) {
+                    invertedLo = ql * fixedSize;
                 }
-                invertedLo = ql * fixedSize;
             }
-            if (isTopBucketMatched) {
-                // the rest of the preimage reaches the top bucket only when hi does
-                if (hi < topFloor) {
-                    return NONE;
-                }
+            if (hi == Long.MAX_VALUE) {
+                // the ceiling of the top bucket saturates at Long.MAX_VALUE, which only an unbounded hi holds
                 io.of(invertedLo, Long.MAX_VALUE);
                 return EXACT;
             }
             final long qh = Math.floorDiv(hi, fixedSize);
-            if (mulOverflows(qh, fixedSize)) {
-                return NONE;
+            if (mulOverflows(qh, fixedSize) || qh * fixedSize == Long.MIN_VALUE) {
+                // every ceiling exceeds hi
+                io.of(Long.MAX_VALUE, Numbers.LONG_NULL);
+                return EXACT;
             }
-            final long prod = qh * fixedSize;
-            if (prod == Long.MIN_VALUE) {
-                return NONE;
-            }
-            io.of(invertedLo, prod - 1);
+            io.of(invertedLo, qh * fixedSize - 1);
             return EXACT;
         }
     }

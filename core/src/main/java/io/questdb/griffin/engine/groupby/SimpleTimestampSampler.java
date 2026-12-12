@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.groupby;
 
+import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 
@@ -80,12 +81,7 @@ public class SimpleTimestampSampler implements TimestampSampler {
 
     @Override
     public long round(long value) {
-        final long delta = value - start;
-        long q = delta / bucket;
-        if (delta < 0 && q * bucket != delta) {
-            q = q - 1;
-        }
-        return start + q * bucket;
+        return CommonUtils.floorToGrid(value, bucket, start);
     }
 
     @Override

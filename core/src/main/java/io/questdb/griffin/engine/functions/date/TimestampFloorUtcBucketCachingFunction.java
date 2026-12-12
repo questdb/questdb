@@ -66,6 +66,10 @@ import org.jetbrains.annotations.TestOnly;
 abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
     // zero when the function does not cache buckets
     protected final long bucketWidth;
+    // The cache adds time zone offsets and bucket widths without overflow checks, so timestamps
+    // outside (cacheableLo, cacheableHi) floor the uncached way.
+    private final long cacheableHi;
+    private final long cacheableLo;
     // Two consecutive misses closer than this to each other tell that several rows are likely
     // to share a bucket. Storing a bucket makes the next range check wait for this row's
     // division, which slows down sparse and unordered timestamps, so only then it pays off.
@@ -95,7 +99,10 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
         // Zeroing the width also rules out the one bucket that a zero distance would still let
         // the function store: isNearLastMiss() takes a first miss at timestamp 0 for a near
         // one, because the distance to the initial lastMissTimestamp overflows.
-        this.bucketWidth = nearMissDistance > 0 ? width : 0;
+        this.bucketWidth = nearMissDistance > 0 && width <= Long.MAX_VALUE / 8 ? width : 0;
+        final long margin = 2 * (bucketWidth + timestampDriver.fromDays(1));
+        this.cacheableLo = bucketWidth > 0 ? Long.MIN_VALUE + margin : Long.MAX_VALUE;
+        this.cacheableHi = bucketWidth > 0 ? Long.MAX_VALUE - margin : Long.MIN_VALUE;
     }
 
     @Override
@@ -106,7 +113,7 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
 
     /**
      * Floors the timestamp the way timestamp_floor_utc() does for a named time zone and caches
-     * the bucket. The caller must check that {@link #bucketWidth} is positive.
+     * the bucket. The caller must check that {@link #isCacheable(long)} holds.
      */
     protected final long floorUtcAndCache(long timestamp, TimeZoneRules tzRules, long effectiveOffset, char unit) {
         final boolean isNearLastMiss = isNearLastMiss(timestamp);
@@ -209,8 +216,15 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
             // the floor clamps timestamps below a non-epoch origin to the origin
             return effectiveOffset;
         }
-        final long remainder = (timestamp - effectiveOffset) % bucketWidth;
-        return timestamp - (remainder < 0 ? remainder + bucketWidth : remainder);
+        return timestamp - CommonUtils.gridRemainder(timestamp, bucketWidth, effectiveOffset);
+    }
+
+    /**
+     * Whether {@link #floorUtcAndCache} floors the timestamp: the function caches buckets and
+     * the timestamp lies far enough from the ends of the long range.
+     */
+    protected final boolean isCacheable(long timestamp) {
+        return timestamp > cacheableLo && timestamp < cacheableHi;
     }
 
     private boolean isNearLastMiss(long timestamp) {
