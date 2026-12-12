@@ -8679,6 +8679,32 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateralUnstableTermStaysBelowStep() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x::INT id, (x % 5)::INT k FROM long_sequence(50))");
+            execute("CREATE TABLE u AS (SELECT (x % 3)::INT k FROM long_sequence(9))");
+            // each term reads the outer id, which no equality maps, so decorrelation would lift a stable one above the
+            // step, where the ON condition and the projection over the join each compute it
+            final String[][] cases = {
+                    {"SELECT t.id, lat.v FROM t LEFT JOIN LATERAL (SELECT u.k w, u.k + t.id + rnd_int(1, 100, 0) v FROM u WHERE u.k = t.k) lat ON lat.v > 60", "rnd_int("},
+                    {"SELECT t.id, lat.v FROM t LEFT JOIN LATERAL (SELECT u.k w, dateadd('s', t.id, systimestamp()) v FROM u WHERE u.k = t.k) lat ON lat.v IS NOT NULL", "systimestamp()"},
+                    {"SELECT t.id, lat.w FROM t LEFT JOIN LATERAL (SELECT u.k w FROM u WHERE u.k = t.k AND rnd_int(0, 9, 0) < t.id) lat ON true", "rnd_int("},
+                    {"SELECT t.id, lat.w FROM t LEFT JOIN LATERAL (SELECT u.k w FROM u WHERE u.k = t.k AND systimestamp() > dateadd('s', t.id, '2020-01-01')) lat ON true", "systimestamp()"},
+            };
+            for (String[] c : cases) {
+                printSql("EXPLAIN " + c[0]);
+                final String plan = sink.toString();
+                Assert.assertEquals(plan, 1, countOccurrences(plan, c[1]));
+                Assert.assertTrue(plan, plan.indexOf(c[1]) > plan.indexOf("Hash\n"));
+                Assert.assertTrue(plan, plan.indexOf("__qdb_outer_ref__0.__qdb_outer_ref__0_id", plan.indexOf("Hash\n")) > 0);
+            }
+            // the stable counterpart of the first term moves above the step
+            printSql("EXPLAIN SELECT t.id, lat.w FROM t LEFT JOIN LATERAL (SELECT u.k w FROM u WHERE u.k = t.k AND u.k + 3 < t.id) lat ON true");
+            Assert.assertEquals(sink.toString(), 0, countOccurrences(sink.toString(), "__qdb_outer_ref__0_id"));
+        });
+    }
+
+    @Test
     public void testLateralSetOperationKeepsSymbolOuterColumn() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (id INT, s SYMBOL)");

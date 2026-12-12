@@ -235,6 +235,21 @@ final class ScalarCompensation implements Mutable {
         }
     }
 
+    /**
+     * True when an expression of the projection, a hidden one included, may yield another value at each evaluation,
+     * see {@link #isUnstable}. Its callers restore none of the projection's values over the join when one does,
+     * which is correct for any projection, so they need not tell the visible columns apart.
+     */
+    private static boolean hasUnstableExpression(ProjectPlan project) {
+        final ObjList<BoundExpression> expressions = project.getExpressions();
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            if (isUnstable(expressions.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isIntegerConstant(BoundExpression expression) {
         if (!(expression instanceof ConstantExpression constant)) {
             return false;
@@ -1066,15 +1081,12 @@ final class ScalarCompensation implements Mutable {
                 || input.isKeyed() || !isTrue(input.getOnResidual()))) {
             return null;
         }
+        if (hasUnstableExpression(project)) {
+            return null;
+        }
         boolean hasCount = false;
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            if (project.getOutput().isVisible(i)) {
-                final BoundExpression expression = project.getExpressions().getQuick(i);
-                if (isUnstable(expression)) {
-                    return null;
-                }
-                hasCount |= readsAggregateOf(expression, aggregate, EmptyGroupValue.ZERO);
-            }
+            hasCount |= project.getOutput().isVisible(i) && readsAggregateOf(project.getExpressions().getQuick(i), aggregate, EmptyGroupValue.ZERO);
         }
         if (!hasCount) {
             return null;
@@ -1187,7 +1199,8 @@ final class ScalarCompensation implements Mutable {
     /**
      * True when restoring the values of the step's scalar body over the join, see {@link #compensateStep}, would
      * evaluate an expression that may yield another value at each evaluation, see {@link #isUnstable}, more than once
-     * per row: the projection over the join recomputes each column of the body's top projection, and a LEFT step
+     * per row: the projection over the join recomputes each visible column of the body's top projection, which this
+     * checks with its hidden columns, see {@link #hasUnstableExpression}, and a LEFT step
      * guards each restored value with its ON condition and the bounds of the body's LIMIT. The body then restores its
      * own values, see {@link #compensateBlock}, which the step and its consumers read as columns.
      */
@@ -1199,14 +1212,7 @@ final class ScalarCompensation implements Mutable {
             return true;
         }
         final ProjectPlan project = topProjection(limit != null ? limit.getChild() : body);
-        if (project != null) {
-            for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-                if (project.getOutput().isVisible(i) && isUnstable(project.getExpressions().getQuick(i))) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return project != null && hasUnstableExpression(project);
     }
 
     /**
