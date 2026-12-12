@@ -24,13 +24,27 @@
 
 package io.questdb.test.griffin.engine.functions.date;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.FunctionFactoryCache;
+import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.SqlException;
-import io.questdb.test.AbstractCairoTest;
+import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
+import io.questdb.griffin.engine.functions.date.TimestampCeilFunctionFactory;
+import io.questdb.std.Interval;
+import io.questdb.std.Numbers;
+import io.questdb.test.griffin.BaseFunctionFactoryTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-public class TimestampCeilFloorFunctionFactoryTest extends AbstractCairoTest {
+public class TimestampCeilFloorFunctionFactoryTest extends BaseFunctionFactoryTest {
+    private static final long MAX = Long.MAX_VALUE;
+    private static final long NULL = Numbers.LONG_NULL;
+
     @Test
     public void testCeilInvalidKind() throws Exception {
         assertMemoryLeak(() -> {
@@ -39,6 +53,29 @@ public class TimestampCeilFloorFunctionFactoryTest extends AbstractCairoTest {
             } catch (SqlException e) {
                 Assert.assertEquals(22, e.getPosition());
                 TestUtils.assertContains(e.getFlyweightMessage(), "invalid unit 'o'");
+            }
+        });
+    }
+
+    @Test
+    public void testCeilInvertsTheWrappingTopBucket() throws Exception {
+        assertMemoryLeak(() -> {
+            // ceil(t) = floor(t) + S. The top bucket [topFloor, MAX], topFloor = floor(MAX / S) * S, rounds past MAX and
+            // wraps to wrapped = topFloor + S - 2^64, less than one bucket above Long.MIN_VALUE; the lowest whole bucket starts at
+            // -topFloor.
+            // micros 'd': S = 86_400_000_000, topFloor = 106_751_991 * S
+            assertCeilTopBucket(ColumnType.TIMESTAMP_MICRO, 'd', 86_400_000_000L, 9_223_372_022_400_000_000L, -9_223_371_964_909_551_616L);
+            // micros 'h': S = 3_600_000_000, topFloor = 2_562_047_788 * S
+            assertCeilTopBucket(ColumnType.TIMESTAMP_MICRO, 'h', 3_600_000_000L, 9_223_372_036_800_000_000L, -9_223_372_033_309_551_616L);
+            // nanos 'm': S = 60_000_000_000, topFloor = 153_722_867 * S
+            assertCeilTopBucket(ColumnType.TIMESTAMP_NANO, 'm', 60_000_000_000L, 9_223_372_020_000_000_000L, -9_223_371_993_709_551_616L);
+
+            // weeks start on Mondays, not at multiples of their width from the epoch, so no interval inverts them
+            try (Function ceil = parseCeil(ColumnType.TIMESTAMP_MICRO, 'w')) {
+                final MonotonicTimestampFunction monotonic = (MonotonicTimestampFunction) ceil;
+                for (long[] bounds : new long[][]{{NULL, MAX}, {0, MAX}, {NULL, 0}, {-9_223_371_705_709_551_616L, MAX}}) {
+                    Assert.assertEquals(MonotonicTimestampFunction.NONE, monotonic.invertTimestampInterval(new Interval(bounds[0], bounds[1])));
+                }
             }
         });
     }
@@ -220,5 +257,72 @@ public class TimestampCeilFloorFunctionFactoryTest extends AbstractCairoTest {
                     .returns("ts\tf_micro\tf_milli\tf_second\tf_minute\tf_hour\tf_day\tf_week\n" +
                             "2016-02-10T16:18:22.862145123Z\t2016-02-10T16:18:22.862140000Z\t2016-02-10T16:18:22.850000000Z\t2016-02-10T16:18:20.000000000Z\t2016-02-10T16:15:00.000000000Z\t2016-02-10T15:00:00.000000000Z\t2016-02-09T00:00:00.000000000Z\t2016-02-08T00:00:00.000000000Z\n");
         });
+    }
+
+    private static void assertCeilInvert(
+            Function ceil,
+            long lo,
+            long hi,
+            int expectedGrade,
+            long expectedLo,
+            long expectedHi,
+            long[] probes
+    ) {
+        final Interval interval = new Interval(lo, hi);
+        final int grade = ((MonotonicTimestampFunction) ceil).invertTimestampInterval(interval);
+        final String bounds = "[" + lo + ", " + hi + "]";
+        Assert.assertEquals(bounds, expectedGrade, grade);
+        if (grade == MonotonicTimestampFunction.NONE) {
+            return;
+        }
+        Assert.assertEquals(bounds, expectedLo, interval.getLo());
+        Assert.assertEquals(bounds, expectedHi, interval.getHi());
+        final ProbeRecord record = new ProbeRecord();
+        for (long t : probes) {
+            record.value = t;
+            final long value = ceil.getTimestamp(record);
+            final boolean isMatched = value != NULL && (lo == NULL || value >= lo) && value <= hi;
+            final boolean isInverted = (expectedLo == NULL || t >= expectedLo) && t <= expectedHi;
+            Assert.assertEquals(bounds + " at " + t, isMatched, isInverted);
+        }
+    }
+
+    private static void assertCeilTopBucket(int timestampType, char unit, long width, long topFloor, long wrapped) throws SqlException {
+        final long lowestFloor = -topFloor;
+        // the function's own ceiling decides each probe; the probes stay above Long.MIN_VALUE's calendar year, where
+        // the day ceiling stops adding whole days
+        final long[] probes = {-width - 1, -width, -1, 0, 1, topFloor - width, topFloor - 1, topFloor, MAX - 1, MAX};
+        try (Function ceil = parseCeil(timestampType, unit)) {
+            // the interval holds the wrapped ceiling of the top bucket and reaches up to it
+            assertCeilInvert(ceil, wrapped, MAX, MonotonicTimestampFunction.EXACT, lowestFloor, MAX, probes);
+            assertCeilInvert(ceil, NULL, MAX, MonotonicTimestampFunction.EXACT, NULL, MAX, probes);
+            assertCeilInvert(ceil, NULL, topFloor, MonotonicTimestampFunction.EXACT, NULL, MAX, probes);
+            // the interval holds the wrapped ceiling but stops below the top bucket: two disjoint ranges
+            assertCeilInvert(ceil, NULL, topFloor - 1, MonotonicTimestampFunction.NONE, 0, 0, probes);
+            assertCeilInvert(ceil, wrapped, topFloor - 1, MonotonicTimestampFunction.NONE, 0, 0, probes);
+            // the interval misses the wrapped ceiling, which leaves the top bucket out
+            assertCeilInvert(ceil, wrapped + 1, MAX, MonotonicTimestampFunction.EXACT, lowestFloor, topFloor - 1, probes);
+            assertCeilInvert(ceil, NULL, wrapped - 1, MonotonicTimestampFunction.EXACT, NULL, lowestFloor - 1, probes);
+            // away from both ends the preimage of [0, MAX] starts a bucket below 0, whose ceiling is 0
+            assertCeilInvert(ceil, 0, MAX, MonotonicTimestampFunction.EXACT, -width, topFloor - 1, probes);
+        }
+    }
+
+    private static Function parseCeil(int timestampType, char unit) throws SqlException {
+        functions.clear();
+        functions.add(new TimestampCeilFunctionFactory());
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        metadata.add(new TableColumnMetadata("ts", timestampType));
+        final FunctionParser functionParser = new FunctionParser(configuration, new FunctionFactoryCache(configuration, functions));
+        return parseFunction("timestamp_ceil('" + unit + "', ts)", metadata, functionParser);
+    }
+
+    private static class ProbeRecord implements Record {
+        private long value;
+
+        @Override
+        public long getTimestamp(int col) {
+            return value;
+        }
     }
 }

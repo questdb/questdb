@@ -203,22 +203,31 @@ public class TimestampCeilFunctionFactory implements FunctionFactory, MonotonicT
             if (fixedSize <= 0) {
                 return NONE;
             }
-            long lo = io.getLo();
-            long hi = io.getHi();
+            final long lo = io.getLo();
+            final long hi = io.getHi();
+            // ceil rounds the top bucket, [topFloor, Long.MAX_VALUE], past the domain max, wrapping to
+            // wrappedCeil near Long.MIN_VALUE, and that bucket matches whenever the interval holds wrappedCeil
+            final long topFloor = Math.floorDiv(Long.MAX_VALUE, fixedSize) * fixedSize;
+            final long wrappedCeil = topFloor + fixedSize;
+            final boolean isTopBucketMatched = wrappedCeil != Numbers.LONG_NULL
+                    && (lo == Numbers.LONG_NULL || lo <= wrappedCeil)
+                    && wrappedCeil <= hi;
+            long invertedLo = Numbers.LONG_NULL;
             if (lo != Numbers.LONG_NULL) {
                 final long ql = Numbers.ceilDiv(lo, fixedSize) - 1;
                 if (mulOverflows(ql, fixedSize)) {
                     return NONE;
                 }
-                lo = ql * fixedSize;
-            } else if (hi != Long.MAX_VALUE) {
-                // ceil rounds the top partial bucket past the domain max, wrapping to a low value;
-                // with an open lower but finite upper bound that wrapped value matches and splits
-                // the preimage into two disjoint ranges
-                return NONE;
+                invertedLo = ql * fixedSize;
             }
-            // an open upper end is capped at the largest timestamp whose ceil stays in-domain,
-            // excluding the wrapping top bucket
+            if (isTopBucketMatched) {
+                // the rest of the preimage reaches the top bucket only when hi does
+                if (hi < topFloor) {
+                    return NONE;
+                }
+                io.of(invertedLo, Long.MAX_VALUE);
+                return EXACT;
+            }
             final long qh = Math.floorDiv(hi, fixedSize);
             if (mulOverflows(qh, fixedSize)) {
                 return NONE;
@@ -227,8 +236,7 @@ public class TimestampCeilFunctionFactory implements FunctionFactory, MonotonicT
             if (prod == Long.MIN_VALUE) {
                 return NONE;
             }
-            hi = prod - 1;
-            io.of(lo, hi);
+            io.of(invertedLo, prod - 1);
             return EXACT;
         }
     }

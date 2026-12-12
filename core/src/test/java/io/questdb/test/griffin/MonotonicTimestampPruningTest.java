@@ -1703,11 +1703,16 @@ public class MonotonicTimestampPruningTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTrades();
             // ceil rounds the top partial bucket past the domain max, wrapping to a low value that an
-            // open lower bound would match, so the predicate cannot prune and stays a row filter
+            // open lower bound matches; the end reaches the top bucket, so every timestamp matches and
+            // the predicate leaves no row filter
             assertQuery("SELECT * FROM trades WHERE timestamp_ceil('d', timestamp) <= 9223372036854775806")
                     .timestamp("timestamp")
-                    .withPlanContaining("Frame forward scan on: trades")
-                    .withPlanContaining("filter:")
+                    .withPlan("""
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: trades
+                                  intervals: [("MIN","MAX")]
+                            """)
                     .returns("""
                             price\ttimestamp
                             100.0\t2022-01-01T12:00:00.000000Z
