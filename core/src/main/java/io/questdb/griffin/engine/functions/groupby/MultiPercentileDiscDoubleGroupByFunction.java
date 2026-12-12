@@ -108,6 +108,12 @@ public class MultiPercentileDiscDoubleGroupByFunction extends ArrayFunction impl
     }
 
     @Override
+    public void cursorClosed() {
+        arg.cursorClosed();
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public Function getArg() {
         return arg;
     }
@@ -225,6 +231,14 @@ public class MultiPercentileDiscDoubleGroupByFunction extends ArrayFunction impl
 
         final long outPtr = listA.size() > listB.size() ? listA.add(listB) : listB.add(listA);
         destValue.putLong(valueIndex, outPtr);
+    }
+
+    @Override
+    public void offerStateTo(Function that) {
+        if (that instanceof MultiPercentileDiscDoubleGroupByFunction other) {
+            arg.offerStateTo(other.arg);
+            percentileFunc.offerStateTo(other.percentileFunc);
+        }
     }
 
     @Override

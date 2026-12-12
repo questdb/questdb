@@ -97,6 +97,12 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
+    public void cursorClosed() {
+        arg.cursorClosed();
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public Function getArg() {
         return arg;
     }
@@ -175,6 +181,14 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
 
         final long outPtr = listA.size() > listB.size() ? listA.add(listB) : listB.add(listA);
         destValue.putLong(valueIndex, outPtr);
+    }
+
+    @Override
+    public void offerStateTo(Function that) {
+        if (that instanceof PercentileDiscDoubleGroupByFunction other) {
+            arg.offerStateTo(other.arg);
+            percentileFunc.offerStateTo(other.percentileFunc);
+        }
     }
 
     @Override

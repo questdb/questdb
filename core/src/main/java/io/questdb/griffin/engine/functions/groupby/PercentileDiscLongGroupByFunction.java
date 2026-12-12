@@ -96,6 +96,12 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements U
     }
 
     @Override
+    public void cursorClosed() {
+        arg.cursorClosed();
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public Function getArg() {
         return arg;
     }
@@ -174,6 +180,14 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements U
 
         final long outPtr = listA.size() > listB.size() ? listA.add(listB) : listB.add(listA);
         destValue.putLong(valueIndex, outPtr);
+    }
+
+    @Override
+    public void offerStateTo(Function that) {
+        if (that instanceof PercentileDiscLongGroupByFunction other) {
+            arg.offerStateTo(other.arg);
+            percentileFunc.offerStateTo(other.percentileFunc);
+        }
     }
 
     @Override

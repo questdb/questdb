@@ -110,6 +110,12 @@ public class MultiApproxPercentileLongPackedGroupByFunction extends ArrayFunctio
     }
 
     @Override
+    public void cursorClosed() {
+        exprFunc.cursorClosed();
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public Function getArg() {
         return exprFunc;
     }
@@ -195,6 +201,14 @@ public class MultiApproxPercentileLongPackedGroupByFunction extends ArrayFunctio
     @Override
     public boolean isThreadSafe() {
         return false;
+    }
+
+    @Override
+    public void offerStateTo(Function that) {
+        if (that instanceof MultiApproxPercentileLongPackedGroupByFunction other) {
+            exprFunc.offerStateTo(other.exprFunc);
+            percentileFunc.offerStateTo(other.percentileFunc);
+        }
     }
 
     @Override

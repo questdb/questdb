@@ -204,7 +204,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             openOwner(executionContext);
         }
         try {
-            GroupByUtils.initSharedKeyFunctions(sharedRecordFunctions.getQuick(idx), frameSequence.getSymbolTableSource(), executionContext);
+            GroupByUtils.initSharedFunctions(recordFunctions, sharedRecordFunctions.getQuick(idx), frameSequence.getSymbolTableSource(), executionContext);
         } catch (Throwable th) {
             if (isOwnerOpenedHere) {
                 // no primary holds the owner state yet, so release it under the current tracker

@@ -30,9 +30,6 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.VirtualRecord;
-import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
-import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.SharedCursorOwnership;
@@ -70,6 +67,9 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
 
     @Override
     public void close() {
+        for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
+            groupByFunctions.getQuick(i).cursorClosed();
+        }
         Misc.clearObjList(groupByFunctions);
         ownerHolder.release();
     }
@@ -115,8 +115,7 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
         GroupByUtils.toTop(groupByFunctions);
     }
 
-    void of(SqlExecutionContext executionContext, UnorderedPageFrameSequence<AsyncGroupByNotKeyedAtom> frameSequence) throws SqlException {
-        Function.init(groupByFunctions, frameSequence.getSymbolTableSource(), executionContext, null);
+    void of() {
         isExhausted = false;
         ownerHolder.hold();
     }

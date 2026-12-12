@@ -165,14 +165,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
             openOwner(executionContext);
         }
         try {
-            // donate the owner state to the consumer's aligned clones before they initialize
-            final ObjList<Function> sharedFunctions = sharedRecordFunctions.getQuick(idx);
-            assert groupByFunctions.size() == sharedFunctions.size();
-            for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
-                groupByFunctions.getQuick(i).offerStateTo(sharedFunctions.getQuick(i));
-            }
-            shared.of(cursor.baseCursor, executionContext);
-            return shared;
+            GroupByUtils.initSharedFunctions(groupByFunctions, sharedRecordFunctions.getQuick(idx), cursor.baseCursor, executionContext);
         } catch (Throwable e) {
             if (isOwnerOpenedHere) {
                 // This call opened the owner state, and no primary holds it yet; release it
@@ -181,6 +174,8 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
             }
             throw e;
         }
+        shared.of();
+        return shared;
     }
 
     /**
@@ -294,6 +289,9 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public void close() {
+            for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
+                groupByFunctions.getQuick(i).cursorClosed();
+            }
             Misc.clearObjList(groupByFunctions);
             ownerHolder.release();
         }
@@ -339,8 +337,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
             GroupByUtils.toTop(groupByFunctions);
         }
 
-        void of(RecordCursor baseCursor, SqlExecutionContext executionContext) throws SqlException {
-            Function.init(groupByFunctions, baseCursor, executionContext, null);
+        void of() {
             isExhausted = false;
             ownerHolder.hold();
         }

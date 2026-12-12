@@ -25,9 +25,26 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.engine.functions.constants.DoubleConstant;
+import io.questdb.griffin.engine.functions.groupby.FirstSymbolGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.ModeSymbolGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.MultiApproxPercentileDoubleGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.MultiApproxPercentileDoublePackedGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.MultiApproxPercentileLongGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.MultiApproxPercentileLongPackedGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.MultiPercentileDiscDoubleGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.PercentileDiscDoubleGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.PercentileDiscLongGroupByFunction;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
@@ -2467,6 +2484,830 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSharedGroupByOfferStateToIgnoresMismatchedFunction() {
+        final int[] offerCount = {0};
+        final SymbolFunction probeSymbol = new SymbolFunction() {
+            @Override
+            public int getInt(Record rec) {
+                return VALUE_IS_NULL;
+            }
+
+            @Override
+            public CharSequence getSymbol(Record rec) {
+                return null;
+            }
+
+            @Override
+            public CharSequence getSymbolB(Record rec) {
+                return null;
+            }
+
+            @Override
+            public boolean isSymbolTableStatic() {
+                return false;
+            }
+
+            @Override
+            public void offerStateTo(Function that) {
+                offerCount[0]++;
+            }
+
+            @Override
+            public CharSequence valueBOf(int key) {
+                return null;
+            }
+
+            @Override
+            public CharSequence valueOf(int key) {
+                return null;
+            }
+        };
+        final Function pConst = DoubleConstant.newInstance(0.5);
+        final ObjList<Function> funcs = new ObjList<>();
+        funcs.add(new FirstSymbolGroupByFunction(probeSymbol));
+        funcs.add(new ModeSymbolGroupByFunction(configuration, probeSymbol));
+        funcs.add(new PercentileDiscLongGroupByFunction(configuration, probeSymbol, pConst, 0));
+        funcs.add(new PercentileDiscDoubleGroupByFunction(configuration, probeSymbol, pConst, 0));
+        funcs.add(new MultiPercentileDiscDoubleGroupByFunction(configuration, probeSymbol, pConst, 0));
+        funcs.add(new MultiApproxPercentileLongGroupByFunction(probeSymbol, pConst, 1, 0));
+        funcs.add(new MultiApproxPercentileDoubleGroupByFunction(probeSymbol, pConst, 1, 0));
+        funcs.add(new MultiApproxPercentileLongPackedGroupByFunction(probeSymbol, pConst, 1, 0));
+        funcs.add(new MultiApproxPercentileDoublePackedGroupByFunction(probeSymbol, pConst, 1, 0));
+        try {
+            for (int i = 0, n = funcs.size(); i < n; i++) {
+                funcs.getQuick(i).offerStateTo(BooleanConstant.TRUE);
+            }
+            Assert.assertEquals(0, offerCount[0]);
+        } finally {
+            Misc.freeObjList(funcs);
+        }
+    }
+
+    @Test
+    public void testSharedKeyedGroupByApproxPercentileAndMedian() throws Exception {
+        assertMemoryLeak(() -> {
+            createSharedGroupByAggTables();
+            execute("CREATE TABLE thresholds (min_val DOUBLE, label STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO thresholds VALUES
+                    (  5.0, 'T5',   '2024-01-01T00:00:01.000000Z'),
+                    ( 12.0, 'T12',  '2024-01-01T00:00:02.000000Z'),
+                    ( 50.0, 'T50',  '2024-01-01T00:00:03.000000Z'),
+                    (500.0, 'T500', '2024-01-01T00:00:04.000000Z')
+                    """);
+            execute("CREATE TABLE orders_cross (grp INT, v_long LONG, v_double DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO orders_cross VALUES
+                    (1,  1,     1.0, '2024-01-01T00:00:01.000000Z'),
+                    (1, 10,    10.0, '2024-01-01T00:00:02.000000Z'),
+                    (1, 10,    10.0, '2024-01-01T00:00:03.000000Z'),
+                    (1, 10,    10.0, '2024-01-01T00:00:04.000000Z'),
+                    (2, 10, 10.4375, '2024-01-01T00:01:01.000000Z'),
+                    (2, 15,    15.0, '2024-01-01T00:01:02.000000Z'),
+                    (2, 15,    15.0, '2024-01-01T00:01:03.000000Z'),
+                    (2, 15,    15.0, '2024-01-01T00:01:04.000000Z')
+                    """);
+
+            assertQuery("""
+                    SELECT o.grp, o.p90_l, o.p90_d, o.med_l, o.med_d, l.qty, l.op90_l, l.op90_d, l.omed_l, l.omed_d
+                    FROM (
+                        SELECT grp,
+                               approx_percentile(v_long, 0.9) AS p90_l,
+                               approx_percentile(v_double, 0.9) AS p90_d,
+                               approx_median(v_long) AS med_l,
+                               approx_median(v_double) AS med_d
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.p90_l AS op90_l, o.p90_d AS op90_d, o.med_l AS omed_l, o.med_d AS omed_d
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            grp\tp90_l\tp90_d\tmed_l\tmed_d\tqty\top90_l\top90_d\tomed_l\tomed_d
+                            1\t91.0\t91.5\t51.0\t51.5\t50\t91.0\t91.5\t51.0\t51.5
+                            1\t91.0\t91.5\t51.0\t51.5\t200\t91.0\t91.5\t51.0\t51.5
+                            2\t927.0\t924.0\t511.0\t508.0\t100\t927.0\t924.0\t511.0\t508.0
+                            3\t10.0\t10.0\t10.0\t10.0\tnull\tnull\tnull\tnull\tnull
+                            """);
+
+            // Verify high-precision approx_percentile under positional ORDER BY against an
+            // independent non-LATERAL reference join on the exact same GROUP BY results.
+            assertQuery("""
+                    SELECT o.grp, o.p90_l, o.p90_d, l.op90_l, l.op90_d, l.qty
+                    FROM (
+                        SELECT grp,
+                               approx_percentile(v_long, 0.9, 3) AS p90_l,
+                               approx_percentile(v_double, 0.9, 3) AS p90_d
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    JOIN LATERAL (
+                        SELECT o.p90_l + 1.0 AS op90_l, o.p90_d + 1.0 AS op90_d, f.qty
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                        ORDER BY 3
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            grp\tp90_l\tp90_d\top90_l\top90_d\tqty
+                            1\t90.0\t90.0546875\t91.0\t91.0546875\t50
+                            1\t90.0\t90.0546875\t91.0\t91.0546875\t200
+                            2\t900.0\t900.4375\t901.0\t901.4375\t100
+                            """);
+            assertSqlCursors(
+                    """
+                    SELECT o.grp, o.p90_l, o.p90_d, o.p90_l + 1.0 AS op90_l, o.p90_d + 1.0 AS op90_d, f.qty
+                    FROM (
+                        SELECT grp,
+                               approx_percentile(v_long, 0.9, 3) AS p90_l,
+                               approx_percentile(v_double, 0.9, 3) AS p90_d
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    JOIN fills f ON f.order_id = o.grp
+                    ORDER BY o.grp, f.qty
+                    """,
+                    """
+                    SELECT o.grp, o.p90_l, o.p90_d, l.op90_l, l.op90_d, l.qty
+                    FROM (
+                        SELECT grp,
+                               approx_percentile(v_long, 0.9, 3) AS p90_l,
+                               approx_percentile(v_double, 0.9, 3) AS p90_d
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    JOIN LATERAL (
+                        SELECT o.p90_l + 1.0 AS op90_l, o.p90_d + 1.0 AS op90_d, f.qty
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                        ORDER BY 3
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """
+            );
+
+            // Cross-group check: p0(grp=2) == p90(grp=1); an uninitialized shared clone evaluates p0
+            // and falsely joins grp=1 to grp=2 while dropping grp=2.
+            assertQuery("""
+                    SELECT o.grp, o.p90, l.inner_p90, l.label
+                    FROM (SELECT grp, approx_percentile(v_long, 0.9) AS p90 FROM orders_cross GROUP BY grp) o
+                    JOIN LATERAL (SELECT o.p90 AS inner_p90, label FROM thresholds WHERE min_val <= o.p90) l
+                    ORDER BY o.grp, l.label
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .expectSize()
+                    .returns("""
+                            grp\tp90\tinner_p90\tlabel
+                            1\t10.0\t10.0\tT5
+                            2\t15.0\t15.0\tT12
+                            2\t15.0\t15.0\tT5
+                            """);
+
+            // Cached factory re-execution with changing bind-variable percentile
+            final String bindSql = """
+                    SELECT o.grp, o.p, l.qty, l.op
+                    FROM (SELECT grp, approx_percentile(v_long, $1) AS p FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.p AS op FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, 0.9);
+            assertQuery(bindSql).noLeakCheck().assertsPlanContaining("(Shared)");
+            try (RecordCursorFactory factory = select(bindSql)) {
+                new QueryAssertion(engine, factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("""
+                                grp\tp\tqty\top
+                                1\t91.0\t50\t91.0
+                                1\t91.0\t200\t91.0
+                                2\t927.0\t100\t927.0
+                                3\t10.0\tnull\tnull
+                                """);
+                bindVariableService.setDouble(0, 0.1);
+                new QueryAssertion(engine, factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("""
+                                grp\tp\tqty\top
+                                1\t10.0\t50\t10.0
+                                1\t10.0\t200\t10.0
+                                2\t103.0\t100\t103.0
+                                3\t10.0\tnull\tnull
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testSharedKeyedGroupByInitFailureCleansUpAndRemainsReusable() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createSharedGroupByAggTables();
+            final String sql = """
+                    SELECT o.grp, o.fs, o.s, l.qty, l.ofs, l.os
+                    FROM (
+                        SELECT grp,
+                               first(sym) AS fs,
+                               sum(CASE WHEN test_fault() THEN v_long ELSE 0 END) AS s
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.fs AS ofs, o.s AS os
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """;
+            final String expected = """
+                    grp\tfs\ts\tqty\tofs\tos
+                    1\tAAPL\t550\t50\tAAPL\t550
+                    1\tAAPL\t550\t200\tAAPL\t550
+                    2\tMSFT\t5500\t100\tMSFT\t5500
+                    3\tNVDA\t10\tnull\t\tnull
+                    """;
+            assertQuery(sql).noLeakCheck().assertsPlanContaining("(Shared)");
+            try (RecordCursorFactory factory = select(sql)) {
+                // Sweep failAfterInits until we hit the shared init path (owner init succeeds,
+                // offerStateTo fires, then shared init throws).
+                boolean hitSharedInitFailure = false;
+                for (int failAfter = 1; failAfter <= 8; failAfter++) {
+                    TestFaultFunctionFactory.armToFailAfterInits(failAfter);
+                    try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                        // Did not fail at this count -> past all init calls
+                        break;
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.getMessage().contains("test_fault: injected init failure"));
+                        Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+                        if (TestFaultFunctionFactory.offersFromInitProbe() > 0) {
+                            hitSharedInitFailure = true;
+                        }
+                    } finally {
+                        TestFaultFunctionFactory.disarm();
+                    }
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                }
+                Assert.assertTrue("expected an injected failure after owner state donation", hitSharedInitFailure);
+
+                // The cached factory must remain clean and reusable after the init failure.
+                new QueryAssertion(engine, factory)
+                        .withContext(sqlExecutionContext)
+                        .returns(expected);
+            }
+        });
+    }
+
+    @Test
+    public void testSharedKeyedGroupByNonStaticAndConstantSymbolAggregates() throws Exception {
+        assertMemoryLeak(() -> {
+            createSharedGroupByAggTables();
+
+            // Non-static dynamic cast SYMBOL on keyed GROUP BY (first, last, mode)
+            assertQuery("""
+                    SELECT o.grp, o.fs, o.ls, o.ms, l.qty, l.ofs, l.ols, l.oms, l.same_fs, l.same_ms
+                    FROM (
+                        SELECT grp,
+                               first(label::SYMBOL) AS fs,
+                               last(label::SYMBOL) AS ls,
+                               mode(label::SYMBOL) AS ms
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty,
+                               concat(o.fs, '_ok') AS ofs,
+                               o.ls AS ols,
+                               concat(o.ms, '_m') AS oms,
+                               nullif(o.fs, o.ms) AS same_fs,
+                               o.fs = o.ls AS same_ms
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            grp\tfs\tls\tms\tqty\tofs\tols\toms\tsame_fs\tsame_ms
+                            1\tAAPL\tGOOG\tMSFT\t50\tAAPL_ok\tGOOG\tMSFT_m\tAAPL\tfalse
+                            1\tAAPL\tGOOG\tMSFT\t200\tAAPL_ok\tGOOG\tMSFT_m\tAAPL\tfalse
+                            2\tMSFT\tIBM\tAAPL\t100\tMSFT_ok\tIBM\tAAPL_m\tMSFT\tfalse
+                            3\tNVDA\tNVDA\tNVDA\tnull\t\t\t\t\tfalse
+                            """);
+
+            // Non-static dynamic cast SYMBOL on non-keyed GROUP BY
+            assertQuery("""
+                    SELECT o.fs, o.ms, l.qty, l.ofs, l.oms
+                    FROM (
+                        SELECT first(label::SYMBOL) AS fs, mode(label::SYMBOL) AS ms
+                        FROM orders
+                        WHERE grp = 2
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, concat(o.fs, '_ok') AS ofs, concat(o.ms, '_m') AS oms
+                        FROM fills f
+                        WHERE f.qty >= 100
+                    ) l
+                    ORDER BY l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            fs\tms\tqty\tofs\toms
+                            MSFT\tAAPL\t100\tMSFT_ok\tAAPL_m
+                            MSFT\tAAPL\t200\tMSFT_ok\tAAPL_m
+                            """);
+
+            // Dynamic SYMBOL column from an inner subquery
+            assertQuery("""
+                    SELECT o.grp, l.qty, l.ofs, l.oms
+                    FROM (
+                        SELECT grp, first(s) AS fs, mode(s) AS ms
+                        FROM (SELECT grp, label::SYMBOL AS s FROM orders)
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.fs AS ofs, o.ms AS oms
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            grp\tqty\tofs\toms
+                            1\t50\tAAPL\tMSFT
+                            1\t200\tAAPL\tMSFT
+                            2\t100\tMSFT\tAAPL
+                            3\tnull\t\t
+                            """);
+
+            // Constant SYMBOL (newSymbolTable() returns source itself) and list() (newSymbolTable() returns null;
+            // projected via concat() and STRING equality so both valueOf() and valueBOf() resolve through primary.arg).
+            assertQuery("""
+                    SELECT o.grp, l.qty, l.fc, l.mc, l.fl, l.ml, l.eq_fm, l.eq_mf
+                    FROM (
+                        SELECT grp,
+                               first('CONST'::SYMBOL) AS fc,
+                               mode('CONST'::SYMBOL) AS mc,
+                               first(list('X', 'Y')) AS fl,
+                               mode(list('Y', 'Y', 'X')) AS ml
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty,
+                               o.fc AS fc,
+                               o.mc AS mc,
+                               concat(o.fl, '_v') AS fl,
+                               concat(o.ml, '_m') AS ml,
+                               o.fl::STRING = o.ml::STRING AS eq_fm,
+                               o.ml::STRING = o.fl::STRING AS eq_mf
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            grp\tqty\tfc\tmc\tfl\tml\teq_fm\teq_mf
+                            1\t50\tCONST\tCONST\tX_v\tY_m\tfalse\tfalse
+                            1\t200\tCONST\tCONST\tX_v\tY_m\tfalse\tfalse
+                            2\t100\tCONST\tCONST\tY_v\tY_m\ttrue\ttrue
+                            3\tnull\t\t\t\t\tfalse\tfalse
+                            """);
+        });
+    }
+
+    @Test
+    public void testSharedKeyedGroupByPercentileBindVarAndSubqueryDonation() throws Exception {
+        assertMemoryLeak(() -> {
+            createSharedGroupByAggTables();
+            execute("CREATE TABLE params (p DOUBLE, v LONG)");
+            execute("INSERT INTO params VALUES (0.9, 50)");
+
+            // Bind-variable percentile_disc re-execution on shared keyed GROUP BY
+            final String bindSql = """
+                    SELECT o.grp, o.pdl, o.pdd, l.qty, l.opdl, l.opdd
+                    FROM (
+                        SELECT grp,
+                               percentile_disc(v_long, $1) AS pdl,
+                               percentile_disc(v_double, $1) AS pdd
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.pdl AS opdl, o.pdd AS opdd
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, 0.9);
+            assertQuery(bindSql).noLeakCheck().assertsPlanContaining("(Shared)");
+            try (RecordCursorFactory factory = select(bindSql)) {
+                new QueryAssertion(engine, factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("""
+                                grp\tpdl\tpdd\tqty\topdl\topdd
+                                1\t90\t90.0\t50\t90\t90.0
+                                1\t90\t90.0\t200\t90\t90.0
+                                2\t900\t900.0\t100\t900\t900.0
+                                3\t10\t10.0\tnull\tnull\tnull
+                                """);
+                bindVariableService.setDouble(0, 0.1);
+                new QueryAssertion(engine, factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("""
+                                grp\tpdl\tpdd\tqty\topdl\topdd
+                                1\t10\t10.0\t50\t10\t10.0
+                                1\t10\t10.0\t200\t10\t10.0
+                                2\t100\t100.0\t100\t100\t100.0
+                                3\t10\t10.0\tnull\tnull\tnull
+                                """);
+            }
+
+            // Scalar sub-queries in percentileFunc and aggregate args must execute once per query
+            // (donated to shared clones via offerStateTo()), not once per shared consumer.
+            final String[][] subQueryCases = new String[][]{
+                    {
+                            """
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, percentile_disc(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
+                            """
+                            grp\tval\tqty\toval
+                            1\t90\t50\t90
+                            1\t90\t200\t90
+                            2\t900\t100\t900
+                            3\t10\tnull\tnull
+                            """
+                    },
+                    {
+                            """
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, percentile_disc(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
+                            """
+                            grp\tval\tqty\toval
+                            1\t90.0\t50\t90.0
+                            1\t90.0\t200\t90.0
+                            2\t900.0\t100\t900.0
+                            3\t10.0\tnull\tnull
+                            """
+                    },
+                    {
+                            """
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, percentile_disc(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
+                            """
+                            grp\tval\tqty\toval
+                            1\t[50.0,90.0]\t50\t[50.0,90.0]
+                            1\t[50.0,90.0]\t200\t[50.0,90.0]
+                            2\t[500.0,900.0]\t100\t[500.0,900.0]
+                            3\t[10.0,10.0]\tnull\tnull
+                            """
+                    },
+                    {
+                            """
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, approx_percentile(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
+                            """
+                            grp\tval\tqty\toval
+                            1\t[51.0,91.0]\t50\t[51.0,91.0]
+                            1\t[51.0,91.0]\t200\t[51.0,91.0]
+                            2\t[511.0,927.0]\t100\t[511.0,927.0]
+                            3\t[10.0,10.0]\tnull\tnull
+                            """
+                    },
+                    {
+                            """
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, approx_percentile(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
+                            """
+                            grp\tval\tqty\toval
+                            1\t[51.5,91.5]\t50\t[51.5,91.5]
+                            1\t[51.5,91.5]\t200\t[51.5,91.5]
+                            2\t[508.0,924.0]\t100\t[508.0,924.0]
+                            3\t[10.0,10.0]\tnull\tnull
+                            """
+                    },
+                    {
+                            """
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, approx_percentile(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END, 4) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
+                            """
+                            grp\tval\tqty\toval
+                            1\t[50.0,90.0]\t50\t[50.0,90.0]
+                            1\t[50.0,90.0]\t200\t[50.0,90.0]
+                            2\t[500.0,900.0]\t100\t[500.0,900.0]
+                            3\t[10.0,10.0]\tnull\tnull
+                            """
+                    },
+                    {
+                            """
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, approx_percentile(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END, 4) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
+                            """
+                            grp\tval\tqty\toval
+                            1\t[50.00146484375,90.00341796875]\t50\t[50.00146484375,90.00341796875]
+                            1\t[50.00146484375,90.00341796875]\t200\t[50.00146484375,90.00341796875]
+                            2\t[500.01171875,900.02734375]\t100\t[500.01171875,900.02734375]
+                            3\t[10.0,10.0]\tnull\tnull
+                            """
+                    },
+                    {
+                            """
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (
+                                SELECT grp, sum(CASE WHEN v_long >= (SELECT max(v) FROM params WHERE test_latched_counter()) THEN v_long ELSE 0 END) AS val
+                                FROM orders
+                                GROUP BY grp
+                            ) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
+                            """
+                            grp\tval\tqty\toval
+                            1\t450\t50\t450
+                            1\t450\t200\t450
+                            2\t5500\t100\t5500
+                            3\t0\tnull\tnull
+                            """
+                    }
+            };
+            for (String[] tc : subQueryCases) {
+                assertQuery(tc[0]).noLeakCheck().assertsPlanContaining("(Shared)");
+                try (RecordCursorFactory factory = select(tc[0])) {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursor(tc[1], cursor, factory.getMetadata(), true);
+                    }
+                    Assert.assertEquals("scalar sub-query must execute once: " + tc[0], 1, TestLatchedCounterFunctionFactory.getCount());
+                    new QueryAssertion(engine, factory)
+                            .withContext(sqlExecutionContext)
+                            .returns(tc[1]);
+                }
+            }
+
+            // Non-keyed shared GROUP BY with scalar sub-query in percentileFunc: owner must
+            // initialize before donating state to shared consumers, including across cached
+            // re-executions when the sub-query table changes.
+            final String nonKeyedSubQuerySql = """
+                    SELECT o.val, l.qty, l.oval
+                    FROM (SELECT percentile_disc(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders WHERE grp = 1) o
+                    JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.qty >= o.val) l
+                    ORDER BY l.qty
+                    """;
+            assertQuery(nonKeyedSubQuerySql).noLeakCheck().assertsPlanContaining("(Shared)");
+            try (RecordCursorFactory factory = select(nonKeyedSubQuerySql)) {
+                TestLatchedCounterFunctionFactory.reset(null);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("""
+                            val\tqty\toval
+                            90\t100\t90
+                            90\t200\t90
+                            """, cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(1, TestLatchedCounterFunctionFactory.getCount());
+                new QueryAssertion(engine, factory)
+                        .withContext(sqlExecutionContext)
+                        .expectSize()
+                        .returns("""
+                                val\tqty\toval
+                                90\t100\t90
+                                90\t200\t90
+                                """);
+
+                execute("INSERT INTO params VALUES (0.1, 50)");
+                TestLatchedCounterFunctionFactory.reset(null);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("""
+                            val\tqty\toval
+                            10\t50\t10
+                            10\t100\t10
+                            10\t200\t10
+                            """, cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(2, TestLatchedCounterFunctionFactory.getCount());
+                new QueryAssertion(engine, factory)
+                        .withContext(sqlExecutionContext)
+                        .expectSize()
+                        .returns("""
+                                val\tqty\toval
+                                10\t50\t10
+                                10\t100\t10
+                                10\t200\t10
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testSharedKeyedGroupBySymbolAggregateReexecutionAndTruncate() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (grp INT, sym SYMBOL, label STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE fills (order_id INT, qty INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO orders VALUES
+                    (1, 'AAPL', 'AAPL', '2024-01-01T00:00:01.000000Z'),
+                    (1, 'MSFT', 'MSFT', '2024-01-01T00:00:02.000000Z'),
+                    (1, 'MSFT', 'MSFT', '2024-01-01T00:00:03.000000Z')
+                    """);
+            execute("INSERT INTO fills VALUES (1, 50, '2024-01-01T00:00:01.000000Z'), (2, 100, '2024-01-01T00:00:02.000000Z')");
+
+            final String staticSql = """
+                    SELECT o.grp, l.qty, l.ofs, l.oms
+                    FROM (SELECT grp, first(sym) AS fs, mode(sym) AS ms FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.fs AS ofs, o.ms AS oms FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """;
+            final String dynamicSql = """
+                    SELECT o.grp, l.qty, l.ofs, l.oms
+                    FROM (SELECT grp, first(label::SYMBOL) AS fs, mode(label::SYMBOL) AS ms FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.fs AS ofs, o.ms AS oms FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """;
+            try (RecordCursorFactory staticFactory = select(staticSql);
+                 RecordCursorFactory dynamicFactory = select(dynamicSql)) {
+                final String expected1 = """
+                        grp\tqty\tofs\toms
+                        1\t50\tAAPL\tMSFT
+                        """;
+                new QueryAssertion(engine, staticFactory).withContext(sqlExecutionContext).returns(expected1);
+                new QueryAssertion(engine, dynamicFactory).withContext(sqlExecutionContext).returns(expected1);
+
+                // Append new symbol on the same reader (reuses static view via isViewOfSameReader)
+                execute("INSERT INTO orders VALUES (2, 'IBM', 'IBM', '2024-01-01T00:01:01.000000Z')");
+                final String expected2 = """
+                        grp\tqty\tofs\toms
+                        1\t50\tAAPL\tMSFT
+                        2\t100\tIBM\tIBM
+                        """;
+                new QueryAssertion(engine, staticFactory).withContext(sqlExecutionContext).returns(expected2);
+                new QueryAssertion(engine, dynamicFactory).withContext(sqlExecutionContext).returns(expected2);
+
+                // Truncate + release readers forces a new SymbolMapReaderImpl on re-execution
+                execute("TRUNCATE TABLE orders");
+                engine.releaseAllReaders();
+                execute("INSERT INTO orders VALUES (1, 'NVDA', 'NVDA', '2024-01-02T00:00:01.000000Z'), (2, 'AMD', 'AMD', '2024-01-02T00:00:02.000000Z')");
+                final String expected3 = """
+                        grp\tqty\tofs\toms
+                        1\t50\tNVDA\tNVDA
+                        2\t100\tAMD\tAMD
+                        """;
+                new QueryAssertion(engine, staticFactory).withContext(sqlExecutionContext).returns(expected3);
+                new QueryAssertion(engine, dynamicFactory).withContext(sqlExecutionContext).returns(expected3);
+            }
+        });
+    }
+
+    @Test
+    public void testSharedKeyedGroupBySymbolAggregatesLeftJoinAndOrderBy() throws Exception {
+        assertMemoryLeak(() -> {
+            createSharedGroupByAggTables();
+            execute("CREATE TABLE quotes (sym SYMBOL, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO quotes VALUES
+                    ('AAPL',  15.0, '2024-01-01T00:00:01.000000Z'),
+                    ('MSFT', 150.0, '2024-01-01T00:00:02.000000Z'),
+                    ('GOOG',  25.0, '2024-01-01T00:00:03.000000Z'),
+                    ('IBM',  250.0, '2024-01-01T00:00:04.000000Z')
+                    """);
+
+            // All 5 static SYMBOL aggregates via LEFT JOIN LATERAL (matched + unmatched outer group)
+            assertQuery("""
+                    SELECT o.grp, l.qty, l.ofs, l.ols, l.ofnn, l.olnn, l.oms
+                    FROM (
+                        SELECT grp,
+                               first(sym) AS fs,
+                               last(sym) AS ls,
+                               first_not_null(sym_null) AS fnn,
+                               last_not_null(sym_null) AS lnn,
+                               mode(sym) AS ms
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.fs AS ofs, o.ls AS ols, o.fnn AS ofnn, o.lnn AS olnn, o.ms AS oms
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            grp\tqty\tofs\tols\tofnn\tolnn\toms
+                            1\t50\tAAPL\tGOOG\tMSFT\tMSFT\tMSFT
+                            1\t200\tAAPL\tGOOG\tMSFT\tMSFT\tMSFT
+                            2\t100\tMSFT\tIBM\tAAPL\tAAPL\tAAPL
+                            3\tnull\t\t\t\t\t
+                            """);
+
+            // Positional ORDER BY 1 and ORDER BY 2 over keyed GROUP BY with SYMBOL aggregates
+            assertQuery("""
+                    SELECT o.grp, l.ofs, l.oms, l.qty
+                    FROM (SELECT grp, first(sym) AS fs, mode(sym) AS ms FROM orders GROUP BY grp) o
+                    JOIN LATERAL (
+                        SELECT concat(o.fs, '_f') AS ofs, concat(o.ms, '_m') AS oms, f.qty
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                        ORDER BY 3
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            grp\tofs\toms\tqty
+                            1\tAAPL_f\tMSFT_m\t50
+                            1\tAAPL_f\tMSFT_m\t200
+                            2\tMSFT_f\tAAPL_m\t100
+                            """);
+
+            // Two sibling LEFT JOIN LATERAL consumers sharing one keyed GROUP BY CTE, exercising
+            // independent views and A/B flyweights (nullif / equality across primary and shared).
+            assertQuery("""
+                    WITH o AS (
+                        SELECT grp, first(sym) AS fs, mode(sym) AS ms FROM orders GROUP BY grp
+                    )
+                    SELECT o.grp, o.fs, l1.qty, l1.ofs, l2.oms,
+                           nullif(l1.ofs, l2.oms) AS diff_sym,
+                           l1.inner_eq_fm,
+                           l1.inner_eq_mf
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.fs AS ofs, o.ms::STRING = o.fs::STRING AS inner_eq_mf, o.fs::STRING = o.ms::STRING AS inner_eq_fm
+                        FROM fills f WHERE f.order_id = o.grp
+                    ) l1
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.ms AS oms FROM fills f WHERE f.order_id = o.grp
+                    ) l2
+                    ORDER BY o.grp, l1.qty, l2.oms
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            grp\tfs\tqty\tofs\toms\tdiff_sym\tinner_eq_fm\tinner_eq_mf
+                            1\tAAPL\t50\tAAPL\tMSFT\tAAPL\tfalse\tfalse
+                            1\tAAPL\t50\tAAPL\tMSFT\tAAPL\tfalse\tfalse
+                            1\tAAPL\t200\tAAPL\tMSFT\tAAPL\tfalse\tfalse
+                            1\tAAPL\t200\tAAPL\tMSFT\tAAPL\tfalse\tfalse
+                            2\tMSFT\t100\tMSFT\tAAPL\tMSFT\tfalse\tfalse
+                            3\tNVDA\tnull\t\t\t\tfalse\tfalse
+                            """);
+
+            // Non-equality lateral filter referencing outer SYMBOL aggregates
+            assertQuery("""
+                    SELECT o.grp, o.fs, o.ms, l.c
+                    FROM (SELECT grp, first(sym) AS fs, mode(sym) AS ms, max(v_long) AS mv FROM orders GROUP BY grp) o
+                    JOIN LATERAL (SELECT count(*) AS c FROM quotes q WHERE (q.sym = o.fs OR q.sym = o.ms) AND q.px < o.mv) l
+                    ORDER BY o.grp
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            grp\tfs\tms\tc
+                            1\tAAPL\tMSFT\t1
+                            2\tMSFT\tAAPL\t2
+                            3\tNVDA\tNVDA\t0
+                            """);
+        });
+    }
+
+    @Test
     public void testSharedStringAggVarchar() throws Exception {
         Assume.assumeFalse(enableParallelGroupBy);
         assertMemoryLeak(() -> {
@@ -2712,6 +3553,41 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
         execute("INSERT INTO u VALUES (1, 100), (2, 200), (3, 300)");
         execute("CREATE TABLE d (id INT, k INT)");
         execute("INSERT INTO d VALUES (1, 1), (2, 2), (3, 5)");
+    }
+
+    private static void createSharedGroupByAggTables() throws Exception {
+        execute("CREATE TABLE orders (grp INT, sym SYMBOL, sym_null SYMBOL, label STRING, v_long LONG, v_double DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE fills (order_id INT, qty INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO orders VALUES
+                (1, 'AAPL', NULL,   'AAPL',   10,   10.0, '2024-01-01T00:00:01.000000Z'),
+                (1, 'MSFT', 'MSFT', 'MSFT',   20,   20.0, '2024-01-01T00:00:02.000000Z'),
+                (1, 'MSFT', 'MSFT', 'MSFT',   30,   30.0, '2024-01-01T00:00:03.000000Z'),
+                (1, 'MSFT', 'MSFT', 'MSFT',   40,   40.0, '2024-01-01T00:00:04.000000Z'),
+                (1, 'MSFT', 'MSFT', 'MSFT',   50,   50.0, '2024-01-01T00:00:05.000000Z'),
+                (1, 'MSFT', 'MSFT', 'MSFT',   60,   60.0, '2024-01-01T00:00:06.000000Z'),
+                (1, 'MSFT', 'MSFT', 'MSFT',   70,   70.0, '2024-01-01T00:00:07.000000Z'),
+                (1, 'MSFT', 'MSFT', 'MSFT',   80,   80.0, '2024-01-01T00:00:08.000000Z'),
+                (1, 'MSFT', 'MSFT', 'MSFT',   90,   90.0, '2024-01-01T00:00:09.000000Z'),
+                (1, 'GOOG', NULL,   'GOOG',  100,  100.0, '2024-01-01T00:00:10.000000Z'),
+                (2, 'MSFT', NULL,   'MSFT',  100,  100.0, '2024-01-01T00:01:01.000000Z'),
+                (2, 'AAPL', 'AAPL', 'AAPL',  200,  200.0, '2024-01-01T00:01:02.000000Z'),
+                (2, 'AAPL', 'AAPL', 'AAPL',  300,  300.0, '2024-01-01T00:01:03.000000Z'),
+                (2, 'AAPL', 'AAPL', 'AAPL',  400,  400.0, '2024-01-01T00:01:04.000000Z'),
+                (2, 'AAPL', 'AAPL', 'AAPL',  500,  500.0, '2024-01-01T00:01:05.000000Z'),
+                (2, 'AAPL', 'AAPL', 'AAPL',  600,  600.0, '2024-01-01T00:01:06.000000Z'),
+                (2, 'AAPL', 'AAPL', 'AAPL',  700,  700.0, '2024-01-01T00:01:07.000000Z'),
+                (2, 'AAPL', 'AAPL', 'AAPL',  800,  800.0, '2024-01-01T00:01:08.000000Z'),
+                (2, 'AAPL', 'AAPL', 'AAPL',  900,  900.0, '2024-01-01T00:01:09.000000Z'),
+                (2, 'IBM',  NULL,   'IBM',  1000, 1000.0, '2024-01-01T00:01:10.000000Z'),
+                (3, 'NVDA', NULL,   'NVDA',   10,   10.0, '2024-01-01T00:02:01.000000Z')
+                """);
+        execute("""
+                INSERT INTO fills VALUES
+                (1,  50, '2024-01-01T00:00:01.000000Z'),
+                (1, 200, '2024-01-01T00:00:02.000000Z'),
+                (2, 100, '2024-01-01T00:00:03.000000Z')
+                """);
     }
 
     private static void createSymbolOuterRefTables() throws Exception {

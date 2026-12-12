@@ -930,27 +930,41 @@ public class GroupByUtils {
     }
 
     /**
-     * Binds the key and virtual functions of a shared consumer of a keyed GROUP BY to the symbol
-     * tables of the owner's base cursor. A shared consumer reads the owner's map through its own
-     * copies of the record functions, see {@link #assembleGroupByFunctions}, and a SYMBOL key copy
-     * ({@link MapSymbolColumn}) resolves values and serves symbol tables only after this binding.
-     * Group-by function copies are skipped: they read the owner's map values and inherit the owner's
-     * state, so initializing them would re-run stateful initialization.
+     * Donates owner state from {@code ownerFunctions} to the aligned {@code sharedFunctions} of a
+     * shared GROUP BY consumer and initializes every entry against {@code ownerSymbolTableSource}.
      * <p>
-     * Call it on every execution, after the owner's base cursor of that execution is open: the
-     * symbol tables belong to that cursor.
+     * A shared consumer reads the owner's map or value through its own copies of the record functions
+     * (see {@link #assembleGroupByFunctions}): key copies such as {@link MapSymbolColumn} bind to the
+     * owner's symbol tables, and {@link GroupByFunction} copies bind symbol tables, bind variables,
+     * and non-stateful fields (such as {@code percentile}) while inheriting donated stateful children
+     * via {@link Function#offerStateTo(Function)} so those children do not execute a second time.
+     * <p>
+     * Call on every execution after the owner's base cursor and {@code ownerFunctions} are open and
+     * initialized for that execution.
      */
-    public static void initSharedKeyFunctions(
+    public static void initSharedFunctions(
+            ObjList<? extends Function> ownerFunctions,
             ObjList<Function> sharedFunctions,
             SymbolTableSource ownerSymbolTableSource,
             SqlExecutionContext executionContext
     ) throws SqlException {
         assert ownerSymbolTableSource != null;
-        for (int i = 0, n = sharedFunctions.size(); i < n; i++) {
-            final Function function = sharedFunctions.getQuick(i);
-            if (function != null && !(function instanceof GroupByFunction)) {
-                function.init(ownerSymbolTableSource, executionContext);
+        assert ownerFunctions.size() == sharedFunctions.size();
+        int initializedCount = 0;
+        try {
+            for (int i = 0, n = sharedFunctions.size(); i < n; i++) {
+                final Function ownerFunction = ownerFunctions.getQuick(i);
+                final Function sharedFunction = sharedFunctions.getQuick(i);
+                assert ownerFunction != null && sharedFunction != null;
+                ownerFunction.offerStateTo(sharedFunction);
+                initializedCount = i + 1;
+                sharedFunction.init(ownerSymbolTableSource, executionContext);
             }
+        } catch (Throwable th) {
+            for (int i = 0; i < initializedCount; i++) {
+                sharedFunctions.getQuick(i).cursorClosed();
+            }
+            throw th;
         }
     }
 

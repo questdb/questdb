@@ -205,7 +205,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
             openOwner(executionContext);
         }
         try {
-            GroupByUtils.initSharedKeyFunctions(sharedRecordFunctions.getQuick(idx), cursor.managedCursor, executionContext);
+            GroupByUtils.initSharedFunctions(recordFunctions, sharedRecordFunctions.getQuick(idx), cursor.managedCursor, executionContext);
         } catch (Throwable th) {
             if (isOwnerOpenedHere) {
                 // no primary holds the owner state yet, so release it under the current tracker
@@ -312,15 +312,16 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
-        public void close() {
-            super.close();
-            ownerHolder.release();
-        }
-
-        @Override
         public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
             buildMapConditionally();
             baseCursor.calculateSize(circuitBreaker, counter);
+        }
+
+        @Override
+        public void close() {
+            super.close();
+            Misc.clearObjList(getFunctions());
+            ownerHolder.release();
         }
 
         @Override

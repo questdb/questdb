@@ -64,6 +64,10 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
     @Override
     public void close() {
         mapCursor = Misc.free(mapCursor);
+        for (int i = 0, n = recordFunctions.size(); i < n; i++) {
+            recordFunctions.getQuick(i).cursorClosed();
+        }
+        Misc.clearObjList(recordFunctions);
         ownerHolder.release();
     }
 

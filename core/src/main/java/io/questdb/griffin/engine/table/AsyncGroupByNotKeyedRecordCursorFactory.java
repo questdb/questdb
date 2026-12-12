@@ -53,6 +53,7 @@ import io.questdb.griffin.engine.functions.groupby.MaxTimestampGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.MinTimestampGroupByFunction;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.SharedCursorOwnership;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
 import io.questdb.jit.CompiledFilter;
@@ -271,27 +272,16 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             );
             sharedCursors.extendAndSet(idx, shared);
         }
-        // Donate the owner state to the consumer's aligned clones before they initialize, so
-        // stateful functions inside aggregate arguments - such as cursor comparisons caching a
-        // scalar sub-query result - never re-run their expensive and potentially
-        // nondeterministic initialization in a shared consumer. The donation is open-order
-        // independent: it marks the clones state-inherited so their init skips
-        // self-execution, and the donated value itself is never read - shared consumers only
-        // materialize the owner's map value through VirtualRecord - while the owner initializes
-        // exactly once in the atom when the primary cursor opens.
-        final ObjList<Function> sharedFunctions = sharedRecordFunctions.getQuick(idx);
-        assert groupByFunctions.size() == sharedFunctions.size();
-        for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
-            groupByFunctions.getQuick(i).offerStateTo(sharedFunctions.getQuick(i));
-        }
-        // The consumer binds its functions to the symbol tables of the owner's page frame cursor, and
-        // a parent may open the consumer before the primary (a hash join opens its build side first).
-        // The owner state must therefore exist now: open it here when the primary has not.
+        // The owner group-by functions must initialize before donating state to shared consumer
+        // clones: stateful functions such as scalar sub-queries inside aggregate arguments or
+        // percentile expressions execute once in the owner and donate their fresh execution state
+        // to every shared consumer. A parent may open the consumer before the primary (a hash join
+        // opens its build side first), so open the owner here when the primary has not.
         if (isOwnerOpenedHere) {
             openOwner(executionContext);
         }
         try {
-            shared.of(executionContext, frameSequence);
+            GroupByUtils.initSharedFunctions(groupByFunctions, sharedRecordFunctions.getQuick(idx), frameSequence.getSymbolTableSource(), executionContext);
         } catch (Throwable th) {
             if (isOwnerOpenedHere) {
                 // no primary holds the owner state yet, so release it under the current tracker
@@ -299,6 +289,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             }
             throw th;
         }
+        shared.of();
         return shared;
     }
 
