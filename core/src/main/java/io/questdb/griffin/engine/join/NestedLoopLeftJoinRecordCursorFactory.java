@@ -105,6 +105,8 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             return cursor;
         } catch (Throwable ex) {
             cursor.clearDynamicSymbolDicts();
+            cursor.masterCursor = null;
+            cursor.slaveCursor = null;
             Misc.free(masterCursor);
             Misc.free(slaveCursor);
             throw ex;

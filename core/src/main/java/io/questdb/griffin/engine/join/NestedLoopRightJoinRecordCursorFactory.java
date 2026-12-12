@@ -76,6 +76,8 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
             cursor.of(masterCursor, slaveCursor, executionContext);
             return cursor;
         } catch (Throwable ex) {
+            cursor.masterCursor = null;
+            cursor.slaveCursor = null;
             Misc.free(masterCursor);
             Misc.free(slaveCursor);
             throw ex;
