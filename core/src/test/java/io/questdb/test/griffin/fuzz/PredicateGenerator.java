@@ -36,6 +36,7 @@ import io.questdb.test.griffin.fuzz.expr.FuzzConstant;
 import io.questdb.test.griffin.fuzz.types.CharType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
+import io.questdb.test.griffin.fuzz.types.VarcharType;
 
 /**
  * Produces WHERE-clause predicates over a given column list. The
@@ -71,8 +72,23 @@ import io.questdb.test.griffin.fuzz.types.SymbolType;
  * them to the per-worker copies of the filter, so a copy that took another
  * predicate's keys answers silently wrong. {@link #generateSymbolPredicate}
  * lets a clause compose them deliberately.
+ * <p>
+ * A VARCHAR column matches an infix pattern -- {@code c LIKE '%error%'} -- for
+ * which the typed grammar has no node either. The VARCHAR LIKE factory routes
+ * a constant infix by its UTF-8 size to one of three scans that print the same
+ * plan, while a bound pattern compiles to a regular expression, so the
+ * literal-vs-bind axis of {@code QueryRunner} checks each scan against it. The
+ * infixes occur in {@link VarcharType#LIKE_TEXTS}, which VARCHAR columns hold.
  */
 public final class PredicateGenerator {
+    // Infixes of the VARCHAR LIKE '%p%' leaf, each held by an entry of VarcharType.LIKE_TEXTS.
+    // AbstractLikeVarcharFunctionFactory routes an infix by its UTF-8 size to a scan of its own: one
+    // byte, two to eight bytes, nine bytes or more.
+    static final String[] VARCHAR_LIKE_PATTERNS = {
+            "e", ".",                                               // 1 byte
+            "é", "er", "\uD83D\uDE80", "error", "абвг", ".google.", // 2..8 bytes
+            "абвгд", "img.google", "server error"                    // 9 bytes or more
+    };
     private static final String[] COMPARISON_OPS = {"=", "!=", "<", "<=", ">", ">="};
     private static final String[] EQUALITY_OPS = {"=", "!="};
     // The SYMBOL predicates a leaf draws. IN lists over a SYMBOL column come from the IN leaf.
@@ -248,10 +264,11 @@ public final class PredicateGenerator {
         // 0-1: IS NULL / IS NOT NULL; 2: IN / NOT IN, unless the anchor is an
         // ARRAY; 3-4: unquoted number, but only when the anchor is a SYMBOL or a
         // CHAR; 5: a comparison nested as the operand of a comparison, unless the
-        // anchor is an ARRAY; 6: LIKE, ILIKE or a regex match, but only when the
-        // anchor is a SYMBOL; 7-9, plus every draw above whose guard turned it
-        // down: a plain comparison, a boolean-alone predicate when the anchor is
-        // BOOLEAN, or IS [NOT] NULL when it is an ARRAY.
+        // anchor is an ARRAY; 6: LIKE, ILIKE or a regex match when the anchor is
+        // a SYMBOL, LIKE '%p%' when it is a VARCHAR; 7-9, plus every draw above
+        // whose guard turned it down: a plain comparison, a boolean-alone
+        // predicate when the anchor is BOOLEAN, or IS [NOT] NULL when it is an
+        // ARRAY.
         if (choice < 2) {
             exprGen.generateOfKind(kind).appendSql(sink, ctx);
             sink.put(rnd.nextBoolean() ? " IS NULL" : " IS NOT NULL");
@@ -274,6 +291,10 @@ public final class PredicateGenerator {
         }
         if (choice == 6 && anchor.getType() == SymbolType.INSTANCE) {
             appendSymbolPredicate(sink, anchor, qualifier, ctx, LEAF_SYMBOL_PREDICATES[rnd.nextInt(LEAF_SYMBOL_PREDICATES.length)]);
+            return;
+        }
+        if (choice == 6 && anchor.getType() == VarcharType.INSTANCE) {
+            appendVarcharLikePredicate(sink, anchor, qualifier, ctx);
             return;
         }
 
@@ -445,6 +466,17 @@ public final class PredicateGenerator {
             sink.put(literal).put(' ').put(op).put(' ');
             column.appendSql(sink, ctx);
         }
+    }
+
+    /**
+     * Emits {@code c_varchar LIKE '%p%'} with an infix drawn from
+     * {@link #VARCHAR_LIKE_PATTERNS}. The pattern is a bindable constant, so the
+     * bind variant may bind it.
+     */
+    private void appendVarcharLikePredicate(StringSink sink, FuzzColumn column, String qualifier, BindContext ctx) {
+        new ColumnRefExpr(rnd, column, qualifier).appendSql(sink, ctx);
+        sink.put(" LIKE ");
+        appendStringConstant(sink, ctx, "%" + VARCHAR_LIKE_PATTERNS[rnd.nextInt(VARCHAR_LIKE_PATTERNS.length)] + "%");
     }
 
     /**

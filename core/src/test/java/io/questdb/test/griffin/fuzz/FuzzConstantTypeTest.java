@@ -138,6 +138,47 @@ public class FuzzConstantTypeTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testVarcharRndCallHoldsLikeTexts() throws Exception {
+        // The VARCHAR LIKE '%p%' patterns of PredicateGenerator match fuzz rows through the texts VarcharType's
+        // rnd call mixes into the values: a random 3..8 character value almost never holds a pattern of two
+        // bytes or more, so without a text that holds it, a pattern's scan meets no matching row.
+        for (String pattern : PredicateGenerator.VARCHAR_LIKE_PATTERNS) {
+            boolean isHeld = false;
+            for (String text : VarcharType.LIKE_TEXTS) {
+                if (text.contains(pattern)) {
+                    isHeld = true;
+                    break;
+                }
+            }
+            Assert.assertTrue("no entry of VarcharType.LIKE_TEXTS holds the VARCHAR LIKE infix " + pattern, isHeld);
+        }
+        assertMemoryLeak(() -> {
+            // loaded the way FuzzTableFactory loads a fuzz table
+            execute("CREATE TABLE t (v " + VarcharType.INSTANCE.getDdl() + ")");
+            execute("INSERT INTO t SELECT " + VarcharType.INSTANCE.getRndCall() + " v FROM long_sequence(1_000)");
+            final StringSink texts = new StringSink();
+            for (int i = 0; i < VarcharType.LIKE_TEXTS.length; i++) {
+                if (i > 0) {
+                    texts.put(", ");
+                }
+                texts.put('\'').put(VarcharType.LIKE_TEXTS[i]).put('\'');
+            }
+            // IN rather than LIKE, so the check does not go through the scans the texts feed. Each text is
+            // one value in 64, so 1_000 rows miss one with a chance of about 1.5e-7, and the seed is fixed.
+            assertQuery("SELECT DISTINCT v FROM t WHERE v IN (" + texts + ") ORDER BY v").expectSize().returns("""
+                    v
+                    café
+                    err error
+                    http://images.google.com/
+                    https://img.google.com
+                    server error
+                    абвгд
+                    \uD83D\uDE00\uD83D\uDE80
+                    """);
+        });
+    }
+
     private void assertConstant(FuzzColumnType type, FuzzConstant constant, int expectedType) throws Exception {
         final ConstantExpr expr = new ConstantExpr(type.getKind(), constant);
         final StringSink literal = new StringSink();

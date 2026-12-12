@@ -29,6 +29,18 @@ import io.questdb.test.griffin.fuzz.expr.FuzzConstant;
 
 public final class VarcharType implements FuzzColumnType {
     public static final VarcharType INSTANCE = new VarcharType();
+    // Texts the rnd call mixes into the values. Each VARCHAR LIKE '%p%' pattern of PredicateGenerator
+    // occurs in one of them, since a random 3..8 character value almost never holds a pattern of two bytes
+    // or more. Most put a byte of the pattern ahead of the match, which a scan has to step past.
+    public static final String[] LIKE_TEXTS = {
+            "server error",              // 12 bytes, longer than an inlined value; an 'r' ahead of "error"
+            "err error",                 // 9 bytes, the longest inlined value; "err" ahead of "error"
+            "http://images.google.com/", // 25 bytes; a 'g' ahead of ".google."
+            "https://img.google.com",    // 22 bytes; a 'g' ahead of ".google.", both near the end
+            "café",                      // 5 bytes, a 2-byte char at the end
+            "\uD83D\uDE00\uD83D\uDE80",  // 8 bytes, two 4-byte chars that differ only in their third byte
+            "абвгд"                      // 10 bytes of 2-byte chars
+    };
 
     private VarcharType() {
     }
@@ -56,8 +68,11 @@ public final class VarcharType implements FuzzColumnType {
 
     @Override
     public String getRndCall() {
-        // length 3..8, nullRate 1:8, and one value in eight empty, which a comparison with '' matches
-        return "CASE WHEN rnd_int(0, 7, 0) = 0 THEN ''::VARCHAR ELSE rnd_varchar(3, 8, 8) END";
+        // length 3..8, nullRate 1:8; one value in eight empty, which a comparison with '' matches, and seven
+        // in 64 one of LIKE_TEXTS
+        return "CASE WHEN rnd_int(0, 7, 0) = 0 THEN ''::VARCHAR"
+                + " WHEN rnd_int(0, 7, 0) = 0 THEN rnd_varchar('" + String.join("', '", LIKE_TEXTS) + "')"
+                + " ELSE rnd_varchar(3, 8, 8) END";
     }
 
     @Override

@@ -24,8 +24,11 @@
 
 package io.questdb.test.griffin.engine.functions.regex;
 
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.regex.AbstractLikeVarcharFunctionFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -61,6 +64,29 @@ public class LikeVarcharFunctionFactoryTest extends AbstractCairoTest {
                     Assert.assertNotEquals(-1, sink.toString().indexOf('H'));
                 }
             }
+        });
+    }
+
+    @Test
+    public void testContainsPatternRoutesByByteSize() throws Exception {
+        // The three scans print the same plan (s like %p%), report the same cost and return the same rows,
+        // so only the filter's class shows which one a pattern gets. They are private, so the test names
+        // them by their binary names.
+        final String byteScan = AbstractLikeVarcharFunctionFactory.class.getName() + "$ConstContainsByteVarcharFunction";
+        final String swarScan = AbstractLikeVarcharFunctionFactory.class.getName() + "$ConstContainsSwarVarcharFunction";
+        final String genericScan = AbstractLikeVarcharFunctionFactory.class.getName() + "$ConstContainsVarcharFunction";
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, s VARCHAR)");
+            execute("INSERT INTO t VALUES (1, NULL), (2, 'x.google.y')");
+            // the pattern's size in UTF-8 bytes decides, not its length in chars or code points
+            assertContainsFilterClass(byteScan, "z");            // 1 byte
+            assertContainsFilterClass(swarScan, "é");            // 1 char, 2 bytes
+            assertContainsFilterClass(swarScan, "ez");           // 2 bytes
+            assertContainsFilterClass(swarScan, "\uD83D\uDE80"); // 1 code point, 2 chars, 4 bytes
+            assertContainsFilterClass(swarScan, "abcdefgh");     // 8 bytes
+            assertContainsFilterClass(swarScan, "абвг");         // 4 chars, 8 bytes
+            assertContainsFilterClass(genericScan, "abcdefghi"); // 9 bytes
+            assertContainsFilterClass(genericScan, "абвгд");     // 5 chars, 10 bytes
         });
     }
 
@@ -547,6 +573,20 @@ public class LikeVarcharFunctionFactoryTest extends AbstractCairoTest {
             assertLike("s\n", "select * from x where s like '%\\%'");
             assertLike("s\n", "select * from x where s like '\\_'");
         });
+    }
+
+    private static void assertContainsFilterClass(String expectedClassName, String pattern) throws SqlException {
+        final String query = "SELECT id FROM t WHERE s LIKE '%" + pattern + "%'";
+        try (RecordCursorFactory factory = select(query)) {
+            for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+                final Function filter = f.getFilter();
+                if (filter != null) {
+                    Assert.assertEquals(pattern, expectedClassName, filter.getClass().getName());
+                    return;
+                }
+            }
+            Assert.fail("no filter in the factory tree: " + query);
+        }
     }
 
     private void assertLike(String expected, String query) throws Exception {

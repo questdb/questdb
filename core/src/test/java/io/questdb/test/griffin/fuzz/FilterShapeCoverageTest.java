@@ -31,6 +31,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.clauses.GroupByClause;
 import io.questdb.test.griffin.fuzz.clauses.SampleByClause;
+import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.expr.FuzzExpr;
@@ -49,6 +50,8 @@ import io.questdb.test.griffin.fuzz.types.VarcharType;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -92,6 +95,13 @@ import java.util.regex.Pattern;
  * against an empty constant, which compiles to a function of its own that only
  * the literal-vs-bind axis of {@code QueryRunner} checks against the general
  * comparison.
+ * <p>
+ * {@link #testVarcharLikeCoversEveryPatternSize} pins a VARCHAR column against
+ * {@code LIKE '%p%'} with an infix of every UTF-8 size that
+ * {@code AbstractLikeVarcharFunctionFactory} routes to a scan of its own, in
+ * literal and in bound form. The scans print the same plan, and only the
+ * literal-vs-bind axis checks their rows against another implementation: the
+ * regular expression a bound pattern compiles to.
  * <p>
  * The generator is random, so each assertion runs over a large corpus rather
  * than a single draw; the seed is fixed so a failure is reproducible.
@@ -536,6 +546,37 @@ public class FilterShapeCoverageTest {
         }
     }
 
+    @Test
+    public void testVarcharLikeCoversEveryPatternSize() {
+        // AbstractLikeVarcharFunctionFactory routes LIKE '%p%' over a VARCHAR value by the UTF-8 size of p:
+        // one byte to a byte scan, two to eight bytes to a SWAR scan, nine bytes or more to a generic scan.
+        // The three print the same plan and return the same rows. A bound pattern compiles to a regular
+        // expression instead, so QueryRunner's literal-vs-bind axis checks each scan against it, provided
+        // the generator spells infixes of every size and the bind variant can bind them.
+        Matcher literal = Pattern.compile("c_varchar LIKE '%([^'%]+)%'").matcher(generateCorpus(varcharColumns()));
+        ObjList<String> literalInfixes = new ObjList<>();
+        while (literal.find()) {
+            literalInfixes.add(literal.group(1));
+        }
+        assertVarcharLikeInfixSizes("literal", literalInfixes);
+
+        // A context that binds every bindable constant turns each pattern into a bind variable holding '%p%'.
+        BindContext ctx = new BindContext(new Rnd(11, 17), 100);
+        Matcher bound = Pattern.compile("c_varchar LIKE :(" + BindContext.BIND_NAME_PREFIX + "(\\d+))::STRING")
+                .matcher(generateCorpus(varcharColumns(), ctx));
+        Pattern boundValue = Pattern.compile("%([^%]+)%");
+        ObjList<String> boundInfixes = new ObjList<>();
+        while (bound.find()) {
+            int index = Integer.parseInt(bound.group(2));
+            Assert.assertEquals(bound.group(1), ctx.getBindNames().getQuick(index));
+            String value = ctx.getBindValues().getQuick(index);
+            Matcher infix = boundValue.matcher(value);
+            Assert.assertTrue("VARCHAR LIKE bound " + value + " instead of a '%p%' pattern", infix.matches());
+            boundInfixes.add(infix.group(1));
+        }
+        assertVarcharLikeInfixSizes("bound", boundInfixes);
+    }
+
     private static void assertCorpusMatches(String what, Pattern pattern) {
         assertCorpusMatches(what, pattern, generateCorpus(columns()));
     }
@@ -545,6 +586,33 @@ public class FilterShapeCoverageTest {
                 "the generator produced no " + what + " in " + CORPUS_SIZE + " predicates",
                 pattern.matcher(corpus).find()
         );
+    }
+
+    /**
+     * Asserts that {@code infixes} hold a VARCHAR LIKE infix of each UTF-8 size
+     * {@code AbstractLikeVarcharFunctionFactory} routes to a scan of its own:
+     * one byte, two to eight bytes, nine bytes or more.
+     */
+    private static void assertVarcharLikeInfixSizes(String form, ObjList<String> infixes) {
+        String[] sizeClasses = {"1 byte", "2 to 8 bytes", "9 bytes or more"};
+        int[] counts = new int[sizeClasses.length];
+        for (int i = 0, n = infixes.size(); i < n; i++) {
+            int size = infixes.getQuick(i).getBytes(StandardCharsets.UTF_8).length;
+            if (size == 1) {
+                counts[0]++;
+            } else if (size <= 8) {
+                counts[1]++;
+            } else {
+                counts[2]++;
+            }
+        }
+        for (int i = 0; i < sizeClasses.length; i++) {
+            Assert.assertTrue(
+                    "the generator produced no " + form + " VARCHAR LIKE pattern of " + sizeClasses[i]
+                            + " in " + CORPUS_SIZE + " predicates",
+                    counts[i] > 0
+            );
+        }
     }
 
     private static ObjList<FuzzColumn> columns() {
@@ -655,10 +723,19 @@ public class FilterShapeCoverageTest {
     }
 
     private static String generateCorpus(ObjList<FuzzColumn> columns) {
+        return generateCorpus(columns, null);
+    }
+
+    /**
+     * The corpus {@link #generateCorpus(ObjList)} builds, with {@code ctx}
+     * threaded through: the generator draws the same predicates, and the
+     * constants {@code ctx} binds turn into bind variables.
+     */
+    private static String generateCorpus(ObjList<FuzzColumn> columns, BindContext ctx) {
         Rnd rnd = new Rnd(0x5eed, 0xf117e5);
         StringSink corpus = new StringSink();
         for (int i = 0; i < CORPUS_SIZE; i++) {
-            corpus.put(new PredicateGenerator(rnd, 2).generate(columns, null, null)).put('\n');
+            corpus.put(new PredicateGenerator(rnd, 2).generate(columns, null, ctx)).put('\n');
         }
         return corpus.toString();
     }
