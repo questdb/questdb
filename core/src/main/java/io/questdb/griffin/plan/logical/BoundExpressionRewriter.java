@@ -406,11 +406,12 @@ public final class BoundExpressionRewriter implements Mutable {
 
     /**
      * Rejects the statement when the rewrite of {@code original} into {@code rewritten} deepens the expression past
-     * the limit, see {@link #isDeepened}: for a rewrite the planner cannot decline.
+     * the limit, see {@link #isDeepened}: for a rewrite the planner cannot decline. The error points at the original,
+     * the expression the statement wrote.
      */
     public void checkDepth(BoundExpression original, BoundExpression rewritten) throws SqlException {
         if (isDeepened(original, rewritten)) {
-            throw SqlException.$(rewritten.getPosition(), "expression is too deeply nested [max=")
+            throw SqlException.$(original.getPosition(), "expression is too deeply nested [max=")
                     .put(configuration.getSqlExpressionMaxDepth()).put(']');
         }
     }

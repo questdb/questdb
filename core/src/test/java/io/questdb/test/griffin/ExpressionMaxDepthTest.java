@@ -54,6 +54,32 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompensatedScalarPastLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedTables();
+            setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 6);
+            // the count over no rows reads coalesce(c, 0), a level below the expression that reads c
+            assertRowsOnly(
+                    "SELECT a.k, l.c" + " + 1".repeat(5) + " y FROM a CROSS JOIN LATERAL (SELECT count(*) c FROM b WHERE b.k = a.k) l",
+                    "k\ty\n1\t7\n2\t6\n3\t5\n"
+            );
+            final String projection = "SELECT a.k, l.c" + " + 1".repeat(6) + " y FROM a CROSS JOIN LATERAL (SELECT count(*) c FROM b WHERE b.k = a.k) l";
+            assertExceptionNoLeakCheck(projection, projection.lastIndexOf('+', projection.indexOf(" y FROM")), "expression is too deeply nested [max=6]");
+
+            // the ON condition of a LEFT LATERAL guards the count over no rows, and the consumer reads the guarded count
+            assertRowsOnly(
+                    "SELECT a.k, l.c FROM a LEFT JOIN LATERAL (SELECT count(*) c FROM b WHERE b.k = a.k) l ON l.c" + " + 1".repeat(3) + " > 0",
+                    "k\tc\n1\t2\n2\t1\n3\t0\n"
+            );
+            final String consumer = "SELECT a.k, l.c FROM a LEFT JOIN LATERAL (SELECT count(*) c FROM b WHERE b.k = a.k) l ON l.c" + " + 1".repeat(4) + " > 0";
+            assertExceptionNoLeakCheck(consumer, consumer.indexOf("l.c"), "expression is too deeply nested [max=6]");
+            final String condition = "SELECT a.k, l.c FROM a LEFT JOIN LATERAL (SELECT count(*) c FROM b WHERE b.k = a.k) l ON l.c" + " + 1".repeat(5) + " > 0";
+            assertExceptionNoLeakCheck(condition, condition.lastIndexOf('>'), "expression is too deeply nested [max=6]");
+            assertRowsOnly("SELECT a.k, l.c FROM a CROSS JOIN LATERAL (SELECT count(*) c FROM b WHERE b.k = a.k) l", "k\tc\n1\t2\n2\t1\n3\t0\n");
+        });
+    }
+
+    @Test
     public void testConfiguredLimit() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
@@ -176,8 +202,65 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDecorrelatedOnConditionPastLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createCorrelatedTables();
+            setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 6);
+            // the ON condition reads v, which decorrelation lifts above the join as a.x * 2, a level deeper
+            assertRowsOnly(
+                    "SELECT a.k, l.v FROM a LEFT JOIN LATERAL (SELECT a.x * 2 v FROM b WHERE b.k = a.k) l ON l.v" + " + 1".repeat(4) + " > 0",
+                    "k\tv\n1\t20\n1\t20\n2\t40\n3\tnull\n"
+            );
+            final String sql = "SELECT a.k, l.v FROM a LEFT JOIN LATERAL (SELECT a.x * 2 v FROM b WHERE b.k = a.k) l ON l.v" + " + 1".repeat(5) + " > 0";
+            assertExceptionNoLeakCheck(sql, sql.lastIndexOf('>'), "expression is too deeply nested [max=6]");
+            assertRowsOnly("SELECT a.k, l.v FROM a LEFT JOIN LATERAL (SELECT a.x * 2 v FROM b WHERE b.k = a.k) l ON l.v > 0", "k\tv\n1\t20\n1\t20\n2\t40\n3\tnull\n");
+        });
+    }
+
+    @Test
     public void testDefault() {
         Assert.assertEquals(MAX_DEPTH, configuration.getSqlExpressionMaxDepth());
+    }
+
+    @Test
+    public void testFilterOverTimestampOffsetPastLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            runOnWorkerStack(() -> {
+                // below the projection, the filter reads dateadd('h', 1, ts) for ts2, a level deeper
+                final int pushedTerms = MAX_DEPTH - 3;
+                assertQuery(offsetFilter(pushedTerms))
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .inferTimestamp()
+                        .sizeMayVary()
+                        .withPlan("""
+                                SelectedRecord
+                                    Async Filter workers: 1
+                                      filter: %d<hour(dateadd('h',1,ts))%s
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                """.formatted(pushedTerms + 1, "+x".repeat(pushedTerms)))
+                        .returns("x\n3\n");
+                final int keptTerms = MAX_DEPTH - 2;
+                assertQuery(offsetFilter(keptTerms))
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .inferTimestamp()
+                        .sizeMayVary()
+                        .withPlan("""
+                                SelectedRecord
+                                    Filter filter: %d<hour(ts2)%s
+                                        VirtualRecord
+                                          functions: [x,dateadd('h',1,ts)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                """.formatted(keptTerms + 1, "+x".repeat(keptTerms)))
+                        .returns("x\n3\n");
+            });
+        });
     }
 
     @Test
@@ -298,6 +381,23 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
         return sb.toString();
     }
 
+    private static void createCorrelatedTables() throws Exception {
+        execute("CREATE TABLE a (k INT, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE b (k INT, y LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO a VALUES
+                    (1, 10, '2024-01-01T00:00:00.000000Z'),
+                    (2, 20, '2024-01-02T00:00:00.000000Z'),
+                    (3, 30, '2024-01-03T00:00:00.000000Z')
+                """);
+        execute("""
+                INSERT INTO b VALUES
+                    (1, 5, '2024-01-01T00:00:00.000000Z'),
+                    (1, 6, '2024-01-02T00:00:00.000000Z'),
+                    (2, 7, '2024-01-03T00:00:00.000000Z')
+                """);
+    }
+
     private static void createTable() throws Exception {
         execute("CREATE TABLE t (x LONG, b BOOLEAN, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
         execute("""
@@ -314,6 +414,14 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
 
     private static String nestRight(String operand, String operator, int operandCount) {
         return (operand + operator + '(').repeat(operandCount - 1) + operand + ")".repeat(operandCount - 1);
+    }
+
+    /**
+     * A filter over ts2, a timestamp offset of the designated timestamp, that nests {@code terms} + 2 deep: the
+     * hour of ts2 plus x once per term, compared with the hour plus {@code terms}, which only the third row exceeds.
+     */
+    private static String offsetFilter(int terms) {
+        return "SELECT x FROM (SELECT x, dateadd('h', 1, ts) ts2 FROM t) WHERE hour(ts2)" + " + x".repeat(terms) + " > " + (terms + 1);
     }
 
     /**

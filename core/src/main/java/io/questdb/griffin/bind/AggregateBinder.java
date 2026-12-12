@@ -499,7 +499,7 @@ final class AggregateBinder implements Mutable {
                         scope.resetAliases(project.getOutput());
                         index = project.getExpressions().size();
                         final BoundExpression substituted = ctx.expressionRewriter.substituteProjection(expression, project);
-                        ctx.expressionRewriter.checkDepth(expression, substituted);
+                        assert !ctx.expressionRewriter.isDeepened(expression, substituted) : "the expression reads only projected columns, which the substitution replaces with columns";
                         ctx.addProjection(project, substituted, null,
                                 SqlUtil.createColumnAlias(ctx.characterStore, order.token, -1, scope.aliases, scope.aliasSequences, true), false);
                     }
