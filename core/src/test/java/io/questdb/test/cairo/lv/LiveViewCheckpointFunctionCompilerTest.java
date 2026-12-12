@@ -743,14 +743,21 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
                 );
             }
 
-            // SqlUtil.normalizeWindowFrame() negates a Long.MAX_VALUE PRECEDING bound on a
-            // ROWS frame into Long.MIN_VALUE, the encoding an unbounded look-behind uses, which
-            // leaves the frame ending below its own start. The window layer answers that with a
-            // constant null function carrying no descriptor at all, so the shape never
-            // reaches the eligible kinds - and the classifier's own Long.MIN_VALUE test is
-            // what keeps it out if that empty-frame handling ever changes.
-            assertNoCheckpointDependency("select ts, sym, sum(x) over (partition by sym order by ts "
-                    + "rows between 10 preceding and 9223372036854775807 preceding) s from base");
+            // A ROWS frame takes no width above Integer.MAX_VALUE, so a Long.MAX_VALUE PRECEDING
+            // end never reaches the classifier as the Long.MIN_VALUE encoding an unbounded
+            // look-behind uses - and the classifier's own Long.MIN_VALUE test is what keeps it
+            // out if that rejection ever goes.
+            try {
+                compileMetadata(
+                        "select ts, sym, sum(x) over (partition by sym order by ts "
+                                + "rows between 10 preceding and 9223372036854775807 preceding) s from base",
+                        0
+                );
+                Assert.fail("expected over-int ROWS frame end rejection");
+            } catch (SqlException e) {
+                Assert.assertEquals(108, e.getPosition());
+                TestUtils.assertEquals("frame end exceeds maximum supported size", e.getFlyweightMessage());
+            }
         });
     }
 
@@ -1475,21 +1482,6 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
      * dependency to read, {@code isDependencyComplete} declines the repair however many
      * plans the factory holds.
      */
-    private static void assertNoCheckpointDependency(String sql) throws Exception {
-        try (SqlExecutionContext context = new AbstractLiveViewTest.UncheckedLiveViewCompileContext();
-             SqlCompiler compiler = engine.getSqlCompiler();
-             RecordCursorFactory factory = select(compiler, sql, context)) {
-            RecordCursorFactory root = factory;
-            while (root instanceof QueryProgress) {
-                root = root.getBaseFactory();
-            }
-            Assert.assertTrue(sql, root instanceof WindowRecordCursorFactory);
-            final ObjList<WindowFunction> functions = ((WindowRecordCursorFactory) root).getWindowFunctions();
-            Assert.assertNull(sql, functions.getQuick(0).checkpointDependency());
-            Assert.assertFalse(sql, LiveViewCheckpointFunctionCompiler.isDependencyComplete(functions, true, true, true));
-        }
-    }
-
     private static void assertNoRowsPlan(String sql) throws Exception {
         Assert.assertNull(sql, compileMetadata(sql, 0).rowsPlan);
     }

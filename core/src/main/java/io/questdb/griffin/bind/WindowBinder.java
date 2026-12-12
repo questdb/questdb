@@ -132,6 +132,28 @@ final class WindowBinder implements Mutable {
         return signatureSink.toString();
     }
 
+    /**
+     * Rejects the frame bounds the frame encoding cannot carry. A frame end of Long.MAX_VALUE FOLLOWING would read as
+     * UNBOUNDED FOLLOWING, which no other number FOLLOWING at the frame's end compiles to. A ROWS frame sizes its row
+     * buffers in int, so it takes no width above Integer.MAX_VALUE, bar Long.MAX_VALUE PRECEDING at its start, which
+     * reaches past every row as UNBOUNDED PRECEDING does.
+     */
+    private static void validateFrameBoundValues(WindowExpression syntax, long rowsLo, long rowsHi) throws SqlException {
+        if (syntax.getRowsHiExpr() != null && syntax.getRowsHiKind() == WindowExpression.FOLLOWING && rowsHi == Long.MAX_VALUE) {
+            throw SqlException.$(syntax.getRowsHiKindPos(), "frame end supports _number_ PRECEDING and CURRENT ROW only");
+        }
+        if (syntax.getFramingMode() != WindowExpression.FRAMING_ROWS) {
+            return;
+        }
+        if (syntax.getRowsLoExpr() != null && syntax.getRowsLoKind() == WindowExpression.PRECEDING
+                && rowsLo > Integer.MAX_VALUE && rowsLo != Long.MAX_VALUE) {
+            throw SqlException.$(syntax.getRowsLoKindPos(), "frame start exceeds maximum supported size");
+        }
+        if (syntax.getRowsHiExpr() != null && syntax.getRowsHiKind() == WindowExpression.PRECEDING && rowsHi > Integer.MAX_VALUE) {
+            throw SqlException.$(syntax.getRowsHiKindPos(), "frame end exceeds maximum supported size");
+        }
+    }
+
     private static void validateWindowNesting(ExpressionNode expression, int depth) throws SqlException {
         if (expression == null) {
             return;
@@ -1495,8 +1517,10 @@ final class WindowBinder implements Mutable {
      * must be a constant, non-negative integer, see {@link #constantBoundValue}.
      */
     void normalizeWindowFrame(WindowExpression syntax, SqlExecutionContext executionContext) throws SqlException {
-        SqlUtil.normalizeWindowFrame(syntax, frameBoundValue(syntax.getRowsLoExpr(), executionContext),
-                frameBoundValue(syntax.getRowsHiExpr(), executionContext));
+        final long rowsLo = frameBoundValue(syntax.getRowsLoExpr(), executionContext);
+        final long rowsHi = frameBoundValue(syntax.getRowsHiExpr(), executionContext);
+        validateFrameBoundValues(syntax, rowsLo, rowsHi);
+        SqlUtil.normalizeWindowFrame(syntax, rowsLo, rowsHi);
     }
 
     /**

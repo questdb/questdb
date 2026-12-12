@@ -1737,13 +1737,8 @@ public class SqlUtil {
 
         switch (ac.getRowsHiKind()) {
             case WindowExpression.PRECEDING:
-                if (ac.getFramingMode() == WindowExpression.FRAMING_RANGE) {
-                    // A finite Long.MAX_VALUE PRECEDING must not become UNBOUNDED.
-                    rowsHi = ac.getRowsHiExpr() != null ? -rowsHi : Long.MIN_VALUE;
-                } else {
-                    // Preserve the ROWS sentinel; finite over-int buffers need separate validation.
-                    rowsHi = rowsHi != Long.MAX_VALUE ? -rowsHi : Long.MIN_VALUE;
-                }
+                // A finite Long.MAX_VALUE PRECEDING must not become UNBOUNDED.
+                rowsHi = ac.getRowsHiExpr() != null ? -rowsHi : Long.MIN_VALUE;
                 break;
             case WindowExpression.FOLLOWING:
                 break;

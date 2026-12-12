@@ -735,9 +735,9 @@ public final class LiveViewCheckpointFunctionCompiler {
                 && rowsHi == Long.MAX_VALUE) {
             return DependencyKind.UNANCHORED_RANK;
         }
-        // SqlUtil.normalizeWindowFrame() can negate a literal Long.MAX_VALUE PRECEDING high
-        // bound into Long.MIN_VALUE, the unbounded encoding, which names no finite lag. A RANGE end
-        // of that width negates to Long.MIN_VALUE + 1 instead.
+        // Long.MIN_VALUE is the unbounded encoding, which names no finite lag. WindowBinder rejects
+        // a ROWS end wider than Integer.MAX_VALUE, and a RANGE end of Long.MAX_VALUE PRECEDING
+        // negates to Long.MIN_VALUE + 1, so no written frame end reaches it.
         if (hasFiniteStateLookBehind(isFrameEndValue, window, rowsHi)
                 && rowsHi != Long.MIN_VALUE && rowsHi <= 0
                 && hasSupportedExclusion(window)) {
