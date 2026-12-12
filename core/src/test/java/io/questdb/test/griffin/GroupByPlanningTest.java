@@ -145,10 +145,10 @@ public class GroupByPlanningTest extends AbstractCairoTest {
                         .noRandomAccess().expectSize()
                         .returns("z\ts\tv\tn\ttotal\n99\tA\tB\t0\tnull\n");
                 assertQuery("SELECT typeOf(k) AS t,k+NULL::INT AS z,count() AS n FROM " + input)
-                        .noRandomAccess().expectSize().returns("t\tz\tn\nINT\tnull\t0\n");
+                        .returns("t\tz\tn\n");
             }
             assertQuery("SELECT typeOf(k) AS t,k+NULL::INT AS z,count() AS n FROM lp_group")
-                    .noRandomAccess().expectSize().returns("t\tz\tn\nINT\tnull\t6\n");
+                    .expectSize().returns("t\tz\tn\nINT\tnull\t6\n");
             assertQuery("SELECT coalesce(NULL::INT,99) AS z,count() AS n FROM lp_group")
                     .noRandomAccess().expectSize().returns("z\tn\n99\t6\n");
             assertQuery("SELECT coalesce(NULL::INT,99) AS z,count() AS n FROM (SELECT typeOf(k) AS t,count() AS n FROM lp_group WHERE k=100) WHERE n=100")
@@ -165,9 +165,9 @@ public class GroupByPlanningTest extends AbstractCairoTest {
                         .noRandomAccess().expectSize().returns("z\tn\n99\t0\n");
             }
             assertQuery("SELECT count() AS n FROM lp_group WHERE k=100 ORDER BY typeOf(k)")
-                    .noRandomAccess().expectSize().returns("n\n0\n");
+                    .returns("n\n");
             assertQuery("SELECT count()+1 AS n FROM lp_group WHERE k=100 ORDER BY length(typeOf(k))")
-                    .noRandomAccess().expectSize().returns("n\n1\n");
+                    .returns("n\n");
             assertQuery("SELECT count() AS n FROM lp_group WHERE k=100 ORDER BY count()+length(typeOf(k))")
                     .noRandomAccess().expectSize().returns("n\n0\n");
             assertQuery("SELECT coalesce(NULL::INT,99) AS z FROM lp_group WHERE k=100 ORDER BY count()")
@@ -264,7 +264,7 @@ public class GroupByPlanningTest extends AbstractCairoTest {
                     """)
                     .returns("k\tz\n-1\t6\n-1\t6\n1\t6\n1\t6\n");
             assertQuery("SELECT typeOf(k) AS t,count()+length(typeOf((SELECT 1))) AS n FROM nested_group WHERE k=100")
-                    .noRandomAccess().expectSize().returns("t\tn\nINT\t6\n");
+                    .returns("t\tn\n");
         });
     }
 

@@ -442,18 +442,20 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                             null\tnull
                             3\tnull
                             """);
-            // the folded key is a constant, so the count runs over the whole table, as for NULL::int
+            // the key reads x, so it stays a key though it folds to NULL: one group of the whole table, no group
+            // over no rows
             assertQuery(withCase("SELECT #NC#::int k, count() c FROM t"))
                     .noLeakCheck()
-                    .noRandomAccess()
                     .expectSize()
                     .withPlan("""
-                            VirtualRecord
-                              functions: [null,c]
-                                Count
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: t
+                            Async Group By workers: 1
+                              keys: [k]
+                              keyFunctions: [null]
+                              values: [count(*)]
+                              filter: null
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t
                             """)
                     .returns("""
                             k\tc
@@ -2067,7 +2069,6 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                     .returns("lo\n1\nnull\n");
             assertQuery("SELECT CASE WHEN lo IS NULL THEN NULL END k, count() n FROM tnull")
                     .noLeakCheck()
-                    .noRandomAccess()
                     .expectSize()
                     .returns("k\tn\nnull\t2\n");
             assertQuery("SELECT (CASE WHEN sum(lo) > 0 THEN NULL END) IS NULL v FROM tnull")
