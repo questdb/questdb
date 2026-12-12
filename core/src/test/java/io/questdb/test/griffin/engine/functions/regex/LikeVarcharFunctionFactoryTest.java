@@ -496,8 +496,7 @@ public class LikeVarcharFunctionFactoryTest extends AbstractCairoTest {
         }
 
         // Exact matches at every offset across short (<8), exact 8, overlapping tail (9..15), and multi-word (16..26) strings.
-        final String[] corePatterns = {"z", "ez", "ze", ".g.", ".google.", "eeeeeeez", "zeeeeeee", "eeezeeee", "Google", "ДG", "Янд", "\uD83D\uDE80", "error", "abcdefghi"};
-        for (String pat : corePatterns) {
+        for (String pat : patterns) {
             list.add(pat);
             for (int totalLen : new int[]{pat.length(), 7, 8, 9, 10, 13, 14, 15, 16, 17, 23, 24}) {
                 if (totalLen < pat.length()) {
