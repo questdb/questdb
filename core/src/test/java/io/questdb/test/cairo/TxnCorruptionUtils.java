@@ -41,11 +41,15 @@ import static io.questdb.cairo.TableUtils.TX_BASE_OFFSET_GEOMETRY_VERSION_B_32;
 import static io.questdb.cairo.TableUtils.TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_A_32;
 import static io.questdb.cairo.TableUtils.TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_B_32;
 import static io.questdb.cairo.TableUtils.TX_BASE_OFFSET_VERSION_64;
+import static io.questdb.cairo.TableUtils.TX_BASE_OFFSET_WRITER_STAMP_A_32;
+import static io.questdb.cairo.TableUtils.TX_BASE_OFFSET_WRITER_STAMP_B_32;
 import static io.questdb.cairo.TableUtils.TX_OFFSET_BODY_CHECKSUM_64;
 import static io.questdb.cairo.TableUtils.TX_OFFSET_BODY_CHECKSUM_STAMP_32;
 import static io.questdb.cairo.TableUtils.TX_GEOMETRY_VERSION_STAMP_XOR;
 import static io.questdb.cairo.TableUtils.TX_OFFSET_GEOMETRY_VERSION_32;
 import static io.questdb.cairo.TableUtils.TX_OFFSET_TXN_64;
+import static io.questdb.cairo.TableUtils.TX_WRITER_VERSION_CURRENT;
+import static io.questdb.cairo.TableUtils.txnWriterVersionStamp;
 
 /**
  * Test-only corruption helpers for a table's {@code _txn} file, the counterpart of
@@ -315,6 +319,25 @@ public final class TxnCorruptionUtils {
                     txnPath,
                     (version & 1L) == 0L ? TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_A_32 : TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_B_32,
                     (int) (liveTxn - 2) ^ TX_GEOMETRY_VERSION_STAMP_XOR
+            );
+        }
+    }
+
+    /**
+     * Makes the live area's writer stamp name the txn two commits back, as a release that predates writer stamps
+     * leaves it when it publishes a record in the area: such a release never writes the stamp. The record then reads
+     * as one without the active-partition stamp, conversion licences or dedup sort bits.
+     */
+    public static void unmarkLiveAreaActivePartitionStamp(CairoEngine engine, String tableName) {
+        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+        try (Path path = new Path()) {
+            LPSZ txnPath = txnPath(engine, path, tableName);
+            long liveTxn = RawFileAccess.peekLong(ff, txnPath, liveAreaOffset(ff, txnPath) + TX_OFFSET_TXN_64);
+            RawFileAccess.pokeInt(
+                    ff,
+                    txnPath,
+                    (liveTxn & 1L) == 0L ? TX_BASE_OFFSET_WRITER_STAMP_A_32 : TX_BASE_OFFSET_WRITER_STAMP_B_32,
+                    txnWriterVersionStamp(liveTxn - 2, TX_WRITER_VERSION_CURRENT)
             );
         }
     }

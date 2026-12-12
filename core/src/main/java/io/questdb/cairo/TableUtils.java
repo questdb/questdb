@@ -80,6 +80,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.LPSZ;
@@ -260,7 +261,7 @@ public final class TableUtils {
     // Per-slot writer-version stamp in the remaining 4 bytes of base-header padding (bytes 28..31 for A, 52..55 for B).
     // Each release generation that introduces a new _txn bit or invariant stamps mix32(areaTxn) ^ XOR_V<n> here before
     // the storeFence() and baseVersion bump; older binaries never touch these offsets, so their commits leave the stamp
-    // behind areaTxn and let newer binaries invalidate hints the older binary does not maintain (e.g. bit 57).
+    // behind areaTxn and let newer binaries invalidate hints the older binary does not maintain (e.g. bits 56 and 57).
     public static final long TX_BASE_OFFSET_WRITER_STAMP_A_32 = TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_A_32 + 4;
     public static final long TX_BASE_OFFSET_B_32 = TX_BASE_OFFSET_PARTITIONS_SIZE_A_32 + 4 + TX_BASE_HEADER_SECTION_PADDING;
     public static final long TX_BASE_OFFSET_SYMBOLS_SIZE_B_32 = TX_BASE_OFFSET_B_32 + 4;
@@ -268,6 +269,14 @@ public final class TableUtils {
     public static final long TX_BASE_OFFSET_GEOMETRY_VERSION_B_32 = TX_BASE_OFFSET_PARTITIONS_SIZE_B_32 + 4;
     public static final long TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_B_32 = TX_BASE_OFFSET_GEOMETRY_VERSION_B_32 + 4;
     public static final long TX_BASE_OFFSET_WRITER_STAMP_B_32 = TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_B_32 + 4;
+    // Last successful table-writer commit that affected the storage-policy live range (see
+    // getStoragePolicyLiveFloor), as unsigned whole seconds, 0 for none. The record body has no room left for it,
+    // so each A/B slot of the base header keeps its own copy in the slot's half of the unused base-header tail
+    // [56, 64). The value counts only when the slot's writer stamp names TX_WRITER_VERSION_ACTIVE_PARTITION or a
+    // later version for the record's txn: a binary that predates the stamp publishes records without rewriting
+    // these bytes and under another writer stamp, so the stale value reads as absent.
+    public static final long TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32 = TX_BASE_OFFSET_PARTITIONS_SIZE_B_32 + 4 + TX_BASE_HEADER_SECTION_PADDING;
+    public static final long TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32 = TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32 + 4;
     public static final int TX_BASE_HEADER_SIZE = (int) Math.max(TX_BASE_OFFSET_PARTITIONS_SIZE_B_32 + 4 + TX_BASE_HEADER_SECTION_PADDING, 64);
     public static final long TX_OFFSET_MAP_WRITER_COUNT_32 = 128;
     public static final long TX_OFFSET_TXN_64 = 0;
@@ -298,11 +307,16 @@ public final class TableUtils {
     public static final int TX_BODY_CHECKSUM_LEGACY_STAMP_XOR = 0x8000_0000;
     public static final int TX_BODY_CHECKSUM_STAMP_XOR = 0xA13F_7C29;
     public static final int TX_GEOMETRY_VERSION_STAMP_XOR = 0x4745_4F4D;
-    // Writer version 1 maintains PARTITION_DEDUP_SORTED_BIT (bit 57) in _txn. Future writer versions reuse
-    // TX_BASE_OFFSET_WRITER_STAMP_A_32/_B_32 with a new distinct 32-bit XOR constant.
+    // Writer version 1 maintains PARTITION_DEDUP_SORTED_BIT (bit 57) in _txn. Writer version 2 also maintains
+    // PARTITION_CONVERSION_LICENCE_BIT (bit 56) and the active-partition stamp (see
+    // TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32). A writer version maintains everything the earlier
+    // ones do. Future writer versions reuse TX_BASE_OFFSET_WRITER_STAMP_A_32/_B_32 with a new distinct 32-bit XOR
+    // constant.
     public static final int TX_WRITER_VERSION_DEDUP_SORT = 1;
-    public static final int TX_WRITER_VERSION_CURRENT = TX_WRITER_VERSION_DEDUP_SORT;
+    public static final int TX_WRITER_VERSION_ACTIVE_PARTITION = 2;
+    public static final int TX_WRITER_VERSION_CURRENT = TX_WRITER_VERSION_ACTIVE_PARTITION;
     public static final int TX_WRITER_STAMP_V1_XOR = 0x5458_5731; // "TXW1"
+    public static final int TX_WRITER_STAMP_V2_XOR = 0x5458_5732; // "TXW2"
     // @formatter:on
     public static final int TX_RECORD_HEADER_SIZE = (int) TX_OFFSET_MAP_WRITER_COUNT_32 + Integer.BYTES;
     // Magic of the 16-byte checksum trailer after each _cv area; spells " CVCHKSM" little-endian.
@@ -375,6 +389,28 @@ public final class TableUtils {
     private static long txnBodyPartitionTableHashTermCount;
 
     private TableUtils() {
+    }
+
+    /**
+     * Converts the active-partition stamp to the form the {@code _txn} base header persists: unsigned whole
+     * seconds, rounded up so the IDLE window it opens never ends early. Returns 0, the "no stamp" value, for
+     * {@link Numbers#LONG_NULL}, for any other non-positive value, and for one past the unsigned 32-bit range
+     * (the year 2106).
+     */
+    public static int activePartitionLastCommitMicrosToSeconds(long micros) {
+        if (micros <= 0) {
+            return 0;
+        }
+        final long seconds = Math.ceilDiv(micros, Micros.SECOND_MICROS);
+        return seconds <= 0xFFFF_FFFFL ? (int) seconds : 0;
+    }
+
+    /**
+     * Converts a persisted active-partition stamp, unsigned whole seconds, back to micros. Returns
+     * {@link Numbers#LONG_NULL} for 0, the "no stamp" value.
+     */
+    public static long activePartitionLastCommitSecondsToMicros(int seconds) {
+        return seconds != 0 ? Integer.toUnsignedLong(seconds) * Micros.SECOND_MICROS : Numbers.LONG_NULL;
     }
 
     /**
@@ -735,13 +771,19 @@ public final class TableUtils {
             long maxTimestamp,
             int ttl
     ) {
-        assert ttl != 0 : "ttl cannot be 0, invalid value";
+        assert ttl != Numbers.INT_NULL : "ttl cannot be null, invalid value";
         // Storage policies measure age from the partition's own floor (its start), not its
         // ceiling like table TTL does. This shifts every threshold forward by one partition
         // width relative to table TTL. For an interval up to one partition width, that means a
         // partition becomes eligible as soon as the next (active) partition begins; for larger
         // intervals it simply becomes eligible one partition width sooner than table TTL would.
         final long partitionFloor = txReader.getPartitionFloor(partitionTimestamp);
+        // A zero TTL expires any partition whose floor is not in the future. Live-range eligibility
+        // is independent of the TTL value: the storage-policy walker additionally requires every
+        // partition at or after getStoragePolicyLiveFloor() to have completed its IDLE window.
+        if (ttl == 0) {
+            return partitionFloor <= maxTimestamp;
+        }
         return isOlderThanTtl(timestampDriver, partitionFloor, maxTimestamp, ttl);
     }
 
@@ -1249,6 +1291,8 @@ public final class TableUtils {
         txMem.putInt(TX_BASE_OFFSET_GEOMETRY_VERSION_B_32, 0);
         txMem.putInt(TX_BASE_OFFSET_GEOMETRY_VERSION_STAMP_B_32, 0);
         txMem.putInt(TX_BASE_OFFSET_WRITER_STAMP_B_32, 0);
+        txMem.putInt(TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32, 0);
+        txMem.putInt(TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32, 0);
         resetTxn(
                 txMem,
                 TX_BASE_HEADER_SIZE,
@@ -1401,12 +1445,12 @@ public final class TableUtils {
             TxReader txReader,
             TimestampDriver timestampDriver,
             long wallClockMicros,
-            boolean wallClockEnabled
+            boolean isWallClockEnabled
     ) {
         long maxTimestamp = txReader.getMaxTimestamp();
         // When wall clock mode is enabled (default), use the minimum of maxTimestamp and current wall clock time.
         // This prevents accidental data loss when future timestamps are inserted into a table with TTL enabled.
-        if (wallClockEnabled) {
+        if (isWallClockEnabled) {
             final long wallClockTimestamp = timestampDriver.fromMicros(wallClockMicros);
             maxTimestamp = Math.min(maxTimestamp, wallClockTimestamp);
         }
@@ -1662,6 +1706,30 @@ public final class TableUtils {
             return -1;
         }
         return replacingIndex;
+    }
+
+    /**
+     * Floor of the first logical partition of the storage-policy live range, or {@code Long.MIN_VALUE}
+     * for an empty table. The range runs from here to the newest partition, and storage policies act on
+     * a partition inside it only after its IDLE window has elapsed.
+     * <p>
+     * The range starts at the partition holding the same reference timestamp the TTL checks measure age
+     * against, see {@link #getMaxTimestamp}. With {@code cairo.ttl.use.wall.clock} on (the default)
+     * that is {@code min(maxTimestamp, now)}, so the partition covering the current time stays live even
+     * when future-dated rows have made a later partition the newest: a zero TTL would otherwise expire
+     * the partition that is still being written. With it off, the reference is the table's max
+     * timestamp, and the range is the newest logical partition only.
+     */
+    public static long getStoragePolicyLiveFloor(
+            TxReader txReader,
+            TimestampDriver timestampDriver,
+            long wallClockMicros,
+            boolean isWallClockEnabled
+    ) {
+        if (txReader.getMaxTimestamp() == Long.MIN_VALUE) {
+            return Long.MIN_VALUE;
+        }
+        return txReader.getPartitionFloor(getMaxTimestamp(txReader, timestampDriver, wallClockMicros, isWallClockEnabled));
     }
 
     public static int getSymbolCapacity(MemoryR metaMem, int columnIndex) {
@@ -3579,6 +3647,33 @@ public final class TableUtils {
         return stamp != 0 ? stamp : 1;
     }
 
+    /**
+     * Decodes the writer version whose base-header writer stamp, {@code stamp}, binds a {@code _txn} slot to
+     * {@code areaTxn}, see {@link #txnWriterStamp}. Returns {@code 0} when the stamp names no known writer version
+     * for that txn, as it does for a record that a binary predating writer versions published.
+     */
+    public static int txnWriterVersion(long areaTxn, int stamp) {
+        if (stamp == txnWriterStamp(areaTxn, TX_WRITER_STAMP_V2_XOR)) {
+            return TX_WRITER_VERSION_ACTIVE_PARTITION;
+        }
+        if (stamp == txnWriterStamp(areaTxn, TX_WRITER_STAMP_V1_XOR)) {
+            return TX_WRITER_VERSION_DEDUP_SORT;
+        }
+        return 0;
+    }
+
+    /**
+     * The base-header writer stamp that binds a {@code _txn} slot holding the record of {@code areaTxn} to
+     * {@code writerVersion}, a known writer version; the inverse of {@link #txnWriterVersion}.
+     */
+    public static int txnWriterVersionStamp(long areaTxn, int writerVersion) {
+        assert writerVersion == TX_WRITER_VERSION_DEDUP_SORT || writerVersion == TX_WRITER_VERSION_ACTIVE_PARTITION;
+        return txnWriterStamp(
+                areaTxn,
+                writerVersion == TX_WRITER_VERSION_DEDUP_SORT ? TX_WRITER_STAMP_V1_XOR : TX_WRITER_STAMP_V2_XOR
+        );
+    }
+
     public static void validateIndexValueBlockSize(int position, int indexValueBlockSize) throws SqlException {
         if (indexValueBlockSize < MIN_INDEX_VALUE_BLOCK_SIZE) {
             throw SqlException.$(position, "min index block capacity is ").put(MIN_INDEX_VALUE_BLOCK_SIZE);
@@ -3914,7 +4009,12 @@ public final class TableUtils {
     private static boolean isOlderThanTtl(TimestampDriver timestampDriver, long partitionBoundary, long maxTimestamp, int ttl) {
         // TTL < 0 means it's in months
         if (ttl <= 0) {
-            return timestampDriver.monthsBetween(partitionBoundary, maxTimestamp) >= -ttl;
+            // monthsBetween() counts whole months in either direction, so on its own it ages a boundary
+            // N months past the reference as N months old. A boundary past the reference has no age at
+            // all, as the signed difference of the hour branch below answers. With the wall-clock
+            // reference, every partition holding future-dated rows lies there.
+            return partitionBoundary <= maxTimestamp
+                    && timestampDriver.monthsBetween(partitionBoundary, maxTimestamp) >= -ttl;
         }
         // The parser admits hour counts far past what a nanosecond timestamp can express:
         // CommonUtils.toHoursOrMonths range-checks DAYS and WEEKS but passes the HOUR unit
@@ -4262,5 +4362,11 @@ public final class TableUtils {
     static {
         //noinspection ConstantValue
         assert TX_OFFSET_LAG_MAX_TIMESTAMP_64 + 8 <= TX_OFFSET_MAP_WRITER_COUNT_32;
+        //noinspection ConstantValue
+        assert TX_BASE_OFFSET_WRITER_STAMP_A_32 + Integer.BYTES <= TX_BASE_OFFSET_B_32;
+        //noinspection ConstantValue
+        assert TX_BASE_OFFSET_WRITER_STAMP_B_32 + Integer.BYTES <= TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32;
+        //noinspection ConstantValue
+        assert TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32 + Integer.BYTES <= TX_BASE_HEADER_SIZE;
     }
 }

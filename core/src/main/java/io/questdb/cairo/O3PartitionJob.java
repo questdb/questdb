@@ -5306,9 +5306,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 && columnVersionReader.getColumnNameTxn(partitionTimestamp, columnIndex) >= txn;
     }
 
-    // Columns whose index updateParquetIndexes rebuilds on a parquet partition. Shared with
-    // TableWriter.versionRebuiltParquetIndexes, which versions _cv for the same columns.
-    static boolean isRebuiltParquetIndex(TableRecordMetadata metadata, int columnIndex) {
+    // Columns whose index updateParquetIndexes rebuilds on a parquet partition, over all its rows, at every write of it.
+    // Shared with TableWriter.versionRebuiltParquetIndexes, which versions _cv for the same columns, and public for
+    // callers that weigh what converting a partition that still takes writes would cost them.
+    public static boolean isRebuiltParquetIndex(TableRecordMetadata metadata, int columnIndex) {
         return metadata.getColumnType(columnIndex) == ColumnType.SYMBOL
                 && metadata.isColumnIndexed(columnIndex)
                 && metadata.getIndexValueBlockCapacity(columnIndex) >= 0;

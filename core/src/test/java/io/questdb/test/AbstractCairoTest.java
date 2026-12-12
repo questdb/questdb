@@ -880,6 +880,32 @@ public abstract class AbstractCairoTest extends AbstractTest {
         return TestUtils.createTable(engine, model);
     }
 
+    /**
+     * Creates the WAL table {@code tableName (i INT, ts TIMESTAMP)}, partitioned by DAY, with five single-row
+     * transactions on 2020-01-01, and applies one transaction per run under a zero time quota: the fourth stays in WAL
+     * LAG because the fifth is still pending. Merge-append must be off, as a merge-append table parks no LAG. Switches
+     * to the real clock, as the quota trips only when the clock moves between transactions, and leaves the zero quota
+     * set.
+     */
+    protected static TableToken createTableWithDayInWalLag(String tableName) throws SqlException {
+        setCurrentMicros(-1);
+        execute("CREATE TABLE " + tableName + " (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("INSERT INTO " + tableName + " VALUES (1, '2020-01-01T00')");
+        execute("INSERT INTO " + tableName + " VALUES (2, '2020-01-01T01')");
+        execute("INSERT INTO " + tableName + " VALUES (3, '2020-01-01T02')");
+        execute("INSERT INTO " + tableName + " VALUES (4, '2020-01-01T03')");
+        execute("INSERT INTO " + tableName + " VALUES (5, '2020-01-01T02')");
+        final TableToken token = engine.verifyTableName(tableName);
+        node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
+        for (int i = 0; i < 4; i++) {
+            engine.getTableSequencerAPI().getTxnTracker(token).getMemPressureControl().setMaxBlockRowCount(1);
+            try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                walApplyJob.run();
+            }
+        }
+        return token;
+    }
+
     protected static ApplyWal2TableJob createWalApplyJob(QuestDBTestNode node) {
         return createWalApplyJob(node.getEngine());
     }
