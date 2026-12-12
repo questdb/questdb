@@ -317,6 +317,21 @@ public class CreateTableAsSelectTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateAsSelectFromShowStatement() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src (k SYMBOL, v LONG)");
+            execute("CREATE TABLE src_columns AS (SHOW COLUMNS FROM src)");
+            assertQuery("SELECT \"column\", type FROM src_columns")
+                    .expectSize()
+                    .returns("""
+                            column\ttype
+                            k\tSYMBOL
+                            v\tLONG
+                            """);
+        });
+    }
+
+    @Test
     public void testCreateAsSelectNonCairoExceptionCleansUpTable() throws Exception {
         final LongHashSet destTableColumnFds = new LongHashSet();
         final AtomicBoolean failed = new AtomicBoolean(false);

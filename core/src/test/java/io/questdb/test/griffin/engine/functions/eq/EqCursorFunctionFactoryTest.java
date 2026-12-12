@@ -324,6 +324,37 @@ public class EqCursorFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testErrorNoColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE empty_cols (x INT)");
+            execute("ALTER TABLE empty_cols DROP COLUMN x");
+            execute("CREATE TABLE t AS (SELECT x::INT i, x l, x::DOUBLE d, 'v' || x s, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(3))");
+            assertQuery("SELECT i FROM t WHERE i = (SELECT * FROM empty_cols)")
+                    .fails(27, "select must provide exactly one column");
+            assertQuery("SELECT l FROM t WHERE l = (SELECT * FROM empty_cols)")
+                    .fails(27, "select must provide exactly one column");
+            assertQuery("SELECT d FROM t WHERE d = (SELECT * FROM empty_cols)")
+                    .fails(27, "select must provide exactly one column");
+            assertQuery("SELECT s FROM t WHERE s = (SELECT * FROM empty_cols)")
+                    .fails(27, "select must provide exactly one column");
+            assertQuery("SELECT ts FROM t WHERE ts = (SELECT * FROM empty_cols)")
+                    .fails(29, "select must provide exactly one column");
+            assertQuery("SELECT l FROM t WHERE l > (SELECT * FROM empty_cols)")
+                    .fails(27, "select must provide exactly one column");
+            assertQuery("SELECT l FROM t WHERE (SELECT * FROM empty_cols) < l")
+                    .fails(23, "select must provide exactly one column");
+            assertQuery("SELECT ts FROM t WHERE ts BETWEEN (SELECT * FROM empty_cols) AND (SELECT max(ts) FROM t)")
+                    .fails(35, "select must provide exactly one column");
+            assertQuery("SELECT l FROM t WHERE l IN (SELECT * FROM empty_cols)")
+                    .fails(28, "cannot compare LONG with type CURSOR");
+            assertQuery("SELECT l FROM t WHERE l NOT IN (SELECT * FROM empty_cols)")
+                    .fails(32, "cannot compare LONG with type CURSOR");
+            assertQuery("SELECT l FROM t WHERE l = (SELECT max(l) FROM t)")
+                    .returns("l\n3\n");
+        });
+    }
+
+    @Test
     public void testErrorNonNumericCursorColumn() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table t as (select x::int i, x::long l, x::double d from long_sequence(3))");

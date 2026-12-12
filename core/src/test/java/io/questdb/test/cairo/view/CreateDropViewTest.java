@@ -504,6 +504,31 @@ public class CreateDropViewTest extends AbstractViewTest {
     }
 
     @Test
+    public void testCreateViewOverShowStatement() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src (k SYMBOL, v LONG)");
+            execute("CREATE VIEW columns_view AS (SHOW COLUMNS FROM src)");
+            execute("CREATE VIEW tables_view AS (SHOW TABLES)");
+            drainWalAndViewQueues();
+            assertQuery("SELECT \"column\", type FROM columns_view")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            column\ttype
+                            k\tSYMBOL
+                            v\tLONG
+                            """);
+            assertQuery("SELECT table_name FROM tables_view WHERE table_name = 'src'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            table_name
+                            src
+                            """);
+        });
+    }
+
+    @Test
     public void testDeclareCreateView() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE VIEW foo AS (DECLARE @x := 1, @y := 2 SELECT @x + @y)");

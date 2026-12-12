@@ -54,7 +54,6 @@ import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
-import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -182,7 +181,7 @@ public final class SqlBinder implements Mutable {
             output = output.inputAt(0);
         }
         return switch (output) {
-            case AggregatePlan aggregate -> aggregate.getAggregates().getQuick(index).getPosition();
+            case GroupingPlan grouping -> groupedColumnPosition(grouping, index);
             case ProjectPlan project -> projectedColumnPosition(project, index);
             default -> Math.max(output.getPosition(), 0);
         };
@@ -428,6 +427,14 @@ public final class SqlBinder implements Mutable {
     private boolean isParsedLiteralName(QueryModel model, int index) {
         return model.getColumns().getQuick(index).isAliasSynthesized()
                 && ctx.selectAst(model, index).type == ExpressionNode.LITERAL;
+    }
+
+    // the position of the expression that outputs column index of the grouping: its keys, then its aggregates
+    private static int groupedColumnPosition(GroupingPlan grouping, int index) {
+        final int keyCount = grouping.getGroupingExpressions().size();
+        return index < keyCount
+                ? grouping.getGroupingExpressions().getQuick(index).getPosition()
+                : grouping.getAggregates().getQuick(index - keyCount).getPosition();
     }
 
     private static boolean isProjectionReference(ExpressionNode expression, OutputSchema source, OutputSchema scope) {

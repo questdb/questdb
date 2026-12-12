@@ -654,6 +654,24 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSubqueryWithoutColumnsFails() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE empty_cols (x INT)");
+            execute("ALTER TABLE empty_cols DROP COLUMN x");
+            execute("CREATE TABLE t (sym SYMBOL)");
+            execute("INSERT INTO t VALUES ('a'), ('b')");
+            assertQuery("SELECT sym FROM t WHERE sym IN (SELECT * FROM empty_cols)")
+                    .fails(32, "select must provide exactly one column");
+            assertQuery("SELECT sym FROM t WHERE sym NOT IN (SELECT * FROM empty_cols)")
+                    .fails(36, "select must provide exactly one column");
+            assertQuery("SELECT sym IN (SELECT * FROM empty_cols) FROM t")
+                    .fails(15, "select must provide exactly one column");
+            assertQuery("SELECT sym FROM t WHERE sym IN (SELECT 'a'::SYMBOL)")
+                    .returns("sym\na\n");
+        });
+    }
+
+    @Test
     public void testSubqueryOfNoRowsHoldsNoNull() throws Exception {
         // a sub-query holds the values of its rows: NULL when a row holds NULL, and nothing when it returns no row, so IN
         // keeps no row and NOT IN every row, NULL included; a LEFT JOIN onto its rows answers the same

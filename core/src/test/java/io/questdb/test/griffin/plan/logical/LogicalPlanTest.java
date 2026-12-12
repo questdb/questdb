@@ -29,6 +29,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.bind.SqlBinder;
 import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.OrFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.CountGroupByFunctionFactory;
@@ -111,6 +112,23 @@ public class LogicalPlanTest {
         Assert.assertSame(overload, count.getOverload());
         Assert.assertEquals(ColumnType.LONG, count.getDataType());
         Assert.assertEquals(7, count.getPosition());
+    }
+
+    @Test
+    public void testOutputColumnPositionOfGroupingReadsKeysThenAggregates() throws Exception {
+        final ScanPlan source = scan();
+        source.getOutput().add(11, "key", ColumnType.INT, true);
+        final AggregatePlan aggregate = AggregatePlan.FACTORY.newInstance().of(source, 3);
+        aggregate.getGroupingExpressions().add(new ColumnExpression().of(11, ColumnType.INT, 5));
+        final FunctionFactoryDescriptor overload = new FunctionFactoryDescriptor(new CountGroupByFunctionFactory());
+        aggregate.getAggregates().add(new FunctionExpression().of(overload, new ObjList<>(), new IntList(), ColumnType.LONG, 0, 7));
+        aggregate.getOutput().add(20, "key", ColumnType.INT, true);
+        aggregate.getOutput().add(21, "count", ColumnType.LONG, true);
+        Assert.assertEquals(5, SqlBinder.getOutputColumnPosition(aggregate, 0));
+        Assert.assertEquals(7, SqlBinder.getOutputColumnPosition(aggregate, 1));
+        final SortPlan sort = new SortPlan().of(aggregate, 9);
+        Assert.assertEquals(5, SqlBinder.getOutputColumnPosition(sort, 0));
+        Assert.assertEquals(7, SqlBinder.getOutputColumnPosition(sort, 1));
     }
 
     @Test

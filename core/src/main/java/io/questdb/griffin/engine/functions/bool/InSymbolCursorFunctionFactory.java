@@ -46,6 +46,7 @@ import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -68,9 +69,16 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         final BoundExpression valueExpr = args.getQuick(0);
         final BoundExpression cursorExpr = args.getQuick(1);
-        final int zeroColumnType = cursorExpr instanceof CursorExpression cursor
-                ? cursor.getPlan().getOutput().getColumnType(0)
-                : ColumnType.NULL;
+        final int zeroColumnType;
+        if (cursorExpr instanceof CursorExpression cursor) {
+            final OutputSchema output = cursor.getPlan().getOutput();
+            if (output.getColumnCount() == 0) {
+                throw SqlException.$(argPositions.getQuick(1), "select must provide exactly one column");
+            }
+            zeroColumnType = output.getColumnType(0);
+        } else {
+            zeroColumnType = ColumnType.NULL;
+        }
         validateCursorColumn(1, zeroColumnType, position);
         if (ColumnType.isNull(zeroColumnType)
                 && valueExpr instanceof ConstantExpression valConst && valConst.isNull()

@@ -1896,11 +1896,12 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     /**
      * Has the factory check the first column of each sub-query among the first {@code count} arguments, see
-     * {@link FunctionFactory#validateCursorColumn}.
+     * {@link FunctionFactory#validateCursorColumn}. A sub-query without columns has no first column; the factory
+     * rejects it as it binds the call, as it does a sub-query of the wrong arity.
      */
     private void validateCursorColumns(FunctionFactory factory, int count) throws SqlException {
         for (int i = 0; i < count; i++) {
-            if (arguments.getQuick(i) instanceof CursorExpression cursor) {
+            if (arguments.getQuick(i) instanceof CursorExpression cursor && cursor.getPlan().getOutput().getColumnCount() > 0) {
                 factory.validateCursorColumn(i, cursor.getPlan().getOutput().getColumnType(0),
                         SqlBinder.getOutputColumnPosition(cursor.getPlan(), 0));
             }
