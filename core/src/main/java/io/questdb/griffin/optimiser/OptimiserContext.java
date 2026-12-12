@@ -25,6 +25,7 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.CallBinder;
 import io.questdb.griffin.FunctionFactory;
@@ -52,6 +53,7 @@ import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
@@ -193,6 +195,23 @@ final class OptimiserContext implements Mutable {
      */
     TableAccessInfo getTableAccessInfo(ScanPlan scan) {
         return planTables.of(scan);
+    }
+
+    /**
+     * Whether the JIT may compile a filter: the execution context enables it, the platform supports it, and the filter
+     * reads the target of an UPDATE, {@code isUpdate}, only while WAL application runs the UPDATE.
+     */
+    boolean isJitEnabled(boolean isUpdate) {
+        return executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported()
+                && (!isUpdate || executionContext.isWalApplication());
+    }
+
+    /**
+     * Whether the JIT may compile the filter of a LATEST BY scan, see {@link #isJitEnabled}, which the configuration
+     * also enables.
+     */
+    boolean isLatestByJitEnabled(boolean isUpdate) {
+        return executionContext.getCairoEngine().getConfiguration().isSqlLatestByJitEnabled() && isJitEnabled(isUpdate);
     }
 
     /**

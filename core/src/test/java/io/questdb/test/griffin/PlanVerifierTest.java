@@ -25,6 +25,8 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.optimiser.PlanVerifier;
 import io.questdb.griffin.optimiser.DecorrelationCarriers;
@@ -75,6 +77,7 @@ import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -939,6 +942,71 @@ public class PlanVerifierTest extends AbstractCairoTest {
                         Assert.assertNotNull(filter.getAlgorithm());
                         filter.setAlgorithm(FilterPlan.Algorithm.WINDOW_KEEP_FLAG);
                     }, PlanVerifier.FILTER_ALGORITHM);
+        });
+    }
+
+    @Test
+    public void testJitEligibilityContradictsFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE fj (ts TIMESTAMP, x LONG, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            assertAlgorithmContradicts("SELECT * FROM (SELECT x, count() c FROM fj GROUP BY x ORDER BY x LIMIT 3) WHERE c > 0",
+                    FilterPlan.class, filter -> {
+                        Assert.assertEquals(FilterPlan.Algorithm.SERIAL, filter.getAlgorithm());
+                        Assert.assertFalse(filter.isJitEligible());
+                        filter.setJitEligible(true);
+                    }, PlanVerifier.FILTER_ALGORITHM);
+            assertAlgorithmContradicts("SELECT ts, x FROM fj WHERE now() > '2000-01-01'", ScanPlan.class, scan -> {
+                Assert.assertEquals(FilterPlan.Algorithm.GATE, scan.getResidualAlgorithm());
+                Assert.assertFalse(scan.isResidualJitEligible());
+                scan.setResidualJitEligible(true);
+            }, PlanVerifier.FILTER_ALGORITHM);
+            assertAlgorithmContradicts("SELECT * FROM fj WHERE x > rnd_long() LATEST ON ts PARTITION BY s", ScanPlan.class, scan -> {
+                Assert.assertNotNull(scan.getResidual());
+                Assert.assertFalse(scan.isResidualJitEligible());
+                scan.setResidualJitEligible(true);
+            }, PlanVerifier.FILTER_ALGORITHM);
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            assertAlgorithmContradicts("SELECT ts, x FROM fj WHERE x > 1", ScanPlan.class, scan -> {
+                Assert.assertEquals(FilterPlan.Algorithm.SERIAL, scan.getResidualAlgorithm());
+                Assert.assertFalse(scan.isResidualJitEligible());
+                scan.setResidualJitEligible(true);
+            }, PlanVerifier.FILTER_ALGORITHM);
+        });
+    }
+
+    @Test
+    public void testJitEligibilityFollowsExecutionContext() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE fj (ts TIMESTAMP, x LONG, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO fj VALUES
+                        ('2024-01-01T00:00:00.000000Z', 1, 'ab'),
+                        ('2024-01-01T00:00:01.000000Z', 2, 'b'),
+                        ('2024-01-01T00:00:02.000000Z', 3, 'ab')""");
+            final String greater = """
+                    ts\tx\ts
+                    2024-01-01T00:00:01.000000Z\t2\tb
+                    2024-01-01T00:00:02.000000Z\t3\tab
+                    """;
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_DISABLED}) {
+                for (boolean isParallel : new boolean[]{true, false}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    sqlExecutionContext.setParallelFilterEnabled(isParallel);
+                    final boolean isJitEnabled = jitMode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported();
+                    final boolean isJitEligible = isParallel && isJitEnabled;
+                    final String javaFilter = isParallel ? "Async Filter workers: 1" : "Filter filter: ";
+                    assertResidualJit("SELECT * FROM fj WHERE x > 1", isJitEligible,
+                            isJitEligible ? "Async JIT Filter workers: 1" : javaFilter, greater);
+                    // the JIT declines length(), so the generator falls back to the Java filter the plan shows
+                    assertResidualJit("SELECT * FROM fj WHERE length(s) > 1", isJitEligible, javaFilter, """
+                            ts\tx\ts
+                            2024-01-01T00:00:00.000000Z\t1\tab
+                            2024-01-01T00:00:02.000000Z\t3\tab
+                            """);
+                    assertResidualJit("SELECT * FROM fj WHERE x > 1 LATEST ON ts PARTITION BY s", isJitEnabled, null, greater);
+                }
+            }
         });
     }
 
@@ -2719,6 +2787,23 @@ public class PlanVerifierTest extends AbstractCairoTest {
             verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             change.apply(node);
             assertFails(plan, invariant, type.getSimpleName());
+        }
+    }
+
+    private void assertResidualJit(String sql, boolean isJitEligible, String filterPlan, String expected) throws Exception {
+        try (
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+        ) {
+            final ScanPlan scan = find(compiler.getPlanForTesting(), ScanPlan.class);
+            Assert.assertNotNull(scan);
+            Assert.assertEquals(sql, isJitEligible, scan.isResidualJitEligible());
+            if (filterPlan != null) {
+                TestUtils.assertContains(planText(factory), filterPlan);
+            }
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                assertCursorTwoPass(expected, cursor, factory.getMetadata());
+            }
         }
     }
 

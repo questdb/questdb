@@ -271,6 +271,30 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * Whether the generator may compile the residual of the scan with the JIT where the execution context enables it,
+     * see {@link ScanPlan#isResidualJitEligible}: the residual of a page-frame scan it filters in parallel.
+     */
+    static boolean isJitResidualShape(ScanPlan scan) {
+        return scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES && scan.getResidualAlgorithm() == FilterPlan.Algorithm.PARALLEL;
+    }
+
+    /**
+     * Whether the generator may compile the residual of the LATEST BY scan with the JIT where the execution context and
+     * the configuration enable it, see {@link ScanPlan#isResidualJitEligible}: a residual of a scan that reads no index
+     * whose value is neither a constant nor a runtime constant and stays the same within an execution.
+     */
+    static boolean isJitLatestByResidualShape(ScanPlan scan) {
+        final BoundExpression residual = scan.getResidual();
+        return switch (scan.getAccessPath()) {
+            case LATEST_BY_SUBQUERY, LATEST_BY_VALUE, LATEST_BY_VALUES, LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL,
+                 LATEST_BY_SYMBOLS, LATEST_BY_ALL ->
+                    residual != null && scan.getIndexRead() == ScanPlan.IndexRead.NONE && !residual.isConstantOrRuntimeConstant()
+                            && (residual.getFunctionFlags() & BoundExpression.STABLE_WITHIN_EXECUTION) != 0;
+            case null, default -> false;
+        };
+    }
+
+    /**
      * True when the generator runs the filter over the residual of a fused scan in parallel, given the parallel filter
      * is enabled: over page frames and within a pattern scan; over a covering index without a backup index scan,
      * unless a LIMIT that may be negative asks a multi-key covering index for the backward frames it cannot serve.
@@ -949,17 +973,21 @@ final class OperatorPlanning implements Mutable {
     private void planFilter(FilterPlan filter) {
         final boolean isParallelEnabled = context.isParallelFilterEnabled();
         if (!PlanToFactoryRules.isFusedFilter(filter)) {
-            filter.setAlgorithm(filterAlgorithm(filter, isKnownYes(PhysicalProperties.supportsPageFrameCursor(filter.getChild()))));
+            final FilterPlan.Algorithm algorithm = filterAlgorithm(filter, isKnownYes(PhysicalProperties.supportsPageFrameCursor(filter.getChild())));
+            filter.setAlgorithm(algorithm);
+            filter.setJitEligible(algorithm == FilterPlan.Algorithm.PARALLEL && context.isJitEnabled(LogicalPlans.hasUpdateScan(filter.getChild())));
             return;
         }
         final ScanPlan scan = (ScanPlan) filter.getChild();
         if (!hasResidualFilterChoice(scan)) {
             scan.setResidualAlgorithm(null);
+            scan.setResidualJitEligible(false);
             return;
         }
         final FilterPlan.Algorithm folded = scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES ? foldedAlgorithm(scan.getResidual(), true) : null;
         scan.setResidualAlgorithm(folded != null ? folded
                 : isParallelEnabled && isParallelResidual(scan) ? FilterPlan.Algorithm.PARALLEL : FilterPlan.Algorithm.SERIAL);
+        scan.setResidualJitEligible(isJitResidualShape(scan) && context.isJitEnabled(scan.isUpdate()));
     }
 
     /**
@@ -969,7 +997,9 @@ final class OperatorPlanning implements Mutable {
      * latest pins the steps the ascending order of its input relies on, see {@link OrderProof#pin}.
      */
     private void planLatestBy(LatestByPlan latest) {
-        if (PlanToFactoryRules.latestByScan(latest) != null) {
+        final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
+        if (scan != null) {
+            scan.setResidualJitEligible(isJitLatestByResidualShape(scan) && context.isLatestByJitEnabled(scan.isUpdate()));
             return;
         }
         final LogicalPlan base = PlanToFactoryRules.latestByBase(latest);

@@ -573,11 +573,22 @@ final class PhysicalChoiceVerifier {
         return isValid ? null : PlanVerifier.FILL_ALGORITHM;
     }
 
+    /**
+     * Checks the algorithm operator planning records for a filter that is not fused into the scan under it, and that
+     * it records the filter as one the JIT may compile, see {@link FilterPlan#isJitEligible}, only where it runs the
+     * filter in parallel.
+     */
     static String filter(FilterPlan filter, boolean isPlanned) {
         final boolean isFused = PlanToFactoryRules.isFusedFilter(filter);
         final FilterPlan.Algorithm algorithm = filter.getAlgorithm();
+        if (algorithm == null && isPlanned && !isFused) {
+            return PlanVerifier.CHOICE_UNPLANNED;
+        }
+        if (filter.isJitEligible() && algorithm != FilterPlan.Algorithm.PARALLEL) {
+            return PlanVerifier.FILTER_ALGORITHM;
+        }
         if (algorithm == null) {
-            return isPlanned && !isFused ? PlanVerifier.CHOICE_UNPLANNED : null;
+            return null;
         }
         if (isFused) {
             return PlanVerifier.FILTER_ALGORITHM;
@@ -805,8 +816,14 @@ final class PhysicalChoiceVerifier {
         }
         final boolean hasChoice = OperatorPlanning.hasResidualFilterChoice(scan);
         final FilterPlan.Algorithm algorithm = scan.getResidualAlgorithm();
+        if (algorithm == null && isPlanned && hasChoice) {
+            return PlanVerifier.CHOICE_UNPLANNED;
+        }
+        if (scan.isResidualJitEligible() && !OperatorPlanning.isJitResidualShape(scan) && !OperatorPlanning.isJitLatestByResidualShape(scan)) {
+            return PlanVerifier.FILTER_ALGORITHM;
+        }
         if (algorithm == null) {
-            return isPlanned && hasChoice ? PlanVerifier.CHOICE_UNPLANNED : null;
+            return null;
         }
         final FilterPlan.Algorithm folded = accessPath == ScanPlan.AccessPath.PAGE_FRAMES ? OperatorPlanning.foldedAlgorithm(scan.getResidual(), true) : null;
         return !hasChoice || (folded != null ? algorithm != folded : !algorithm.isFiltering() || algorithm == FilterPlan.Algorithm.WINDOW_KEEP_FLAG)

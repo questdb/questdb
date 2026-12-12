@@ -286,11 +286,12 @@ final class ScanFactoryGenerator {
         }
         final boolean isParallel = scan.getResidualAlgorithm() != null && scan.getResidualAlgorithm().isParallel();
         if (stolenFilter != null) {
-            stolenFilter.of(residual, scan.getOutput(), filter, isParallel && FilterFactoryGenerator.isJitApplicable(scan.isUpdate(), executionContext));
+            stolenFilter.of(residual, scan.getOutput(), filter,
+                    FilterFactoryGenerator.verifyJitEligibility(scan.isResidualJitEligible(), isParallel, scan.isUpdate(), executionContext));
             return base;
         }
         return filterGenerator.generate(frame, residual, scan.getOutput(), base, filter, placementLo, executionContext,
-                scan.isUpdate(), scan.getResidualAlgorithm(), scan.getFilterLimit(), scan.isResidualPreTouched());
+                scan.isUpdate(), scan.getResidualAlgorithm(), scan.isResidualJitEligible(), scan.getFilterLimit(), scan.isResidualPreTouched());
     }
 
     private RecordCursorFactory generateIndexedScan(
@@ -379,7 +380,8 @@ final class ScanFactoryGenerator {
         try {
             filter = residual == null ? null : functionInstantiator.instantiate(residual, scan.getOutput(), metadata, executionContext);
             if (filter != null && scan.getIndexRead() == ScanPlan.IndexRead.NONE) {
-                filter = filterGenerator.compileLatestBy(frame, filter, residual, scan.getOutput(), metadata, scan.isUpdate(), executionContext);
+                filter = filterGenerator.compileLatestBy(frame, filter, residual, scan.getOutput(), metadata, scan.isResidualJitEligible(),
+                        scan.isUpdate(), executionContext);
             }
             instantiateKeys(scan.getIndexKeys(), keys, scan, metadata, executionContext);
             instantiateKeys(scan.getExcludedKeys(), excludedKeys, scan, metadata, executionContext);

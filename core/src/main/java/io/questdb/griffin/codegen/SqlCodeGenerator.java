@@ -669,7 +669,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
                 return filterGenerator.generate(frame, residual, input.getOutput(), base, predicate, placementLo,
                         executionContext, LogicalPlans.hasUpdateScan(filter.getChild()), filter.getAlgorithm(),
-                        filter.getLimitCount(), false);
+                        filter.isJitEligible(), filter.getLimitCount(), false);
             }
             case ProjectPlan project -> {
                 return projectionGenerator.generateProjection(frame, project, base, executionContext);
@@ -804,8 +804,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             leaf = generate(frame, input, executionContext);
             try {
                 final Function function = functionInstantiator.instantiate(predicate, input.getOutput(), leaf.getMetadata(), executionContext);
-                target.of(predicate, input.getOutput(), function, filter.getAlgorithm().isParallel()
-                        && FilterFactoryGenerator.isJitApplicable(LogicalPlans.hasUpdateScan(filter.getChild()), executionContext));
+                target.of(predicate, input.getOutput(), function, FilterFactoryGenerator.verifyJitEligibility(filter.isJitEligible(),
+                        filter.getAlgorithm().isParallel(), LogicalPlans.hasUpdateScan(filter.getChild()), executionContext));
                 if (input instanceof FunctionSourcePlan source) {
                     scanGenerator.configurePushdown(frame, source, leaf, predicate, executionContext);
                 }

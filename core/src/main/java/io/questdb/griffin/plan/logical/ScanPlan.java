@@ -76,6 +76,7 @@ public final class ScanPlan extends LeafPlan {
     private IntervalScan intervalScan = IntervalScan.NONE;
     private boolean isExpiringRead;
     private boolean isRandomAccess = true;
+    private boolean isResidualJitEligible;
     private boolean isRewound;
     private boolean isRowIdRead;
     private boolean isSequencedUpdate;
@@ -159,6 +160,7 @@ public final class ScanPlan extends LeafPlan {
         minRowCount = 0;
         residual = null;
         residualAlgorithm = null;
+        isResidualJitEligible = false;
         within = null;
     }
 
@@ -553,6 +555,17 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
+     * Whether the generator compiles the residual with the JIT, which operator planning records where the execution
+     * context enables the JIT: the residual of a page-frame scan it filters in parallel, see
+     * {@link #getResidualAlgorithm}, and the residual of a LATEST BY scan that reads no index. The generator builds the
+     * Java filter when the JIT declines the residual.
+     */
+    public boolean isResidualJitEligible() {
+        checkAccessPath("ScanPlan.isResidualJitEligible");
+        return isResidualJitEligible;
+    }
+
+    /**
      * Whether the parallel filter over the residual, as operator planning records it, pre-touches the column memory
      * of the rows it keeps, which the {@code enable_pre_touch} hint asks of the scan.
      */
@@ -767,6 +780,10 @@ public final class ScanPlan extends LeafPlan {
         this.residualAlgorithm = residualAlgorithm;
     }
 
+    public void setResidualJitEligible(boolean isResidualJitEligible) {
+        this.isResidualJitEligible = isResidualJitEligible;
+    }
+
     public void setRewound(boolean isRewound) {
         checkRewritable("ScanPlan.setRewound");
         this.isRewound = isRewound;
@@ -828,6 +845,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.fact("indexRead", indexRead);
         visitor.fact("intervalScan", intervalScan);
         visitor.fact("isRandomAccess", isRandomAccess);
+        visitor.fact("isResidualJitEligible", isResidualJitEligible);
         visitor.fact("isRewound", isRewound);
         visitor.fact("isRowIdRead", isRowIdRead);
         visitor.fact("isSequencedUpdate", isSequencedUpdate);

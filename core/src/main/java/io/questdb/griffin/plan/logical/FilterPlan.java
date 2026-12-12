@@ -31,6 +31,7 @@ import java.util.Objects;
 public final class FilterPlan extends ForwardingPlan {
     public static final ObjectFactory<FilterPlan> FACTORY = FilterPlan::new;
     private Algorithm algorithm;
+    private boolean isJitEligible;
     private BoundExpression limitCount;
     private BoundExpression predicate;
 
@@ -38,6 +39,7 @@ public final class FilterPlan extends ForwardingPlan {
     public void clear() {
         super.clear();
         algorithm = null;
+        isJitEligible = false;
         limitCount = null;
         predicate = null;
     }
@@ -62,6 +64,16 @@ public final class FilterPlan extends ForwardingPlan {
         return predicate;
     }
 
+    /**
+     * Whether the generator compiles the predicate with the JIT, which operator planning records for a filter it runs
+     * in parallel, see {@link Algorithm#PARALLEL}, where the execution context enables the JIT. The generator builds the
+     * Java filter when the JIT declines the predicate.
+     */
+    public boolean isJitEligible() {
+        checkPhysicalRead("FilterPlan.isJitEligible");
+        return isJitEligible;
+    }
+
     public FilterPlan of(LogicalPlan input, BoundExpression predicate, int position) {
         configure(input, position);
         this.predicate = Objects.requireNonNull(predicate);
@@ -73,6 +85,10 @@ public final class FilterPlan extends ForwardingPlan {
         this.algorithm = algorithm;
     }
 
+    public void setJitEligible(boolean isJitEligible) {
+        this.isJitEligible = isJitEligible;
+    }
+
     public void setLimitCount(BoundExpression limitCount) {
         checkRewritable("FilterPlan.setLimitCount");
         this.limitCount = limitCount;
@@ -82,6 +98,7 @@ public final class FilterPlan extends ForwardingPlan {
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
         visitor.fact("algorithm", algorithm);
+        visitor.fact("isJitEligible", isJitEligible);
     }
 
     @Override
