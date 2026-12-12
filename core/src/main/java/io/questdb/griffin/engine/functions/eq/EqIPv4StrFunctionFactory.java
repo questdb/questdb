@@ -26,7 +26,6 @@ package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -44,7 +43,6 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
@@ -74,20 +72,13 @@ public class EqIPv4StrFunctionFactory implements FunctionFactory {
         throw SqlException.$(argPositions.getQuick(1), "STRING constant expected");
     }
 
+
     /**
-     * A NULL address equals the text of a constant that spells the NULL address, such as the empty text, and no
-     * other address.
+     * Both arguments read as IPv4, text that parses to NULL included: NULL equals NULL and no other value.
      */
     @Override
     public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        if (argValues.getQuick(0) != NullValue.NULL || !(args.getQuick(1) instanceof ConstantExpression text)) {
-            return NullValue.UNKNOWN;
-        }
-        try {
-            return text.getIPv4() == Numbers.IPv4_NULL ? NullValue.TRUE : NullValue.FALSE;
-        } catch (ImplicitCastException e) {
-            return NullValue.UNKNOWN;
-        }
+        return NullValue.equalityAs(args, argValues, ColumnType.IPv4);
     }
 
     @Override

@@ -78,6 +78,56 @@ public class OuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullRejectingOnCopiesBelowNullingJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE nr_a (k INT, s SYMBOL, v VARCHAR, ts TIMESTAMP, x DOUBLE, i INT, ip IPv4)");
+            execute("""
+                    INSERT INTO nr_a VALUES
+                        (1, 'apple', 'apple', '2024-06-01T00:00:00.000000Z', 1.5, 10, '10.0.0.1'),
+                        (2, 'banana', 'banana', '2023-06-01T00:00:00.000000Z', 2.5, 20, '10.0.0.2')
+                    """);
+            execute("CREATE TABLE nr_d (k INT)");
+            execute("INSERT INTO nr_d VALUES (1), (2)");
+            execute("CREATE TABLE nr_c (k INT)");
+            execute("INSERT INTO nr_c VALUES (1), (2), (3)");
+            execute("CREATE TABLE nr_b (k INT)");
+            execute("INSERT INTO nr_b VALUES (1), (2)");
+            final String apple = "k\ts\n1\tapple\n";
+            final String banana = "k\ts\n2\tbanana\n";
+            final String[][] predicates = {
+                    {"a.s LIKE 'a%'", apple},
+                    {"a.v ILIKE 'B%'", banana},
+                    {"a.v ~ 'an'", banana},
+                    {"a.ts BETWEEN '2024-01-01' AND '2025-01-01'", apple},
+                    {"a.ts > '2024-01-01'", apple},
+                    {"a.ts <= '2024-01-01'", banana},
+                    {"a.s = 'banana'", banana},
+                    {"a.s IN ('apple', 'cherry')", apple},
+                    {"a.x > 2", banana},
+                    {"a.i < 15L", apple},
+                    {"a.ip = '10.0.0.2'", banana},
+                    {"a.ip < '10.0.0.2'", apple},
+                    {"a.ip <<= '10.0.0.0/31'", apple},
+                    {"starts_with(a.v, 'ban')", banana}
+            };
+            for (String[] predicate : predicates) {
+                final String sql = """
+                        SELECT c.k, a.s
+                        FROM nr_a a
+                        JOIN nr_d d ON d.k = a.k
+                        RIGHT JOIN nr_c c ON c.k = a.k
+                        JOIN nr_b b ON b.k = a.k AND %s
+                        ORDER BY c.k
+                        """.formatted(predicate[0]);
+                // the copy of the ON conjunct filters nr_a below the RIGHT JOIN that NULL-extends it
+                assertQuery(sql)
+                        .withPlanContaining("Hash Right Outer Join Light", "\n                              filter: ")
+                        .returns(predicate[1]);
+            }
+        });
+    }
+
+    @Test
     public void testBindVariableInnerOnBeforeRightOrFullJoin() throws Exception {
         assertInnerOnBeforeRightOrFullJoin(":has_match");
     }

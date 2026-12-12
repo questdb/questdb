@@ -56,12 +56,13 @@ public class EqBooleanFunctionFactory implements FunctionFactory {
         return null;
     }
 
+
     /**
-     * NULL equals NULL and no other value.
+     * Nothing equals the NULL literal; otherwise NULL equals NULL and no other value.
      */
     @Override
     public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.equality(argValues);
+        return NullValue.isNullLiteral(args.getQuick(0)) || NullValue.isNullLiteral(args.getQuick(1)) ? NullValue.FALSE : NullValue.equality(argValues);
     }
 
     @Override

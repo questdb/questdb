@@ -40,6 +40,7 @@ import io.questdb.griffin.engine.functions.ComparisonFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -71,6 +72,22 @@ public class LtIPv4StrFunctionFactory implements FunctionFactory {
             return null;
         }
         throw SqlException.$(argPositions.getQuick(1), "STRING constant expected");
+    }
+
+    /**
+     * Both arguments read as IPv4, text that parses to NULL included: no NULL is less or greater than another value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.orderingAs(args, argValues, ColumnType.IPv4);
+    }
+
+    /**
+     * NULL is not less nor greater than NULL, and neither than any other value.
+     */
+    @Override
+    public int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.negatedOrderingAs(args, argValues, ColumnType.IPv4);
     }
 
     @Override

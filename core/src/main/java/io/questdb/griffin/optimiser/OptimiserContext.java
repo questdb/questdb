@@ -384,20 +384,6 @@ final class OptimiserContext implements Mutable {
     }
 
     /**
-     * The type the parameter of the overload at {@code index} reads, or the type of the argument for a parameter of
-     * any type.
-     */
-    private static int parameterType(FunctionFactoryDescriptor overload, int index, BoundExpression argument) {
-        final int count = overload.getSigArgCount();
-        if (count == 0) {
-            return argument.getDataType();
-        }
-        final int typeWithFlags = overload.getArgTypeWithFlags(Math.min(index, count - 1));
-        final short tag = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
-        return FunctionFactoryDescriptor.isArray(typeWithFlags) || tag == ColumnType.VAR_ARG ? argument.getDataType() : tag;
-    }
-
-    /**
      * The {@link NullValue} of the expression on the row whose every column it reads is NULL; {@code depth} is the
      * nesting of the expression in the predicate, which picks the scratch lists of its arguments.
      */
@@ -416,7 +402,7 @@ final class OptimiserContext implements Mutable {
                 final FunctionFactoryDescriptor overload = call.getOverload();
                 for (int i = 0; i < count; i++) {
                     final BoundExpression argument = call.argumentAt(i);
-                    values.add(NullValue.asParameter(nullValueOf(argument, depth + 1), argument.getDataType(), parameterType(overload, i, argument)));
+                    values.add(NullValue.ofArgument(argument, nullValueOf(argument, depth + 1), NullValue.parameterType(overload, i, argument)));
                 }
                 final ObjList<BoundExpression> args = nullValueArgs.getQuick(depth);
                 args.clear();

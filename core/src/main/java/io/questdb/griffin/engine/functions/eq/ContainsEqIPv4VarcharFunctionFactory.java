@@ -31,6 +31,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -47,6 +48,14 @@ public class ContainsEqIPv4VarcharFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) throws SqlException {
         return ContainsEqIPv4Utils.bindContainsIPv4(position, args.getQuick(1), argPositions.getQuick(1), bindContext);
+    }
+
+    /**
+     * No NULL argument satisfies it.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.falseOnNull(argValues);
     }
 
     @Override

@@ -41,6 +41,7 @@ import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -97,6 +98,15 @@ public class WithinGeohashFunctionFactory implements FunctionFactory {
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
+    }
+
+
+    /**
+     * A NULL geohash is within a list that holds a NULL, and within no list of geohashes that are not NULL.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.membership(argValues);
     }
 
     @Override

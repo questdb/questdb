@@ -39,6 +39,7 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.BitSet;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
@@ -105,6 +106,14 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
     @Override
     public FunctionFactory getPolicyVariant() {
         return isLenient ? this : new EqSymTimestampFunctionFactory(true);
+    }
+
+    /**
+     * Both arguments read as TIMESTAMP, text that parses to NULL included: NULL equals NULL and no other value.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.equalityAs(args, argValues, ColumnType.TIMESTAMP);
     }
 
     @Override

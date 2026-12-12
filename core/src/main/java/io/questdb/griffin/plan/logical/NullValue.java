@@ -25,8 +25,11 @@
 package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 
 /**
  * What the optimiser knows of the value of an expression on a row whose every column the expression reads is NULL, as
@@ -65,8 +68,31 @@ public final class NullValue {
      * booleans.
      */
     public static int equality(IntList argValues) {
-        final int left = argValues.getQuick(0);
-        final int right = argValues.getQuick(1);
+        return equality(argValues.getQuick(0), argValues.getQuick(1));
+    }
+
+    /**
+     * The value of an equality of two arguments of a function that reads both as {@code type}, see {@link #readAs}.
+     */
+    public static int equalityAs(ObjList<BoundExpression> args, IntList argValues, short type) {
+        return equality(readAs(args.getQuick(0), argValues.getQuick(0), type), readAs(args.getQuick(1), argValues.getQuick(1), type));
+    }
+
+    /**
+     * False when any argument is NULL: the value of a predicate that no NULL argument satisfies.
+     */
+    public static int falseOnNull(IntList argValues) {
+        return isAnyNull(argValues) ? FALSE : UNKNOWN;
+    }
+
+    /**
+     * False when the argument at {@code index} is NULL.
+     */
+    public static int falseOnNull(IntList argValues, int index) {
+        return argValues.getQuick(index) == NULL ? FALSE : UNKNOWN;
+    }
+
+    private static int equality(int left, int right) {
         if (left == UNKNOWN || right == UNKNOWN) {
             return UNKNOWN;
         }
@@ -96,7 +122,45 @@ public final class NullValue {
                 default -> NULL;
             };
         }
-        return value == UNKNOWN || argumentTag == parameterTag || isValueKept(argumentTag, parameterTag) ? value : UNKNOWN;
+        return value == UNKNOWN || isSameType(argumentType, parameterTag) || isValueKept(argumentTag, parameterTag) ? value : UNKNOWN;
+    }
+
+    /**
+     * The value of an argument as a parameter of {@code parameterType} reads it, where {@code value} is the value of
+     * the argument itself. A constant of another type reads through the implicit conversion the parameter applies, see
+     * {@link ConstantExpression#getTimestamp()} for one: text that parses to a number, a time or an address is not
+     * NULL, and text that does not parse fails the call. Every other argument reads as {@link #asParameter} says.
+     */
+    public static int ofArgument(BoundExpression argument, int value, int parameterType) {
+        if (argument instanceof ConstantExpression constant) {
+            final short argumentTag = ColumnType.tagOf(constant.getDataType());
+            final short parameterTag = ColumnType.tagOf(parameterType);
+            if (!isSameType(constant.getDataType(), parameterTag) && argumentTag != ColumnType.NULL && argumentTag != ColumnType.CHAR && value != UNKNOWN) {
+                try {
+                    final int converted = ofConversion(constant, parameterTag);
+                    if (converted != UNKNOWN) {
+                        return converted;
+                    }
+                } catch (ImplicitCastException | UnsupportedOperationException e) {
+                    return UNKNOWN;
+                }
+            }
+        }
+        return asParameter(value, argument.getDataType(), parameterType);
+    }
+
+    /**
+     * The type the parameter of the overload at {@code index} reads, or the type of the argument for a parameter of
+     * any type.
+     */
+    public static int parameterType(FunctionFactoryDescriptor overload, int index, BoundExpression argument) {
+        final int count = overload.getSigArgCount();
+        if (count == 0) {
+            return argument.getDataType();
+        }
+        final int typeWithFlags = overload.getArgTypeWithFlags(Math.min(index, count - 1));
+        final short tag = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
+        return FunctionFactoryDescriptor.isArray(typeWithFlags) || tag == ColumnType.VAR_ARG ? argument.getDataType() : tag;
     }
 
     /**
@@ -174,8 +238,17 @@ public final class NullValue {
      * which NULL equals NULL and no other value: true when both are NULL, false when exactly one is.
      */
     public static int negatedOrdering(IntList argValues) {
-        final int left = argValues.getQuick(0);
-        final int right = argValues.getQuick(1);
+        return negatedOrdering(argValues.getQuick(0), argValues.getQuick(1));
+    }
+
+    /**
+     * The value of {@link #negatedOrdering} of two arguments a function reads as {@code type}, see {@link #readAs}.
+     */
+    public static int negatedOrderingAs(ObjList<BoundExpression> args, IntList argValues, short type) {
+        return negatedOrdering(readAs(args.getQuick(0), argValues.getQuick(0), type), readAs(args.getQuick(1), argValues.getQuick(1), type));
+    }
+
+    private static int negatedOrdering(int left, int right) {
         if (left == NULL && right == NULL) {
             return TRUE;
         }
@@ -186,7 +259,63 @@ public final class NullValue {
      * The value of a comparison for order of its two arguments, which no NULL satisfies: false when either is NULL.
      */
     public static int ordering(IntList argValues) {
-        return isAnyNull(argValues) ? FALSE : UNKNOWN;
+        return falseOnNull(argValues);
+    }
+
+    /**
+     * The value of {@link #ordering} of two arguments a function reads as {@code type}, see {@link #readAs}.
+     */
+    public static int orderingAs(ObjList<BoundExpression> args, IntList argValues, short type) {
+        return readAs(args.getQuick(0), argValues.getQuick(0), type) == NULL || readAs(args.getQuick(1), argValues.getQuick(1), type) == NULL ? FALSE : UNKNOWN;
+    }
+
+    /**
+     * The value of an argument a function reads as {@code type}, by parsing text for one: a constant reads through
+     * the implicit conversion to the type, and its value is unknown when the conversion fails or this class does not
+     * model it. Text that is not NULL may parse to NULL, so a constant never keeps its own value here; any other
+     * argument keeps it.
+     */
+    public static int readAs(BoundExpression argument, int value, short type) {
+        if (!(argument instanceof ConstantExpression constant)) {
+            return value;
+        }
+        if (ColumnType.tagOf(constant.getDataType()) == ColumnType.NULL) {
+            return NULL;
+        }
+        try {
+            return ofConversion(constant, type);
+        } catch (ImplicitCastException | UnsupportedOperationException e) {
+            return UNKNOWN;
+        }
+    }
+
+    private static int ofConversion(ConstantExpression constant, short parameterTag) {
+        return switch (parameterTag) {
+            case ColumnType.INT -> constant.getInt() == Numbers.INT_NULL ? NULL : NOT_NULL;
+            case ColumnType.LONG -> constant.getLong() == Numbers.LONG_NULL ? NULL : NOT_NULL;
+            case ColumnType.DATE -> constant.getDate() == Numbers.LONG_NULL ? NULL : NOT_NULL;
+            case ColumnType.TIMESTAMP -> constant.getTimestamp() == Numbers.LONG_NULL ? NULL : NOT_NULL;
+            case ColumnType.IPv4 -> constant.getIPv4() == Numbers.IPv4_NULL ? NULL : NOT_NULL;
+            case ColumnType.DOUBLE -> ofDouble(constant.getDouble());
+            case ColumnType.FLOAT -> ofDouble(constant.getFloat());
+            default -> UNKNOWN;
+        };
+    }
+
+    /**
+     * Whether the argument is the NULL literal, a constant of no type.
+     */
+    public static boolean isNullLiteral(BoundExpression argument) {
+        return argument instanceof ConstantExpression && ColumnType.tagOf(argument.getDataType()) == ColumnType.NULL;
+    }
+
+    private static boolean isSameType(int argumentType, short parameterTag) {
+        return switch (parameterTag) {
+            case ColumnType.DECIMAL -> ColumnType.isDecimal(argumentType);
+            case ColumnType.GEOHASH -> ColumnType.isGeoHash(argumentType);
+            case ColumnType.INTERVAL -> ColumnType.isInterval(argumentType);
+            default -> ColumnType.tagOf(argumentType) == parameterTag;
+        };
     }
 
     private static boolean isValueKept(short from, short to) {

@@ -24,7 +24,21 @@
 
 package io.questdb.griffin.engine.functions.cast;
 
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+
 public class CastLong256ToBooleanFunctionFactory extends CastLongToBooleanFunctionFactory {
+    /**
+     * No NULL value satisfies it.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.falseOnNull(argValues, 0);
+    }
+
     @Override
     public String getSignature() {
         return "cast(Ht)";
