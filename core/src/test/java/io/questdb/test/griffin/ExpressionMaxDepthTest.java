@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -35,7 +36,8 @@ import org.junit.Test;
  * The parser rejects an expression whose operators and function calls nest deeper than
  * {@code cairo.sql.expression.max.depth}, at the first node past the limit, so that the recursive walkers of the
  * expression in binding, optimisation, code generation and execution stay within the stack of a thread of the JVM's
- * default stack size.
+ * default stack size. It regroups a chain of AND or OR operators that would nest past the limit into a balanced tree
+ * first.
  */
 public class ExpressionMaxDepthTest extends AbstractCairoTest {
     private static final int MAX_DEPTH = 1000;
@@ -44,12 +46,49 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     private static final long WORKER_STACK_SIZE = 1024 * 1024;
 
     @Test
-    public void testAndChainPastLimit() throws Exception {
+    public void testChainAtLimitKeepsShape() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
-            final String chain = chain("b", " AND ", MAX_DEPTH + 2);
-            final String sql = "SELECT x FROM t WHERE " + chain;
-            assertExceptionNoLeakCheck(sql, sql.indexOf(chain) + nthOperatorOffset("b", " AND ", MAX_DEPTH + 1), TOO_DEEP);
+            final StringBuilder chain = new StringBuilder("x = 0");
+            final StringBuilder filter = new StringBuilder("(".repeat(MAX_DEPTH - 1)).append("x=0");
+            for (int i = 1; i < MAX_DEPTH; i++) {
+                chain.append(" OR x = ").append(i);
+                filter.append(" or x=").append(i).append(')');
+            }
+            runOnWorkerStack(() -> assertQuery("SELECT x FROM t WHERE " + chain)
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .inferTimestamp()
+                    .sizeMayVary()
+                    .withPlanContaining("filter: " + filter + '\n')
+                    .returns("x\n1\n3\n"));
+        });
+    }
+
+    @Test
+    public void testChainPastConfiguredLimitRegrouped() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 3);
+            assertQuery("SELECT x FROM t WHERE x = 1 OR x = 3 OR x = 5")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .inferTimestamp()
+                    .sizeMayVary()
+                    .withPlanContaining("filter: ((x=1 or x=3) or x=5)\n")
+                    .returns("x\n1\n3\n");
+            assertQuery("SELECT x FROM t WHERE x = 1 OR x = 3 OR x = 5 OR x < 0")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .inferTimestamp()
+                    .sizeMayVary()
+                    .withPlanContaining("filter: ((x=1 or x=3) or (x=5 or x<0))\n")
+                    .returns("x\n1\n-2\n3\n");
+            assertRowsOnly("SELECT x FROM t WHERE x > 0 AND x < 5 AND x != 3 AND b", "x\n1\n");
+            // five operands nest four deep however they group: the operator that joins the fifth exceeds the limit
+            final String sql = "SELECT x FROM t WHERE x = 1 OR x = 3 OR x = 5 OR x < 0 OR x = 7";
+            assertExceptionNoLeakCheck(sql, sql.lastIndexOf("OR"), "expression is too deeply nested [max=3]");
+            assertRowsOnly("SELECT x FROM t WHERE x = 1 OR x = 3", "x\n1\n3\n");
         });
     }
 
@@ -344,12 +383,69 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testOrChainPastLimit() throws Exception {
+    public void testMixedChainPastLimit() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
-            final String chain = chain("s = 'a'", " OR ", MAX_DEPTH + 1);
-            final String sql = "SELECT x FROM t WHERE " + chain;
-            assertExceptionNoLeakCheck(sql, sql.indexOf(chain) + nthOperatorOffset("s = 'a'", " OR ", MAX_DEPTH), TOO_DEEP);
+            // AND and OR alternate, so regrouping finds no chain of one operator to flatten
+            final String pastLimit = alternatingChain(MAX_DEPTH + 2);
+            assertExceptionNoLeakCheck("SELECT x FROM t WHERE " + pastLimit, 22 + alternatingOperatorOffset(pastLimit, MAX_DEPTH + 1), TOO_DEEP);
+            runOnWorkerStack(() -> assertRowsOnly("SELECT x FROM t WHERE " + alternatingChain(MAX_DEPTH), "x\n1\n3\n"));
+        });
+    }
+
+    @Test
+    public void testLongChainsRegrouped() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE u AS (
+                        SELECT x::INT i, ('s' || x)::SYMBOL s, ('s' || x)::SYMBOL k, timestamp_sequence('2024-01-01', 3_600_000_000) ts
+                        FROM long_sequence(20)
+                    ), INDEX(k) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final int terms = 10_000;
+            final StringBuilder intOr = new StringBuilder("i = 1");
+            final StringBuilder symbolOr = new StringBuilder("s = 's1'");
+            final StringBuilder indexedOr = new StringBuilder("k = 's1'");
+            for (int i = 1; i < terms; i++) {
+                intOr.append(" OR i = ").append(2 * i + 1);
+                symbolOr.append(" OR s = 's").append(2 * i + 1).append('\'');
+                indexedOr.append(" OR k = 's").append(2 * i + 1).append('\'');
+            }
+            final StringBuilder oddRows = new StringBuilder("i\n");
+            final StringBuilder oddValues = new StringBuilder("i\tm\n");
+            final StringBuilder keptRows = new StringBuilder("i\n");
+            final StringBuilder keptValues = new StringBuilder("i\tm\n");
+            for (int i = 1; i <= 20; i++) {
+                final boolean isOdd = i % 2 == 1;
+                final boolean isKept = i == 1 || i == 2 || i == 4;
+                if (isOdd) {
+                    oddRows.append(i).append('\n');
+                }
+                if (isKept) {
+                    keptRows.append(i).append('\n');
+                }
+                oddValues.append(i).append('\t').append(isOdd).append('\n');
+                keptValues.append(i).append('\t').append(isKept).append('\n');
+            }
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
+                    runOnWorkerStack(() -> {
+                        for (String chain : new String[]{intOr.toString(), symbolOr.toString(), indexedOr.toString()}) {
+                            assertRowsOnly("SELECT i FROM u WHERE " + chain, oddRows.toString());
+                            assertRowsOnly("SELECT i, " + chain + " m FROM u", oddValues.toString());
+                        }
+                        for (String column : new String[]{"s", "k"}) {
+                            final String chain = exclusionChain(column, terms);
+                            assertRowsOnly("SELECT i FROM u WHERE " + chain, keptRows.toString());
+                            assertRowsOnly("SELECT i, " + chain + " m FROM u", keptValues.toString());
+                        }
+                    });
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
         });
     }
 
@@ -371,6 +467,31 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
             runOnWorkerStack(() -> assertExceptionNoLeakCheck("SELECT " + chain("x", " + ", 5_000) + " FROM t", position, TOO_DEEP));
             assertRowsOnly("SELECT x + x y FROM t", "y\n2\n-4\n6\n");
         });
+    }
+
+    /**
+     * Nests {@code operatorCount} operators over b, alternating AND and OR, each in its own parentheses.
+     */
+    private static String alternatingChain(int operatorCount) {
+        final StringBuilder sb = new StringBuilder("(".repeat(operatorCount)).append('b');
+        for (int i = 1; i <= operatorCount; i++) {
+            sb.append(i % 2 == 1 ? " AND b)" : " OR b)");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * The offset of the n-th operator, counted from 1, in an {@link #alternatingChain} of at least n operators.
+     */
+    private static int alternatingOperatorOffset(String chain, int n) {
+        int offset = -1;
+        for (int i = 0, found = 0; found < n; i++) {
+            if (chain.startsWith(" AND ", i) || chain.startsWith(" OR ", i)) {
+                found++;
+                offset = i + 1;
+            }
+        }
+        return offset;
     }
 
     private static String chain(String operand, String operator, int operandCount) {
@@ -406,6 +527,18 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                     (-2, false, 'b', '2024-01-01T01:00:00.000000Z'),
                     (3, true, 'a', '2024-01-02T00:00:00.000000Z')
                 """);
+    }
+
+    /**
+     * Conjuncts the column to s1, s2, s3 or s4, and then to none of {@code conjunctCount} - 1 values, the last of them
+     * s3: the rows whose column reads s1, s2 or s4 pass.
+     */
+    private static String exclusionChain(String column, int conjunctCount) {
+        final StringBuilder sb = new StringBuilder(column).append(" IN ('s1', 's2', 's3', 's4')");
+        for (int i = 0; i < conjunctCount - 2; i++) {
+            sb.append(" AND ").append(column).append(" != 'n").append(i).append('\'');
+        }
+        return sb.append(" AND ").append(column).append(" != 's3'").toString();
     }
 
     private static String nest(String open, String inner, String close, int count) {
