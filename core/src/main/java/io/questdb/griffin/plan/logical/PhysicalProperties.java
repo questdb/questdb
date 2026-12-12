@@ -2094,8 +2094,9 @@ public final class PhysicalProperties {
                 yield forwarded(scanTimestampIndex(scan), isSource);
             }
             case LatestByPlan latest -> {
-                if (PlanToFactoryRules.latestByScan(latest) != null) {
-                    yield forwarded(plan.getOutput().getTimestampIndex(), isSource);
+                final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
+                if (scan != null) {
+                    yield forwarded(scanTimestampIndex(scan), isSource);
                 }
                 yield forwarded(chooseTimestamp(isLightLatestBy(latest), -1, timestamp(PlanToFactoryRules.latestByBase(latest), null, false)),
                         isSource);
@@ -2113,7 +2114,8 @@ public final class PhysicalProperties {
             case AggregatePlan aggregate -> isSource ? -1 : aggregateTimestampIndex(aggregate);
             case ReadPlan _ -> -1;
             case ScanPlan scan -> isSource ? -1 : scanTimestampIndex(scan);
-            case DistinctPlan _, FillPlan _ -> forwarded(plan.getOutput().getTimestampIndex(), isSource);
+            case DistinctPlan distinct -> forwarded(timestamp(distinct.getChild(), null, false), isSource);
+            case FillPlan fill -> forwarded(fill.derivedTimestampIndex(), isSource);
             case HorizonJoinPlan horizon -> forwarded(timestamp(horizon.getMaster(), null, false), isSource);
             case SampleByPlan _, FunctionSourcePlan _ -> isSource ? -1 : plan.getOutput().getTimestampIndex();
         };

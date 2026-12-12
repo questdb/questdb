@@ -126,6 +126,64 @@ public class DistinctPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDistinctOverLatestByWithoutTimestampKeepsOuterOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2024-01-01T00:00:00.000000Z', 'b', 1.0),
+                    ('2024-01-01T00:00:01.000000Z', 'c', 2.0),
+                    ('2024-01-01T00:00:02.000000Z', 'a', 3.0),
+                    ('2024-01-01T00:00:03.000000Z', 'c', 4.0),
+                    ('2024-01-01T00:00:04.000000Z', 'b', 5.0),
+                    ('2024-01-01T00:00:05.000000Z', 'a', 6.0)
+                    """);
+            final String distinct = """
+                    SELECT DISTINCT ts, k, sum(s) OVER (PARTITION BY k) AS s2
+                    FROM (
+                        SELECT ts, k, s FROM (SELECT ts, k, sum(v) OVER (PARTITION BY k) AS s FROM t)
+                        LATEST ON ts PARTITION BY k
+                    )""";
+            assertQuery("SELECT * FROM (" + distinct + ") ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("""
+                            Encode sort
+                              keys: [ts]
+                                Distinct
+                            """)
+                    .returns("""
+                            ts	k	s2
+                            2024-01-01T00:00:03.000000Z	c	6.0
+                            2024-01-01T00:00:04.000000Z	b	6.0
+                            2024-01-01T00:00:05.000000Z	a	9.0
+                            """);
+            assertQuery("SELECT ts, k, sum(s2) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS c FROM ("
+                    + distinct + " ORDER BY ts)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ts	k	c
+                            2024-01-01T00:00:03.000000Z	c	6.0
+                            2024-01-01T00:00:04.000000Z	b	12.0
+                            2024-01-01T00:00:05.000000Z	a	21.0
+                            """);
+            assertQuery("SELECT ts, count() FROM (" + distinct + " ORDER BY ts) SAMPLE BY 2s")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts	count
+                            2024-01-01T00:00:02.000000Z	1
+                            2024-01-01T00:00:04.000000Z	2
+                            """);
+        });
+    }
+
+    @Test
     public void testGenericDistinctNullsSymbolsAndVariableColumns() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
