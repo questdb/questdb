@@ -51,6 +51,7 @@ import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SymbolCountProvider;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableDefinitionExtension;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableSnapshotRestore;
@@ -1000,7 +1001,7 @@ public class CheckpointTest extends AbstractCairoTest {
             final AtomicBoolean interruptStatusRestored = new AtomicBoolean();
             final Thread restoreThread = new Thread(() -> {
                 try (
-                        TableSnapshotRestore restoreAgent = new TableSnapshotRestore(wrappedConfig);
+                        TableSnapshotRestore restoreAgent = new TableSnapshotRestore(wrappedConfig, TableDefinitionExtension.NONE.getDefinitionFileNames());
                         Path tablePath = new Path().of(dbRoot).concat(token).slash()
                 ) {
                     restoreAgent.setFutureGetHooks(getEntered::countDown, getInterrupted::countDown);
@@ -1058,7 +1059,7 @@ public class CheckpointTest extends AbstractCairoTest {
             completer.start();
 
             boolean isInterruptRestored = false;
-            try (TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)) {
+            try (TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())) {
                 final Field futuresField = TableSnapshotRestore.class.getDeclaredField("futures");
                 futuresField.setAccessible(true);
                 @SuppressWarnings("unchecked") final ObjList<Future<?>> futures = (ObjList<Future<?>>) futuresField.get(restoreAgent);
@@ -1179,7 +1180,7 @@ public class CheckpointTest extends AbstractCairoTest {
                 }
             };
 
-            try (TableSnapshotRestore restoreAgent = new TableSnapshotRestore(wrappedConfig)) {
+            try (TableSnapshotRestore restoreAgent = new TableSnapshotRestore(wrappedConfig, TableDefinitionExtension.NONE.getDefinitionFileNames())) {
                 try (Path tablePath = new Path().of(dbRoot).concat(failToken).slash()) {
                     restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
                     Assert.fail("should have thrown CairoException");
@@ -1459,7 +1460,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 try {
                     restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
@@ -1507,7 +1508,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 try {
                     restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
@@ -1570,7 +1571,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(wrappedConfig)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(wrappedConfig, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 try {
                     restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
@@ -1626,7 +1627,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -1664,7 +1665,7 @@ public class CheckpointTest extends AbstractCairoTest {
             }
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -1764,7 +1765,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
             }
@@ -1863,7 +1864,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(pinnedPoolConfig)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(pinnedPoolConfig, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -2001,7 +2002,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(pinnedPoolConfig)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(pinnedPoolConfig, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -2118,7 +2119,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(pinnedPoolConfig)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(pinnedPoolConfig, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 // rebuildPartitionColumnIndexes = false: the OSS recovery default.
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
@@ -2207,7 +2208,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -2738,7 +2739,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -2799,7 +2800,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -2851,7 +2852,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(engine.getConfiguration().getDbRoot()).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -2910,7 +2911,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             // Process both tables through the same TableSnapshotRestore
             // instance — this is how DatabaseCheckpointAgent.recover() works.
-            try (TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)) {
+            try (TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())) {
                 try (Path tablePath = new Path().of(dbRoot).concat(token1).slash()) {
                     restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
                 }
@@ -3048,7 +3049,7 @@ public class CheckpointTest extends AbstractCairoTest {
             };
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(wrappedConfig)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(wrappedConfig, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 try {
                     restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
@@ -3153,7 +3154,7 @@ public class CheckpointTest extends AbstractCairoTest {
             };
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(countingConfig)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(countingConfig, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
             }
@@ -3386,7 +3387,7 @@ public class CheckpointTest extends AbstractCairoTest {
             removePostingValueFiles(partDir);
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
             }
@@ -3606,7 +3607,7 @@ public class CheckpointTest extends AbstractCairoTest {
             }
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
             }
@@ -3763,7 +3764,7 @@ public class CheckpointTest extends AbstractCairoTest {
                 final TableToken token = engine.verifyTableName(table);
                 try (
                         Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                        TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                        TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
                 ) {
                     restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
                 }
@@ -3919,7 +3920,7 @@ public class CheckpointTest extends AbstractCairoTest {
             deleteFilesWithPrefix(partDir, "s2.p");
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -4231,7 +4232,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -4302,7 +4303,7 @@ public class CheckpointTest extends AbstractCairoTest {
             engine.clear();
             try (
                     Path tablePath = new Path().of(engine.getConfiguration().getDbRoot()).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -4459,7 +4460,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -4540,7 +4541,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -4617,7 +4618,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
             }
@@ -4679,7 +4680,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -4741,7 +4742,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
             }
@@ -4796,7 +4797,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 try {
                     restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
@@ -4849,7 +4850,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(dbRoot).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 try {
                     restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
@@ -6819,7 +6820,7 @@ public class CheckpointTest extends AbstractCairoTest {
             engine.releaseAllReaders();
             engine.releaseAllWriters();
             try (
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration);
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames());
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash()
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false, true);
@@ -7702,7 +7703,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(tableToken).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), isRebuildingIndexes);
             }
@@ -7872,7 +7873,7 @@ public class CheckpointTest extends AbstractCairoTest {
     private static void rebuildIndexesOnRestore(CairoConfiguration restoreConfiguration, TableToken tableToken) {
         try (
                 Path tablePath = new Path().of(restoreConfiguration.getDbRoot()).concat(tableToken).slash();
-                TableSnapshotRestore restoreAgent = new TableSnapshotRestore(restoreConfiguration)
+                TableSnapshotRestore restoreAgent = new TableSnapshotRestore(restoreConfiguration, TableDefinitionExtension.NONE.getDefinitionFileNames())
         ) {
             restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
         }
@@ -8320,7 +8321,7 @@ public class CheckpointTest extends AbstractCairoTest {
     private static void restoreTableFiles(CairoConfiguration restoreConfiguration, TableToken token) {
         try (
                 Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                TableSnapshotRestore restoreAgent = new TableSnapshotRestore(restoreConfiguration)
+                TableSnapshotRestore restoreAgent = new TableSnapshotRestore(restoreConfiguration, TableDefinitionExtension.NONE.getDefinitionFileNames())
         ) {
             restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
         }
@@ -8395,7 +8396,7 @@ public class CheckpointTest extends AbstractCairoTest {
             }
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 try {
                     restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
@@ -8454,7 +8455,7 @@ public class CheckpointTest extends AbstractCairoTest {
             final TableToken token = engine.verifyTableName("t");
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
             }
@@ -8490,7 +8491,7 @@ public class CheckpointTest extends AbstractCairoTest {
             final TableToken token = engine.verifyTableName("t");
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(failingConfig)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(failingConfig, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 try {
                     restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
@@ -8506,7 +8507,7 @@ public class CheckpointTest extends AbstractCairoTest {
 
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
             }
@@ -8692,7 +8693,7 @@ public class CheckpointTest extends AbstractCairoTest {
             };
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(failingConfig)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(failingConfig, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 try {
                     restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
@@ -8710,7 +8711,7 @@ public class CheckpointTest extends AbstractCairoTest {
             // The repeated restore
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
             }
@@ -8740,7 +8741,7 @@ public class CheckpointTest extends AbstractCairoTest {
             }
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
             }
@@ -8788,7 +8789,7 @@ public class CheckpointTest extends AbstractCairoTest {
             }
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), false);
             }

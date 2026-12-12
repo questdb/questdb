@@ -27,6 +27,8 @@ package io.questdb.cairo.wal;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.MapWriter;
+import io.questdb.cairo.TableDefinitionExtension;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterSegmentCopyInfo;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
@@ -46,6 +48,7 @@ import io.questdb.std.Vect;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.wal.WalTxnType.NONE;
@@ -299,6 +302,10 @@ public class WalTxnDetails implements QuietCloseable {
      *                            only to appending data). Pass Long.MAX_VALUE when the last partition is parquet
      *                            to disable in-order optimization entirely and batch more aggressively.
      * @param isCommitDedupMode   true when the table applies the block with deduplication, which always sorts it
+     * @param budget              optional per-transaction budget; ends the block before the first transaction it rejects
+     * @param definitionExtension extension used to end the block at remote data epoch/order/duplicate boundaries
+     * @param tableToken          optional table token for extension boundary checks
+     * @param committedSeqTxn     table's currently committed seqTxn for duplicate checks
      * @return the number of transactions to apply in one go, e.g. the block size
      */
     public int calculateInsertTransactionBlock(
@@ -306,22 +313,11 @@ public class WalTxnDetails implements QuietCloseable {
             TableWriterPressureControl pressureControl,
             long maxBlockRecordCount,
             long inOrderMinTimestamp,
-            boolean isCommitDedupMode
-    ) {
-        return calculateInsertTransactionBlock(seqTxn, pressureControl, maxBlockRecordCount, inOrderMinTimestamp, isCommitDedupMode, null);
-    }
-
-    /**
-     * Same as {@link #calculateInsertTransactionBlock(long, TableWriterPressureControl, long, long, boolean)}, and also
-     * ends the block before the first transaction that {@code budget} rejects.
-     */
-    public int calculateInsertTransactionBlock(
-            long seqTxn,
-            TableWriterPressureControl pressureControl,
-            long maxBlockRecordCount,
-            long inOrderMinTimestamp,
             boolean isCommitDedupMode,
-            @Nullable WalBlockBudget budget
+            @Nullable WalBlockBudget budget,
+            @NotNull TableDefinitionExtension definitionExtension,
+            @Nullable TableToken tableToken,
+            long committedSeqTxn
     ) {
         int blockSize = 1;
         isLastBlockCutByRowLimit = false;
@@ -347,9 +343,35 @@ public class WalTxnDetails implements QuietCloseable {
         // txns before it. Once false, it stays false for the rest of the block.
         boolean isSortFree = !isCommitDedupMode && getTxnInOrder(seqTxn);
         final long firstWalSegment = getWalSegment(seqTxn);
+        boolean hasRemoteEpoch = getWalTxnType(seqTxn) == WalTxnType.REMOTE_DATA;
+        long blockRemoteEpoch = hasRemoteEpoch ? getMatViewRefreshTimestamp(seqTxn) : 0;
+        long blockMaxSourceTxn = hasRemoteEpoch ? getMatViewRefreshTxn(seqTxn) : -1;
 
         if (getCommitToTimestamp(seqTxn) != FORCE_FULL_COMMIT && getDedupMode(seqTxn) != WAL_DEDUP_MODE_REPLACE_RANGE) {
             for (long nextTxn = seqTxn + 1; nextTxn <= lastSeqTxn; nextTxn++) {
+                final boolean isNextRemoteData = getWalTxnType(nextTxn) == WalTxnType.REMOTE_DATA;
+                long nextRemoteEpoch = 0;
+                long nextRemoteSourceTxn = -1;
+                if (isNextRemoteData) {
+                    nextRemoteEpoch = getMatViewRefreshTimestamp(nextTxn);
+                    nextRemoteSourceTxn = getMatViewRefreshTxn(nextTxn);
+                    if (hasRemoteEpoch && nextRemoteEpoch != blockRemoteEpoch) {
+                        break;
+                    }
+                    if (nextRemoteSourceTxn >= 0) {
+                        if (blockMaxSourceTxn >= 0 && nextRemoteSourceTxn <= blockMaxSourceTxn) {
+                            break;
+                        }
+                        if (blockMaxSourceTxn <= 0
+                                && tableToken != null
+                                && definitionExtension.isRemoteSourceTxnAlreadyApplied(tableToken, committedSeqTxn, nextRemoteEpoch, nextRemoteSourceTxn)) {
+                            break;
+                        }
+                    } else if (blockMaxSourceTxn >= 0) {
+                        break;
+                    }
+                }
+
                 long nextBlockMinTs = Math.min(blockMinTs, getMinTimestamp(nextTxn));
                 long nextBlockMaxTs = Math.max(blockMaxTs, getMaxTimestamp(nextTxn));
                 isSortFree = isSortFree
@@ -402,6 +424,13 @@ public class WalTxnDetails implements QuietCloseable {
                 if (getDedupMode(nextTxn) == WAL_DEDUP_MODE_REPLACE_RANGE) {
                     // If there is a deduplication mode, we need to commit the transaction one by one
                     break;
+                }
+                if (isNextRemoteData) {
+                    hasRemoteEpoch = true;
+                    blockRemoteEpoch = nextRemoteEpoch;
+                    if (nextRemoteSourceTxn >= 0) {
+                        blockMaxSourceTxn = nextRemoteSourceTxn;
+                    }
                 }
                 blockSize++;
             }
@@ -749,6 +778,14 @@ public class WalTxnDetails implements QuietCloseable {
                     runningMinTimestamp = FORCE_FULL_COMMIT;
                 }
             }
+            // A REMOTE_DATA transaction may be skipped on idempotency check (which requires empty
+            // WAL lag), so any preceding non-REMOTE_DATA transaction must flush its lag first.
+            if (i >= initialSize
+                    && i >= TXN_METADATA_LONGS_SIZE
+                    && walTxnTypeOf(Numbers.decodeHighInt(transactionMeta.getQuick(i + WAL_TXN_ROW_IN_ORDER_DATA_TYPE))) == WalTxnType.REMOTE_DATA
+                    && walTxnTypeOf(Numbers.decodeHighInt(transactionMeta.getQuick(i - TXN_METADATA_LONGS_SIZE + WAL_TXN_ROW_IN_ORDER_DATA_TYPE))) != WalTxnType.REMOTE_DATA) {
+                runningMinTimestamp = FORCE_FULL_COMMIT;
+            }
         }
 
         // Avoid O3 commits with existing data. Start from beginning and set commit to timestamp to be min infinity until
@@ -838,6 +875,9 @@ public class WalTxnDetails implements QuietCloseable {
                 int lastWalId = -1;
                 int lastSegmentId = -1;
                 int lastSegmentTxn = -2;
+                int lastDataWalId = -1;
+                int lastDataSegmentId = -1;
+                int lastDataMetaOffset = -1;
 
                 int incrementalLoadStartIndex = transactionMeta.size();
 
@@ -884,18 +924,27 @@ public class WalTxnDetails implements QuietCloseable {
                             transactionMeta.set(txnMetaOffset + WAL_TXN_MAX_TIMESTAMP_OFFSET, commitInfo.getMaxTimestamp());
                             transactionMeta.set(txnMetaOffset + WAL_TXN_ROW_LO_OFFSET, commitInfo.getStartRowID());
                             transactionMeta.set(txnMetaOffset + WAL_TXN_ROW_HI_OFFSET, commitInfo.getEndRowID());
-                            totalRowsLoaded += commitInfo.getEndRowID() - commitInfo.getStartRowID();
+                            final long rowCount = commitInfo.getEndRowID() - commitInfo.getStartRowID();
+                            totalRowsLoaded += rowCount;
                             int flags = commitInfo.isOutOfOrder() ? FLAG_IS_OOO : 0x0;
-                            // The records are sorted by WAL ID, segment ID.
-                            // If the next record is not from the same segment it means it's the last txn from the segment.
-                            if (i + 1 < txnCount) {
-                                int nextWalId = Numbers.decodeHighInt(txnOrder.get(2L * (i + 1))) + MIN_WAL_ID;
-                                int nextSegmentId = Numbers.decodeLowInt(txnOrder.get(2L * (i + 1)));
-                                if (nextSegmentId != segmentId || nextWalId != walId) {
-                                    flags |= FLAG_IS_LAST_SEGMENT_USAGE;
+                            // The records are sorted by (walId, segmentId). Mark the last row-bearing data
+                            // transaction of each segment with FLAG_IS_LAST_SEGMENT_USAGE so TableWriter closes
+                            // its cached segment FDs even when trailing non-data or 0-row events share the segment.
+                            if (rowCount > 0) {
+                                if (lastDataMetaOffset >= 0 && (lastDataWalId != walId || lastDataSegmentId != segmentId)) {
+                                    final int prevIdx = lastDataMetaOffset + WAL_TXN_ROW_IN_ORDER_DATA_TYPE;
+                                    final long prevVal = transactionMeta.get(prevIdx);
+                                    transactionMeta.set(
+                                            prevIdx,
+                                            Numbers.encodeLowHighInts(
+                                                    Numbers.decodeLowInt(prevVal) | FLAG_IS_LAST_SEGMENT_USAGE,
+                                                    Numbers.decodeHighInt(prevVal)
+                                            )
+                                    );
                                 }
-                            } else {
-                                flags |= FLAG_IS_LAST_SEGMENT_USAGE;
+                                lastDataWalId = walId;
+                                lastDataSegmentId = segmentId;
+                                lastDataMetaOffset = txnMetaOffset;
                             }
                             flags |= (commitInfo.getDedupMode() << 24);
                             transactionMeta.set(txnMetaOffset + WAL_TXN_ROW_IN_ORDER_DATA_TYPE, Numbers.encodeLowHighInts(flags, walTxnType));
@@ -905,6 +954,11 @@ public class WalTxnDetails implements QuietCloseable {
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TXN, matViewDataInfo.getLastRefreshBaseTableTxn());
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TS, matViewDataInfo.getLastRefreshTimestampUs());
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_PERIOD_HI, matViewDataInfo.getLastPeriodHi());
+                            } else if (walTxnType == WalTxnType.REMOTE_DATA) {
+                                WalEventCursor.RemoteDataInfo remoteDataInfo = walEventCursor.getRemoteDataInfo();
+                                transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TXN, remoteDataInfo.getSourceTxn());
+                                transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TS, remoteDataInfo.getSourceEpoch());
+                                transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_PERIOD_HI, remoteDataInfo.getSourceCommitTs());
                             } else {
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TXN, -1);
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TS, -1);
@@ -936,6 +990,17 @@ public class WalTxnDetails implements QuietCloseable {
                     transactionMeta.set(txnMetaOffset + WAL_TXN_REPLACE_RANGE_TS_LOW, -1); // replace range low boundary
                     transactionMeta.set(txnMetaOffset + WAL_TXN_REPLACE_RANGE_TS_HI, -1); // replace range high boundary
                     transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_PERIOD_HI, -1); // mat view last period high boundary
+                }
+                if (lastDataMetaOffset >= 0) {
+                    final int prevIdx = lastDataMetaOffset + WAL_TXN_ROW_IN_ORDER_DATA_TYPE;
+                    final long prevVal = transactionMeta.get(prevIdx);
+                    transactionMeta.set(
+                            prevIdx,
+                            Numbers.encodeLowHighInts(
+                                    Numbers.decodeLowInt(prevVal) | FLAG_IS_LAST_SEGMENT_USAGE,
+                                    Numbers.decodeHighInt(prevVal)
+                            )
+                    );
                 }
             }
         } finally {

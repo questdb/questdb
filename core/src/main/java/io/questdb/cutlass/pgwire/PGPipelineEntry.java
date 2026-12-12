@@ -760,7 +760,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             // that set; the transaction-flush fence inside commit() is the authoritative refusal for a
             // BEGIN/INSERT that parks a writer and straddles the demote.
             if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine.getConfiguration())) {
+                    && ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine)) {
                 throw CairoException.readOnlyAccess();
             }
             switch (this.sqlType) {
@@ -815,7 +815,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         // demote fence so the gate set and the fence set cannot drift apart -- the routing
                         // decision consults the shared ReadOnlyStatementGate predicate, not a second
                         // hand-built case list.
-                        if (ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine.getConfiguration())) {
+                        if (ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine)) {
                             executeFenced(sqlExecutionContext);
                         } else {
                             engine.getMetrics().pgWireMetrics().markStart();
@@ -1591,28 +1591,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             boolean reportAffectedRows
     ) throws SqlException {
         if (engine.isReadOnlyMode()
-                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine)) {
             throw CairoException.readOnlyAccess();
         }
         long affectedRowCount = 0;
         engine.getMetrics().pgWireMetrics().markStart();
         try {
-            final Lock lock = engine.getRoleSwitchReadLock();
-            final OperationFuture future;
-            lock.lock();
-            try {
-                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-                // lock around the REPLICA flag publish. The execute runs inside the read hold so the flip
-                // cannot interleave (its write acquire waits), while other commits share the read side.
-                if (engine.isReadOnlyMode()
-                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
-                    throw CairoException.readOnlyAccess();
-                }
-                future = operation.execute(sqlExecutionContext, tempSequence);
-            } finally {
-                lock.unlock();
-            }
-            try (future) {
+            try (OperationFuture future = Operation.executeFenced(operation, sqlType, engine, sqlExecutionContext, tempSequence)) {
                 future.await();
                 if (reportAffectedRows) {
                     affectedRowCount = future.getAffectedRowsCount();
@@ -1645,7 +1630,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         lock.lock();
         try {
             if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine)) {
                 throw CairoException.readOnlyAccess();
             }
             engine.execute(sqlText, sqlExecutionContext);

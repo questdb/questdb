@@ -51,6 +51,20 @@ public interface DurableAckRegistry {
     long TABLE_GONE = Long.MIN_VALUE;
 
     /**
+     * Returns the highest seqTxn of {@code tableDirName} that can ever reach
+     * {@link DurabilityTier#REPLICATED} durability, or {@link Long#MAX_VALUE} while the table
+     * participates in remote durability, or {@code -1} when no transaction of the
+     * table can ever reach that tier. A table detached at transaction
+     * {@code E} returns {@code E} so pre-detach commits {@code <= E} wait while
+     * post-detach commits {@code > E} are detected as permanently ineligible.
+     *
+     * @param tableDirName the directory name of the table (matches {@code TableToken.getDirName()})
+     */
+    default long getReplicatedDurableCeiling(CharSequence tableDirName) {
+        return isReplicatedNowhere(tableDirName) ? -1L : Long.MAX_VALUE;
+    }
+
+    /**
      * Returns the highest seqTxn durably replicated (uploaded to the configured object store) for
      * the given table, or -1 if nothing has been replicated yet, the table is unknown to the
      * registry, or durable-ack tracking is not enabled on this server. This is the
@@ -80,6 +94,17 @@ public interface DurableAckRegistry {
      * header), so the client fails the connect instead of waiting for frames that never arrive.
      */
     boolean isEnabled();
+
+    /**
+     * True when no write to the table can ever be acknowledged as {@link DurabilityTier#REPLICATED}.
+     * QWP refuses such a write from a connection granted that tier at once, rather
+     * than leave the client waiting for an acknowledgement that never comes.
+     *
+     * @param tableDirName the directory name of the table (matches {@code TableToken.getDirName()})
+     */
+    default boolean isReplicatedNowhere(CharSequence tableDirName) {
+        return false;
+    }
 
     /**
      * Invoked after a table, view or materialized view has been dropped so the

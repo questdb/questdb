@@ -78,6 +78,7 @@ import java.util.Collection;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Lock;
 
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
 
@@ -1676,6 +1677,42 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPurgeRetryWaitsForTableDirReplace() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(0);
+            execute("CREATE TABLE tbl AS (SELECT x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+            final TableToken tableToken = engine.verifyTableName("tbl");
+            final Lock tableDirReplaceLock = engine.getTableDirReplaceLock().writeLock();
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine); Path path = new Path()) {
+                try (TableReader ignore = getReader("tbl")) {
+                    execute("INSERT INTO tbl SELECT 4, '1970-01-10T09'");
+                    purge.drain(0);
+                }
+                engine.releaseInactive();
+                path.of(configuration.getDbRoot()).concat(tableToken).concat("1970-01-10").$();
+                Assert.assertTrue("the version the reader pinned", Files.exists(path.$()));
+                // the writer's close queued the purge again: the retry is left
+                dropPurgeTasks();
+
+                currentMicros += 5_000_000L;
+                Assert.assertTrue(tableDirReplaceLock.tryLock());
+                try {
+                    Assert.assertFalse(purge.run());
+                } finally {
+                    tableDirReplaceLock.unlock();
+                }
+                Assert.assertTrue("a replacement of a table's directory holds the retry off", Files.exists(path.$()));
+
+                Assert.assertTrue(purge.run());
+                Assert.assertFalse("the retry stays due", Files.exists(path.$()));
+                currentMicros += 300_000_000L;
+                Assert.assertFalse(purge.run());
+            }
+            assertQuery("SELECT x FROM tbl ORDER BY x").noLeakCheck().expectSize().returns("x\n1\n4\n");
+        });
+    }
+
+    @Test
     public void testPurgeRetryWithSharedId() throws Exception {
         assertMemoryLeak(() -> {
             AtomicBoolean hasDeleteFailure = new AtomicBoolean(true);
@@ -1718,6 +1755,39 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
             }
             assertQuery("SELECT x FROM tbl_a").noLeakCheck().expectSize().returns("x\n2\n");
             assertQuery("SELECT x FROM tbl_b").noLeakCheck().expectSize().returns("x\n4\n");
+        });
+    }
+
+    @Test
+    public void testPurgeWaitsForTableDirReplace() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tbl AS (SELECT x, CAST('1970-01-10T10' AS " + timestampType.getTypeName() + ") ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY");
+            final TableToken tableToken = engine.verifyTableName("tbl");
+            final Lock tableDirReplaceLock = engine.getTableDirReplaceLock().writeLock();
+            try (O3PartitionPurgeJob purge = new O3PartitionPurgeJob(engine); Path path = new Path()) {
+                try (TableReader ignore = getReader("tbl")) {
+                    execute("INSERT INTO tbl SELECT 4, '1970-01-10T09'");
+                }
+                engine.releaseInactive();
+                path.of(configuration.getDbRoot()).concat(tableToken).concat("1970-01-10").$();
+                Assert.assertTrue("the version the reader pinned", Files.exists(path.$()));
+                // the writer queued the purge at the commit and at its close: one task is left
+                dropPurgeTasks();
+                Assert.assertTrue(TableUtils.schedulePurgeO3Partitions(engine.getMessageBus(), tableToken, timestampType.getTimestampType(), PartitionBy.DAY));
+
+                Assert.assertTrue(tableDirReplaceLock.tryLock());
+                try {
+                    Assert.assertFalse(purge.run());
+                } finally {
+                    tableDirReplaceLock.unlock();
+                }
+                Assert.assertTrue("a replacement of a table's directory holds the task off", Files.exists(path.$()));
+
+                Assert.assertTrue(purge.run());
+                Assert.assertFalse("the task stays queued", Files.exists(path.$()));
+                Assert.assertFalse(purge.run());
+            }
+            assertQuery("SELECT x FROM tbl ORDER BY x").noLeakCheck().expectSize().returns("x\n1\n4\n");
         });
     }
 
@@ -2046,6 +2116,14 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
     }
 
     // The partition directories on disk now whose names sort before the given partition.
+    private static void dropPurgeTasks() {
+        final MCSequence subSeq = engine.getMessageBus().getO3PurgeDiscoverySubSeq();
+        long cursor;
+        while ((cursor = subSeq.next()) > -1) {
+            subSeq.done(cursor);
+        }
+    }
+
     private static ObjList<String> partitionDirsBefore(TableToken tt, String partitionName) throws Exception {
         final ObjList<String> dirs = new ObjList<>();
         try (java.util.stream.Stream<java.nio.file.Path> s = java.nio.file.Files.list(java.nio.file.Path.of(configuration.getDbRoot(), tt.getDirName()))) {

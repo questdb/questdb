@@ -65,6 +65,7 @@ import io.questdb.cutlass.qwp.websocket.WebSocketFrameParser;
 import io.questdb.cutlass.qwp.websocket.WebSocketFrameWriter;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -1232,6 +1233,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             long requestId
     ) throws Exception {
         final short type = cq.getType();
+        if (engine.isReadOnlyMode()
+                && ReadOnlyStatementGate.isRefusedOnReadOnly(type, cq.getOperation(), engine)) {
+            cq.closeAllButSelect();
+            Misc.free(cq.getOperation());
+            throw CairoException.readOnlyAccess();
+        }
         // rows_affected is an unsigned varint on the wire: a statement without a
         // row count (DDL, parse-time-executed) reports 0, never a negative sentinel.
         long rowsAffected = 0;
@@ -1267,7 +1274,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             case CompiledQuery.CREATE_VIEW: {
                 try (
                         Operation op = cq.getOperation();
-                        OperationFuture fut = op.execute(sqlCtx, state.getEventSubSequence())
+                        OperationFuture fut = Operation.executeFenced(op, type, engine, sqlCtx, state.getEventSubSequence())
                 ) {
                     awaitOperation(fut);
                 }

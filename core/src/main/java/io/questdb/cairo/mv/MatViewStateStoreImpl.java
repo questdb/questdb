@@ -428,6 +428,9 @@ public class MatViewStateStoreImpl implements MatViewStateStore {
 
                 try {
                     final TableToken matViewToken = state.getViewDefinition().getMatViewToken();
+                    if (engine.isTableFrozenReadOnly(matViewToken)) {
+                        continue;
+                    }
                     final Object pendingMarker = state.getPendingInvalidationMarker();
                     if ((remainingFlags & MatViewState.PENDING_TASK_RETRY_INVALIDATION) != 0) {
                         final String reason = state.getPendingInvalidationReason(pendingMarker);
@@ -476,6 +479,9 @@ public class MatViewStateStoreImpl implements MatViewStateStore {
     public void reenqueuePendingOnResume(TableToken matViewToken) {
         // Mirror isViewWriteSuspended: with suspended writes allowed by config, the redelivered
         // task can complete, so a bare isWalApplySuspended check would park deliverable work.
+        if (engine.isTableFrozenReadOnly(matViewToken)) {
+            return;
+        }
         if (engine.isWalApplySuspended(matViewToken) && engine.getConfiguration().isWalApplySuspendedWriteDenied()) {
             return;
         }

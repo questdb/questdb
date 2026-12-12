@@ -31,11 +31,11 @@ public interface WalDirectoryPolicy {
     void initDirectory(Path dirPath);
 
     /**
-     * Initializes a WAL segment or sequencer directory the given table owns. Editions that mark a
-     * directory as owing work elsewhere (Enterprise writes an {@code upload.pending} marker that
-     * pins the directory against {@link WalPurgeJob}) need the token to tell whether the table
-     * participates in that work at all -- a node-local table such as a live view never ships its
-     * WAL, so a marker on it would pin the directory with nothing left to clear it.
+     * Initializes a WAL segment or sequencer directory the given table owns. Policies that mark a
+     * directory as owing work elsewhere (e.g. an external upload marker that pins the directory
+     * against {@link WalPurgeJob}) need the token to tell whether the table participates in that
+     * work at all -- a node-local table such as a live view never ships its WAL, so a marker on it
+     * would pin the directory with nothing left to clear it.
      */
     default void initDirectory(Path dirPath, TableToken tableToken) {
         initDirectory(dirPath);
@@ -49,6 +49,15 @@ public interface WalDirectoryPolicy {
     @SuppressWarnings("SameReturnValue")
     default boolean isSeqPartInUse(Path seqDirPath, long partId) {
         return false;
+    }
+
+    /**
+     * Called once {@link WalPurgeJob} deleted a sequencer part, which it does only while
+     * {@link #isSeqPartInUse} says nothing pins it. Policies that keep state per part (such as
+     * external upload markers) drop the part's state here, since nothing will ever clear it
+     * otherwise.
+     */
+    default void onSequencerPartPurged(Path seqDirPath, long partId) {
     }
 
     void rollbackDirectory(Path path);

@@ -92,11 +92,11 @@ public class DurableEpochPathRestoreTest extends AbstractCairoTest {
                 path.of(configuration.getDbRoot()).concat(token);
                 final int rootLen = path.size();
                 final long[] cut = {writer.getSeqTxn(), writer.getTxn(), writer.getTxWriter().getColumnVersion(), writer.getMetadataVersion()};
-                DurableEpochManifest.write(configuration, token, path, rootLen, 0, cut[0], cut[1], cut[2], cut[3]);
+                DurableEpochManifest.write(configuration, token, path, rootLen, 0, cut[0], cut[1], cut[2], cut[3], null);
                 final long[] wrong = cut.clone();
                 wrong[identityIndex]++;
                 CairoException error = Assert.assertThrows(CairoException.class,
-                        () -> DurableEpochManifest.write(configuration, token, path, rootLen, 1, wrong[0], wrong[1], wrong[2], wrong[3]));
+                        () -> DurableEpochManifest.write(configuration, token, path, rootLen, 1, wrong[0], wrong[1], wrong[2], wrong[3], null));
                 TestUtils.assertContains(error.getFlyweightMessage(), "adaptive epoch identity mismatch");
                 Assert.assertEquals(rootLen, path.size());
                 Assert.assertTrue(DurableEpochManifest.validate(configuration, token, path, rootLen, 0, cut[0], cut[1], cut[2], cut[3]));
@@ -116,7 +116,7 @@ public class DurableEpochPathRestoreTest extends AbstractCairoTest {
                 final int rootLen = path.size();
 
                 DurableEpochManifest.write(configuration, token, path, rootLen, 0, writer.getSeqTxn(), writer.getTxn(),
-                        writer.getTxWriter().getColumnVersion(), writer.getMetadataVersion());
+                        writer.getTxWriter().getColumnVersion(), writer.getMetadataVersion(), null);
 
                 Assert.assertEquals(
                         "write must hand the caller's path back at rootLen, got: " + path,

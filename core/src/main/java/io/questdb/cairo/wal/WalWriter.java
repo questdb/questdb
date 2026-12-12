@@ -178,6 +178,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private boolean isCommittingData;
     // A group flush fell due while a prepared commit sequenced; flushDueGroupCommit() runs it.
     private boolean isGroupFlushDue;
+    private boolean isRemoteColumnarDirty;
     private byte lastDedupMode = WAL_DEDUP_MODE_DEFAULT;
     private long lastMatViewPeriodHi = WAL_DEFAULT_LAST_PERIOD_HI;
     private long lastMatViewRefreshBaseTxn = WAL_DEFAULT_BASE_TABLE_TXN;
@@ -363,6 +364,12 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
         if (alterOp.isStructural()) {
             return applyStructural(alterOp);
+        }
+        if (alterOp.getCommand() == AlterOperation.EXTENSION) {
+            if (alterOp.getTableId() != metadata.getTableId()) {
+                throw TableReferenceOutOfDateException.of(tableToken, metadata.getTableId(), alterOp.getTableId(), getColumnStructureVersion(), alterOp.getTableVersion());
+            }
+            return alterOp.appendExtensionEvent(this);
         }
         final MatViewState refreshLimitViewState = alterOp.getRefreshLimitViewState();
         if (refreshLimitViewState == null) {
@@ -579,6 +586,148 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 replaceRangeHiTs,
                 dedupMode
         );
+    }
+
+    public long commitRemoteData(long sourceEpoch, long sourceTxn, long sourceCommitTs) {
+        return commitRemoteData(sourceEpoch, sourceTxn, sourceCommitTs, 0, 0, WAL_DEDUP_MODE_DEFAULT);
+    }
+
+    public long commitRemoteData(
+            long sourceEpoch,
+            long sourceTxn,
+            long sourceCommitTs,
+            long replaceRangeLowTs,
+            long replaceRangeHiTs,
+            byte dedupMode
+    ) {
+        throwIfCommitPrepared("commit remote data");
+        if (!inTransaction() && dedupMode != WAL_DEDUP_MODE_REPLACE_RANGE) {
+            return NO_TXN;
+        }
+        commit0(
+                WalTxnType.REMOTE_DATA,
+                sourceTxn,
+                sourceEpoch,
+                sourceCommitTs,
+                replaceRangeLowTs,
+                replaceRangeHiTs,
+                dedupMode
+        );
+        if (rollSegmentOnNextRow) {
+            rollSegment();
+            rollSegmentOnNextRow = false;
+        }
+        return lastSeqTxn;
+    }
+
+    public void finishRemoteColumnarWrite(long rowCount, long minTimestamp, long maxTimestamp, boolean outOfOrder) {
+        checkDistressed();
+        throwIfCommitPrepared("finish remote columnar write");
+        throwIfInColumnarWrite("finish remote columnar write");
+        if (rowCount < 0 || rowCount > (Long.MAX_VALUE >>> 5) - segmentRowCount) {
+            throw new IllegalArgumentException("rowCount out of range: " + rowCount);
+        }
+        if (rowCount == 0) {
+            return;
+        }
+        final long newSegmentRowCount = segmentRowCount + rowCount;
+        final long lastExpectedRow = newSegmentRowCount - 1;
+
+        // Pass 1: validate every active column before mutating any column buffer or writer state.
+        for (int i = 0; i < columnCount; i++) {
+            final int colType = metadata.getColumnType(i);
+            if (colType <= 0) {
+                continue;
+            }
+            final long prevExpectedOffset;
+            final long expectedOffset;
+            final long actualOffset;
+            if (ColumnType.isVarSize(colType)) {
+                final ColumnTypeDriver driver = ColumnType.getDriver(colType);
+                prevExpectedOffset = driver.getAuxVectorSize(segmentRowCount);
+                expectedOffset = driver.getAuxVectorSize(newSegmentRowCount);
+                actualOffset = getAuxColumn(i).getAppendOffset();
+            } else {
+                final int shl = ColumnType.getWalDataColumnShl(colType, i == timestampIndex);
+                prevExpectedOffset = segmentRowCount << shl;
+                expectedOffset = newSegmentRowCount << shl;
+                actualOffset = getDataColumn(i).getAppendOffset();
+            }
+            if (actualOffset == expectedOffset) {
+                continue;
+            }
+            if (actualOffset == prevExpectedOffset && rowValueIsNotNull.getQuick(i) < segmentRowCount) {
+                if (i == timestampIndex) {
+                    throw CairoException.nonCritical()
+                            .put("columnar write did not write designated timestamp column [table=")
+                            .put(tableToken.getTableName())
+                            .put(", column=").put(metadata.getColumnName(timestampIndex))
+                            .put(']');
+                }
+                if (ColumnType.isVarSize(colType)) {
+                    final MemoryMA auxMem = getAuxColumn(i);
+                    final MemoryMA dataMem = getDataColumn(i);
+                    final long prevExpectedDataOffset = segmentRowCount == 0
+                            ? 0L
+                            : ColumnType.getDriver(colType).setAppendAuxMemAppendPosition(auxMem, dataMem, colType, segmentRowCount);
+                    final long actualDataOffset = dataMem.getAppendOffset();
+                    if (actualDataOffset != prevExpectedDataOffset) {
+                        throw CairoException.nonCritical()
+                                .put("columnar write data size mismatch [table=")
+                                .put(tableToken.getTableName())
+                                .put(", column=").put(metadata.getColumnName(i))
+                                .put(", expectedOffset=").put(prevExpectedDataOffset)
+                                .put(", actualOffset=").put(actualDataOffset)
+                                .put(']');
+                    }
+                }
+                continue;
+            }
+            throw CairoException.nonCritical()
+                    .put("columnar write size mismatch [table=")
+                    .put(tableToken.getTableName())
+                    .put(", column=").put(metadata.getColumnName(i))
+                    .put(", expectedOffset=").put(expectedOffset)
+                    .put(", actualOffset=").put(actualOffset)
+                    .put(']');
+        }
+
+        // Pass 2: mark columns that were written directly; finishColumnarWrite() backfills the rest
+        // and updates transaction timestamps and segmentRowCount.
+        for (int i = 0; i < columnCount; i++) {
+            final int colType = metadata.getColumnType(i);
+            if (colType <= 0) {
+                continue;
+            }
+            final boolean writtenDirectly = ColumnType.isVarSize(colType)
+                    ? getAuxColumn(i).getAppendOffset() == ColumnType.getDriver(colType).getAuxVectorSize(newSegmentRowCount)
+                    : getDataColumn(i).getAppendOffset() == (newSegmentRowCount << ColumnType.getWalDataColumnShl(colType, i == timestampIndex));
+            if (writtenDirectly) {
+                rowValueIsNotNull.setQuick(i, lastExpectedRow);
+            }
+        }
+        finishColumnarWrite(rowCount, minTimestamp, maxTimestamp, outOfOrder);
+        isRemoteColumnarDirty = false;
+    }
+
+    public MemoryMA getColumnPrimaryMemory(int columnIndex) {
+        rollSegmentIfNeeded();
+        final MemoryMA mem = getDataColumn(columnIndex);
+        isRemoteColumnarDirty = true;
+        return mem;
+    }
+
+    public MemoryMA getColumnSecondaryMemory(int columnIndex) {
+        rollSegmentIfNeeded();
+        final MemoryMA mem = getAuxColumn(columnIndex);
+        isRemoteColumnarDirty = true;
+        return mem;
+    }
+
+    public int resolveSymbolForRemote(int columnIndex, CharSequence symbol) {
+        rollSegmentIfNeeded();
+        isRemoteColumnarDirty = true;
+        return resolveSymbol(columnIndex, symbol, symbolMapReaders.getQuick(columnIndex));
     }
 
     /**
@@ -1048,7 +1197,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         try {
             final long savepointRowNum = currentTxnStartRowNum + savepointRows;
             assert segmentRowCount >= savepointRowNum : "rows before the savepoint were committed or rolled back";
-            if (segmentRowCount > savepointRowNum || hasDirtyColumns(savepointRowNum)) {
+            if (segmentRowCount > savepointRowNum || hasDirtyColumns(savepointRowNum) || isRemoteColumnarDirty) {
                 setAppendPosition(savepointRowNum);
                 segmentRowCount = savepointRowNum;
                 txnMinTimestamp = savepointMinTimestamp;
@@ -1159,12 +1308,23 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
     private void rollback0() {
         try {
-            if (!isDistressed() && (inTransaction() || hasDirtyColumns(currentTxnStartRowNum))) {
-                setAppendPosition(currentTxnStartRowNum);
-                segmentRowCount = currentTxnStartRowNum;
-                txnMinTimestamp = Long.MAX_VALUE;
-                txnMaxTimestamp = -1;
-                txnOutOfOrder = false;
+            if (!isDistressed()) {
+                if (inTransaction() || hasDirtyColumns(currentTxnStartRowNum) || isRemoteColumnarDirty) {
+                    setAppendPosition(currentTxnStartRowNum);
+                    segmentRowCount = currentTxnStartRowNum;
+                    txnMinTimestamp = Long.MAX_VALUE;
+                    txnMaxTimestamp = -1;
+                    txnOutOfOrder = false;
+                    // Only raw remote columnar/symbol writes reset symbol maps here; normal row rollbacks
+                    // intentionally preserve interned symbol keys in the transaction's symbol maps (see
+                    // rollbackToSavepoint() and LiveViewRuntimeRestoreTest).
+                    if (isRemoteColumnarDirty) {
+                        isRemoteColumnarDirty = false;
+                        resetSymbolMaps();
+                    }
+                } else if (hasDirtySymbolMaps()) {
+                    resetSymbolMaps();
+                }
             }
         } catch (Throwable th) {
             // Set to dissatisfied state, otherwise the pool will keep trying to rollback until the stack overflow
@@ -1609,7 +1769,21 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             }
             throw th;
         }
+        if (alterOp.getRemoteSourceTxn() >= 0 && rollSegmentOnNextRow) {
+            rollSegment();
+            rollSegmentOnNextRow = false;
+        }
         return lastSeqTxn = txn;
+    }
+
+    private void rollSegmentIfNeeded() {
+        checkDistressed();
+        throwIfCommitPrepared("write remote data");
+        throwIfInColumnarWrite("write remote data");
+        if (rollSegmentOnNextRow) {
+            rollSegment();
+            rollSegmentOnNextRow = false;
+        }
     }
 
     private boolean breachedRolloverSizeThreshold() {
@@ -1795,11 +1969,13 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         this.lastMatViewRefreshTimestamp = lastRefreshTimestamp;
         this.lastMatViewPeriodHi = lastPeriodHi;
         if (txnRowCount == 0) {
-            // Sometimes symbols are added but rows are cancelled.
-            // This can only theoretically happen for replace range commits
-            // but at the moment it can only happen in fuzz tests because
-            // in regular usage nothing uses row.cancel() when writing to WAL.
-            // In this exotic case we do not need to write symbol maps for empty txns.
+            // Sometimes symbols are added but rows are cancelled, or raw remote mutators dirtied
+            // column buffers before an empty replace-range commit. Rewind dirty offsets and drop
+            // uncommitted symbols because empty transactions write no row data or symbol diffs.
+            if (isRemoteColumnarDirty) {
+                setAppendPosition(currentTxnStartRowNum);
+                isRemoteColumnarDirty = false;
+            }
             resetSymbolMaps();
         }
 
@@ -2435,6 +2611,23 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         return false;
     }
 
+    private boolean hasDirtySymbolMaps() {
+        for (int i = 0, n = symbolMaps.size(); i < n; i++) {
+            final DirectCharSequenceIntHashMap symbolMap = symbolMaps.getQuick(i);
+            if (symbolMap != null && symbolMap.size() > 0) {
+                return true;
+            }
+            final Utf8StringIntHashMap dbcsSymbolMap = utf8SymbolMaps.getQuick(i);
+            if (dbcsSymbolMap != null && dbcsSymbolMap.size() > 0) {
+                return true;
+            }
+            if (symbolMapReaders.getQuick(i) != null && symbolMapNullFlagsChanged.get(i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean inTransaction() {
         return segmentRowCount > currentTxnStartRowNum;
     }
@@ -2554,6 +2747,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             }
 
             segmentRowCount = 0;
+            isRemoteColumnarDirty = false;
             metadata.switchTo(path, segmentPathLen, isTruncateFilesOnClose());
             totalSegmentsSize += events.size();
             events.openEventFile(path, segmentPathLen, isTruncateFilesOnClose(), tableToken.isSystem());
@@ -2777,6 +2971,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         lastTxnMaxTimestamp = txnMaxTimestamp;
         txnMaxTimestamp = -1;
         txnOutOfOrder = false;
+        isRemoteColumnarDirty = false;
         resetSymbolMaps();
     }
 
@@ -2799,12 +2994,12 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         final int numOfColumns = symbolMaps.size();
         for (int i = 0; i < numOfColumns; i++) {
             final var symbolMap = symbolMaps.getQuick(i);
-            if (symbolMap != null) {
+            if (symbolMap != null && symbolMap.size() > 0) {
                 symbolMap.clear();
             }
 
             final Utf8StringIntHashMap dbcsSymbolMap = utf8SymbolMaps.getQuick(i);
-            if (dbcsSymbolMap != null) {
+            if (dbcsSymbolMap != null && dbcsSymbolMap.size() > 0) {
                 dbcsSymbolMap.clear();
             }
 
@@ -3553,13 +3748,16 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     /**
      * Finishes a columnar write operation. Package-private for columnar appender.
      */
-    void finishColumnarWrite(int rowCount, long minTimestamp, long maxTimestamp, boolean outOfOrder) {
+    void finishColumnarWrite(long rowCount, long minTimestamp, long maxTimestamp, boolean outOfOrder) {
+        if (rowCount == 0) {
+            return;
+        }
         // Fill in nulls for any columns that weren't written
-        long lastExpectedRow = segmentRowCount + rowCount - 1;
+        final long lastExpectedRow = segmentRowCount + rowCount - 1;
         for (int i = 0; i < columnCount; i++) {
-            long lastWrittenRow = rowValueIsNotNull.getQuick(i);
+            final long lastWrittenRow = rowValueIsNotNull.getQuick(i);
             if (lastWrittenRow < lastExpectedRow) {
-                if (rowCount > 0 && i == timestampIndex) {
+                if (i == timestampIndex) {
                     throw CairoException.nonCritical()
                             .put("columnar write did not write designated timestamp column [table=")
                             .put(tableToken.getTableName())
@@ -3567,26 +3765,31 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                             .put(']');
                 }
                 // Calculate how many nulls are needed
-                long nullsNeeded = lastExpectedRow - Math.max(lastWrittenRow, segmentRowCount - 1);
-                Runnable nullSetter = nullSetters.getQuick(i);
+                final long nullsNeeded = lastExpectedRow - Math.max(lastWrittenRow, segmentRowCount - 1);
+                final Runnable nullSetter = nullSetters.getQuick(i);
                 for (long r = 0; r < nullsNeeded; r++) {
                     nullSetter.run();
                 }
+                rowValueIsNotNull.setQuick(i, lastExpectedRow);
             }
         }
 
-        if (rowCount > 0 && txnMaxTimestamp != -1 && minTimestamp < txnMaxTimestamp) {
-            txnOutOfOrder = true;
-        }
-
-        // Update min/max timestamps
-        if (minTimestamp < txnMinTimestamp) {
+        if (!inTransaction()) {
             txnMinTimestamp = minTimestamp;
-        }
-        if (maxTimestamp > txnMaxTimestamp) {
             txnMaxTimestamp = maxTimestamp;
+            txnOutOfOrder = outOfOrder;
+        } else {
+            if (minTimestamp < txnMaxTimestamp) {
+                txnOutOfOrder = true;
+            }
+            if (minTimestamp < txnMinTimestamp) {
+                txnMinTimestamp = minTimestamp;
+            }
+            if (maxTimestamp > txnMaxTimestamp) {
+                txnMaxTimestamp = maxTimestamp;
+            }
+            txnOutOfOrder |= outOfOrder;
         }
-        txnOutOfOrder |= outOfOrder;
 
         // Update row count
         segmentRowCount += rowCount;

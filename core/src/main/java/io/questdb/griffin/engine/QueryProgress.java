@@ -51,6 +51,7 @@ import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlParser;
+import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -197,8 +198,10 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         int leakedReadersCount = leakedReaders != null ? leakedReaders.size() : 0;
         // Validation only compiles the SQL to check it; a validation failure is reported to the
         // client, so do not log it as a server-side query error or inflate the error metrics.
+        // Operation.RetryBeforeExecuteException is an internal control-flow signal handled by
+        // Operation.executeFenced(), not a query failure.
         // Still report reader leaks, as those indicate a real bug regardless of validation mode.
-        if (executionContext.isValidationOnly() && leakedReadersCount == 0) {
+        if ((executionContext.isValidationOnly() || e instanceof Operation.RetryBeforeExecuteException) && leakedReadersCount == 0) {
             return;
         }
         LogRecord log = null;

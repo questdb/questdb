@@ -70,6 +70,7 @@ public class MatViewTimerJob extends SynchronizedJob {
     private static final Comparator<Timer> timerComparator = Comparator.comparingLong(Timer::getDeadlineMicros);
     private final MicrosecondClock clock;
     private final CairoConfiguration configuration;
+    private final CairoEngine engine;
     private final ObjList<Timer> expired = new ObjList<>();
     private final Predicate<Timer> filterByDirName;
     private final MatViewStateStore matViewStateStore;
@@ -90,6 +91,7 @@ public class MatViewTimerJob extends SynchronizedJob {
     private long tickGapStallThresholdNanos = TICK_GAP_STALL_THRESHOLD_NANOS;
 
     public MatViewTimerJob(CairoEngine engine) {
+        this.engine = engine;
         this.configuration = engine.getConfiguration();
         this.clock = configuration.getMicrosecondClock();
         this.timerTaskQueue = engine.getMatViewTimerQueue();
@@ -310,6 +312,9 @@ public class MatViewTimerJob extends SynchronizedJob {
                         LOG.info().$("unregistered timer for dropped materialized view [view=").$(viewToken)
                                 .$(", type=").$(timer.getType())
                                 .I$();
+                    } else if (engine.isTableFrozenReadOnly(viewToken)) {
+                        // Frozen read-only views refuse writes; skip scheduling refresh/interval tasks
+                        // without reporting missed firings.
                     } else if (timer.getType() == Timer.UPDATE_REFRESH_INTERVALS_TYPE) {
                         // An invalid view of every refresh type keeps its backlog, and a valid manual or timer view
                         // caches the base table changes it has not refreshed yet. Refreshes keep a valid immediate
@@ -394,8 +399,12 @@ public class MatViewTimerJob extends SynchronizedJob {
             final TableToken viewToken = entry.viewToken;
             releaseRetryEntry(entry);
             final MatViewState state = matViewStateStore.getViewState(viewToken);
-            if (state == null || state.isDropped() || state.isInvalid() || state.hasPendingInvalidationReason()) {
-                // The view went away or no longer needs re-driving; drop the stale heap entry.
+            if (state == null
+                    || state.isDropped()
+                    || state.isInvalid()
+                    || state.hasPendingInvalidationReason()
+                    || engine.isTableFrozenReadOnly(viewToken)) {
+                // The view went away, is frozen read-only, or no longer needs re-driving; drop the stale heap entry.
                 continue;
             }
             final long retryAfter = state.getRefreshRetryAfterMicros();
@@ -583,7 +592,9 @@ public class MatViewTimerJob extends SynchronizedJob {
                     // A refresh was deferred after a transient "table busy" error. Queue a
                     // (deadline, view) entry so processRefreshRetries re-drives the view once the
                     // backoff elapses, without scanning the full view fleet.
-                    retryQueue.add(acquireRetryEntry(viewToken, timerTask.getRetryAfterMicros()));
+                    if (!engine.isTableFrozenReadOnly(viewToken)) {
+                        retryQueue.add(acquireRetryEntry(viewToken, timerTask.getRetryAfterMicros()));
+                    }
                     break;
                 default:
                     LOG.error().$("unknown refresh timer operation [op=").$(timerTask.getOperation()).I$();

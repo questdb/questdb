@@ -197,6 +197,19 @@ public class TableConverter {
                                                     ? ColumnType.TIMESTAMP
                                                     : metadata.getColumnType(metadata.getTimestampIndex());
                                             convertedPartitionBy = metadata.getPartitionBy();
+                                            // Before the _meta flip below: a conversion that dies before it runs
+                                            // again on the next start, and writes the table's copy again. Before
+                                            // the sequencer too, which the WAL directory policy prepares for the
+                                            // table's definition as it finds it in the table directory.
+                                            path.trimTo(rootLen).concat(dirNameSink);
+                                            engine.getTableDefinitionExtension().convertDefinitionFiles(
+                                                    ff,
+                                                    path,
+                                                    path.size(),
+                                                    token,
+                                                    metadata,
+                                                    configuration.getCommitMode()
+                                            );
                                             tableSequencerAPI.registerTable(tableId, metadata, token);
                                         }
                                         path.trimTo(rootLen).concat(dirNameSink);
@@ -206,6 +219,15 @@ public class TableConverter {
                                             // Only once the WAL is gone: a kill before it leaves _txn at the replayed
                                             // seqTxn, so the next start finds nothing to replay.
                                             txWriter.resetLagValuesUnsafe();
+                                            path.trimTo(rootLen).concat(dirNameSink);
+                                            engine.getTableDefinitionExtension().convertDefinitionFiles(
+                                                    ff,
+                                                    path,
+                                                    path.size(),
+                                                    token,
+                                                    null,
+                                                    configuration.getCommitMode()
+                                            );
                                         } else {
                                             // The request lapses with the table.
                                             LOG.info().$("WAL table will not be converted to non-WAL, table is dropped [dirName=").$(dirNameSink).I$();
@@ -226,7 +248,8 @@ public class TableConverter {
                                                     token,
                                                     path,
                                                     convertedTimestampType,
-                                                    convertedPartitionBy
+                                                    convertedPartitionBy,
+                                                    engine.getTableDefinitionExtension()
                                             );
                                             RecoveryCoordinator.pinPublishedBaseline(engine, token, baselineTxn);
                                         }

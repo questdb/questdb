@@ -982,7 +982,7 @@ public final class TableUtils {
             int tableId,
             int commitMode
     ) {
-        createTableOrViewOrMatView(ff, root, mkDirMode, telemetry, memory, null, path, tableDir, structure, tableVersion, tableId, commitMode);
+        createTableOrViewOrMatView(ff, root, mkDirMode, telemetry, memory, null, path, tableDir, structure, tableVersion, tableId, commitMode, TableDefinitionExtension.NONE, null);
     }
 
     public static void createTableNameFile(MemoryMAR mem, CharSequence charSequence) {
@@ -1009,10 +1009,31 @@ public final class TableUtils {
             int tableId,
             int commitMode
     ) {
-        createTableOrMatViewInVolume(ff, root, telemetry, mkDirMode, memory, null, path, tableDir, structure, tableVersion, tableId, commitMode);
+        createTableOrMatViewInVolume(ff, root, telemetry, mkDirMode, memory, null, path, tableDir, structure, tableVersion, tableId, commitMode, TableDefinitionExtension.NONE, null);
     }
 
+    /**
+     * Creates a table or materialized view in a volume, with the definition files of the engine's
+     * extension.
+     */
     public static void createTableOrMatViewInVolume(
+            FilesFacade ff,
+            CharSequence root,
+            @Nullable Telemetry<TelemetryTask> telemetry,
+            int mkDirMode,
+            MemoryMARW memory,
+            @Nullable BlockFileWriter blockFileWriter,
+            Path path,
+            TableToken tableToken,
+            TableStructure structure,
+            int tableVersion,
+            int commitMode,
+            TableDefinitionExtension definitionExtension
+    ) {
+        createTableOrMatViewInVolume(ff, root, telemetry, mkDirMode, memory, blockFileWriter, path, tableToken.getDirName(), structure, tableVersion, tableToken.getTableId(), commitMode, definitionExtension, tableToken);
+    }
+
+    private static void createTableOrMatViewInVolume(
             FilesFacade ff,
             CharSequence root,
             @Nullable Telemetry<TelemetryTask> telemetry,
@@ -1024,7 +1045,9 @@ public final class TableUtils {
             TableStructure structure,
             int tableVersion,
             int tableId,
-            int commitMode
+            int commitMode,
+            TableDefinitionExtension definitionExtension,
+            @Nullable TableToken tableToken
     ) {
         LOG.info().$("create table in volume [path=").$(path).I$();
         Path normalPath = Path.getThreadLocal2(root).concat(tableDir);
@@ -1038,23 +1061,53 @@ public final class TableUtils {
             throw CairoException.critical(ff.errno()).put("table directory already exists in volume [path=").put(path).put(']');
         }
         int rootLen = path.size();
+        boolean dirCreated = false;
+        boolean linkCreated = false;
         try {
             if (ff.mkdirs(path.slash(), mkDirMode) != 0) {
                 throw CairoException.critical(ff.errno()).put("could not create [dir=").put(path).put(']');
             }
+            dirCreated = true;
             if (ff.softLink(path.trimTo(rootLen).$(), normalPath.$()) != 0) {
-                if (!ff.rmdir(path.slash())) {
-                    LOG.error().$("cannot remove table directory in volume [errno=").$(ff.errno()).$(", path=").$(path.trimTo(rootLen).$()).I$();
-                }
                 throw CairoException.critical(ff.errno()).put("could not create soft link [src=").put(path.trimTo(rootLen).$()).put(", tableDir=").put(tableDir).put(']');
             }
-            createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, commitMode);
+            linkCreated = true;
+            createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, TXN_FILE_NAME, commitMode, definitionExtension, tableToken);
+        } catch (Throwable e) {
+            if (linkCreated) {
+                ff.unlinkOrRemove(normalPath.of(root).concat(tableDir), LOG);
+            }
+            if (dirCreated) {
+                ff.rmdir(path.trimTo(rootLen).slash());
+            }
+            throw e;
         } finally {
             path.trimTo(rootLen);
         }
     }
 
+    /**
+     * Creates a table, view or materialized view under the db root, with the definition files of the
+     * engine's extension.
+     */
     public static void createTableOrViewOrMatView(
+            FilesFacade ff,
+            CharSequence root,
+            int mkDirMode,
+            @Nullable Telemetry<TelemetryTask> telemetry,
+            MemoryMARW memory,
+            @Nullable BlockFileWriter blockFileWriter,
+            Path path,
+            TableToken tableToken,
+            TableStructure structure,
+            int tableVersion,
+            int commitMode,
+            TableDefinitionExtension definitionExtension
+    ) {
+        createTableOrViewOrMatView(ff, root, mkDirMode, telemetry, memory, blockFileWriter, path, tableToken.getDirName(), structure, tableVersion, tableToken.getTableId(), commitMode, definitionExtension, tableToken);
+    }
+
+    private static void createTableOrViewOrMatView(
             FilesFacade ff,
             CharSequence root,
             int mkDirMode,
@@ -1066,7 +1119,9 @@ public final class TableUtils {
             TableStructure structure,
             int tableVersion,
             int tableId,
-            int commitMode
+            int commitMode,
+            TableDefinitionExtension definitionExtension,
+            @Nullable TableToken tableToken
     ) {
         LOG.debug().$("create table [name=").$safe(tableDir).I$();
         path.of(root).concat(tableDir).$();
@@ -1080,7 +1135,7 @@ public final class TableUtils {
                 throw CairoException.critical(ff.errno()).put("could not create [dir=").put(path.trimTo(rootLen).$()).put(']');
             }
             dirCreated = true;
-            createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, commitMode);
+            createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, TXN_FILE_NAME, commitMode, definitionExtension, tableToken);
         } catch (Throwable e) {
             if (dirCreated) {
                 ff.rmdir(path.trimTo(rootLen).slash());
@@ -1136,6 +1191,25 @@ public final class TableUtils {
             int tableId,
             CharSequence txnFileName,
             int commitMode
+    ) {
+        createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, txnFileName, commitMode, TableDefinitionExtension.NONE, null);
+    }
+
+    private static void createTableOrViewOrMatViewFiles(
+            FilesFacade ff,
+            MemoryMARW memory,
+            @Nullable BlockFileWriter blockFileWriter,
+            @Nullable Telemetry<TelemetryTask> telemetry,
+            Path path,
+            int rootLen,
+            CharSequence tableDir,
+            TableStructure structure,
+            int tableVersion,
+            int tableId,
+            CharSequence txnFileName,
+            int commitMode,
+            TableDefinitionExtension definitionExtension,
+            @Nullable TableToken tableToken
     ) {
         final long dirFd = !ff.isRestrictedFileSystem() ? TableUtils.openRONoCache(ff, path.trimTo(rootLen).$(), LOG) : 0;
         try (MemoryMARW mem = memory) {
@@ -1216,6 +1290,12 @@ public final class TableUtils {
                     writer.of(path.trimTo(rootLen).concat(LiveViewDefinition.LIVE_VIEW_DEFINITION_FILE_NAME).$());
                     LiveViewDefinition.append(structure.getLiveViewDefinition(), writer);
                 }
+            }
+
+            // The extension's definition files belong to the table's definition like _view and _mv
+            // above, so they land before _txn too: a crash after _txn must not leave a table without them.
+            if (tableToken != null) {
+                definitionExtension.writeDefinitionFiles(ff, path, rootLen, tableToken, structure, commitMode);
             }
 
             // Create TXN file last, it is used to determine if table exists

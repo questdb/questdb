@@ -51,6 +51,7 @@ import org.jetbrains.annotations.NotNull;
 import java.io.Closeable;
 import java.util.PriorityQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.Lock;
 
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
 import static io.questdb.std.datetime.DateLocaleFactory.EN_LOCALE;
@@ -122,9 +123,18 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
 
     @Override
     public boolean run(@NotNull WorkerContext workerContext) {
-        boolean isUseful = super.run(workerContext);
+        // A task the job cannot take while a table's directory is replaced stays in its queue.
+        final Lock tableDirReplaceLock = engine.getTableDirReplaceLock().readLock();
+        boolean isUseful = false;
+        if (tableDirReplaceLock.tryLock()) {
+            try {
+                isUseful = super.run(workerContext);
+            } finally {
+                tableDirReplaceLock.unlock();
+            }
+        }
         RetryTask task = retryQueue.peek();
-        if (task == null || microsecondClock.getTicks() < task.nextRunTimestamp) {
+        if (task == null || microsecondClock.getTicks() < task.nextRunTimestamp || !tableDirReplaceLock.tryLock()) {
             return isUseful;
         }
 
@@ -136,6 +146,7 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
         try {
             isPending = discoverPartitions(task);
         } finally {
+            tableDirReplaceLock.unlock();
             isRetrying = false;
             if (isPending) {
                 // A pin can outlast many retries, and every clone holds its own entry for the table.

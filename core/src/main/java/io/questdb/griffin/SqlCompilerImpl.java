@@ -460,6 +460,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return freePooledTableNameFunctions(queryModelPool, failure);
     }
 
+    public static boolean isColumnConversionSupported(int fromType, int toType) {
+        final int fromTag = ColumnType.tagOf(fromType);
+        final int toTag = ColumnType.tagOf(toType);
+        return fromTag >= 0 && fromTag < ColumnType.NULL
+                && toTag >= 0 && toTag < ColumnType.NULL
+                && columnConversionSupport[fromTag][toTag];
+    }
+
     @TestOnly
     public static void removeExpiryRowOnlyFunctionForTesting(CharSequence name) {
         EXPIRY_ROW_ONLY_FUNCTIONS.remove(name);
@@ -2227,6 +2235,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (engine.isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
         }
+        engine.checkTableWritable(matViewToken);
 
         final String matViewSql = query.sql;
         final int matViewSqlPosition = query.sqlPosition;
@@ -5809,6 +5818,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // writes to a node that is already demoting and loses the write once it settles.
                 throw CairoException.readOnlyAccess();
             }
+            engine.checkTableWritable(matViewToken);
             final MatViewStateStore matViewStateStore = engine.getMatViewStateStore();
             if (isResume) {
                 MatViewResume.resume(engine, executionContext, matViewToken, matViewNamePosition, matViewSqlValidator, isSkipBacklog);
@@ -7925,7 +7935,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     private boolean isCompatibleColumnTypeChange(int from, int to) {
-        return columnConversionSupport[ColumnType.tagOf(from)][ColumnType.tagOf(to)];
+        return isColumnConversionSupported(from, to);
     }
 
     // True when the SQL of a materialized view compiles under the explicit column name rules of CREATE
@@ -8194,6 +8204,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             // Only a positive transaction can skip anything, see TableSequencerAPI.resumeTable().
             engine.checkTableResumableFromTxn(tableToken, tableNamePosition);
         }
+        if (!executionContext.isValidationOnly()) {
+            engine.checkTableResumable(tableToken, tableNamePosition);
+        }
+
         alterTableResume(tableNamePosition, tableToken, fromTxn, executionContext);
     }
 

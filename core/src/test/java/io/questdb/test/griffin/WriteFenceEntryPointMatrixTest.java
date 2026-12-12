@@ -200,13 +200,12 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
         // The pg-wire / HTTP channel must refuse a genuine client DROP on a read-only node (the QWP egress
         // channel is gate-independent and is covered by the engine fence). A null operation models a genuine
         // client DROP (not the export-temp-table exemption, which has its own cross-check above).
-        CairoConfiguration cfg = new DefaultCairoConfiguration(root);
         for (String dropShape : dropShapes) {
             Assert.assertTrue(
                     "the " + dropShape + " shape mints a replicated WAL drop, so the live"
                             + " ReadOnlyStatementGate must refuse DROP on a read-only node for the pg-wire /"
                             + " HTTP channel",
-                    ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, null, cfg)
+                    ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, null, engine)
             );
         }
     }
@@ -218,17 +217,16 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
      */
     @Test
     public void testExportTempDropExemptionCrossCheck() {
-        CairoConfiguration cfg = new DefaultCairoConfiguration(root);
-        String prefix = cfg.getParquetExportTableNamePrefix().toString();
+        String prefix = engine.getConfiguration().getParquetExportTableNamePrefix().toString();
         Operation clientDrop = dropOperation("client_orders");
         Assert.assertTrue(
                 "a genuine client DROP must be refused on a read-only node",
-                ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, clientDrop, cfg)
+                ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, clientDrop, engine)
         );
         Operation exportDrop = dropOperation(prefix + "1234");
         Assert.assertFalse(
                 "the parquet-export temp-table DROP is exempt and must be allowed on a read-only node",
-                ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, exportDrop, cfg)
+                ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, exportDrop, engine)
         );
     }
 
@@ -592,13 +590,12 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
 
         // The live gate must refuse ALTER_STORAGE_POLICY for every sub-route on a read-only node. A
         // sub-route that minted without being in the refused set would be a silent write on a replica.
-        CairoConfiguration cfg = new DefaultCairoConfiguration(root);
         for (String subRoute : subRoutes) {
             Assert.assertTrue(
                     "the " + subRoute + " STORAGE POLICY sub-route mints a replicated WAL write, so the"
                             + " live ReadOnlyStatementGate must refuse ALTER_STORAGE_POLICY on a read-only"
                             + " node",
-                    ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.ALTER_STORAGE_POLICY, null, cfg)
+                    ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.ALTER_STORAGE_POLICY, null, engine)
             );
         }
     }
@@ -653,7 +650,6 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
      * ReadOnlyStatementGate predicate for every type except those in {@code gateCrossCheckExclusions}.
      */
     private void assertEveryTypeClassified(String entryPoint, Map<String, Byte> classification, String... gateCrossCheckExclusions) throws Exception {
-        CairoConfiguration cfg = new DefaultCairoConfiguration(root);
         TreeMap<String, Short> declared = declaredCompiledQueryTypes();
         Assert.assertFalse("reflection must find the CompiledQuery type constants", declared.isEmpty());
 
@@ -674,7 +670,7 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
             if (excluded.contains(name)) {
                 continue;
             }
-            boolean refused = ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, null, cfg);
+            boolean refused = ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, null, engine);
             if (cell == FENCED || cell == ACQUIRE_GATED) {
                 Assert.assertTrue(
                         entryPoint + ": " + name + " is classified write-fenced/acquire-gated but the live"

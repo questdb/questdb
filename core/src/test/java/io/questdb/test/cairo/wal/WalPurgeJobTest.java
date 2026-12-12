@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TxnScoreboard;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
 import io.questdb.cairo.wal.QdbrWalLocker;
@@ -360,6 +361,35 @@ public class WalPurgeJobTest extends AbstractCairoTest {
             removePendingFile(tableToken);
             drainPurgeJob();
             assertExistence(false, tableToken);
+        });
+    }
+
+    @Test
+    public void testDroppedTablePurgeRemovesTxnScoreboard() throws Exception {
+        assertMemoryLeak(() -> {
+            String tableName = testName.getMethodName();
+            execute("create table " + tableName + " (x long, ts timestamp) timestamp(ts) partition by DAY WAL");
+            execute("insert into " + tableName + " values (1, '2022-02-24T00:00:00.000000Z')");
+            execute("insert into " + tableName + " values (2, '2022-02-24T00:00:01.000000Z')");
+            execute("insert into " + tableName + " values (3, '2022-02-24T00:00:02.000000Z')");
+            drainWalQueue();
+
+            // Populate the pooled scoreboard with max txn >= 3.
+            assertQuery("select count() from " + tableName).noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
+            TableToken tableToken = engine.verifyTableName(tableName);
+
+            execute("drop table " + tableName);
+            drainWalQueue();
+            engine.releaseAllWalWriters();
+            drainPurgeJob();
+            assertExistence(false, tableToken);
+
+            // Re-acquiring the scoreboard for the same dirName without releaseInactive()
+            // must yield a fresh scoreboard that admits txn=1 instead of timing out readers.
+            try (TxnScoreboard scoreboard = engine.getTxnScoreboardPool().getTxnScoreboard(tableToken)) {
+                Assert.assertTrue("dropped WAL table left stale TxnScoreboard in pool", scoreboard.acquireTxn(0, 1, 1));
+                scoreboard.releaseTxn(0, 1);
+            }
         });
     }
 
@@ -1297,6 +1327,70 @@ public class WalPurgeJobTest extends AbstractCairoTest {
             drainPurgeJob();
             assertWalExistence(false, tableToken, 1);
             assertTableExistence(false, tableToken);
+        });
+    }
+
+    @Test
+    public void testPurgedSequencerPartsAreReported() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync"); // mode-independent: adaptive keeps the WAL until a second save point
+        final LongList purgedParts = new LongList();
+        final ObjList<String> purgedPartSeqDirs = new ObjList<>();
+        final AtomicBoolean isPartOnePinned = new AtomicBoolean(true);
+        engine.setWalDirectoryPolicy(
+                new DefaultWalDirectoryPolicy() {
+                    @Override
+                    public boolean isSeqPartInUse(Path seqDirPath, long partId) {
+                        return partId == 1 && isPartOnePinned.get();
+                    }
+
+                    @Override
+                    public void onSequencerPartPurged(Path seqDirPath, long partId) {
+                        purgedParts.add(partId);
+                        purgedPartSeqDirs.add(Utf8s.toString(seqDirPath));
+                    }
+                }
+        );
+        final AtomicBoolean isPartRemovalFailing = new AtomicBoolean(true);
+        final FilesFacade testFf = new TestFilesFacadeImpl() {
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                if (isPartRemovalFailing.get() && Utf8s.containsAscii(name, WalUtils.TXNLOG_PARTS_DIR)) {
+                    return false;
+                }
+                return super.removeQuiet(name);
+            }
+        };
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10);
+            final String tableName = testName.getMethodName();
+            execute("CREATE TABLE " + tableName + " (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // Parts 0 and 1 hold 10 transactions each, part 2 is the current one.
+            for (int i = 0; i < 25; i++) {
+                execute("INSERT INTO " + tableName + " VALUES (" + i + ", '2022-02-24')");
+            }
+            drainWalQueue();
+            final TableToken tableToken = engine.verifyTableName(tableName);
+
+            // A part the purge failed to delete is still there, so it is not reported.
+            TestUtils.drainPurgeJob(engine, testFf);
+            assertSeqPartExistence(true, tableToken, 0);
+            Assert.assertEquals("[]", purgedParts.toString());
+
+            isPartRemovalFailing.set(false);
+            TestUtils.drainPurgeJob(engine, testFf);
+            assertSeqPartExistence(false, tableToken, 0);
+            assertSeqPartExistence(true, tableToken, 1);
+            Assert.assertEquals("[0]", purgedParts.toString());
+            try (Path seqDir = new Path()) {
+                seqDir.of(engine.getConfiguration().getDbRoot()).concat(tableToken).concat(SEQ_DIR);
+                Assert.assertEquals(Utf8s.toString(seqDir), purgedPartSeqDirs.getQuick(0));
+            }
+
+            isPartOnePinned.set(false);
+            TestUtils.drainPurgeJob(engine, testFf);
+            assertSeqPartExistence(false, tableToken, 1);
+            assertSeqPartExistence(true, tableToken, 2);
+            Assert.assertEquals("[0,1]", purgedParts.toString());
         });
     }
 

@@ -32,8 +32,10 @@ import io.questdb.cairo.arr.BorrowedArray;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.cairo.vm.MemoryFCRImpl;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMR;
+import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
@@ -59,14 +61,21 @@ public class WalEventCursor {
     private static final int REPLACE_RANGE_EXTRA_OFFSET = REPLACE_RANGE_LO_OFFSET + Long.BYTES;
     private static final int DEDUP_FOOTER_SIZE = REPLACE_RANGE_EXTRA_OFFSET;
     private final DataInfo dataInfo = new DataInfo();
-    private final MemoryCMR eventMem;
+    private final MemoryCMR fileEventMem;
     private final LiveViewDataInfo lvDataInfo = new LiveViewDataInfo();
     private final MatViewDataInfo mvDataInfo = new MatViewDataInfo();
     private final MatViewDefinitionInfo mvDefinitionInfo = new MatViewDefinitionInfo();
     private final MatViewInvalidationInfo mvInvalidationInfo = new MatViewInvalidationInfo();
+    private final MemoryFCRImpl payloadMem = new MemoryFCRImpl();
+    private final RemoteDataInfo remoteDataInfo = new RemoteDataInfo();
     private final SqlInfo sqlInfo = new SqlInfo();
     private final UnknownInfo unknownInfo = new UnknownInfo();
     private final ViewDefinitionInfo viewDefinitionInfo = new ViewDefinitionInfo();
+    private MemoryCR eventMem;
+    // whether the current record is one of a type this version does not know, read with unknownInfo
+    private boolean isUnknownRecord;
+    // whether a record of any type this version does not know reads as unknown, see setUnknownTypeAccepted()
+    private boolean isUnknownTypeAccepted;
     private long memSize;
     private long nextOffset = Integer.BYTES;
     private long offset = Integer.BYTES; // skip wal meta version
@@ -74,6 +83,7 @@ public class WalEventCursor {
     private byte type = NONE;
 
     public WalEventCursor(MemoryCMR eventMem) {
+        this.fileEventMem = eventMem;
         this.eventMem = eventMem;
     }
 
@@ -109,6 +119,8 @@ public class WalEventCursor {
                 return mvDataInfo;
             case LIVE_VIEW_DATA:
                 return lvDataInfo;
+            case REMOTE_DATA:
+                return remoteDataInfo;
             default:
                 throw CairoException.critical(CairoException.ILLEGAL_OPERATION).put("unexpected WAL data type=").put(type);
         }
@@ -142,6 +154,30 @@ public class WalEventCursor {
         return mvInvalidationInfo;
     }
 
+    public RemoteDataInfo getRemoteDataInfo() {
+        if (type != REMOTE_DATA) {
+            throw CairoException.critical(CairoException.ILLEGAL_OPERATION).put("WAL event type is not REMOTE_DATA, type=").put(type);
+        }
+        return remoteDataInfo;
+    }
+
+    public SqlInfo readSqlPayload(long addr, long size) {
+        if (size < 0) {
+            throw CairoException.critical(CairoException.METADATA_VALIDATION)
+                    .put("corrupt WAL SQL payload, size is negative [size=").put(size).put(']');
+        }
+        payloadMem.of(addr, size);
+        eventMem = payloadMem;
+        offset = 0;
+        nextOffset = size;
+        memSize = size;
+        txn = END_OF_EVENTS;
+        type = SQL;
+        isUnknownRecord = false;
+        sqlInfo.read();
+        return sqlInfo;
+    }
+
     public SqlInfo getSqlInfo() {
         if (type != SQL) {
             throw CairoException.critical(CairoException.ILLEGAL_OPERATION).put("WAL event type is not SQL, type=").put(type);
@@ -158,7 +194,7 @@ public class WalEventCursor {
     }
 
     public UnknownInfo getUnknownInfo() {
-        if (!WalTxnType.isDownstreamType(type)) {
+        if (!isUnknownRecord) {
             throw CairoException.critical(CairoException.ILLEGAL_OPERATION).put("WAL event type is not unknown, type=").put(type);
         }
         return unknownInfo;
@@ -181,8 +217,8 @@ public class WalEventCursor {
         nextOffset = length + nextOffset;
 
         if (memSize < nextOffset + Integer.BYTES) {
-            eventMem.extend(nextOffset + Integer.BYTES);
-            memSize = eventMem.size();
+            fileEventMem.extend(nextOffset + Integer.BYTES);
+            memSize = fileEventMem.size();
         }
         txn = readLong();
         if (txn == END_OF_EVENTS) {
@@ -193,10 +229,12 @@ public class WalEventCursor {
     }
 
     public void reset() {
-        memSize = eventMem.size();
+        eventMem = fileEventMem;
+        memSize = fileEventMem.size();
         nextOffset = WALE_HEADER_SIZE; // skip wal meta version
         txn = END_OF_EVENTS;
         type = WalTxnType.NONE;
+        isUnknownRecord = false;
     }
 
     /**
@@ -209,11 +247,13 @@ public class WalEventCursor {
      * are append-only (new records overwrite the trailing end-of-events marker).
      */
     void resumeFrom(long resumeOffset) {
-        eventMem.extend(resumeOffset + Integer.BYTES);
-        memSize = eventMem.size();
+        eventMem = fileEventMem;
+        fileEventMem.extend(resumeOffset + Integer.BYTES);
+        memSize = fileEventMem.size();
         nextOffset = resumeOffset;
         txn = END_OF_EVENTS;
         type = WalTxnType.NONE;
+        isUnknownRecord = false;
     }
 
     /**
@@ -373,6 +413,7 @@ public class WalEventCursor {
 
     private void readRecord() {
         type = readByte();
+        isUnknownRecord = false;
         switch (type) {
             case DATA:
                 dataInfo.read();
@@ -382,6 +423,9 @@ public class WalEventCursor {
                 break;
             case LIVE_VIEW_DATA:
                 lvDataInfo.read();
+                break;
+            case REMOTE_DATA:
+                remoteDataInfo.read();
                 break;
             case SQL:
                 sqlInfo.read();
@@ -398,11 +442,13 @@ public class WalEventCursor {
                 viewDefinitionInfo.read();
                 break;
             default:
-                // Only the reserved downstream range 64..127 is a valid unknown payload;
-                // any other unhandled byte is a corrupt record, not a custom event.
-                if (!WalTxnType.isDownstreamType(type)) {
+                // Only the reserved downstream range 64..127 is a valid unknown payload, unless
+                // the WAL may hold events of a later version; any other unhandled byte is a
+                // corrupt record, not a custom event.
+                if (!WalTxnType.isDownstreamType(type) && !(isUnknownTypeAccepted && type > NONE)) {
                     throw CairoException.critical(CairoException.METADATA_VALIDATION).put("Unsupported WAL event type: ").put(type);
                 }
+                isUnknownRecord = true;
                 unknownInfo.read();
                 break;
         }
@@ -482,6 +528,15 @@ public class WalEventCursor {
         final long symbolOffset = readStrOffset();
         entry.of(key, symbolOffset, eventMem);
         return entry;
+    }
+
+    /**
+     * Whether a record of a type this version does not know, below the downstream range too,
+     * reads as an unknown event rather than as a corrupt record: the WAL of a table that another
+     * database writes may hold events of its later version.
+     */
+    void setUnknownTypeAccepted(boolean isUnknownTypeAccepted) {
+        this.isUnknownTypeAccepted = isUnknownTypeAccepted;
     }
 
     public class DataInfo implements SymbolMapDiffCursor {
@@ -761,16 +816,52 @@ public class WalEventCursor {
         }
     }
 
+    public class RemoteDataInfo extends DataInfo {
+        private long sourceCommitTs;
+        private long sourceEpoch;
+        private long sourceTxn;
+
+        public long getSourceCommitTs() {
+            return sourceCommitTs;
+        }
+
+        public long getSourceEpoch() {
+            return sourceEpoch;
+        }
+
+        public long getSourceTxn() {
+            return sourceTxn;
+        }
+
+        @Override
+        protected void read() {
+            super.read();
+            sourceTxn = readLong();
+            sourceEpoch = readLong();
+            sourceCommitTs = readLong();
+        }
+    }
+
     public class SqlInfo {
         private final ObjectPool<BorrowedArray> arrayViewPool = new ObjectPool<>(BorrowedArray::new, 1);
         private final ObjectPool<DirectByteSequenceView> byteViewPool = new ObjectPool<>(DirectByteSequenceView::new, 1);
         private final StringSink sql = new StringSink();
         private int cmdType;
+        private long rawPayloadAddr;
+        private long rawPayloadSize;
         private long rndSeed0;
         private long rndSeed1;
 
         public int getCmdType() {
             return cmdType;
+        }
+
+        public long getRawPayloadAddr() {
+            return rawPayloadAddr;
+        }
+
+        public long getRawPayloadSize() {
+            return rawPayloadSize;
         }
 
         public long getRndSeed0() {
@@ -949,6 +1040,14 @@ public class WalEventCursor {
         }
 
         private void read() {
+            if (nextOffset < offset) {
+                throw CairoException.critical(CairoException.METADATA_VALIDATION)
+                        .put("corrupt WAL SQL event frame, payload size is negative [offset=").put(offset)
+                        .put(", nextOffset=").put(nextOffset).put(']');
+            }
+            rawPayloadSize = nextOffset - offset;
+            checkMemSize(rawPayloadSize);
+            rawPayloadAddr = rawPayloadSize > 0 ? eventMem.addressOf(offset) : 0;
             cmdType = readInt();
             sql.clear();
             sql.put(readStr());

@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.wal.seq;
 
+import io.questdb.cairo.BinaryAlterSerializer;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
@@ -131,6 +132,25 @@ public class TableTransactionLog implements Closeable {
             );
             default -> true;
         };
+    }
+
+    /**
+     * Opens the metadata changes kept in a sequencer directory that no sequencer of this node holds, such as a
+     * copy of another node's table definition: the changes from structure version 0 up to
+     * {@code structureVersionHi}, which the caller takes from that table's transaction log, as the directory may
+     * hold changes that were never committed. The caller closes the returned log.
+     *
+     * @param seqDirPath the directory holding the {@code _txnlog.meta.i} and {@code _txnlog.meta.d} files
+     */
+    public static TableMetadataChangeLog openMetadataChangeLog(FilesFacade ff, Path seqDirPath, long structureVersionHi) {
+        final TableMetadataChangeLogImpl changeLog = new TableMetadataChangeLogImpl();
+        try {
+            changeLog.of(ff, 0, new BinaryAlterSerializer(), seqDirPath, structureVersionHi, false);
+        } catch (Throwable th) {
+            changeLog.close();
+            throw th;
+        }
+        return changeLog;
     }
 
     public static long readMaxStructureVersion(FilesFacade ff, Path path) {

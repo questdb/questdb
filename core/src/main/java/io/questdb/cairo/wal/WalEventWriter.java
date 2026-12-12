@@ -317,7 +317,7 @@ class WalEventWriter implements Closeable {
             long replaceRangeHiTs,
             byte dedupMode
     ) {
-        assert txnType == WalTxnType.MAT_VIEW_DATA || txnType == WalTxnType.DATA || txnType == WalTxnType.LIVE_VIEW_DATA
+        assert txnType == WalTxnType.MAT_VIEW_DATA || txnType == WalTxnType.DATA || txnType == WalTxnType.LIVE_VIEW_DATA || txnType == WalTxnType.REMOTE_DATA
                 : "unexpected txn type: " + txnType;
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
         eventMem.putLong(txn);
@@ -331,6 +331,11 @@ class WalEventWriter implements Closeable {
             assert lastRefreshBaseTxn != Numbers.LONG_NULL;
             eventMem.putLong(lastRefreshBaseTxn);
             eventMem.putLong(lastRefreshTimestamp);
+        } else if (txnType == WalTxnType.REMOTE_DATA) {
+            assert lastRefreshBaseTxn != Numbers.LONG_NULL;
+            eventMem.putLong(lastRefreshBaseTxn);
+            eventMem.putLong(lastRefreshTimestamp);
+            eventMem.putLong(lastPeriodHi);
         } else if (txnType == WalTxnType.LIVE_VIEW_DATA) {
             // Reuses the lastRefreshBaseTxn slot to carry the live view's
             // maxBaseSeqTxnInBlock (highest base sequencer txn this commit reflects).
@@ -376,6 +381,8 @@ class WalEventWriter implements Closeable {
             eventMem.putInt(WAL_FORMAT_OFFSET_32, WALE_MAT_VIEW_FORMAT_VERSION);
         } else if (txnType == WalTxnType.LIVE_VIEW_DATA) {
             eventMem.putInt(WAL_FORMAT_OFFSET_32, WALE_LIVE_VIEW_FORMAT_VERSION);
+        } else if (txnType == WalTxnType.REMOTE_DATA) {
+            eventMem.putInt(WAL_FORMAT_OFFSET_32, WALE_REMOTE_FORMAT_VERSION);
         }
         return txn++;
     }

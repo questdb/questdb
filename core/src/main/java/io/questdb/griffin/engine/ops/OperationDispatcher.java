@@ -113,6 +113,16 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 || (operation.isForceableWhenSuspended()
                 && engine.getConfiguration().isWalApplySuspendedWriteDenied()
                 && engine.isWalApplySuspended(tableToken));
+        try {
+            operation.beforeApply();
+        } catch (Throwable th) {
+            operation.clearSecurityContext();
+            if (closeOnDone) {
+                operation.close();
+            }
+            throw th;
+        }
+        boolean appliedOrEnqueued = false;
         try (TableWriterAPI writer = !forceWalBypass ? engine.getTableWriterAPI(tableToken, lockReason) : engine.getWriter(tableToken, FORCE_OPERATION_APPLY_REASON)) {
             // Both-trees pre-externalization fire-point: fire the role-switch mint observer here, before
             // applyFenced acquires the role-switch read lock. The post-fence preApplyObserver below
@@ -123,6 +133,7 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
             // the existing fenced path (the post-fence preApplyObserver still fires).
             engine.fireRoleSwitchMintObserver();
             final long result = applyFenced(operation, writer, forceWalBypass);
+            appliedOrEnqueued = true;
             return doneFuture.of(result);
         } catch (EntryUnavailableException busyException) {
             // For non-WAL tables, when another thread holds the writer, this code enqueues the operation
@@ -171,6 +182,7 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 if (isWriteRefused(forceWalBypass)) {
                     throw CairoException.readOnlyAccess();
                 }
+                operation.authorize();
                 OperationFutureImpl future = futurePool.pop();
                 // The future is responsible for closing the operation from here on, so this method
                 // must not close it too: of() calls close() from its catch block, the caller closes
@@ -185,13 +197,24 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                         operation.getTableNamePosition(),
                         closeOnDone
                 );
+                appliedOrEnqueued = true;
                 return future;
             } finally {
                 lock.unlock();
             }
         } finally {
-            if (closeOnDone && !isHandedToFuture) {
-                operation.close();
+            if (!appliedOrEnqueued) {
+                try {
+                    operation.abortApply();
+                } catch (Throwable ignored) {
+                    // Do not mask the primary failure.
+                }
+            }
+            if (!isHandedToFuture) {
+                operation.clearSecurityContext();
+                if (closeOnDone) {
+                    operation.close();
+                }
             }
         }
     }

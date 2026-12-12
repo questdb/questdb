@@ -57,6 +57,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMR;
+import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.WalEventReader;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
@@ -78,6 +79,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateLocaleFactory;
@@ -6542,6 +6544,57 @@ public class MatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLoadMatViewFromItsFiles() throws Exception {
+        // A view whose directory is put in place whole, as from a backup, loads from its files as at a start: its
+        // definition joins the graph among the views of its base table, its refresh state is the one it persisted, and
+        // it refreshes from there.
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp(
+                    "create table base_price (" +
+                            "sym varchar, price double, ts #TIMESTAMP" +
+                            ") timestamp(ts) partition by DAY WAL"
+            );
+            execute("create materialized view price_1h as (" + PRICE_1H_SQL + ") partition by DAY");
+            execute(
+                    "insert into base_price(sym, price, ts) values('gbpusd', 1.320, '2024-09-10T12:01')" +
+                            ",('jpyusd', 103.21, '2024-09-10T12:02')"
+            );
+            drainQueues();
+            final TableToken baseToken = engine.verifyTableName("base_price");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            engine.getDependentViewGraph().removeView(viewToken);
+            engine.getMatViewStateStore().removeViewState(viewToken);
+
+            engine.loadMatView(viewToken);
+            final MatViewDefinition definition = engine.getDependentViewGraph().getViewDefinition(viewToken);
+            Assert.assertNotNull(definition);
+            Assert.assertEquals(viewToken, definition.getMatViewToken());
+            Assert.assertEquals("base_price", definition.getBaseTableName());
+            Assert.assertEquals(PRICE_1H_SQL, definition.getMatViewSql());
+            final ObjList<TableToken> views = new ObjList<>();
+            engine.getDependentViewGraph().getDependentViews(baseToken, views);
+            Assert.assertEquals(1, views.size());
+            Assert.assertEquals(viewToken, views.getQuick(0));
+            final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
+            Assert.assertNotNull(state);
+            Assert.assertFalse(state.isInvalid());
+            Assert.assertEquals(1, state.getLastRefreshBaseTxn());
+
+            execute("insert into base_price(sym, price, ts) values('gbpusd', 1.321, '2024-09-10T13:02')");
+            drainQueues();
+            assertQuery("price_1h order by sym")
+                    .expectSize()
+                    .returns(replaceExpectedTimestamp(
+                            """
+                                    sym\tprice\tts
+                                    gbpusd\t1.32\t2024-09-10T12:00:00.000000Z
+                                    gbpusd\t1.321\t2024-09-10T13:00:00.000000Z
+                                    jpyusd\t103.21\t2024-09-10T12:00:00.000000Z
+                                    """));
+        });
+    }
+
+    @Test
     public void testManualDeferredMatView() throws Exception {
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp(
@@ -6994,6 +7047,55 @@ public class MatViewTest extends AbstractCairoTest {
                             count
                             0
                             """);
+        });
+    }
+
+    @Test
+    public void testMatViewRenamedByEngineRefreshesUnderItsNewName() throws Exception {
+        // SQL cannot rename a mat view, but the engine can, as a replica does when it follows a rename: the view's
+        // definition and its base table's dependents take the new name
+        assertMemoryLeak(() -> {
+            currentMicros = MicrosTimestampDriver.floor("2024-10-24T17:22:09.842574Z");
+            executeWithRewriteTimestamp(
+                    "create table base_price (" +
+                            "sym varchar, price double, ts #TIMESTAMP" +
+                            ") timestamp(ts) partition by DAY WAL"
+            );
+            createMatView("price_1h", "select sym, last(price) as price, ts from base_price sample by 1h");
+            execute(
+                    "insert into base_price values('gbpusd', 1.320, '2024-09-10T12:01')" +
+                            ",('jpyusd', 103.21, '2024-09-10T12:02')"
+            );
+            drainQueues();
+
+            try (
+                    Path path = new Path();
+                    Path otherPath = new Path();
+                    MemoryMARW mem = Vm.getCMARWInstance()
+            ) {
+                engine.rename(securityContext, path, mem, "price_1h", otherPath, "price_1h_renamed");
+            }
+
+            execute("insert into base_price values('gbpusd', 1.0, '2024-09-10T13:02')");
+            drainQueues();
+
+            assertQuery("select view_name, base_table_name, view_status, refresh_base_table_txn, base_table_txn from materialized_views")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("""
+                            view_name\tbase_table_name\tview_status\trefresh_base_table_txn\tbase_table_txn
+                            price_1h_renamed\tbase_price\tvalid\t2\t2
+                            """);
+            assertQuery("price_1h_renamed")
+                    .timestamp("ts")
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns(replaceExpectedTimestamp("""
+                            sym\tprice\tts
+                            gbpusd\t1.32\t2024-09-10T12:00:00.000000Z
+                            jpyusd\t103.21\t2024-09-10T12:00:00.000000Z
+                            gbpusd\t1.0\t2024-09-10T13:00:00.000000Z
+                            """));
         });
     }
 

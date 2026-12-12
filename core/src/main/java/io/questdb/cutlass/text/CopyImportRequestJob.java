@@ -54,6 +54,8 @@ import static io.questdb.cutlass.text.CopyImportTask.getPhaseName;
 import static io.questdb.cutlass.text.CopyImportTask.getStatusName;
 
 public class CopyImportRequestJob extends SynchronizedJob implements Closeable {
+    // the name of the import status log, after the system table prefix
+    public static final String TABLE_NAME = "text_import_log";
     private static final Log LOG = LogFactory.getLog(CopyImportRequestJob.class);
     private final Clock clock;
     private final CopyImportContext copyImportContext;
@@ -86,7 +88,7 @@ public class CopyImportRequestJob extends SynchronizedJob implements Closeable {
             // Set sharedQueryWorkerCount as 0, no need to do parallel query execution in this job,
             this.sqlExecutionContext = new SqlExecutionContextImpl(engine, 0);
             this.sqlExecutionContext.with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), null, null);
-            final String statusTableName = configuration.getSystemTableNamePrefix() + "text_import_log";
+            final String statusTableName = configuration.getSystemTableNamePrefix() + TABLE_NAME;
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 this.statusTableToken = compiler.query()
                         .$("CREATE TABLE IF NOT EXISTS \"")

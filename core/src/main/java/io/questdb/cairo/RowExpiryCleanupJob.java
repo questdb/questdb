@@ -217,6 +217,9 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
     public boolean cleanupTable(TableToken tableToken, String predicate) {
         isLastCleanupDeferred = false;
         isLastCleanupFailed = false;
+        if (engine.isTableFrozenReadOnly(tableToken)) {
+            return false;
+        }
         // Serialize with the materialized-view refresh job. Both this job and refresh write the view through
         // its WAL writer, and refresh guards EVERY view write with MatViewState#tryLock(); we take the SAME
         // per-view lock for the whole sweep, so the two jobs never sequence the view concurrently. That keeps
@@ -527,6 +530,9 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
         sqlExecutionContext.setMemoryTracker(memoryTracker);
         try {
             for (int i = 0, n = partitionFloors.size(); i < n; i++) {
+                if (engine.isTableFrozenReadOnly(tableToken)) {
+                    break;
+                }
                 final long floorTs = partitionFloors.getQuick(i);
                 final long nextFloorTs = partitionNextFloors.getQuick(i);
                 final long rowCount = partitionRowCounts.getQuick(i);
@@ -653,6 +659,12 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                         // A demote can refuse writer acquisition before the commit fence runs.
                         // Stop this sweep; the enclosing finally releases its resources.
                         isLastCleanupDeferred = true;
+                        break;
+                    }
+                    if (engine.isTableFrozenReadOnly(tableToken)) {
+                        // The view became frozen read-only concurrently with writer acquisition;
+                        // stop this sweep cleanly without logging an error.
+                        walWriter = Misc.free(walWriter);
                         break;
                     }
                     // A REPLACE that failed mid-append leaves uncommitted rows in the (reused) writer.
@@ -796,6 +808,9 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
         long nextDeadlineMicros = Long.MAX_VALUE;
         for (int i = 0, n = discoveredTokens.size(); i < n; i++) {
             final TableToken tableToken = discoveredTokens.getQuick(i);
+            if (engine.isTableFrozenReadOnly(tableToken)) {
+                continue;
+            }
             final String predicate = discoveredPredicates.getQuick(i);
             long cleanupIntervalMicros = discoveredCleanupIntervals.getQuick(i);
             if (cleanupIntervalMicros <= 0) {
@@ -993,14 +1008,21 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
             SeqTxnTracker txnTracker,
             long expectedSeqTxn
     ) {
+        final TableToken tableToken = walWriter.getTableToken();
         if (engine.isReadOnlyMode()) {
             return refuseCommitOnReadOnly(walWriter, floorTs);
+        }
+        if (engine.isTableFrozenReadOnly(tableToken)) {
+            return refuseCommitOnFrozen(walWriter, floorTs);
         }
         final Lock roleSwitchReadLock = engine.getRoleSwitchReadLock();
         roleSwitchReadLock.lock();
         try {
             if (engine.isReadOnlyMode()) {
                 return refuseCommitOnReadOnly(walWriter, floorTs);
+            }
+            if (engine.isTableFrozenReadOnly(tableToken)) {
+                return refuseCommitOnFrozen(walWriter, floorTs);
             }
             engine.fireRoleSwitchMintObserver();
             if (txnTracker == null) {
@@ -1035,6 +1057,15 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
     private static long mixPartitionGeneration(long seed, long nameTxn, long rowCount) {
         long generation = seed * 31 + nameTxn;
         return generation * 31 + rowCount;
+    }
+
+    private boolean refuseCommitOnFrozen(WalWriter walWriter, long floorTs) {
+        walWriter.rollback();
+        final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(walWriter.getMetadata().getTimestampType());
+        LOG.info().$("skipped expired-rows reclamation; table is frozen read-only [table=")
+                .$safe(walWriter.getTableToken().getTableName())
+                .$(", partitionTs=").$ts(timestampDriver, floorTs).I$();
+        return false;
     }
 
     /**

@@ -41,6 +41,30 @@ import org.junit.Test;
 public class WalTxnDetailsCopySegmentsTest extends AbstractCairoTest {
 
     @Test
+    public void testLastSegmentUsageSetWhenTrailingNonDataSharesSegment() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createWalTable();
+            try (
+                    WalWriter wal1 = engine.getWalWriter(tableToken);
+                    WalWriter wal2 = engine.getWalWriter(tableToken)
+            ) {
+                commit(wal1, "2024-05-01T10:00", "2024-05-01T10:02"); // seqTxn 1 (DATA in wal1/0)
+                wal1.truncateSoft();                                  // seqTxn 2 (TRUNCATE in wal1/0)
+                commit(wal2, "2024-05-01T10:05", "2024-05-01T10:07"); // seqTxn 3 (DATA in wal2/0)
+                wal2.truncateSoft();                                  // seqTxn 4 (TRUNCATE in wal2/0)
+            }
+            try (TableWriter writer = getWriter(tableToken)) {
+                try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(tableToken, writer.getAppliedSeqTxn())) {
+                    writer.readWalTxnDetails(cursor);
+                }
+                final WalTxnDetails walTxnDetails = writer.getWalTnxDetails();
+                Assert.assertTrue("last data txn in wal1/0 must mark last segment usage despite trailing TRUNCATE", walTxnDetails.isLastSegmentUsage(1));
+                Assert.assertTrue("last data txn in wal2/0 must mark last segment usage despite trailing TRUNCATE", walTxnDetails.isLastSegmentUsage(3));
+            }
+        });
+    }
+
+    @Test
     public void testMultipleSegmentsInOrderDataReportNotInOrder() throws Exception {
         assertMemoryLeak(() -> {
             TableToken tableToken = createWalTable();

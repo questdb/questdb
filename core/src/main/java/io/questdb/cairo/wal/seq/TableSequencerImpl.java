@@ -35,6 +35,7 @@ import io.questdb.cairo.DurableEpochManifest;
 import io.questdb.cairo.IDGenerator;
 import io.questdb.cairo.IDGeneratorFactory;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableDefinitionExtension;
 import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -124,7 +125,7 @@ public class TableSequencerImpl implements TableSequencer {
                 writeLock();
                 try {
                     final long timestamp = microClock.getTicks();
-                    createSequencerFiles(configuration, walDirectoryPolicy, metadata, tableTransactionLog, path, rootLen, tableStruct, tableToken, tableId, timestamp);
+                    createSequencerFiles(configuration, walDirectoryPolicy, engine.getTableDefinitionExtension(), metadata, tableTransactionLog, path, rootLen, tableStruct, tableToken, tableId, timestamp);
                     engine.getWalListener().tableCreated(tableToken, timestamp);
                 } finally {
                     unlockWrite();
@@ -208,6 +209,7 @@ public class TableSequencerImpl implements TableSequencer {
             createSequencerFiles(
                     configuration,
                     walDirectoryPolicy,
+                    TableDefinitionExtension.NONE,
                     metadata,
                     tableTransactionLog,
                     path,
@@ -630,6 +632,7 @@ public class TableSequencerImpl implements TableSequencer {
     private static void createSequencerFiles(
             CairoConfiguration configuration,
             WalDirectoryPolicy walDirectoryPolicy,
+            TableDefinitionExtension definitionExtension,
             SequencerMetadata metadata,
             TableTransactionLog tableTransactionLog,
             Path path,
@@ -646,6 +649,9 @@ public class TableSequencerImpl implements TableSequencer {
         walDirectoryPolicy.initDirectory(path, tableToken);
         path.trimTo(rootLen);
         metadata.create(tableStruct, tableToken, path, rootLen, tableId);
+        // The sequencer copy of the extension's definition travels with the sequencer metadata.
+        // Written before the flush below covers it.
+        definitionExtension.writeDefinitionFiles(ff, path, rootLen, tableToken, tableStruct, configuration.getCommitMode());
         tableTransactionLog.create(path, timestamp);
         // The WAL id counter, created and sized as its generator's first open would, so the flush below covers its
         // entry: a counter lost to a power loss starts again from 0 and hands out WAL ids the log already names.

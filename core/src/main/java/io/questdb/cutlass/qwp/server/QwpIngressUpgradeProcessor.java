@@ -900,6 +900,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                 }
                 if (state.isDurableAckEnabled()) {
                     trySendDurableAck(context, state);
+                    trySendUnreplicableDurableError(context, state);
                 }
             }
             case QwpIngressProcessorState.SEND_STATE_RESUME_DURABLE_ACK -> {
@@ -907,6 +908,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                 state.onResumeDurableAckComplete();
                 LOG.debug().$("Resumed durable ACK sent successfully [fd=").$(context.getFd()).I$();
                 trySendDurableAck(context, state);
+                trySendUnreplicableDurableError(context, state);
             }
             case QwpIngressProcessorState.SEND_STATE_RESUME_ERROR -> {
                 context.resumeResponseSend();
@@ -1748,11 +1750,16 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             return;
         }
 
-        // A prior error broke the ordered pipeline: committing a later pipelined
-        // frame would advance committed data past the gap the acked watermark
-        // stopped at. Consume the sequence without touching the engine; the
-        // client replays it from its acked watermark on a fresh connection.
-        if (state.hasUnresolvedSequence()) {
+        // A prior error (or unreplicable committed work awaiting other tables'
+        // durable ACKs before emitting SCHEMA_MISMATCH) broke the ordered
+        // pipeline: committing a later pipelined frame would advance committed data
+        // past the gap the acked watermark stopped at. Consume the sequence without
+        // touching the engine; the client replays it from its acked watermark on a
+        // fresh connection.
+        if (state.hasUnresolvedSequence() || state.hasUnreplicablePendingWork()) {
+            if (!state.hasUnresolvedSequence()) {
+                state.markPipelineBrokenByUnreplicableWork();
+            }
             LOG.debug().$("WebSocket frame refused, connection pipeline broken by a prior error [fd=").$(context.getFd())
                     .$(", seq=").$(seq).I$();
             state.markSequenceUnresolved(seq);
@@ -2242,6 +2249,10 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         // that, the parked ACK bytes would sit unsent in the response sink
         // until the next unrelated write.
         flushPendingAck(context, state);
+        trySendUnreplicableDurableError(context, state);
+        if (state.hasSentClose()) {
+            return;
+        }
 
         // A deferred role-change close completes here: the client's durable-ack
         // keepalive PING is the recv-driven poll that observes upload completion
@@ -2802,6 +2813,10 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             // table with outstanding work, so a partial-frame-only re-entry
             // must not repeat that scan without a meaningful frame event.
             flushPendingAck(context, state, hasProcessedFrame && !hasPolledDurableProgress);
+            trySendUnreplicableDurableError(context, state);
+            if (state.isCloseDraining()) {
+                pos = bufferEnd;
+            }
         } catch (ServerDisconnectException e) {
             if (state.isCommitBatchPending()) {
                 // Disconnecting without a CLOSE (a malformed frame): no ack can
@@ -3208,6 +3223,39 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
 
         state.collectDurableProgress(engine.getDurableAckRegistry());
         trySendCollectedDurableAck(context, state);
+    }
+
+    private void trySendUnreplicableDurableError(HttpConnectionContext context, QwpIngressProcessorState state)
+            throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
+        if (state.isUnreplicableErrorSent()
+                || !state.isDurableProgressSnapshotFullyUploaded()
+                || !state.isSendReady()
+                || state.hasSentClose()
+                || state.isRoleChangeCloseDeferred()) {
+            return;
+        }
+        if (state.hasUnreplicablePendingWork()) {
+            final long seq = state.getUnreplicableSequence();
+            state.markSequenceUnresolved(seq);
+            state.markUnreplicableErrorSent();
+            sendErrorResponse(context, state, seq, STATUS_SCHEMA_MISMATCH, state.buildUnreplicableDurableErrorMessage());
+            return;
+        }
+        if (state.isPipelineBrokenByUnreplicableWork() && state.hasUnresolvedSequence() && !state.hasPendingDurableWork()) {
+            // A pipelined frame was refused without an error response while a table was
+            // temporarily unreplicable. All previously unreplicable tables have recovered
+            // and STATUS_DURABLE_ACK has covered every committed frame, so close cleanly
+            // to trigger a retryable reconnect instead of leaving the pipeline wedged or
+            // emitting a terminal SCHEMA_MISMATCH for already-acknowledged work.
+            sendFatalClose(
+                    context,
+                    state,
+                    WebSocketCloseCode.NORMAL_CLOSURE,
+                    "pipeline reset after durable recovery",
+                    true,
+                    false
+            );
+        }
     }
 
     // Per-connection holder for the byte count of a 4xx upgrade rejection
