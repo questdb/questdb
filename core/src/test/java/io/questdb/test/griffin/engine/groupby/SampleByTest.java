@@ -10961,6 +10961,34 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFromEpochAlignsToEpoch() throws Exception {
+        // FROM '1970-01-01' anchors the weeks at that Thursday, not at the calendar's Monday
+        assertMemoryLeak(() -> {
+            for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                final String midnight = type.equals("TIMESTAMP") ? "T00:00:00.000000Z" : "T00:00:00.000000000Z";
+                execute("DROP TABLE IF EXISTS t");
+                execute("CREATE TABLE t (v LONG, ts " + type + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO t VALUES
+                        (1, '1970-01-01T00:00:00Z'), (2, '1970-01-04T00:00:00Z'), (3, '1970-01-07T00:00:00Z'),
+                        (4, '1970-01-10T00:00:00Z'), (5, '1970-01-13T00:00:00Z'), (6, '1970-01-16T00:00:00Z')
+                        """);
+                final String fromEpoch = "ts\ts\n1970-01-01" + midnight + "\t6\n1970-01-08" + midnight + "\t9\n1970-01-15" + midnight + "\t6\n";
+                assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY 1w FROM '1970-01-01'")
+                        .noLeakCheck().timestamp("ts").noRandomAccess().returns(fromEpoch);
+                assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY 1w FROM '1970-01-01' FILL(NULL)")
+                        .noLeakCheck().timestamp("ts").noRandomAccess().returns(fromEpoch);
+                assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY 1w FROM '1970-01-01' TO '1970-01-29' FILL(NULL)")
+                        .noLeakCheck().timestamp("ts").noRandomAccess()
+                        .returns(fromEpoch + "1970-01-22" + midnight + "\tnull\n");
+                assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY 2w FROM '1970-01-01'")
+                        .noLeakCheck().timestamp("ts").noRandomAccess()
+                        .returns("ts\ts\n1970-01-01" + midnight + "\t15\n1970-01-15" + midnight + "\t6\n");
+            }
+        });
+    }
+
+    @Test
     public void testSampleByYearGridSameForEverySpelling() throws Exception {
         assertMemoryLeak(() -> {
             final StringBuilder values = new StringBuilder();

@@ -34,6 +34,7 @@ import org.jetbrains.annotations.NotNull;
 public class WeekTimestampNanosSampler implements TimestampSampler {
     private final long bucket;
     private final int stepWeeks;
+    private boolean hasOrigin;
     private long start;
 
     public WeekTimestampNanosSampler(int stepWeeks) {
@@ -88,17 +89,27 @@ public class WeekTimestampNanosSampler implements TimestampSampler {
 
     @Override
     public long round(long value) {
-        return Nanos.floorWW(value, stepWeeks, start);
+        if (start != 0 || !hasOrigin) {
+            return Nanos.floorWW(value, stepWeeks, start);
+        }
+        // weeks from an origin at the epoch start on its Thursday, not on the calendar's Monday
+        return value < 0 ? 0 : value - value % bucket;
     }
 
+    /**
+     * Aligns the weeks to the calendar offset: a zero offset keeps the calendar's Monday, and any other anchors the
+     * weeks at the epoch shifted by the offset.
+     */
     @Override
     public void setOffset(long timestamp) {
         this.start = timestamp;
+        this.hasOrigin = false;
     }
 
     @Override
     public void setStart(long timestamp) {
         this.start = timestamp;
+        this.hasOrigin = true;
     }
 
     @Override

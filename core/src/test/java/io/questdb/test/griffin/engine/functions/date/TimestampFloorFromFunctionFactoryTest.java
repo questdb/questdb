@@ -85,6 +85,55 @@ public class TimestampFloorFromFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEpochOrigin() throws Exception {
+        // a FROM at the epoch is an origin like any other: values below it floor to it, and weeks start on its
+        // Thursday, while no FROM floors on the calendar grid, whose weeks start on Monday
+        final String[] units = {"w", "2w", "1M", "3M", "3d"};
+        final String[][] calendar = {
+                {"1969-12-15", "1969-12-29", "1969-12-29", "1970-01-05", "1970-01-12", "1970-03-30", "1970-04-27"},
+                {"1969-12-15", "1969-12-29", "1969-12-29", "1969-12-29", "1970-01-12", "1970-03-23", "1970-04-20"},
+                {"1969-12-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-03-01", "1970-05-01"},
+                {"1969-10-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-04-01"},
+                {"1969-12-20", "1970-01-01", "1970-01-04", "1970-01-07", "1970-01-13", "1970-03-29", "1970-05-01"}
+        };
+        final String[][] fromEpoch = {
+                {"1970-01-01", "1970-01-01", "1970-01-01", "1970-01-08", "1970-01-08", "1970-03-26", "1970-04-30"},
+                {"1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-03-26", "1970-04-23"},
+                {"1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-03-01", "1970-05-01"},
+                {"1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-01-01", "1970-04-01"},
+                {"1970-01-01", "1970-01-01", "1970-01-04", "1970-01-07", "1970-01-13", "1970-03-29", "1970-05-01"}
+        };
+        assertMemoryLeak(() -> {
+            for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
+                final String midnight = type.equals("TIMESTAMP") ? "T00:00:00.000000Z" : "T00:00:00.000000000Z";
+                execute("DROP TABLE IF EXISTS t");
+                execute("CREATE TABLE t (ts " + type + ")");
+                execute("""
+                        INSERT INTO t VALUES
+                        ('1969-12-20T10:00:00Z'), ('1970-01-01T00:00:00Z'), ('1970-01-04T12:00:00Z'), ('1970-01-08T00:00:00Z'),
+                        ('1970-01-14T06:00:00Z'), ('1970-03-31T23:00:00Z'), ('1970-05-02T00:00:00Z')
+                        """);
+                for (int i = 0; i < units.length; i++) {
+                    final StringBuilder expected = new StringBuilder("c\tf\to\tu\tn\n");
+                    for (int j = 0; j < calendar[i].length; j++) {
+                        final String c = calendar[i][j] + midnight;
+                        final String f = fromEpoch[i][j] + midnight;
+                        expected.append(c).append('\t').append(f).append('\t').append(f).append('\t').append(f).append('\t').append(c).append('\n');
+                    }
+                    final String unit = units[i];
+                    assertQuery("SELECT timestamp_floor('" + unit + "', ts) c, timestamp_floor('" + unit + "', ts, '1970-01-01') f, "
+                            + "timestamp_floor('" + unit + "', ts, '1970-01-01', '00:00', null) o, "
+                            + "timestamp_floor_utc('" + unit + "', ts, '1970-01-01', '00:00', null) u, "
+                            + "timestamp_floor('" + unit + "', ts, null, '00:00', null) n FROM t")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns(expected);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testHoursFloorWithStride() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("select timestamp_floor('3h', '2016-02-10T01:18:22.862145Z', '2016-02-10T00:00:00Z')")

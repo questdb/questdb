@@ -549,6 +549,29 @@ public interface TimestampDriver {
 
     TimestampDiffMethod getTimestampDiffMethod(char type);
 
+    /**
+     * The floor of {@code unit} on the grid of an origin, where {@link Numbers#LONG_NULL} stands for no origin and
+     * floors on the calendar grid. Unlike {@link #getTimestampFloorWithOffsetMethod(char)}, it reads the epoch as an
+     * origin as well: a timestamp below an origin floors to the origin, and weeks start on the origin's weekday.
+     */
+    default TimestampFloorWithOffsetMethod getTimestampFloorFromOriginMethod(char unit) {
+        final TimestampFloorWithOffsetMethod floor = getTimestampFloorWithOffsetMethod(unit);
+        if (floor == null) {
+            return null;
+        }
+        final long weekWidth = unit == 'w' ? fromWeeks(1) : 0;
+        return (timestamp, stride, origin) -> {
+            if (origin != 0) {
+                return floor.floor(timestamp, stride, origin == Numbers.LONG_NULL ? 0 : origin);
+            }
+            if (timestamp < 0) {
+                return 0;
+            }
+            // every other unit floors the calendar grid from the epoch
+            return weekWidth == 0 ? floor.floor(timestamp, stride, 0) : timestamp - timestamp % (stride * weekWidth);
+        };
+    }
+
     TimestampFloorMethod getTimestampFloorMethod(String unit);
 
     TimestampFloorWithOffsetMethod getTimestampFloorWithOffsetMethod(char unit);

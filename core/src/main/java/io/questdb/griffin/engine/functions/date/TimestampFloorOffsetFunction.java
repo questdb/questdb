@@ -54,7 +54,7 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
         this.unit = unit;
         // add()/dateadd use the lowercase microsecond unit while ceil/floor use the uppercase one
         this.addUnit = addUnit(unit);
-        floor = this.timestampDriver.getTimestampFloorWithOffsetMethod(unit);
+        floor = this.timestampDriver.getTimestampFloorFromOriginMethod(unit);
         this.isExactlyInvertible = isExactlyInvertible(timestampDriver, floor, unit, addUnit, stride, offset);
     }
 
@@ -90,7 +90,7 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
         sink.val(stride);
         sink.val(unit).val("',");
         sink.val(getArg());
-        if (offset != 0) {
+        if (offset != Numbers.LONG_NULL) {
             sink.val(",'").val(timestampDriver.toMSecString(offset)).val('\'');
         }
         sink.val(')');
@@ -115,7 +115,7 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
         long lo = io.getLo();
         long hi = io.getHi();
         // below the origin every timestamp floors to the origin
-        if (offset != 0) {
+        if (offset != Numbers.LONG_NULL) {
             if (hi != Long.MAX_VALUE && hi < offset) {
                 io.of(Long.MAX_VALUE, Numbers.LONG_NULL);
                 return EXACT;
@@ -158,22 +158,25 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
         if (!CommonUtils.isFixedAlignedUnit(unit)) {
             return false;
         }
-        final long b0 = floor.floor(offset, stride, offset);
+        final long b0 = floor.floor(offset != Numbers.LONG_NULL ? offset : 0, stride, offset);
         final long next = timestampDriver.add(b0, addUnit, stride);
         return next > b0 && floor.floor(next, stride, offset) == next && floor.floor(next - 1, stride, offset) == b0;
     }
 
     /**
      * The {@code preservesTimestampOrder()} of the function over an argument of {@code argumentType}, returning
-     * {@code type}.
+     * {@code type}, on the grid of {@code origin}, {@link Numbers#LONG_NULL} for the calendar grid.
      */
-    static boolean preservesOrder(int argumentType, int type, char unit, int stride, long offset) {
-        return offset >= 0 && argumentType == type
-                && ((unit == 'w' && offset > 0 && stride > 0) || TimestampFloorFunctions.preservesOrder(unit, stride, type));
+    static boolean preservesOrder(int argumentType, int type, char unit, int stride, long origin) {
+        if (origin == Numbers.LONG_NULL) {
+            return argumentType == type && TimestampFloorFunctions.preservesOrder(unit, stride, type);
+        }
+        return origin >= 0 && argumentType == type
+                && ((unit == 'w' && stride > 0) || TimestampFloorFunctions.preservesOrder(unit, stride, type));
     }
 
     static int invert(Interval io, TimestampDriver timestampDriver, char unit, int stride, long offset) {
-        final TimestampDriver.TimestampFloorWithOffsetMethod floor = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
+        final TimestampDriver.TimestampFloorWithOffsetMethod floor = timestampDriver.getTimestampFloorFromOriginMethod(unit);
         final char addUnit = addUnit(unit);
         return invert(io, timestampDriver, floor, addUnit, stride, offset, isExactlyInvertible(timestampDriver, floor, unit, addUnit, stride, offset));
     }

@@ -128,7 +128,11 @@ public class TimestampFloorFromFunctionFactory implements FunctionFactory, Monot
                 CommonUtils.getStrideUnit(str, position), CommonUtils.getStrideMultiple(str, position), from);
     }
 
+    /**
+     * The FROM origin in the timestamp type of the floor: {@link Numbers#LONG_NULL} for a NULL FROM, which floors on
+     * the calendar grid.
+     */
     static long floorOrigin(TimestampDriver timestampDriver, long from, int fromType) {
-        return from == Numbers.LONG_NULL ? 0 : timestampDriver.from(from, ColumnType.getTimestampType(fromType));
+        return from == Numbers.LONG_NULL ? Numbers.LONG_NULL : timestampDriver.from(from, ColumnType.getTimestampType(fromType));
     }
 }
