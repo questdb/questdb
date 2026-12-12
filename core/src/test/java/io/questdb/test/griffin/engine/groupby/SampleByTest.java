@@ -10964,8 +10964,9 @@ public class SampleByTest extends AbstractCairoTest {
     public void testSampleByFromEpochAlignsToEpoch() throws Exception {
         // FROM '1970-01-01' anchors the weeks at that Thursday, not at the calendar's Monday
         assertMemoryLeak(() -> {
-            for (String type : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
-                final String midnight = type.equals("TIMESTAMP") ? "T00:00:00.000000Z" : "T00:00:00.000000000Z";
+            for (int precision = 0; precision < 2; precision++) {
+                final String type = precision == 0 ? "TIMESTAMP" : "TIMESTAMP_NS";
+                final String midnight = precision == 0 ? "T00:00:00.000000Z" : "T00:00:00.000000000Z";
                 execute("DROP TABLE IF EXISTS t");
                 execute("CREATE TABLE t (v LONG, ts " + type + ") TIMESTAMP(ts) PARTITION BY DAY");
                 execute("""
