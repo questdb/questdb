@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.ParanoiaState;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -38,6 +39,46 @@ import org.junit.Assert;
 import org.junit.Test;
 
 public class LatestByPlanningTest extends AbstractCairoTest {
+    @Test
+    public void testRangeWindowOverLightDerivedLatestByFailsCleanly() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('1970-01-01T00:00:00.000000Z', 'b', 1.0),
+                    ('1970-01-01T00:00:01.000000Z', 'c', 2.0),
+                    ('1970-01-01T00:00:02.000000Z', 'a', 3.0),
+                    ('1970-01-01T00:00:03.000000Z', 'c', 4.0)
+                    """);
+            final String latest = "(SELECT ts, k, s FROM (SELECT ts, k, sum(v) OVER (PARTITION BY k) AS s FROM t) LATEST ON ts PARTITION BY k)";
+            final String[] queries = {
+                    "SELECT ts, k, sum(s) OVER (ORDER BY ts RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW) w FROM " + latest,
+                    "SELECT ts, k, sum(s) OVER (ORDER BY ts RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW) w FROM (SELECT DISTINCT ts, k, s FROM " + latest + ")",
+            };
+            final boolean isParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+            try {
+                for (boolean isParanoiaOn : new boolean[]{true, false}) {
+                    ParanoiaState.PLAN_PARANOIA_MODE = isParanoiaOn;
+                    for (String query : queries) {
+                        assertException(query, 36, "RANGE is supported only for queries ordered by designated timestamp");
+                    }
+                }
+            } finally {
+                ParanoiaState.PLAN_PARANOIA_MODE = isParanoia;
+            }
+            assertQuery("SELECT ts, k, s FROM " + latest + " ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tk\ts
+                            1970-01-01T00:00:00.000000Z\tb\t1.0
+                            1970-01-01T00:00:02.000000Z\ta\t3.0
+                            1970-01-01T00:00:03.000000Z\tc\t6.0
+                            """);
+        });
+    }
+
     @Test
     public void testDerivedSourcesKeepNullKeysAndInputLimits() throws Exception {
         for (boolean nanos : new boolean[]{false, true}) {

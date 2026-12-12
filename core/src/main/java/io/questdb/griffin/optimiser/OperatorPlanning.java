@@ -590,6 +590,28 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * Rejects a window whose function relies on its ordering by the designated timestamp of its input, a RANGE frame,
+     * when the factory of the input designates no timestamp, such as a LATEST BY whose light algorithm drops it, see
+     * {@link PhysicalProperties#timestampIndex}: the error and position are those the window function reports when
+     * it is built.
+     */
+    static void validateWindowTimestamp(WindowPlan window) throws SqlException {
+        final LogicalPlan input = window.getChild();
+        final int timestampId = input.getOutput().getTimestampColumnId();
+        if (timestampId < 0 || PhysicalProperties.timestampIndex(input) != -1) {
+            return;
+        }
+        for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
+            final WindowSpec spec = window.getSpecs().getQuick(i);
+            final IntList order = spec.getOrderByColumnIds();
+            if ((window.getFunctions().getQuick(i).getFunctionFlags() & BoundExpression.DESIGNATED_TIMESTAMP) != 0
+                    && order.size() > 0 && order.getQuick(0) == timestampId) {
+                throw SqlException.$(spec.getOrderByPositions().getQuick(0), "RANGE is supported only for queries ordered by designated timestamp");
+            }
+        }
+    }
+
+    /**
      * The direction a validation reads; the plan must carry it.
      */
     static PhysicalProperties.ScanDirection validatedDirection(PhysicalProperties.ScanDirection direction) {
@@ -1174,6 +1196,7 @@ final class OperatorPlanning implements Mutable {
      */
     private void planWindow(WindowPlan window) throws SqlException {
         final LogicalPlan input = window.getChild();
+        validateWindowTimestamp(window);
         final SortKeys queryOrder = window.getQueryOrder();
         final boolean isAdviceDelivered = PhysicalProperties.isOrderAdviceDelivered(input, OrderProof.NONE);
         boolean isAdviceRead = false;
