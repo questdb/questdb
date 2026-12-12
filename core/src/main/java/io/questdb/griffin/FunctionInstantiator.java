@@ -871,7 +871,7 @@ public final class FunctionInstantiator implements Mutable {
                         | BoundExpression.ORDERED_INPUT
                         | BoundExpression.STATIC_SYMBOL_TABLE;
                 final int flags = call.getFunctionFlags() & ~ignored;
-                final int actualFlags = BoundExpression.functionFlags(function) & ~BoundExpression.STATIC_SYMBOL_TABLE;
+                final int actualFlags = FunctionFlags.of(function) & ~BoundExpression.STATIC_SYMBOL_TABLE;
                 if (function.getType() != call.getDataType() || ParanoiaState.PLAN_PARANOIA_MODE
                         && (actualFlags & (flags | ~BoundExpression.STABLE_WITHIN_EXECUTION)) != flags) {
                     throw new IllegalStateException("bound function semantics have changed [sig="
@@ -884,7 +884,7 @@ public final class FunctionInstantiator implements Mutable {
                 if (ParanoiaState.PLAN_PARANOIA_MODE && !isDeclaredTimestampOrder(call, function, timestampArgument)) {
                     throw new IllegalStateException("declared timestamp order differs from the built function");
                 }
-                if (ParanoiaState.PLAN_PARANOIA_MODE && declaredConstness >= 0 && constnessOf(BoundExpression.functionFlags(function)) != declaredConstness) {
+                if (ParanoiaState.PLAN_PARANOIA_MODE && declaredConstness >= 0 && constnessOf(FunctionFlags.of(function)) != declaredConstness) {
                     throw new IllegalStateException("declared constness differs from the built function: " + overload.getFactory().getSignature());
                 }
                 if (ParanoiaState.PLAN_PARANOIA_MODE && function instanceof GroupByFunction groupBy

@@ -41,7 +41,8 @@ public class MinIPv4GroupByFunctionFactory implements MinAggregate {
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
         return BoundExpression.SCALAR_STATE
                 | BoundExpression.SELF_CONTAINED_STATE
-                | BoundExpression.BATCH_COMPUTATION;
+                | BoundExpression.BATCH_COMPUTATION
+                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.IPv4);
     }
 
     @Override

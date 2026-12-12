@@ -25,10 +25,6 @@
 package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.sql.Function;
-import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.functions.SymbolFunction;
-import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -58,6 +54,12 @@ public abstract sealed class BoundExpression implements Mutable
      * The aggregate function of the call can stop reading its input early.
      */
     public static final int EARLY_EXIT = 256;
+    /**
+     * The aggregate function of the call is one the fused hash join GROUP BY computes over arguments of the types the
+     * call passes: its factory declares it, see
+     * {@link io.questdb.griffin.engine.functions.groupby.HashJoinGroupByAggregates}, and the function it builds agrees.
+     */
+    public static final int HASH_JOIN_FUSIBLE = 262144;
     /**
      * The window function of the call needs more than one pass over its input.
      */
@@ -100,7 +102,7 @@ public abstract sealed class BoundExpression implements Mutable
     public static final int STABLE_WITHIN_EXECUTION = 8;
     /**
      * The window or aggregate function of the call returns the keys of a static symbol table, see
-     * {@link SymbolFunction#isSymbolTableStatic}, which the factory computing its column reports for that column.
+     * {@link io.questdb.griffin.engine.functions.SymbolFunction#isSymbolTableStatic}, which the factory computing its column reports for that column.
      */
     public static final int STATIC_SYMBOL_TABLE = 65536;
     /**
@@ -134,21 +136,6 @@ public abstract sealed class BoundExpression implements Mutable
             }
         }
         return deepest + 1;
-    }
-
-    /**
-     * The flags of a bound expression whose function is {@code function}.
-     */
-    public static int functionFlags(Function function) {
-        return (function.isConstant() ? CONSTANT : 0)
-                | (function.isRuntimeConstant() ? RUNTIME_CONSTANT : 0)
-                | (function.isNonDeterministic() ? NON_DETERMINISTIC : 0)
-                | (function.isStableWithinExecution() ? STABLE_WITHIN_EXECUTION : 0)
-                | (function.isRandom() ? RANDOM : 0)
-                | (function.supportsRandomAccess() ? 0 : NO_RANDOM_ACCESS)
-                | (function instanceof WindowFunction window ? windowFlags(window) : 0)
-                | (function.supportsParallelism() ? 0 : NO_PARALLELISM)
-                | (function instanceof GroupByFunction aggregate ? aggregateFlags(aggregate) : 0);
     }
 
     public void addFoldedSubquery(Subquery subquery) {
@@ -241,25 +228,4 @@ public abstract sealed class BoundExpression implements Mutable
         configure(dataType, position);
         this.functionFlags = functionFlags;
     }
-
-    private static int aggregateFlags(GroupByFunction aggregate) {
-        return (aggregate.isEarlyExitSupported() ? EARLY_EXIT : 0)
-                | (aggregate.isAscendingTimestampRequired() ? ASCENDING_TIMESTAMP : 0)
-                | (aggregate.isTimestampArgumentRequired() ? TIMESTAMP_ARGUMENT : 0)
-                | (aggregate.isStateSelfContained() ? SELF_CONTAINED_STATE : 0)
-                | (aggregate.isScalar() ? SCALAR_STATE : 0)
-                | (aggregate.supportsBatchComputation() ? BATCH_COMPUTATION : 0)
-                | staticSymbolTableFlag(aggregate);
-    }
-
-    private static int staticSymbolTableFlag(Function function) {
-        return function instanceof SymbolFunction symbol && symbol.isSymbolTableStatic() ? STATIC_SYMBOL_TABLE : 0;
-    }
-
-    private static int windowFlags(WindowFunction window) {
-        return (window.getPassCount() != WindowFunction.ZERO_PASS ? MULTI_PASS : 0)
-                | (window.isRowSelecting() ? ROW_SELECTING : 0)
-                | staticSymbolTableFlag(window);
-    }
-
 }

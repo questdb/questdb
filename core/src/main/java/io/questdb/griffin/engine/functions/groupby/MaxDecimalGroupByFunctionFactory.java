@@ -41,7 +41,7 @@ public class MaxDecimalGroupByFunctionFactory implements MaxAggregate {
 
     @Override
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
-        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE;
+        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE | HashJoinGroupByAggregates.fusibleOverDecimal(args);
     }
 
     @Override

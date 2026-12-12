@@ -43,7 +43,7 @@ public class CovarSampleGroupByFunctionFactory implements FunctionFactory {
 
     @Override
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
-        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE;
+        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE | BoundExpression.HASH_JOIN_FUSIBLE;
     }
 
     @Override

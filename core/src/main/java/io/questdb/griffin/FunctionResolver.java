@@ -418,7 +418,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     public static boolean isTemporalTextConverted(FunctionFactoryDescriptor overload, @Nullable ObjList<Function> args) {
         for (int i = 0, n = args == null ? 0 : args.size(); i < n; i++) {
             final Function arg = args.getQuick(i);
-            if (conversionOf(overload, i, arg.getType(), BoundExpression.functionFlags(arg), comparedType(overload.getFactory(), args, i)) != null) {
+            if (conversionOf(overload, i, arg.getType(), FunctionFlags.of(arg), comparedType(overload.getFactory(), args, i)) != null) {
                 return false;
             }
         }
@@ -2918,7 +2918,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         int getArgumentCount();
 
         /**
-         * The flags of argument {@code index}, see {@link BoundExpression#functionFlags}.
+         * The flags of argument {@code index}, see {@link FunctionFlags#of}.
          */
         int getArgumentFlags(int index);
 
@@ -2962,7 +2962,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
         @Override
         public int getArgumentFlags(int index) {
-            return BoundExpression.functionFlags(args.getQuick(index));
+            return FunctionFlags.of(args.getQuick(index));
         }
 
         @Override

@@ -30,15 +30,24 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionFactoryCache;
+import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.HashJoinGroupByAggregates;
+import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
@@ -47,6 +56,8 @@ import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.TreeSet;
 
 import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.assertDifferential;
 import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.context;
@@ -111,6 +122,64 @@ public class HashJoinGroupByAggregatesTest extends AbstractCairoTest {
                 Assert.assertEquals("admitted classes that no fused plan compiled", "", missing.toString());
                 Assert.assertEquals(supported.size(), fusedClasses.size());
             }, configuration, LOG);
+        });
+    }
+
+    @Test
+    public void testEveryGroupByOverloadDeclaresWhetherTheFusedJoinComputesIt() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE czw_prices (" + GroupByCallSweep.PRICES_COLUMNS + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final FunctionFactoryCache cache = engine.getFunctionFactoryCache();
+            final TreeSet<String> calls = new TreeSet<>();
+            final TreeSet<String> functionNames = new TreeSet<>();
+            GroupByCallSweep.collectCalls(cache, "", FunctionFactory::isGroupBy, calls, functionNames);
+            final ObjHashSet<Class<?>> fusibleClasses = new ObjHashSet<>();
+            int declaredCount = 0;
+            try (
+                    RecordCursorFactory table = select("czw_prices");
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    FunctionBindingHarness harness = new FunctionBindingHarness(engine, new FunctionParser(configuration, cache))
+            ) {
+                final RecordMetadata metadata = table.getMetadata();
+                final OutputSchema schema = FunctionBindingHarness.schema(metadata, 0);
+                // Every aggregate over every column, so that an argument the binder passes to a parameter of a wider
+                // type without a cast, such as a FLOAT to avg(DOUBLE), reaches the factory too.
+                for (String name : functionNames) {
+                    for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                        calls.add(name + '(' + metadata.getColumnName(i) + ')');
+                    }
+                }
+                // The sweep rescales to scale 4, which takes DECIMAL(76,2) past the maximum precision.
+                calls.add("avg(d256, 2)");
+                for (String call : calls) {
+                    harness.clear();
+                    final FunctionExpression bound;
+                    try {
+                        bound = harness.bindAggregate(compiler.testParseExpression(call, QueryModel.FACTORY.newInstance()), schema, null, sqlExecutionContext);
+                    } catch (SqlException e) {
+                        // the aggregate takes no such arguments
+                        continue;
+                    }
+                    final boolean isDeclared = (bound.getFunctionFlags() & BoundExpression.HASH_JOIN_FUSIBLE) != 0;
+                    try (Function function = harness.instantiateAggregate(bound, schema, metadata, sqlExecutionContext)) {
+                        Assert.assertEquals(call, HashJoinGroupByAggregates.isFusible(function), isDeclared);
+                        if (isDeclared) {
+                            fusibleClasses.add(function.getClass());
+                            declaredCount++;
+                        }
+                    }
+                }
+            }
+            final ObjList<Class<?>> supported = HashJoinGroupByAggregates.getSupportedClasses();
+            final StringBuilder missing = new StringBuilder();
+            for (int i = 0, n = supported.size(); i < n; i++) {
+                if (!fusibleClasses.contains(supported.getQuick(i))) {
+                    missing.append(supported.getQuick(i).getName()).append('\n');
+                }
+            }
+            Assert.assertEquals("admitted classes that no factory declares", "", missing.toString());
+            Assert.assertEquals(supported.size(), fusibleClasses.size());
+            Assert.assertTrue("too few calls the fused join computes: " + declaredCount, declaredCount >= supported.size());
         });
     }
 

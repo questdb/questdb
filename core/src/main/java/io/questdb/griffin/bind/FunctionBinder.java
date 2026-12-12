@@ -38,6 +38,7 @@ import io.questdb.griffin.CallBinder;
 import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.FunctionFlags;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
@@ -1363,11 +1364,11 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                             }
                             expression = markSource(
                                     constant(folded, position),
-                                    describeCall(overload, name, folded.getType(), BoundExpression.functionFlags(folded), position)
+                                    describeCall(overload, name, folded.getType(), FunctionFlags.of(folded), position)
                             );
                         } else {
                             resolver.checkRequirementsBound(overload, position, name, executionContext);
-                            final int foldedFlags = BoundExpression.functionFlags(folded);
+                            final int foldedFlags = FunctionFlags.of(folded);
                             resolver.recordRequirementsBound(
                                     overload,
                                     position,

@@ -39,7 +39,7 @@ public class CountUuidGroupByFunctionFactory implements CountAggregate {
 
     @Override
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
-        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE;
+        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.UUID);
     }
 
     @Override

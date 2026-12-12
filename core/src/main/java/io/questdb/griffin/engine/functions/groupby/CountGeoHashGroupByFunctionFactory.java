@@ -41,7 +41,8 @@ public class CountGeoHashGroupByFunctionFactory implements CountAggregate {
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
         return BoundExpression.SCALAR_STATE
                 | BoundExpression.SELF_CONTAINED_STATE
-                | BoundExpression.BATCH_COMPUTATION;
+                | BoundExpression.BATCH_COMPUTATION
+                | (ColumnType.isGeoHash(args.getQuick(0).getDataType()) ? BoundExpression.HASH_JOIN_FUSIBLE : 0);
     }
 
     @Override

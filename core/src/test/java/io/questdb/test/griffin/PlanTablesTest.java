@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionFlags;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -136,7 +137,7 @@ public class PlanTablesTest extends AbstractCairoTest {
                     assertAgreement(factory, isStatic, new ConstantExpression().ofChar((char) 0, 0), new CharConstant((char) 0));
                     final StrBindVariable bindVariable = new StrBindVariable();
                     assertAgreement(factory, isStatic, new BindVariableExpression().of("$1", ColumnType.STRING,
-                            BoundExpression.functionFlags(bindVariable), 0), bindVariable);
+                            FunctionFlags.of(bindVariable), 0), bindVariable);
                 }
             }
         });

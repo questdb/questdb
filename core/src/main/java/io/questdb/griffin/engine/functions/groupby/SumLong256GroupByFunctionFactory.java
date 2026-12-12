@@ -40,7 +40,8 @@ public class SumLong256GroupByFunctionFactory implements SumAggregate {
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
         return BoundExpression.SCALAR_STATE
                 | BoundExpression.SELF_CONTAINED_STATE
-                | BoundExpression.BATCH_COMPUTATION;
+                | BoundExpression.BATCH_COMPUTATION
+                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.LONG256);
     }
 
     @Override

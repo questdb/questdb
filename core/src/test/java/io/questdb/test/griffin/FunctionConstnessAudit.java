@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.FunctionFlags;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.CursorFunction;
@@ -303,7 +304,7 @@ public final class FunctionConstnessAudit {
 
     // the constness a function reports, a constant that also reports itself runtime constant being a constant
     private static int constnessOf(Function function) {
-        final int flags = BoundExpression.functionFlags(function);
+        final int flags = FunctionFlags.of(function);
         return (flags & BoundExpression.CONSTANT) != 0 ? BoundExpression.CONSTANT : flags & BoundExpression.RUNTIME_CONSTANT;
     }
 

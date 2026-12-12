@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.FunctionFlags;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -690,14 +691,14 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
     private static void assertFlags(FunctionBindingHarness binder, String text, BoundExpression expression, OutputSchema input, int flags) throws SqlException {
         Assert.assertEquals(text, flags, expression.getFunctionFlags() & FLAGS);
         try (Function function = binder.instantiate(expression, input, sqlExecutionContext)) {
-            Assert.assertEquals(text, flags, BoundExpression.functionFlags(function) & FLAGS);
+            Assert.assertEquals(text, flags, FunctionFlags.of(function) & FLAGS);
         }
     }
 
     private static void assertConstness(FunctionBindingHarness binder, BoundExpression expression, OutputSchema input, int constness) throws SqlException {
         Assert.assertEquals(constness, expression.getFunctionFlags() & CONSTNESS);
         try (Function function = binder.instantiate(expression, input, sqlExecutionContext)) {
-            Assert.assertEquals(constness, BoundExpression.functionFlags(function) & CONSTNESS);
+            Assert.assertEquals(constness, FunctionFlags.of(function) & CONSTNESS);
         }
     }
 
