@@ -1355,6 +1355,29 @@ public class PlanVerifierTest extends AbstractCairoTest {
                     2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z
                     2024-01-01T00:00:01.000000Z\t2024-01-01T00:00:01.000000Z
                     """);
+            assertKeyTranslations("SELECT a.ts, b.ts FROM kt_a a FULL JOIN kt_b b ON a.s = b.s AND a.s = b.s2 ORDER BY a.ts, b.ts", "false,false", """
+                    ts\tts1
+                    \t2024-01-01T00:00:00.500000Z
+                    2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:01.500000Z
+                    2024-01-01T00:00:01.000000Z\t
+                    """);
+            assertKeyTranslations("SELECT a.ts, b.ts FROM kt_a a LEFT JOIN kt_b b ON a.s = b.s AND a.s2 = b.s ORDER BY a.ts", "false,false", """
+                    ts\tts1
+                    2024-01-01T00:00:00.000000Z\t
+                    2024-01-01T00:00:01.000000Z\t
+                    """);
+            assertKeyTranslations("SELECT a.ts, b.ts FROM kt_a a FULL JOIN kt_b b ON a.s = b.s AND a.s = b.str ORDER BY a.ts, b.ts", "false,false", """
+                    ts\tts1
+                    \t2024-01-01T00:00:00.500000Z
+                    \t2024-01-01T00:00:01.500000Z
+                    2024-01-01T00:00:00.000000Z\t
+                    2024-01-01T00:00:01.000000Z\t
+                    """);
+            assertKeyTranslations("SELECT a.ts, b.ts FROM kt_a a FULL JOIN kt_b b ON a.s = b.s AND a.s = b.v ORDER BY a.ts", "false,false", """
+                    ts\tts1
+                    2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:01.500000Z
+                    2024-01-01T00:00:01.000000Z\t2024-01-01T00:00:00.500000Z
+                    """);
             assertKeyTranslations("SELECT a.ts, b.ts FROM kt_a a LT JOIN kt_b b ON (s) ORDER BY a.ts", "true", """
                     ts\tts1
                     2024-01-01T00:00:00.000000Z\t

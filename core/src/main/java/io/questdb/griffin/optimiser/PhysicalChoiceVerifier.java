@@ -119,7 +119,7 @@ final class PhysicalChoiceVerifier {
         for (int k = 0, n = keys.size(); k < n; k++) {
             isTranslated |= keys.getQuick(k).isSymbolKeyTranslated();
         }
-        return !isPlanned && !isTranslated || JoinKey.areSymbolKeyTranslationsPlanned(keys, master, slave, new IntList(), new IntList());
+        return !isPlanned && !isTranslated || JoinKey.areSymbolKeyTranslationsPlanned(keys, master, slave, new IntList());
     }
 
     private static boolean areTemporalTimestampsDesignated(JoinPlan join) {

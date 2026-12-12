@@ -38,10 +38,6 @@ import io.questdb.std.str.FlyweightCharSequence;
  */
 public final class JoinKey implements Mutable {
     public static final ObjectFactory<JoinKey> FACTORY = JoinKey::new;
-    private static final int KEY_OTHER = 0;
-    private static final int KEY_SHARED_SYMBOL = 2;
-    private static final int KEY_STRING = 1;
-    private static final int KEY_VARCHAR = 3;
     private final FlyweightCharSequence unqualifiedSlaveName = new FlyweightCharSequence();
     private int lookupKeyIndex = -1;
     private Mapping mapping = Mapping.VALUE;
@@ -54,11 +50,10 @@ public final class JoinKey implements Mutable {
 
     /**
      * Whether each key records the translation {@link #symbolKeyTranslations} derives, see
-     * {@link #isSymbolKeyTranslated}; {@code classes} and {@code translations} are scratch lists.
+     * {@link #isSymbolKeyTranslated}; {@code translations} is a scratch list.
      */
-    public static boolean areSymbolKeyTranslationsPlanned(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, IntList classes,
-                                                          IntList translations) {
-        symbolKeyTranslations(keys, master, slave, classes, translations);
+    public static boolean areSymbolKeyTranslationsPlanned(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, IntList translations) {
+        symbolKeyTranslations(keys, master, slave, translations);
         for (int k = 0, n = keys.size(); k < n; k++) {
             if (keys.getQuick(k).isSymbolKeyTranslated != (translations.getQuick(k) == 1)) {
                 return false;
@@ -82,11 +77,10 @@ public final class JoinKey implements Mutable {
 
     /**
      * Records on each key whether the join compares it by translated symbol key, see {@link #isSymbolKeyTranslated};
-     * {@code classes} and {@code translations} are scratch lists.
+     * {@code translations} is a scratch list.
      */
-    public static void planSymbolKeyTranslations(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, IntList classes,
-                                                 IntList translations) {
-        symbolKeyTranslations(keys, master, slave, classes, translations);
+    public static void planSymbolKeyTranslations(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, IntList translations) {
+        symbolKeyTranslations(keys, master, slave, translations);
         for (int k = 0, n = keys.size(); k < n; k++) {
             keys.getQuick(k).isSymbolKeyTranslated = translations.getQuick(k) == 1;
         }
@@ -95,109 +89,56 @@ public final class JoinKey implements Mutable {
     /**
      * Derives into {@code translations}, 1 at the position of each key the join compares by translated symbol key and
      * 0 elsewhere, which keys the key sinks write as INT symbol keys, as the generator lays the keys out: of the keys the
-     * join looks up, see {@link #getLookupKeyIndex}, each pairs two SYMBOL columns, with static symbol tables in
-     * {@code master} and {@code slave}, which the key sinks would write as text. The sinks write a key that shares a
-     * column with a VARCHAR key as VARCHAR, and a key whose columns share a symbol table, see
-     * {@link Mapping#SHARED_SYMBOL_TABLE}, as text when it shares a column with a key they write as text or VARCHAR.
-     * A column paired with two different partners keeps text, as do the keys that share a column with a key that
-     * keeps text, since the sinks write each column one way.
+     * join looks up, see {@link #getLookupKeyIndex}, each that pairs two SYMBOL columns with static symbol tables in
+     * {@code master} and {@code slave}, compared by value, see {@link Mapping#VALUE}, translates, unless a column pairs
+     * with two different partners, since a translation maps one column onto one partner, or the key shares a column
+     * with a key that does not translate, since the sinks write each column one way. The generator writes a key that
+     * shares a column with a VARCHAR key as VARCHAR and a key whose columns share a symbol table as text when it shares
+     * a column with a key written as text: either key shares a column with a key that does not translate, so the rule
+     * needs no such alignment.
      */
-    private static void symbolKeyTranslations(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, IntList classes,
-                                              IntList translations) {
+    private static void symbolKeyTranslations(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, IntList translations) {
         final int n = keys.size();
-        classes.setAll(n, KEY_OTHER);
         translations.setAll(n, 0);
-        final IntList setsText = translations;
         for (int k = 0; k < n; k++) {
             final JoinKey key = keys.getQuick(k);
-            if (key.lookupKeyIndex != -1) {
-                continue;
-            }
-            final int masterType = master.getColumnType(master.getColumnIndexById(key.masterColumnId));
-            final int slaveType = slave.getColumnType(slave.getColumnIndexById(key.slaveColumnId));
-            if (ColumnType.isVarchar(masterType) || ColumnType.isVarchar(slaveType)) {
-                classes.setQuick(k, KEY_VARCHAR);
-                setsText.setQuick(k, 1);
-            } else if (masterType == ColumnType.SYMBOL) {
-                if (key.mapping == Mapping.SHARED_SYMBOL_TABLE) {
-                    classes.setQuick(k, KEY_SHARED_SYMBOL);
-                } else {
-                    classes.setQuick(k, KEY_STRING);
-                    setsText.setQuick(k, 1);
+            if (key.lookupKeyIndex == -1 && key.mapping != Mapping.SHARED_SYMBOL_TABLE) {
+                final int masterIndex = master.getColumnIndexById(key.masterColumnId);
+                final int slaveIndex = slave.getColumnIndexById(key.slaveColumnId);
+                if (master.getColumnType(masterIndex) == ColumnType.SYMBOL && slave.getColumnType(slaveIndex) == ColumnType.SYMBOL
+                        && master.isSymbolTableStatic(masterIndex) && slave.isSymbolTableStatic(slaveIndex)) {
+                    translations.setQuick(k, 1);
                 }
-            } else if (ColumnType.isString(masterType) || ColumnType.isString(slaveType)) {
-                classes.setQuick(k, masterType == ColumnType.STRING ? KEY_STRING : KEY_OTHER);
-                setsText.setQuick(k, 1);
+            }
+        }
+        for (int k = 0; k < n; k++) {
+            if (translations.getQuick(k) == 1) {
+                final JoinKey key = keys.getQuick(k);
+                for (int j = k + 1; j < n; j++) {
+                    if (translations.getQuick(j) == 1) {
+                        final JoinKey other = keys.getQuick(j);
+                        if (other.slaveColumnId == key.slaveColumnId != (other.masterColumnId == key.masterColumnId)) {
+                            translations.setQuick(k, 0);
+                            translations.setQuick(j, 0);
+                        }
+                    }
+                }
             }
         }
         boolean isChanged = true;
         while (isChanged) {
             isChanged = false;
             for (int k = 0; k < n; k++) {
-                final int keyClass = classes.getQuick(k);
-                if (keyClass != KEY_STRING && keyClass != KEY_SHARED_SYMBOL || keys.getQuick(k).lookupKeyIndex != -1) {
-                    continue;
-                }
-                for (int j = 0; j < n; j++) {
-                    if (j == k || keys.getQuick(j).lookupKeyIndex != -1 || !sharesColumn(keys, j, k)) {
-                        continue;
-                    }
-                    if (classes.getQuick(j) == KEY_VARCHAR) {
-                        classes.setQuick(k, KEY_VARCHAR);
-                        setsText.setQuick(k, 1);
-                        isChanged = true;
-                        break;
-                    }
-                    if (keyClass == KEY_SHARED_SYMBOL && setsText.getQuick(j) == 1) {
-                        classes.setQuick(k, KEY_STRING);
-                        setsText.setQuick(k, 1);
-                        isChanged = true;
-                    }
-                }
-            }
-        }
-        for (int k = 0; k < n; k++) {
-            final JoinKey key = keys.getQuick(k);
-            boolean isTranslated = false;
-            if (classes.getQuick(k) == KEY_STRING && key.lookupKeyIndex == -1) {
-                final int masterIndex = master.getColumnIndexById(key.masterColumnId);
-                final int slaveIndex = slave.getColumnIndexById(key.slaveColumnId);
-                isTranslated = master.getColumnType(masterIndex) == ColumnType.SYMBOL && slave.getColumnType(slaveIndex) == ColumnType.SYMBOL
-                        && master.isSymbolTableStatic(masterIndex) && slave.isSymbolTableStatic(slaveIndex);
-            }
-            classes.setQuick(k, isTranslated ? 1 : 0);
-        }
-        for (int k = 0; k < n; k++) {
-            if (classes.getQuick(k) == 1) {
-                final JoinKey key = keys.getQuick(k);
-                for (int j = k + 1; j < n; j++) {
-                    if (classes.getQuick(j) == 1) {
-                        final JoinKey other = keys.getQuick(j);
-                        if (other.slaveColumnId == key.slaveColumnId != (other.masterColumnId == key.masterColumnId)) {
-                            classes.setQuick(k, 0);
-                            classes.setQuick(j, 0);
-                        }
-                    }
-                }
-            }
-        }
-        isChanged = true;
-        while (isChanged) {
-            isChanged = false;
-            for (int k = 0; k < n; k++) {
-                if (classes.getQuick(k) == 1) {
+                if (translations.getQuick(k) == 1) {
                     for (int j = 0; j < n; j++) {
-                        if (classes.getQuick(j) == 0 && keys.getQuick(j).lookupKeyIndex == -1 && sharesColumn(keys, j, k)) {
-                            classes.setQuick(k, 0);
+                        if (translations.getQuick(j) == 0 && keys.getQuick(j).lookupKeyIndex == -1 && sharesColumn(keys, j, k)) {
+                            translations.setQuick(k, 0);
                             isChanged = true;
                             break;
                         }
                     }
                 }
             }
-        }
-        for (int k = 0; k < n; k++) {
-            translations.setQuick(k, classes.getQuick(k));
         }
     }
 
