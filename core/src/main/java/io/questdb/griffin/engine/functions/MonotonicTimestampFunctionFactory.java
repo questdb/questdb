@@ -188,6 +188,15 @@ public interface MonotonicTimestampFunctionFactory {
     }
 
     /**
+     * An explicit origin can raise every input below it, even above the table's timestamp limit.
+     * A later shift must account for that value when proving order across a UNION.
+     */
+    static boolean mapFloorFromRange(Interval range, long origin) {
+        range.of(Numbers.LONG_NULL + 1, Math.max(range.getHi(), origin));
+        return true;
+    }
+
+    /**
      * Maps {@code range} through a floor, see {@link #mapTimestampRange}: a floor never exceeds its argument, and
      * returns NULL where its value would fall below the smallest timestamp, so its values start at {@code lo}, the
      * floor of the smallest argument other than NULL when the caller knows it, else the smallest timestamp.

@@ -97,10 +97,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         final int stride = CommonUtils.getStrideMultiple(unitStr, unitPos);
         final char unit = CommonUtils.getStrideUnit(unitStr, unitPos);
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(call.getDataType());
-        final long effectiveOffset = effectiveOrigin(
-                TimestampFloorFromFunctionFactory.floorOrigin(timestampDriver, arguments.constant(call.argumentAt(2)).getTimestamp(null), call.argumentAt(2).getDataType()),
-                constantOffset(arguments.constant(call.argumentAt(3)).getStrA(null), call.argumentAt(3).getPosition(), timestampDriver)
-        );
+        final long effectiveOffset = effectiveOrigin(call, arguments, timestampDriver);
         final CharSequence tz = arguments.constant(call.argumentAt(4)).getStrA(null);
         final TimeZoneRules tzRules = constantZoneRules(tz, call.argumentAt(4).getPosition(), timestampDriver);
         final long tzOffset = constantZoneOffset(tz, tzRules, timestampDriver);
@@ -221,8 +218,9 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
     }
 
     @Override
-    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
-        return MonotonicTimestampFunctionFactory.mapFloorRange(range, Numbers.LONG_NULL);
+    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) throws SqlException {
+        final long origin = effectiveOrigin(call, arguments, ColumnType.getTimestampDriver(call.getDataType()));
+        return MonotonicTimestampFunctionFactory.mapFloorFromRange(range, origin);
     }
 
     @Override
@@ -237,10 +235,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         final char unit = CommonUtils.getStrideUnit(unitStr, unitPos);
         final int type = call.getDataType();
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(type);
-        final long effectiveOffset = effectiveOrigin(
-                TimestampFloorFromFunctionFactory.floorOrigin(timestampDriver, arguments.constant(call.argumentAt(2)).getTimestamp(null), call.argumentAt(2).getDataType()),
-                constantOffset(arguments.constant(call.argumentAt(3)).getStrA(null), call.argumentAt(3).getPosition(), timestampDriver)
-        );
+        final long effectiveOffset = effectiveOrigin(call, arguments, timestampDriver);
         final CharSequence tz = arguments.constant(call.argumentAt(4)).getStrA(null);
         final TimeZoneRules tzRules = constantZoneRules(tz, call.argumentAt(4).getPosition(), timestampDriver);
         final int argumentType = call.argumentAt(1).getDataType();
@@ -488,6 +483,13 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             return offset != 0 ? offset : Numbers.LONG_NULL;
         }
         return from + offset;
+    }
+
+    private static long effectiveOrigin(FunctionExpression call, ConstantArguments arguments, TimestampDriver timestampDriver) throws SqlException {
+        return effectiveOrigin(
+                TimestampFloorFromFunctionFactory.floorOrigin(timestampDriver, arguments.constant(call.argumentAt(2)).getTimestamp(null), call.argumentAt(2).getDataType()),
+                constantOffset(arguments.constant(call.argumentAt(3)).getStrA(null), call.argumentAt(3).getPosition(), timestampDriver)
+        );
     }
 
     // Floors the timestamp on the local grid of a fixed time zone offset. A local time below the long range floors

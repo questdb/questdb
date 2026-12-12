@@ -111,8 +111,10 @@ public class TimestampFloorFromFunctionFactory implements FunctionFactory, Monot
     }
 
     @Override
-    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
-        return MonotonicTimestampFunctionFactory.mapFloorRange(range, Numbers.LONG_NULL);
+    public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) throws SqlException {
+        final TimestampDriver driver = ColumnType.getTimestampDriver(call.getDataType());
+        final long origin = floorOrigin(driver, arguments.constant(call.argumentAt(2)).getTimestamp(null), call.argumentAt(2).getDataType());
+        return MonotonicTimestampFunctionFactory.mapFloorFromRange(range, origin);
     }
 
     @Override

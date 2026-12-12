@@ -33,6 +33,7 @@ import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.jit.JitUtil;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import org.junit.Assert;
@@ -74,6 +75,38 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             2024-03-01T18:00:00.000000Z
             """;
     private static final String NO_DESIGNATED_TIMESTAMP_ERROR = "base query does not provide designated TIMESTAMP column";
+
+    @Test
+    public void testDateaddAfterFloorAboveTableRangeKeepsSort() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES (0L::TIMESTAMP_NS)");
+            drainWalQueue();
+            // The second branch clamps the epoch to the origin. Adding a second wraps only that row.
+            final ObjList<String> floors = new ObjList<>(
+                    "timestamp_floor('d', ts, 9_223_372_036_854_775_807L::TIMESTAMP_NS)",
+                    "timestamp_floor('d', ts, 9_223_372_036_854_775_807L::TIMESTAMP_NS, '00:00', NULL)",
+                    "timestamp_floor_utc('d', ts, 9_223_372_036_854_775_807L::TIMESTAMP_NS, '00:00', NULL)"
+            );
+            for (int i = 0; i < floors.size(); i++) {
+                final String floor = floors.getQuick(i);
+                assertQuery("""
+                        SELECT y::LONG v FROM (
+                            SELECT dateadd('s', 1, x) y FROM (
+                                SELECT ts x FROM t UNION ALL SELECT %s x FROM t
+                            ) ORDER BY y
+                        )
+                        """.formatted(floor))
+                        .noLeakCheck().inferRandomAccess().expectSize()
+                        .withPlanContaining("keys: [y]")
+                        .returns("""
+                                v
+                                -9223372035854775809
+                                1000000000
+                                """);
+            }
+        });
+    }
 
     @Test
     public void testAndOffsetWithSubQueryPredicateArg() throws Exception {
