@@ -165,6 +165,7 @@ public class ConstantExpressionTextTest {
             final Function f = FunctionInstantiator.constantFunction(c);
             final String label = describe(c);
 
+            Assert.assertEquals(label + " type", f.getType(), c.getDataType());
             Assert.assertEquals(label + " isNull", f.isNullConstant(), c.isNull());
             assertSameOutcome(label + " getBool", () -> f.getBool(null), c::getBool);
             assertSameOutcome(label + " getByte", () -> f.getByte(null), c::getByte);

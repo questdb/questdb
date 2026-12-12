@@ -1355,9 +1355,7 @@ final class WindowBinder implements Mutable {
                 final long digit = constant.getCharValue() - '0';
                 value = digit > -1 && digit < 10 ? digit : Numbers.LONG_NULL;
             } else {
-                try (Function function = FunctionInstantiator.constantFunction(constant)) {
-                    value = function.getLong(null);
-                }
+                value = constant.getLong();
             }
         } catch (UnsupportedOperationException | ImplicitCastException e) {
             throw SqlException.$(position, "integer expression expected");

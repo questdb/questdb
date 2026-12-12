@@ -2111,9 +2111,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     static void validateSubsampleCadenceSeed(BoundExpression expression, int position) throws SqlException {
         if (expression instanceof ConstantExpression constant) {
-            try (Function fn = FunctionInstantiator.constantFunction(constant)) {
-                SubsampleValidator.validateCadenceSeedOrThrow(fn, position);
-            }
+            SubsampleValidator.validateCadenceSeedOrThrow(constant, position);
             return;
         }
         if (ColumnType.isNull(expression.getDataType())) {
@@ -2129,9 +2127,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     static void validateSubsamplePositionTarget(BoundExpression expression, int position, boolean isCadence) throws SqlException {
         if (expression instanceof ConstantExpression constant) {
-            try (Function fn = FunctionInstantiator.constantFunction(constant)) {
-                SubsampleValidator.validatePositionTargetOrThrow(fn, position, isCadence);
-            }
+            SubsampleValidator.validatePositionTargetOrThrow(constant, position, isCadence);
             return;
         }
         if (!expression.isConstantOrRuntimeConstant()) {
@@ -2145,9 +2141,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     static void validateSubsampleSdtCompdev(BoundExpression expression, int position) throws SqlException {
         if (expression instanceof ConstantExpression constant) {
-            try (Function fn = FunctionInstantiator.constantFunction(constant)) {
-                SubsampleValidator.validateSdtCompdev(fn, position);
-            }
+            SubsampleValidator.validateSdtCompdev(constant, position);
             return;
         }
         throw SqlException.$(position, "SUBSAMPLE sdt requires a constant, non-negative finite compdev");

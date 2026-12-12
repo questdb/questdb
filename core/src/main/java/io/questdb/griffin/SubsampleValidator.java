@@ -25,9 +25,9 @@ package io.questdb.griffin;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.BindVariableService;
-import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.engine.functions.window.LttbFunctionFactory;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -61,22 +61,19 @@ public final class SubsampleValidator {
     }
 
     /**
-     * Borrows the function; a NULL seed selects random cadence.
+     * Validates a constant seed; a NULL seed selects random cadence.
      */
-    public static void validateCadenceSeedOrThrow(Function function, int position) throws SqlException {
-        if (ColumnType.isNull(function.getType())) {
+    public static void validateCadenceSeedOrThrow(ConstantExpression seed, int position) throws SqlException {
+        if (ColumnType.isNull(seed.getDataType())) {
             return;
         }
-        final boolean isConstant = function.isConstant();
-        if (!isConstant && !function.isRuntimeConstant()) {
-            throw SqlException.$(position, "seed must be a constant, bind variable, or NULL");
+        if (!isIntegerTag(ColumnType.tagOf(seed.getDataType()))) {
+            throw SqlException.$(position, "integer or NULL expected for seed");
         }
-        if (isConstant) {
-            final int tag = ColumnType.tagOf(function.getType());
-            if (tag != ColumnType.INT && tag != ColumnType.LONG && tag != ColumnType.SHORT && tag != ColumnType.BYTE) {
-                throw SqlException.$(position, "integer or NULL expected for seed");
-            }
-        }
+    }
+
+    private static boolean isIntegerTag(int tag) {
+        return tag == ColumnType.INT || tag == ColumnType.LONG || tag == ColumnType.SHORT || tag == ColumnType.BYTE;
     }
 
     private static boolean isUndefinedBindVariable(CharSequence token, BindVariableService bindVariableService) {
@@ -90,15 +87,15 @@ public final class SubsampleValidator {
         }
     }
 
-    private static void validateStride(Function targetFunc, int targetType, int position) throws SqlException {
+    private static void validateStride(ConstantExpression target, int targetTag, int position) throws SqlException {
         final long value;
-        if (targetType == ColumnType.LONG) {
-            value = targetFunc.getLong(null);
+        if (targetTag == ColumnType.LONG) {
+            value = target.getLong();
             if (value == Numbers.LONG_NULL) {
                 throw SqlException.$(position, "stride must be set");
             }
         } else {
-            final int intValue = targetFunc.getInt(null);
+            final int intValue = target.getInt();
             if (intValue == Numbers.INT_NULL) {
                 throw SqlException.$(position, "stride must be set");
             }
@@ -112,15 +109,15 @@ public final class SubsampleValidator {
         }
     }
 
-    private static void validateTargetPoints(Function targetFunc, int targetType, int position) throws SqlException {
+    private static void validateTargetPoints(ConstantExpression target, int targetTag, int position) throws SqlException {
         final long value;
-        if (targetType == ColumnType.LONG) {
-            value = targetFunc.getLong(null);
+        if (targetTag == ColumnType.LONG) {
+            value = target.getLong();
             if (value == Numbers.LONG_NULL) {
                 throw SqlException.$(position, "target point count must be set");
             }
         } else {
-            final int intValue = targetFunc.getInt(null);
+            final int intValue = target.getInt();
             if (intValue == Numbers.INT_NULL) {
                 throw SqlException.$(position, "target point count must be set");
             }
@@ -152,43 +149,30 @@ public final class SubsampleValidator {
     }
 
     /**
-     * Borrows the function; runtime values are validated by the window function at each execution.
+     * Validates a constant stride or target point count; the window function validates a bind variable at each
+     * execution.
      */
-    public static void validatePositionTargetOrThrow(Function function, int position, boolean isCadence) throws SqlException {
-        final boolean isConstant = function.isConstant();
-        if (!isConstant && !function.isRuntimeConstant()) {
-            throw SqlException.$(position, isCadence ? "stride" : "target point count")
-                    .put(" must be a constant or bind variable");
+    public static void validatePositionTargetOrThrow(ConstantExpression target, int position, boolean isCadence) throws SqlException {
+        if (ColumnType.isNull(target.getDataType())) {
+            throw SqlException.$(position, isCadence ? "stride must be set" : "target point count must be set");
         }
-        if (isConstant) {
-            if (ColumnType.isNull(function.getType())) {
-                throw SqlException.$(position, isCadence ? "stride must be set" : "target point count must be set");
-            }
-            final int tag = ColumnType.tagOf(function.getType());
-            if (tag != ColumnType.INT && tag != ColumnType.LONG && tag != ColumnType.SHORT && tag != ColumnType.BYTE) {
-                throw SqlException.$(position, isCadence ? "integer expected for stride" : "integer expected for target point count");
-            }
-            if (isCadence) {
-                validateStride(function, tag, position);
-            } else {
-                validateTargetPoints(function, tag, position);
-            }
+        final int tag = ColumnType.tagOf(target.getDataType());
+        if (!isIntegerTag(tag)) {
+            throw SqlException.$(position, isCadence ? "integer expected for stride" : "integer expected for target point count");
+        }
+        if (isCadence) {
+            validateStride(target, tag, position);
+        } else {
+            validateTargetPoints(target, tag, position);
         }
     }
 
-    /**
-     * Borrows the function and retains no executable state.
-     */
-    public static void validateSdtCompdev(Function function, int position) throws SqlException {
-        if (function.isConstant()) {
-            final int tag = ColumnType.tagOf(function.getType());
-            if (tag == ColumnType.DOUBLE || tag == ColumnType.FLOAT
-                    || tag == ColumnType.INT || tag == ColumnType.LONG
-                    || tag == ColumnType.SHORT || tag == ColumnType.BYTE) {
-                final double compdev = function.getDouble(null);
-                if (compdev >= 0 && Numbers.isFinite(compdev)) {
-                    return;
-                }
+    public static void validateSdtCompdev(ConstantExpression compdev, int position) throws SqlException {
+        final int tag = ColumnType.tagOf(compdev.getDataType());
+        if (tag == ColumnType.DOUBLE || tag == ColumnType.FLOAT || isIntegerTag(tag)) {
+            final double value = compdev.getDouble();
+            if (value >= 0 && Numbers.isFinite(value)) {
+                return;
             }
         }
         throw SqlException.$(position, "SUBSAMPLE sdt requires a constant, non-negative finite compdev");
