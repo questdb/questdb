@@ -350,11 +350,11 @@ public class IntervalFunctionFactory implements FunctionFactory {
             long hi = timestampDriver.from(hiFunc.getTimestamp(null), rightFunctionType);
             if (lo == Numbers.LONG_NULL || hi == Numbers.LONG_NULL) {
                 interval.of(Interval.NULL.getLo(), Interval.NULL.getHi());
-            }
-            if (lo > hi) {
+            } else if (lo > hi) {
                 throw SqlException.position(position).put("invalid interval boundaries");
+            } else {
+                interval.of(lo, hi);
             }
-            interval.of(lo, hi);
         }
 
         @Override

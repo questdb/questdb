@@ -147,6 +147,33 @@ public class IntervalFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntervalBindVariableNullBound() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[][] bounds = {{null, "2000-01-04T01:00:00.000Z"}, {"2000-01-03T01:00:00.000Z", null}, {null, null}};
+            for (String[] bound : bounds) {
+                bindVariableService.clear();
+                bindVariableService.setStr("lo", bound[0]);
+                bindVariableService.setStr("hi", bound[1]);
+                // a NULL bound makes the interval NULL, as it does for constant bounds
+                for (String sql : new String[]{
+                        "select interval(:lo, :hi)",
+                        "select interval(:lo::timestamp_ns, :hi::timestamp)",
+                        "select interval(" + (bound[0] == null ? "null" : "'" + bound[0] + "'") + "::timestamp, "
+                                + (bound[1] == null ? "null" : "'" + bound[1] + "'") + "::timestamp)"
+                }) {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    interval
+                                    
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testIntervalDateConstants() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("""
