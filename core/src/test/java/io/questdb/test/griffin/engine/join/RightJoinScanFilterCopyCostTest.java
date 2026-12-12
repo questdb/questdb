@@ -42,7 +42,6 @@ import io.questdb.jit.JitUtil;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
@@ -1633,12 +1632,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     // Compile failure inside RESCANNED pushdown extraction frees factory cleanly with zero leak.
                     final String badSql = "SELECT sub.id, b.k FROM (SELECT * FROM read_parquet('pq_src.parquet') WHERE v = no_such_func(1)) sub"
                             + " RIGHT JOIN pq_right b ON sub.v > b.v WHERE sub.id > 0";
-                    try {
-                        printSql(badSql);
-                        Assert.fail("Expected SqlException");
-                    } catch (SqlException e) {
-                        Assert.assertTrue(e.getMessage(), e.getMessage().contains("unknown function name"));
-                    }
+                    assertException(badSql, badSql.indexOf("no_such_func"), "unknown function name");
                 }
             } finally {
                 bindVariableService.clear();
@@ -2394,12 +2388,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         + " AND a.sym IN (SELECT a2.sym FROM a a2 RIGHT JOIN b b2 ON a2.id = b2.k WHERE "
                         + innerWhere + " AND a2.s ~ '[')"
                         + " AND " + outerRight;
-                try {
-                    Misc.free(compiler.compile(innerThrows, sqlExecutionContext).getRecordCursorFactory());
-                    Assert.fail("Expected SqlException from invalid inner regex");
-                } catch (SqlException expected) {
-                    Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("Unclosed character class"));
-                }
+                assertQuery(innerThrows)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .fails(innerThrows.indexOf("'['") + 1, "Unclosed character class");
                 Assert.assertTrue(compiler.getScanFilterScratchCapacityForTesting() <= 256);
                 compiler.clear();
                 Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
@@ -2409,12 +2401,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 final String outerThrowsRightDeep = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE "
                         + "a.v > 0 AND (md5(a.s) IS NOT NULL AND (a.sym IN (SELECT a2.sym FROM a a2 RIGHT JOIN b b2 ON a2.id = b2.k WHERE " + innerWhere + ")"
                         + " AND (" + buildRightDeepAnd("a.v > -", 1, 30) + " AND a.s ~ '[')))";
-                try {
-                    Misc.free(compiler.compile(outerThrowsRightDeep, sqlExecutionContext).getRecordCursorFactory());
-                    Assert.fail("Expected SqlException from invalid outer regex");
-                } catch (SqlException expected) {
-                    Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("Unclosed character class"));
-                }
+                assertQuery(outerThrowsRightDeep)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .fails(outerThrowsRightDeep.indexOf("'['") + 1, "Unclosed character class");
                 Assert.assertTrue(compiler.getScanFilterScratchCapacityForTesting() <= 256);
                 compiler.clear();
                 Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
@@ -2423,26 +2413,23 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 // when its right sibling fails compilation: catch must skip freeing the sentinel.
                 final String prunedThenThrows = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
                         + " WHERE md5(a.s) IS NOT NULL AND a.s ~ '['";
-                try {
-                    Misc.free(compiler.compile(prunedThenThrows, sqlExecutionContext).getRecordCursorFactory());
-                    Assert.fail("Expected SqlException from invalid regex after pruned md5");
-                } catch (SqlException expected) {
-                    Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("Unclosed character class"));
-                }
+                assertQuery(prunedThenThrows)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .fails(prunedThenThrows.indexOf("'['") + 1, "Unclosed character class");
                 Assert.assertTrue(compiler.getScanFilterScratchCapacityForTesting() <= 256);
                 compiler.clear();
                 Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
 
                 // Verify compiler still produces exact results immediately after repeated compile failures.
-                try (RecordCursorFactory factory = compiler.compile(reentrantOk, sqlExecutionContext).getRecordCursorFactory()) {
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        int rows = 0;
-                        while (cursor.hasNext()) {
-                            rows++;
-                        }
-                        Assert.assertEquals(2, rows);
-                    }
-                }
+                assertQuery(reentrantOk)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk
+                                1\t1
+                                2\t2
+                                """);
                 compiler.clear();
                 Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
                 Assert.assertTrue(compiler.getScanFilterScratchCapacityForTesting() <= 256);

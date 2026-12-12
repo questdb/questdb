@@ -367,7 +367,11 @@ public class ParallelFilterTest extends AbstractCairoTest {
                     final String fwdQuery = "SELECT v FROM x WHERE ts in '2024-01-01' AND v % 7 = 0";
                     final String offsetQuery = "SELECT v FROM x WHERE ts in '2024-01-01' AND v % 7 = 0 LIMIT 25, 75";
                     final String bwdQuery = "SELECT v FROM x WHERE ts in '2024-01-01' AND v % 7 = 0 LIMIT -50";
-                    assertPlanContains(compiler, sqlExecutionContext, fwdQuery, "Async");
+                    assertQuery(fwdQuery)
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Async");
 
                     final StringSink fwdOracle = new StringSink();
                     final StringSink offsetOracle = new StringSink();
@@ -1073,7 +1077,11 @@ public class ParallelFilterTest extends AbstractCairoTest {
 
                     // 1. Plain Async Filter (generateFilter0) with regex + touch()
                     final String regexTouchSql = "SELECT id, s FROM t WHERE s ~ 'a' AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "'";
-                    assertPlanContains(compiler, sqlExecutionContext, regexTouchSql, "Async Filter workers: 4");
+                    assertQuery(regexTouchSql)
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Async Filter workers: 4");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, regexTouchSql, 5_000L, expectedSum5k);
                     assertRowCountAndIdSum(
                             compiler,
@@ -1085,7 +1093,11 @@ public class ParallelFilterTest extends AbstractCairoTest {
 
                     // 2. Plain Async Filter (generateFilter0) without regex (TouchTableFunc itself is non-thread-safe)
                     final String idTouchSql = "SELECT id FROM t WHERE id > 0 AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "'";
-                    assertPlanContains(compiler, sqlExecutionContext, idTouchSql, "Async Filter workers: 4");
+                    assertQuery(idTouchSql)
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Async Filter workers: 4");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, idTouchSql, 5_000L, expectedSum5k);
 
                     // 3. Filter stealing into AsyncGroupByNotKeyed
@@ -1116,8 +1128,11 @@ public class ParallelFilterTest extends AbstractCairoTest {
 
                     // 5. Covering-index residual filter (compileFilter -> wrapCoveringWithFilter)
                     final String coveringEqSql = "SELECT id, sym FROM tcov WHERE sym = 'k1' AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "'";
-                    assertPlanContains(compiler, sqlExecutionContext, coveringEqSql, "Async Filter workers: 4");
-                    assertPlanContains(compiler, sqlExecutionContext, coveringEqSql, "CoveringIndex on: sym");
+                    assertQuery(coveringEqSql)
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Async Filter workers: 4", "CoveringIndex on: sym");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, coveringEqSql, 2_500L, expectedOddSum2500);
                     assertRowCountAndIdSum(
                             compiler,
@@ -1129,8 +1144,11 @@ public class ParallelFilterTest extends AbstractCairoTest {
 
                     // 6. Adaptive symbol pattern + covering index (tryGenerateAdaptiveSymbolPattern -> wrapAdaptiveSymbolPatternWithFilter)
                     final String adaptivePatternSql = "SELECT id, sym FROM tcov WHERE sym ~ 'k' AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "'";
-                    assertPlanContains(compiler, sqlExecutionContext, adaptivePatternSql, "Async Filter workers: 4");
-                    assertPlanContains(compiler, sqlExecutionContext, adaptivePatternSql, "AdaptiveSymbolPattern");
+                    assertQuery(adaptivePatternSql)
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Async Filter workers: 4", "AdaptiveSymbolPattern");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, adaptivePatternSql, 5_000L, expectedSum5k);
                     assertRowCountAndIdSum(
                             compiler,
@@ -1142,7 +1160,11 @@ public class ParallelFilterTest extends AbstractCairoTest {
 
                     // 7. 3+ argument functions (node.args in processNodeQueryModels): coalesce and CASE
                     final String coalesceSql = "SELECT id FROM t WHERE s ~ 'a' AND coalesce(null, null, touch(SELECT * FROM c WHERE ts IN '2024-01-01')) = '" + singleDayTouch + "'";
-                    assertPlanContains(compiler, sqlExecutionContext, coalesceSql, "Async Filter workers: 4");
+                    assertQuery(coalesceSql)
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Async Filter workers: 4");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, coalesceSql, 5_000L, expectedSum5k);
                     assertRowCountAndIdSum(
                             compiler,
@@ -1153,31 +1175,34 @@ public class ParallelFilterTest extends AbstractCairoTest {
                     );
 
                     final String caseSql = "SELECT id FROM t WHERE s ~ 'a' AND CASE WHEN id > 0 THEN touch(SELECT * FROM c WHERE ts IN '2024-01-01') ELSE '' END = '" + singleDayTouch + "'";
-                    assertPlanContains(compiler, sqlExecutionContext, caseSql, "Async Filter workers: 4");
+                    assertQuery(caseSql)
+                            .withEngine(engine)
+                            .withContext(sqlExecutionContext)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Async Filter workers: 4");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, caseSql, 5_000L, expectedSum5k);
 
                     // 8. RIGHT JOIN with pruned SCAN_FILTER_COPY_DIRECT alongside touch()
                     final String rightJoinPrunedSql = "SELECT count(), sum(a.id) FROM (SELECT * FROM t WHERE touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "') a RIGHT JOIN b ON a.id = b.id WHERE a.s ~ 'a'";
-                    assertPlanContains(compiler, sqlExecutionContext, rightJoinPrunedSql, "Async Filter workers: 4");
-                    assertPlanContains(compiler, sqlExecutionContext, rightJoinPrunedSql, "Filter filter: a.s ~ a");
                     assertQuery(rightJoinPrunedSql)
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
+                            .withPlanContaining("Async Filter workers: 4", "Filter filter: a.s ~ a")
                             .returns("count\tsum\n5000\t12502500\n");
 
                     // 9. RIGHT JOIN with conditional scan filter over a bind variable (generateConditionalFilterOverFactory)
                     final String condScanSql = "SELECT a.id, b.id bid FROM (SELECT * FROM t) a RIGHT JOIN b ON a.id = b.id WHERE a.id = $1";
                     sqlExecutionContext.getBindVariableService().clear();
                     sqlExecutionContext.getBindVariableService().setInt(0, 42);
-                    assertPlanContains(compiler, sqlExecutionContext, condScanSql, "Conditional Filter");
                     assertQuery(condScanSql)
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
                             .noRandomAccess()
+                            .withPlanContaining("Conditional Filter")
                             .returns("id\tbid\n42\t42\n");
                     sqlExecutionContext.getBindVariableService().setInt(0, Numbers.INT_NULL);
                     assertQuery(condScanSql)
@@ -1195,18 +1220,6 @@ public class ParallelFilterTest extends AbstractCairoTest {
     @Test
     public void testVarcharBindVariable() throws Exception {
         testStrBindVariable("VARCHAR", SqlJitMode.JIT_MODE_ENABLED);
-    }
-
-    private static void assertPlanContains(SqlCompiler compiler, SqlExecutionContext ctx, String sql, String fragment) throws Exception {
-        final StringSink sink = new StringSink();
-        try (RecordCursorFactory factory = compiler.compile("EXPLAIN " + sql, ctx).getRecordCursorFactory();
-             RecordCursor cursor = factory.getCursor(ctx)) {
-            final Record record = cursor.getRecord();
-            while (cursor.hasNext()) {
-                sink.put(record.getStrA(0)).put('\n');
-            }
-        }
-        TestUtils.assertContains(sink, fragment);
     }
 
     private static void assertRowCountAndIdSum(
