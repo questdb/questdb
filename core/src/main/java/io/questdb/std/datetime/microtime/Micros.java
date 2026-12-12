@@ -64,6 +64,7 @@ public final class Micros {
     private static final long YEAR_MICROS_LEAP = 366 * DAY_MICROS;
     public static final int EPOCH_YEAR_0 = getYear(0);
     // the year of the smallest non-NULL value, whose start lies below the long range
+    private static final int MAX_YEAR = getYear(Long.MAX_VALUE);
     private static final int MIN_YEAR = getYear(Long.MIN_VALUE + 1);
     private static final long MIN_YEAR_END = yearMicros(MIN_YEAR + 1, CommonUtils.isLeapYear(MIN_YEAR + 1));
     // the Monday before the epoch, where the week grid starts
@@ -169,6 +170,26 @@ public final class Micros {
                 + monthOfYearMicros(m, leap2)
                 + (d - 1) * DAY_MICROS
                 + getTimeMicros(micros);
+    }
+
+    /**
+     * Returns the value at {@code position} from the start of {@code year}: NULL when it lies below the smallest
+     * non-NULL value, and the largest value when it lies above it. The start of the first year of the range lies
+     * below the long range, so there the value counts back from the end of the year.
+     */
+    public static long atYearPosition(int year, boolean leap, long position) {
+        if (year <= MIN_YEAR) {
+            if (year < MIN_YEAR) {
+                return Numbers.LONG_NULL;
+            }
+            final long back = yearLength(leap) - position;
+            return back > 0 ? CommonUtils.floorWithRemainder(MIN_YEAR_END, back) : MIN_YEAR_END - back;
+        }
+        if (year > MAX_YEAR) {
+            return Long.MAX_VALUE;
+        }
+        final long yearStart = yearMicros(year, leap);
+        return position < 0 ? CommonUtils.floorWithRemainder(yearStart, -position) : CommonUtils.ceilWithStep(yearStart, position);
     }
 
     public static long ceilDD(long micros) {
@@ -592,9 +613,7 @@ public final class Micros {
     }
 
     public static int getDayOfMonth(long micros, int year, int month, boolean leap) {
-        long yearMicros = yearMicros(year, leap);
-        yearMicros += monthOfYearMicros(month, leap);
-        return (int) ((micros - yearMicros) / DAY_MICROS) + 1;
+        return (int) ((yearPosition(micros, year, leap) - monthOfYearMicros(month, leap)) / DAY_MICROS) + 1;
     }
 
     public static int getDayOfTheWeekOfEndOfYear(int year) {
@@ -603,37 +622,17 @@ public final class Micros {
 
     public static int getDayOfWeek(long micros) {
         // 1970-01-01 is Thursday.
-        long d;
-        if (micros > -1) {
-            d = micros / DAY_MICROS;
-        } else {
-            d = (micros - (DAY_MICROS - 1)) / DAY_MICROS;
-            if (d < -3) {
-                return 7 + (int) ((d + 4) % 7);
-            }
-        }
-        return 1 + (int) ((d + 3) % 7);
+        return 1 + (int) Math.floorMod(Math.floorDiv(micros, DAY_MICROS) + 3, 7);
     }
 
     public static int getDayOfWeekSundayFirst(long micros) {
         // 1970-01-01 is Thursday.
-        long d;
-        if (micros > -1) {
-            d = micros / DAY_MICROS;
-        } else {
-            d = (micros - (DAY_MICROS - 1)) / DAY_MICROS;
-            if (d < -4) {
-                return 7 + (int) ((d + 5) % 7);
-            }
-        }
-        return 1 + (int) ((d + 4) % 7);
+        return 1 + (int) Math.floorMod(Math.floorDiv(micros, DAY_MICROS) + 4, 7);
     }
 
     public static int getDayOfYear(long micros) {
-        int year = getYear(micros);
-        boolean leap = CommonUtils.isLeapYear(year);
-        long yearStart = yearMicros(year, leap);
-        return (int) ((micros - yearStart) / DAY_MICROS) + 1;
+        final int year = getYear(micros);
+        return (int) (yearPosition(micros, year, CommonUtils.isLeapYear(year)) / DAY_MICROS) + 1;
     }
 
     public static long getDaysBetween(long a, long b) {
@@ -649,10 +648,7 @@ public final class Micros {
     }
 
     public static int getDoy(long micros) {
-        final int year = getYear(micros);
-        final boolean leap = CommonUtils.isLeapYear(year);
-        final long yearStart = yearMicros(year, leap);
-        return (int) ((micros - yearStart) / DAY_MICROS) + 1;
+        return getDayOfYear(micros);
     }
 
     public static int getHourOfDay(long micros) {
@@ -750,7 +746,7 @@ public final class Micros {
      * @return month of year
      */
     public static int getMonthOfYear(long micros, int year, boolean leap) {
-        return monthOfYearPosition(micros - yearMicros(year, leap), leap);
+        return monthOfYearPosition(yearPosition(micros, year, leap), leap);
     }
 
     public static long getMonthsBetween(long a, long b) {
@@ -872,35 +868,16 @@ public final class Micros {
     }
 
     public static int getYear(long micros) {
-        // Initial year estimate relative to 1970
-        // Use a reasonable approximation of days per year to avoid overflow
-        // 365.25 days per year approximation
-        int yearsSinceEpoch = (int) (micros / AVG_YEAR_MICROS);
-        int yearEstimate = 1970 + yearsSinceEpoch;
-
-        // Handle negative years appropriately
-        if (micros < 0 && yearEstimate >= 1970) {
-            yearEstimate = 1969;
-        }
-
-        // Calculate year start
-        boolean leap = CommonUtils.isLeapYear(yearEstimate);
-        long yearStart = yearMicros(yearEstimate, leap);
-
-        // Check if we need to adjust
-        long diff = micros - yearStart;
-
+        // The floor of the count of average years since 1970 is within a year of the calendar year. The start of
+        // the estimated year may lie outside the long range, so it wraps, and the difference from it wraps back.
+        int yearEstimate = 1970 + (int) Math.floorDiv(micros, AVG_YEAR_MICROS);
+        final boolean leap = CommonUtils.isLeapYear(yearEstimate);
+        final long diff = micros - wrappedYearStart(yearEstimate, leap);
         if (diff < 0) {
-            // We're in the previous year
             yearEstimate--;
-        } else {
-            // Check if we're in the next year
-            long yearLength = leap ? YEAR_MICROS_LEAP : YEAR_MICROS_NONLEAP;
-            if (diff >= yearLength) {
-                yearEstimate++;
-            }
+        } else if (diff >= (leap ? YEAR_MICROS_LEAP : YEAR_MICROS_NONLEAP)) {
+            yearEstimate++;
         }
-
         return yearEstimate;
     }
 
@@ -990,7 +967,7 @@ public final class Micros {
     }
 
     public static long toMicros(int y, boolean leap, int m, int d, int h, int mi) {
-        return yearMicros(y, leap) + monthOfYearMicros(m, leap) + (d - 1) * DAY_MICROS + h * HOUR_MICROS + mi * MINUTE_MICROS;
+        return calendarYearStart(y, leap) + monthOfYearMicros(m, leap) + (d - 1) * DAY_MICROS + h * HOUR_MICROS + mi * MINUTE_MICROS;
     }
 
     public static long toMicros(
@@ -1005,8 +982,7 @@ public final class Micros {
             int micros
     ) {
         int minDay = Math.min(day, CommonUtils.getDaysPerMonth(month, leap)) - 1;
-        return yearMicros(y, leap)
-                + monthOfYearMicros(month, leap)
+        return calendarYearStart(y, leap) + monthOfYearMicros(month, leap)
                 + minDay * DAY_MICROS
                 + hour * HOUR_MICROS
                 + min * MINUTE_MICROS
@@ -1022,12 +998,12 @@ public final class Micros {
             int day
     ) {
         int maxDay = Math.min(day, CommonUtils.getDaysPerMonth(month, leap)) - 1;
-        return yearMicros(y, leap) + monthOfYearMicros(month, leap) + maxDay * DAY_MICROS;
+        return calendarYearStart(y, leap) + monthOfYearMicros(month, leap) + maxDay * DAY_MICROS;
     }
 
     public static long toMicros(int y, int m, int d) {
         boolean l = CommonUtils.isLeapYear(y);
-        return yearMicros(y, l) + monthOfYearMicros(m, l) + (d - 1) * DAY_MICROS;
+        return calendarYearStart(y, l) + monthOfYearMicros(m, l) + (d - 1) * DAY_MICROS;
     }
 
     public static String toString(long micros) {
@@ -1103,18 +1079,8 @@ public final class Micros {
      * @return epoch offset in micros.
      */
     public static long yearMicros(int year, boolean leap) {
-        int leapYears = year / 100;
-        if (year < 0) {
-            leapYears = ((year + 3) >> 2) - leapYears + ((leapYears + 3) >> 2) - 1;
-        } else {
-            leapYears = (year >> 2) - leapYears + (leapYears >> 2);
-            if (leap) {
-                leapYears--;
-            }
-        }
-
-        long days = year * 365L + (leapYears - DAYS_0000_TO_1970);
-        long micros = days * DAY_MICROS;
+        final long days = yearDays(year, leap);
+        final long micros = days * DAY_MICROS;
         if (days < 0 & micros > 0) {
             return Long.MIN_VALUE;
         }
@@ -1196,9 +1162,12 @@ public final class Micros {
         return leap ? YEAR_MICROS_LEAP : YEAR_MICROS_NONLEAP;
     }
 
-    // Returns the position of the value in its year. The start of MIN_YEAR lies below the long range, so there
-    // the position counts back from the end of the year.
-    private static long yearPosition(long micros, int year, boolean leap) {
+    /**
+     * Returns the position of the value from the start of {@code year}, which must be its year or a neighbouring one.
+     * The start of the first year of the range lies below the long range, so there the position counts back from
+     * the end of the year.
+     */
+    public static long yearPosition(long micros, int year, boolean leap) {
         return year != MIN_YEAR ? micros - yearMicros(year, leap) : micros - MIN_YEAR_END + yearLength(leap);
     }
 
@@ -1216,5 +1185,31 @@ public final class Micros {
             maxSum += CommonUtils.getDaysPerMonth(i + 1, true) * DAY_MICROS;
             MAX_MONTH_OF_YEAR_MICROS[i + 1] = maxSum;
         }
+    }
+
+    // Returns the start of the year for the toMicros() family. The start of the first year of the range lies below the
+    // long range, so it wraps, and the sum with an offset that lands in the range wraps back to the exact value.
+    private static long calendarYearStart(int year, boolean leap) {
+        return year != MIN_YEAR ? yearMicros(year, leap) : wrappedYearStart(year, leap);
+    }
+
+    // Returns the start of the year, wrapped when it lies outside the long range.
+    private static long wrappedYearStart(int year, boolean leap) {
+        return yearDays(year, leap) * DAY_MICROS;
+    }
+
+    // Returns the count of days from 1970-01-01 to the start of the year.
+    private static long yearDays(int year, boolean leap) {
+        int leapYears = year / 100;
+        if (year < 0) {
+            leapYears = ((year + 3) >> 2) - leapYears + ((leapYears + 3) >> 2) - 1;
+        } else {
+            leapYears = (year >> 2) - leapYears + (leapYears >> 2);
+            if (leap) {
+                leapYears--;
+            }
+        }
+
+        return year * 365L + (leapYears - DAYS_0000_TO_1970);
     }
 }

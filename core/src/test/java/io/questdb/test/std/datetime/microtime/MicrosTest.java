@@ -34,12 +34,20 @@ import io.questdb.std.datetime.DateLocale;
 import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.MicrosFormatCompiler;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.TextStyle;
+import java.time.temporal.IsoFields;
+import java.util.Locale;
 
 import static io.questdb.cairo.PartitionBy.getPartitionDirFormatMethod;
 import static io.questdb.std.datetime.DateLocaleFactory.EN_LOCALE;
@@ -228,6 +236,67 @@ public class MicrosTest {
                         MicrosFormatUtils.parseTimestamp("2017-07-24T23:45:51.045Z")
                 )
         );
+    }
+
+    @Test
+    public void testFirstYearOfRange() throws NumericException {
+        final DateFormat fields = new MicrosFormatCompiler().compile("yyyy-MM-dd HH:mm:ss.SSSUUU EE D ww YYYY");
+        final StringSink sink = new StringSink();
+        final long first = Long.MIN_VALUE + 1;
+        final long firstDayEnd = first + Micros.DAY_MICROS - 1 - Math.floorMod(first, Micros.DAY_MICROS);
+        int dayCount = 0;
+        for (long dayEnd = firstDayEnd; ldt(dayEnd).getYear() == -290308; dayEnd += Micros.DAY_MICROS) {
+            final long dayStart = dayEnd - Micros.DAY_MICROS + 1;
+            final long[] values = dayEnd == firstDayEnd
+                    ? new long[]{first, first + 1, dayEnd}
+                    : new long[]{dayStart, dayStart + 47_849_123_456_789L / 1000, dayEnd};
+            for (long value : values) {
+                final LocalDateTime expected = ldt(value);
+                final int year = expected.getYear();
+                final boolean leap = CommonUtils.isLeapYear(year);
+                final String message = expected.toString();
+                Assert.assertEquals(message, -290308, year);
+                Assert.assertEquals(message, year, Micros.getYear(value));
+                Assert.assertEquals(message, expected.getMonthValue(), Micros.getMonthOfYear(value));
+                Assert.assertEquals(message, expected.getMonthValue(), Micros.getMonthOfYear(value, year, leap));
+                Assert.assertEquals(message, expected.getDayOfMonth(), Micros.getDayOfMonth(value, year, expected.getMonthValue(), leap));
+                Assert.assertEquals(message, expected.getDayOfYear(), Micros.getDayOfYear(value));
+                Assert.assertEquals(message, expected.getDayOfYear(), Micros.getDoy(value));
+                Assert.assertEquals(message, expected.getDayOfWeek().getValue(), Micros.getDayOfWeek(value));
+                Assert.assertEquals(message, expected.getDayOfWeek().getValue() % 7 + 1, Micros.getDayOfWeekSundayFirst(value));
+                Assert.assertEquals(message, expected.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR), Micros.getWeek(value));
+                Assert.assertEquals(message, expected.get(IsoFields.WEEK_BASED_YEAR), Micros.getIsoYear(value));
+                Assert.assertEquals(message, value, Micros.toMicros(year, leap, expected.getDayOfMonth(), expected.getMonthValue(), expected.getHour(),
+                        expected.getMinute(), expected.getSecond(), expected.getNano() / 1_000_000, expected.getNano() / 1000 % 1000));
+                sink.clear();
+                fields.format(value, EN_LOCALE, "Z", sink);
+                TestUtils.assertEquals(String.format("%d-%02d-%02d %02d:%02d:%02d.%06d %s %d %02d %d", year, expected.getMonthValue(),
+                        expected.getDayOfMonth(), expected.getHour(), expected.getMinute(), expected.getSecond(), expected.getNano() / 1000,
+                        expected.getDayOfWeek().getDisplayName(TextStyle.FULL, Locale.ENGLISH), expected.getDayOfYear(),
+                        expected.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR), expected.get(IsoFields.WEEK_BASED_YEAR)), sink);
+                sink.clear();
+                MicrosFormatUtils.appendDateTimeUSec(sink, value);
+                TestUtils.assertEquals(String.format("%d-%02d-%02dT%02d:%02d:%02d.%06dZ", year, expected.getMonthValue(), expected.getDayOfMonth(),
+                        expected.getHour(), expected.getMinute(), expected.getSecond(), expected.getNano() / 1000), sink);
+            }
+            dayCount++;
+        }
+        Assert.assertEquals(11, dayCount);
+        Assert.assertEquals(first, Micros.toMicros(-290308, CommonUtils.isLeapYear(-290308), 21, 12, 19, 59, 5, 224, 193));
+        final LocalDateTime firstTime = ldt(Long.MIN_VALUE + 1);
+        final boolean isFirstLeap = CommonUtils.isLeapYear(firstTime.getYear());
+        final long firstPosition = (firstTime.getDayOfYear() - 1) * Micros.DAY_MICROS + firstTime.toLocalTime().toNanoOfDay() / 1000;
+        Assert.assertEquals(Long.MIN_VALUE + 1, Micros.atYearPosition(firstTime.getYear(), isFirstLeap, firstPosition));
+        Assert.assertEquals(Numbers.LONG_NULL, Micros.atYearPosition(firstTime.getYear(), isFirstLeap, firstPosition - 1));
+        Assert.assertEquals(Numbers.LONG_NULL, Micros.atYearPosition(firstTime.getYear(), isFirstLeap, 0));
+        Assert.assertEquals(Numbers.LONG_NULL, Micros.atYearPosition(firstTime.getYear() - 1, CommonUtils.isLeapYear(firstTime.getYear() - 1), 0));
+        final LocalDateTime last = ldt(Long.MAX_VALUE);
+        final boolean isLastLeap = CommonUtils.isLeapYear(last.getYear());
+        final long lastPosition = (last.getDayOfYear() - 1) * Micros.DAY_MICROS + last.toLocalTime().toNanoOfDay() / 1000;
+        Assert.assertEquals(Long.MAX_VALUE - 1, Micros.atYearPosition(last.getYear(), isLastLeap, lastPosition - 1));
+        Assert.assertEquals(Long.MAX_VALUE, Micros.atYearPosition(last.getYear(), isLastLeap, lastPosition));
+        Assert.assertEquals(Long.MAX_VALUE, Micros.atYearPosition(last.getYear(), isLastLeap, lastPosition + 1));
+        Assert.assertEquals(Long.MAX_VALUE, Micros.atYearPosition(last.getYear() + 1, CommonUtils.isLeapYear(last.getYear() + 1), 0));
     }
 
     @Test
@@ -599,6 +668,17 @@ public class MicrosTest {
         Assert.assertEquals(52, CommonUtils.getWeeks(2017));
         Assert.assertEquals(52, CommonUtils.getWeeks(2021));
         Assert.assertEquals(53, CommonUtils.getWeeks(2020));
+    }
+
+    @Test
+    public void testGetYearAtEveryYearStart() {
+        for (int year = -290_307; year <= 294_247; year++) {
+            final long start = LocalDate.of(year, 1, 1).toEpochDay() * Micros.DAY_MICROS;
+            Assert.assertEquals(year, Micros.getYear(start));
+            Assert.assertEquals(year - 1, Micros.getYear(start - 1));
+            Assert.assertEquals(year - 1, Micros.getYear(start - Micros.DAY_MICROS / 2));
+        }
+        Assert.assertEquals(294_247, Micros.getYear(Long.MAX_VALUE));
     }
 
     @Test
@@ -1178,5 +1258,9 @@ public class MicrosTest {
         sink.clear();
         MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorYYYY(micros, 1, 0));
         TestUtils.assertEquals(expected, sink);
+    }
+
+    private static LocalDateTime ldt(long value) {
+        return LocalDateTime.ofEpochSecond(Math.floorDiv(value, Micros.SECOND_MICROS), (int) (Math.floorMod(value, Micros.SECOND_MICROS) * 1000), ZoneOffset.UTC);
     }
 }

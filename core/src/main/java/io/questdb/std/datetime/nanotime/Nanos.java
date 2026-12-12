@@ -57,6 +57,7 @@ public final class Nanos {
     private static final long YEAR_NANOS_LEAP = 366 * DAY_NANOS;
     public static final int EPOCH_YEAR_0 = getYear(0);
     // the year of the smallest non-NULL value, whose start lies below the long range
+    private static final int MAX_YEAR = getYear(Long.MAX_VALUE);
     private static final int MIN_YEAR = getYear(Long.MIN_VALUE + 1);
     private static final long MIN_YEAR_END = yearNanos(MIN_YEAR + 1, CommonUtils.isLeapYear(MIN_YEAR + 1));
     // the Monday before the epoch, where the week grid starts
@@ -162,6 +163,26 @@ public final class Nanos {
                 + monthOfYearNanos(m, leap2)
                 + (d - 1) * DAY_NANOS
                 + getTimeNanos(nanos);
+    }
+
+    /**
+     * Returns the value at {@code position} from the start of {@code year}: NULL when it lies below the smallest
+     * non-NULL value, and the largest value when it lies above it. The start of the first year of the range lies
+     * below the long range, so there the value counts back from the end of the year.
+     */
+    public static long atYearPosition(int year, boolean leap, long position) {
+        if (year <= MIN_YEAR) {
+            if (year < MIN_YEAR) {
+                return Numbers.LONG_NULL;
+            }
+            final long back = yearLength(leap) - position;
+            return back > 0 ? CommonUtils.floorWithRemainder(MIN_YEAR_END, back) : MIN_YEAR_END - back;
+        }
+        if (year > MAX_YEAR) {
+            return Long.MAX_VALUE;
+        }
+        final long yearStart = yearNanos(year, leap);
+        return position < 0 ? CommonUtils.floorWithRemainder(yearStart, -position) : CommonUtils.ceilWithStep(yearStart, position);
     }
 
     public static long ceilDD(long nanos) {
@@ -579,44 +600,22 @@ public final class Nanos {
     }
 
     public static int getDayOfMonth(long nanos, int year, int month, boolean leap) {
-        long yearNanos = yearNanos(year, leap);
-        yearNanos += monthOfYearNanos(month, leap);
-        return (int) ((nanos - yearNanos) / DAY_NANOS) + 1;
+        return (int) ((yearPosition(nanos, year, leap) - monthOfYearNanos(month, leap)) / DAY_NANOS) + 1;
     }
 
     public static int getDayOfWeek(long nanos) {
         // 1970-01-01 is Thursday.
-        long d;
-        if (nanos > -1) {
-            d = nanos / DAY_NANOS;
-        } else {
-            d = (nanos - (DAY_NANOS - 1)) / DAY_NANOS;
-            if (d < -3) {
-                return 7 + (int) ((d + 4) % 7);
-            }
-        }
-        return 1 + (int) ((d + 3) % 7);
+        return 1 + (int) Math.floorMod(Math.floorDiv(nanos, DAY_NANOS) + 3, 7);
     }
 
     public static int getDayOfWeekSundayFirst(long nanos) {
         // 1970-01-01 is Thursday.
-        long d;
-        if (nanos > -1) {
-            d = nanos / DAY_NANOS;
-        } else {
-            d = (nanos - (DAY_NANOS - 1)) / DAY_NANOS;
-            if (d < -4) {
-                return 7 + (int) ((d + 5) % 7);
-            }
-        }
-        return 1 + (int) ((d + 4) % 7);
+        return 1 + (int) Math.floorMod(Math.floorDiv(nanos, DAY_NANOS) + 4, 7);
     }
 
     public static int getDayOfYear(long nanos) {
-        int year = getYear(nanos);
-        boolean leap = isLeapYear(year);
-        long yearStart = yearNanos(year, leap);
-        return (int) ((nanos - yearStart) / DAY_NANOS) + 1;
+        final int year = getYear(nanos);
+        return (int) (yearPosition(nanos, year, isLeapYear(year)) / DAY_NANOS) + 1;
     }
 
     public static long getDaysBetween(long nanosA, long nanosB) {
@@ -632,10 +631,7 @@ public final class Nanos {
     }
 
     public static int getDoy(long nanos) {
-        final int year = getYear(nanos);
-        final boolean leap = isLeapYear(year);
-        final long yearStart = yearNanos(year, leap);
-        return (int) ((nanos - yearStart) / DAY_NANOS) + 1;
+        return getDayOfYear(nanos);
     }
 
     public static long getHoursBetween(long nanosA, long nanosB) {
@@ -718,7 +714,7 @@ public final class Nanos {
      */
     // TODO: reuse complex code
     public static int getMonthOfYear(long nanos, int year, boolean leap) {
-        return monthOfYearPosition(nanos - yearNanos(year, leap), leap);
+        return monthOfYearPosition(yearPosition(nanos, year, leap), leap);
     }
 
     public static long getMonthsBetween(long nanosA, long nanosB) {
@@ -903,35 +899,16 @@ public final class Nanos {
      * @return year
      */
     public static int getYear(long nanos) {
-        // Initial year estimate relative to 1970
-        // Use a reasonable approximation of days per year to avoid overflow
-        // 365.25 days per year approximation
-        int yearsSinceEpoch = (int) (nanos / AVG_YEAR_NANOS);
-        int yearEstimate = 1970 + yearsSinceEpoch;
-
-        // Handle negative years appropriately
-        if (nanos < 0 && yearEstimate >= 1970) {
-            yearEstimate = 1969;
-        }
-
-        // Calculate year start
-        boolean leap = isLeapYear(yearEstimate);
-        long yearStart = yearNanos(yearEstimate, leap);
-
-        // Check if we need to adjust
-        long diff = nanos - yearStart;
-
+        // The floor of the count of average years since 1970 is within a year of the calendar year. The start of
+        // the estimated year may lie outside the long range, so it wraps, and the difference from it wraps back.
+        int yearEstimate = 1970 + (int) Math.floorDiv(nanos, AVG_YEAR_NANOS);
+        final boolean leap = isLeapYear(yearEstimate);
+        final long diff = nanos - wrappedYearStart(yearEstimate, leap);
         if (diff < 0) {
-            // We're in the previous year
             yearEstimate--;
-        } else {
-            // Check if we're in the next year
-            long yearLength = leap ? YEAR_NANOS_LEAP : YEAR_NANOS_NONLEAP;
-            if (diff >= yearLength) {
-                yearEstimate++;
-            }
+        } else if (diff >= (leap ? YEAR_NANOS_LEAP : YEAR_NANOS_NONLEAP)) {
+            yearEstimate++;
         }
-
         return yearEstimate;
     }
 
@@ -1056,7 +1033,7 @@ public final class Nanos {
     }
 
     public static long toNanos(int y, boolean leap, int m, int d, int h, int mi) {
-        return yearNanos(y, leap) + monthOfYearNanos(m, leap) + (d - 1) * DAY_NANOS + h * HOUR_NANOS + mi * MINUTE_NANOS;
+        return calendarYearStart(y, leap) + monthOfYearNanos(m, leap) + (d - 1) * DAY_NANOS + h * HOUR_NANOS + mi * MINUTE_NANOS;
     }
 
     public static long toNanos(
@@ -1066,7 +1043,7 @@ public final class Nanos {
             int day
     ) {
         int maxDay = Math.min(day, CommonUtils.getDaysPerMonth(month, leap)) - 1;
-        return yearNanos(y, leap) + monthOfYearNanos(month, leap) + maxDay * DAY_NANOS;
+        return calendarYearStart(y, leap) + monthOfYearNanos(month, leap) + maxDay * DAY_NANOS;
     }
 
     public static long toNanos(
@@ -1082,8 +1059,7 @@ public final class Nanos {
             int nanos
     ) {
         int maxDay = Math.min(day, CommonUtils.getDaysPerMonth(month, leap)) - 1;
-        return yearNanos(y, leap)
-                + monthOfYearNanos(month, leap)
+        return calendarYearStart(y, leap) + monthOfYearNanos(month, leap)
                 + (long) maxDay * DAY_NANOS
                 + (long) hour * HOUR_NANOS
                 + (long) min * MINUTE_NANOS
@@ -1095,7 +1071,7 @@ public final class Nanos {
 
     public static long toNanos(int y, int m, int d) {
         boolean l = isLeapYear(y);
-        return yearNanos(y, l) + monthOfYearNanos(m, l) + (d - 1) * DAY_NANOS;
+        return calendarYearStart(y, l) + monthOfYearNanos(m, l) + (d - 1) * DAY_NANOS;
     }
 
     public static String toString(long nanos) {
@@ -1163,18 +1139,8 @@ public final class Nanos {
     }
 
     public static long yearNanos(int year, boolean leap) {
-        int leapYears = year / 100;
-        if (year < 0) {
-            leapYears = ((year + 3) >> 2) - leapYears + ((leapYears + 3) >> 2) - 1;
-        } else {
-            leapYears = (year >> 2) - leapYears + (leapYears >> 2);
-            if (leap) {
-                leapYears--;
-            }
-        }
-
-        long days = year * 365L + (leapYears - DAYS_0000_TO_1970);
-        long nanos = days * DAY_NANOS;
+        final long days = yearDays(year, leap);
+        final long nanos = days * DAY_NANOS;
         if (days < 0 & nanos > 0) {
             return Long.MIN_VALUE;
         }
@@ -1245,13 +1211,42 @@ public final class Nanos {
         return leap ? YEAR_NANOS_LEAP : YEAR_NANOS_NONLEAP;
     }
 
-    // Returns the position of the value in its year. The start of MIN_YEAR lies below the long range, so there
-    // the position counts back from the end of the year.
-    private static long yearPosition(long nanos, int year, boolean leap) {
+    /**
+     * Returns the position of the value from the start of {@code year}, which must be its year or a neighbouring one.
+     * The start of the first year of the range lies below the long range, so there the position counts back from
+     * the end of the year.
+     */
+    public static long yearPosition(long nanos, int year, boolean leap) {
         return year != MIN_YEAR ? nanos - yearNanos(year, leap) : nanos - MIN_YEAR_END + yearLength(leap);
     }
 
     private static long yearStart(int year) {
         return monthStart(year, CommonUtils.isLeapYear(year), 1);
+    }
+
+    // Returns the start of the year for the toNanos() family. The start of the first year of the range lies below the
+    // long range, so it wraps, and the sum with an offset that lands in the range wraps back to the exact value.
+    private static long calendarYearStart(int year, boolean leap) {
+        return year != MIN_YEAR ? yearNanos(year, leap) : wrappedYearStart(year, leap);
+    }
+
+    // Returns the start of the year, wrapped when it lies outside the long range.
+    private static long wrappedYearStart(int year, boolean leap) {
+        return yearDays(year, leap) * DAY_NANOS;
+    }
+
+    // Returns the count of days from 1970-01-01 to the start of the year.
+    private static long yearDays(int year, boolean leap) {
+        int leapYears = year / 100;
+        if (year < 0) {
+            leapYears = ((year + 3) >> 2) - leapYears + ((leapYears + 3) >> 2) - 1;
+        } else {
+            leapYears = (year >> 2) - leapYears + (leapYears >> 2);
+            if (leap) {
+                leapYears--;
+            }
+        }
+
+        return year * 365L + (leapYears - DAYS_0000_TO_1970);
     }
 }

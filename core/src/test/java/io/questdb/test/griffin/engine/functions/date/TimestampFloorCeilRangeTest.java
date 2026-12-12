@@ -39,7 +39,10 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.format.TextStyle;
+import java.time.temporal.IsoFields;
 import java.time.zone.ZoneRules;
+import java.util.Locale;
 
 /**
  * Checks every floor and ceiling function over the whole long range against an oracle built from
@@ -99,6 +102,12 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testFirstYearDatePartsAndText() throws Exception {
+        assertFirstYear("TIMESTAMP_NS", true, 1677, 102);
+        assertFirstYear("TIMESTAMP", false, -290_308, 11);
     }
 
     @Test
@@ -425,6 +434,36 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
     private static long zoneOffset(ZoneRules rules, long x, long perSecond) {
         final Instant instant = Instant.ofEpochSecond(Math.floorDiv(x, perSecond));
         return rules.getOffset(instant).getTotalSeconds() * perSecond;
+    }
+
+    private void assertFirstYear(String type, boolean isNano, int year, int days) throws Exception {
+        final long perSecond = perSecond(isNano);
+        final long dayWidth = 86_400 * perSecond;
+        final String fraction = isNano ? "%09d" : "%06d";
+        final StringBuilder expected = new StringBuilder("ts\ts\tm\td\tdow\tdoy\tw\tiy\n");
+        for (int i = 0; i < days; i++) {
+            final LocalDateTime t = toDateTime(Long.MIN_VALUE + 1 + i * dayWidth, perSecond);
+            Assert.assertEquals(year, t.getYear());
+            final String date = String.format("%d-%02d-%02d", t.getYear(), t.getMonthValue(), t.getDayOfMonth());
+            final int isoWeek = t.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR);
+            final int isoYear = t.get(IsoFields.WEEK_BASED_YEAR);
+            expected.append(date)
+                    .append(String.format("T%02d:%02d:%02d.", t.getHour(), t.getMinute(), t.getSecond()))
+                    .append(String.format(fraction, t.getNano() / (1_000_000_000L / perSecond))).append("Z\t")
+                    .append(date).append(' ').append(t.getDayOfWeek().getDisplayName(TextStyle.FULL, Locale.ENGLISH))
+                    .append(' ').append(t.getDayOfYear()).append(String.format(" %02d ", isoWeek)).append(isoYear).append('\t')
+                    .append(t.getMonthValue()).append('\t')
+                    .append(t.getDayOfMonth()).append('\t')
+                    .append(t.getDayOfWeek().getValue()).append('\t')
+                    .append(t.getDayOfYear()).append('\t')
+                    .append(isoWeek).append('\t')
+                    .append(isoYear).append('\n');
+        }
+        assertQuery("SELECT ts, to_str(ts, 'yyyy-MM-dd EE D ww YYYY') s, month(ts) m, day(ts) d, day_of_week(ts) dow, "
+                + "extract(doy FROM ts) doy, week_of_year(ts) w, extract(isoyear FROM ts) iy "
+                + "FROM (SELECT (-9_223_372_036_854_775_807L + (x - 1) * " + dayWidth + "L)::" + type + " ts FROM long_sequence(" + days + "))")
+                .expectSize()
+                .returns(expected);
     }
 
     private void assertFunction(String expression, boolean isNano, Oracle oracle) throws Exception {
