@@ -51,6 +51,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 /**
@@ -449,27 +450,44 @@ public class CompositePreallocationTest extends AbstractCairoTest {
     public void testPreallocationWithConcurrentWorkersAndRefusedTrim() throws Exception {
         final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade();
         assertMemoryLeak(ff, () -> {
+            final long minPreallocStep = Math.max(Files.PAGE_SIZE, 64 * 1024L);
+            final long maxPreallocSize = Math.max(1024 * 1024L, 4L * minPreallocStep);
             node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "1M");
+            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, String.valueOf(maxPreallocSize));
             engine.resetFrameFactory();
 
             execute("CREATE TABLE t (ts TIMESTAMP, seq LONG, a DOUBLE[], b DOUBLE[], x DOUBLE, y DOUBLE) TIMESTAMP(ts) PARTITION BY HOUR WAL DEDUP UPSERT KEYS(ts, seq)");
             execute("CREATE TABLE ref (ts TIMESTAMP, seq LONG, a DOUBLE[], b DOUBLE[], x DOUBLE, y DOUBLE) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
 
+            final TableToken token = engine.verifyTableName("t");
             final WorkerPool pool = new TestWorkerPool(4, node1.getMetrics());
             WorkerPoolUtils.setupWriterJobs(pool, engine);
             pool.start(LOG);
             try {
-                for (int i = 0; i < 30; i++) {
-                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:" + String.format("%02d", i) + ":00'::TIMESTAMP), "
-                            + ((i + 1) * 1000) + " + x, " + ARRAY_20 + ", " + ARRAY_20 + ", x::DOUBLE, x::DOUBLE FROM long_sequence(40)";
+                // Commit until a.d holds preallocated tail slack above its page-rounded live size so close
+                // actually issues a truncate across 4 KiB, 16 KiB, and 64 KiB OS page sizes.
+                int commits = 0;
+                long liveDataBytes = 0;
+                long activeLen = 0;
+                while (commits < 41 || (commits < 100 && activeLen <= Files.ceilPageSize(liveDataBytes))) {
+                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:"
+                            + String.format("%02d:%02d", commits / 2, (commits % 2) * 30) + "'::TIMESTAMP), "
+                            + ((commits + 1) * 1000L) + " + x, " + ARRAY_20 + ", " + ARRAY_20 + ", x::DOUBLE, x::DOUBLE FROM long_sequence(40)";
                     execute("INSERT INTO t " + sql);
                     execute("INSERT INTO ref " + sql);
                     drainWalQueue();
+                    commits++;
+                    liveDataBytes = commits * 40L * ARRAY_20_BYTES;
+                    if (commits >= 41) {
+                        activeLen = columnFileLength(token, 0, "a.d");
+                    }
                 }
+                Assert.assertTrue(
+                        "expected preallocated slack before writer close [commits=" + commits + ", len=" + activeLen + ", live=" + liveDataBytes + ']',
+                        activeLen > Files.ceilPageSize(liveDataBytes)
+                );
 
                 // Hold a reader open while closing the writer so WindowsMappedTruncateFacade refuses the trim.
-                final TableToken token = engine.verifyTableName("t");
                 try (TableReader reader = engine.getReader(token)) {
                     reader.openPartition(0);
                     engine.releaseAllWriters();
@@ -478,9 +496,10 @@ public class CompositePreallocationTest extends AbstractCairoTest {
                 Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
 
                 // Subsequent commits must reuse the untrimmed space cleanly.
-                for (int i = 30; i < 40; i++) {
-                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:" + String.format("%02d", i) + ":00'::TIMESTAMP), "
-                            + ((i + 1) * 1000) + " + x, " + ARRAY_20 + ", " + ARRAY_20 + ", x::DOUBLE, x::DOUBLE FROM long_sequence(40)";
+                for (int i = commits; i < commits + 10; i++) {
+                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:"
+                            + String.format("%02d:%02d", i / 2, (i % 2) * 30) + "'::TIMESTAMP), "
+                            + ((i + 1) * 1000L) + " + x, " + ARRAY_20 + ", " + ARRAY_20 + ", x::DOUBLE, x::DOUBLE FROM long_sequence(40)";
                     execute("INSERT INTO t " + sql);
                     execute("INSERT INTO ref " + sql);
                     drainWalQueue();
@@ -495,19 +514,34 @@ public class CompositePreallocationTest extends AbstractCairoTest {
 
     @Test
     public void testSpeculativePreallocationEnospcFallsBackToExactSize() throws Exception {
+        final long pageSize = Files.PAGE_SIZE;
+        final long minPreallocStep = Math.max(pageSize, 64 * 1024L);
+        final long maxPreallocSize = Math.max(2L * 1024 * 1024, 4L * minPreallocStep);
         final AtomicBoolean failSpeculative = new AtomicBoolean();
         final AtomicBoolean failAll = new AtomicBoolean();
-        final AtomicInteger speculativeRejections = new AtomicInteger();
-        final ConcurrentHashMap<Long, Boolean> partitionFds = new ConcurrentHashMap<>();
+        final AtomicInteger fixedRejections = new AtomicInteger();
+        final AtomicInteger auxRejections = new AtomicInteger();
+        final AtomicInteger dataRejections = new AtomicInteger();
+        final ConcurrentHashMap<Long, String> partitionFds = new ConcurrentHashMap<>();
+        final AtomicReference<String> partitionPathNeedle = new AtomicReference<>();
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
             public boolean allocate(long fd, long allocatedSize, long size) {
-                if (partitionFds.containsKey(fd)) {
+                final String file = partitionFds.get(fd);
+                if (file != null) {
                     if (failAll.get()) {
                         return false;
                     }
-                    if (failSpeculative.get() && size - allocatedSize > 32_768) {
-                        speculativeRejections.incrementAndGet();
+                    // Reject speculative growth past one preallocation step while allowing exact-size retries
+                    // up to minPreallocStep across 4 KiB, 16 KiB, and 64 KiB OS page sizes.
+                    if (failSpeculative.get() && size - allocatedSize > minPreallocStep) {
+                        if ("a.i".equals(file)) {
+                            auxRejections.incrementAndGet();
+                        } else if ("a.d".equals(file)) {
+                            dataRejections.incrementAndGet();
+                        } else if ("ts.d".equals(file) || "seq.d".equals(file)) {
+                            fixedRejections.incrementAndGet();
+                        }
                         return false;
                     }
                 }
@@ -523,8 +557,10 @@ public class CompositePreallocationTest extends AbstractCairoTest {
             @Override
             public long openRW(LPSZ name, int opts) {
                 final long fd = super.openRW(name, opts);
-                if (fd > 0 && Utf8s.containsAscii(name, Files.SEPARATOR + "2026-01-01T10")) {
-                    partitionFds.put(fd, Boolean.TRUE);
+                final String needle = partitionPathNeedle.get();
+                if (fd > 0 && needle != null && Utf8s.containsAscii(name, needle)) {
+                    final String path = Utf8s.stringFromUtf8Bytes(name);
+                    partitionFds.put(fd, path.substring(path.lastIndexOf(Files.SEPARATOR) + 1));
                 }
                 return fd;
             }
@@ -532,38 +568,53 @@ public class CompositePreallocationTest extends AbstractCairoTest {
 
         assertMemoryLeak(ff, () -> {
             node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "2M");
+            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, String.valueOf(maxPreallocSize));
             engine.resetFrameFactory();
 
             execute("CREATE TABLE t (ts TIMESTAMP, seq LONG, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR WAL DEDUP UPSERT KEYS(ts, seq)");
             execute("CREATE TABLE ref (ts TIMESTAMP, seq LONG, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
 
-            // 1st creates partition, 2nd populates cache (exact).
-            insertArrayBatch("2026-01-01T10:00:00", 1, 40);
+            final TableToken token = engine.verifyTableName("t");
+            partitionPathNeedle.set(Files.SEPARATOR + token.getDirName() + Files.SEPARATOR + "2026-01-01T10");
+
+            // 4-element DOUBLE[] takes 40 B/row in a.d, 16 B/row in a.i, and 8 B/row in ts.d/seq.d.
+            final long smallArrayBytes = 40L;
+            final long fixedRowsPerPage = pageSize / Long.BYTES;
+            final long fixedRowsPerStep = minPreallocStep / Long.BYTES;
+
+            // Commit 1 creates the partition at exact page boundaries; commit 2 populates the cache at exact sizes.
+            insertSmallArrayBatch("2026-01-01T10:00:00", 0L, fixedRowsPerPage);
             drainWalQueue();
-            insertArrayBatch("2026-01-01T10:01:00", 2, 40);
+            insertSmallArrayBatch("2026-01-01T10:01:00", 100_000L, fixedRowsPerPage);
             drainWalQueue();
 
-            // Reject speculative growth (>32 KiB) while allowing exact growth on fixed, aux, and data files.
-            // 500 rows with a 4-element DOUBLE[] (40 B/row): ts.d/seq.d = 4 KB, a.i = 8 KB, a.d = 20 KB (all <= 32 KB),
-            // while the 64 KiB speculative step exceeds 32 KiB and triggers exact-size fallback on every file kind.
+            // Commit 3 pushes every cached file through its first minPreallocStep so preallocStep >= minPreallocStep;
+            // commit 4 fills ts.d/seq.d and a.d to their allocation boundaries (leaving a.i with one step of headroom).
+            insertSmallArrayBatch("2026-01-01T10:02:00", 200_000L, 1L);
+            drainWalQueue();
+            insertSmallArrayBatch("2026-01-01T10:03:00", 300_000L, fixedRowsPerStep - 1);
+            drainWalQueue();
+
+            // Each armed batch adds <= minPreallocStep bytes to every file (exact retry <= minPreallocStep), while
+            // the doubled speculative step (>= 2 * minPreallocStep) triggers rejection and exact-size fallback on
+            // fixed (ts.d/seq.d), aux (a.i), and data (a.d) files.
+            final long batchRows = minPreallocStep / smallArrayBytes;
             failSpeculative.set(true);
-            for (int i = 0; i < 4; i++) {
-                final String smallArraySelect = "SELECT dateadd('u', x::int, '2026-01-01T10:0" + (2 + i)
-                        + ":00'::TIMESTAMP), " + ((10 + i) * 1000L) + " + x, ARRAY[1.0,2.0,3.0,4.0] FROM long_sequence(500)";
-                execute("INSERT INTO t " + smallArraySelect);
-                execute("INSERT INTO ref " + smallArraySelect);
+            for (int i = 0; i < 3; i++) {
+                insertSmallArrayBatch("2026-01-01T10:0" + (4 + i) + ":00", 400_000L + i * 10_000L, batchRows);
                 drainWalQueue();
             }
             failSpeculative.set(false);
 
-            final TableToken token = engine.verifyTableName("t");
             Assert.assertFalse("speculative ENOSPC fallback should not suspend table", engine.getTableSequencerAPI().isSuspended(token));
-            Assert.assertTrue("expected speculative allocations to be rejected and retried exact", speculativeRejections.get() > 0);
+            Assert.assertTrue("expected speculative fallback on fixed columns", fixedRejections.get() > 0);
+            Assert.assertTrue("expected speculative fallback on aux column", auxRejections.get() > 0);
+            Assert.assertTrue("expected speculative fallback on data column", dataRejections.get() > 0);
             TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
 
             // When even exact allocation fails, the table suspends cleanly and RESUME WAL recovers.
-            execute("INSERT INTO t SELECT dateadd('u', x::int, '2026-01-01T10:20:00'::TIMESTAMP), 900_000 + x, " + ARRAY_20 + " FROM long_sequence(40)");
+            final long failAllRows = (minPreallocStep / ARRAY_20_BYTES) + 1;
+            execute("INSERT INTO t SELECT dateadd('u', x::int, '2026-01-01T10:20:00'::TIMESTAMP), 900_000 + x, " + ARRAY_20 + " FROM long_sequence(" + failAllRows + ")");
             failAll.set(true);
             drainWalQueue();
             failAll.set(false);
@@ -572,7 +623,7 @@ public class CompositePreallocationTest extends AbstractCairoTest {
             execute("ALTER TABLE t RESUME WAL");
             drainWalQueue();
             Assert.assertFalse("RESUME WAL failed to recover", engine.getTableSequencerAPI().isSuspended(token));
-            execute("INSERT INTO ref SELECT dateadd('u', x::int, '2026-01-01T10:20:00'::TIMESTAMP), 900_000 + x, " + ARRAY_20 + " FROM long_sequence(40)");
+            execute("INSERT INTO ref SELECT dateadd('u', x::int, '2026-01-01T10:20:00'::TIMESTAMP), 900_000 + x, " + ARRAY_20 + " FROM long_sequence(" + failAllRows + ")");
             TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
         });
     }
@@ -724,6 +775,13 @@ public class CompositePreallocationTest extends AbstractCairoTest {
     private void insertArrayBatch(String baseTs, int batchId, int rows) throws Exception {
         final String select = "SELECT dateadd('u', x::int, '" + baseTs + "'::TIMESTAMP), "
                 + (batchId * 1000L) + " + x, " + ARRAY_20 + " FROM long_sequence(" + rows + ")";
+        execute("INSERT INTO t " + select);
+        execute("INSERT INTO ref " + select);
+    }
+
+    private void insertSmallArrayBatch(String baseTs, long seqOffset, long rows) throws Exception {
+        final String select = "SELECT dateadd('u', x::int, '" + baseTs + "'::TIMESTAMP), "
+                + seqOffset + " + x, ARRAY[1.0,2.0,3.0,4.0] FROM long_sequence(" + rows + ")";
         execute("INSERT INTO t " + select);
         execute("INSERT INTO ref " + select);
     }
