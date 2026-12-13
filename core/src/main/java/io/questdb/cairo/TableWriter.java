@@ -1836,6 +1836,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 engine.getTableSequencerAPI().getTxnTracker(tableToken).recordPartitionAttach(txWriter.getTruncateVersion());
             }
 
+            prepareAttachCommit(timestamp);
             columnVersionWriter.commit();
             txWriter.setColumnVersion(columnVersionWriter.getVersion());
             try {
@@ -16433,6 +16434,26 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             txWriter.setActivePartitionLastCommitMicros(configuration.getMicrosecondClock().getTicks());
         }
         return activePartitionFloor;
+    }
+
+    /**
+     * Restarts the IDLE window of the storage-policy live range (see {@link TableUtils#getStoragePolicyLiveFloor}) when
+     * an ATTACH puts a partition into it: its rows land there as the rows of a commit do, which
+     * {@link #prepareDataCommit} stamps. {@link #prepareActivePartitionFloorCommit} stamps only an attach that moves the
+     * newest partition, not one below it, such as an attach of the day holding the wall clock while future-dated rows
+     * make a later partition the newest.
+     */
+    private void prepareAttachCommit(long partitionTimestamp) {
+        final long commitMicros = configuration.getMicrosecondClock().getTicks();
+        final long liveFloor = TableUtils.getStoragePolicyLiveFloor(
+                txWriter,
+                timestampDriver,
+                commitMicros,
+                configuration.isTtlWallClockEnabled()
+        );
+        if (txWriter.getLogicalPartitionTimestamp(partitionTimestamp) >= liveFloor) {
+            txWriter.setActivePartitionLastCommitMicros(commitMicros);
+        }
     }
 
     private void prepareDataCommit(long commitMicros) {

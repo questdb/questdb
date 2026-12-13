@@ -455,6 +455,11 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testActivityStampRestartsOnAttachIntoLiveRange() throws Exception {
+        assertAttachIntoLiveRangeRestartsActivityStamp(false);
+    }
+
+    @Test
     public void testActivityStampRestartsOnPartitionRepair() throws Exception {
         // A writer that opens a table whose _txn lists a partition directory that is gone rewrites _txn without its
         // rows. That changes the live range, so the activity stamp restarts at the repair: a storage policy reads an
@@ -490,6 +495,11 @@ public class TableWriterTest extends AbstractCairoTest {
                 setCurrentMicros(-1);
             }
         });
+    }
+
+    @Test
+    public void testActivityStampRestartsOnWalAttachIntoLiveRange() throws Exception {
+        assertAttachIntoLiveRangeRestartsActivityStamp(true);
     }
 
     @Test
@@ -4519,11 +4529,25 @@ public class TableWriterTest extends AbstractCairoTest {
         return ts;
     }
 
+    private static long readActivityStamp(TableToken token) {
+        try (TableReader reader = engine.getReader(token)) {
+            return reader.getTxFile().getActivePartitionLastCommitMicros();
+        }
+    }
+
     private static long readColumnVersionFileVersion(String tableName) {
         try (ColumnVersionReader columnVersionReader = new ColumnVersionReader(); Path path = new Path()) {
             path.of(configuration.getDbRoot()).concat(engine.verifyTableName(tableName)).concat(TableUtils.COLUMN_VERSION_FILE_NAME);
             columnVersionReader.ofRO(configuration.getFilesFacade(), path.$());
             return columnVersionReader.readUnsafe();
+        }
+    }
+
+    private static void renameDetachedToAttachable(TableToken token, String partitionName) {
+        try (Path src = new Path(); Path dst = new Path()) {
+            src.of(configuration.getDbRoot()).concat(token).concat(partitionName).put(TableUtils.DETACHED_DIR_MARKER).$();
+            dst.of(configuration.getDbRoot()).concat(token).concat(partitionName).put(configuration.getAttachPartitionSuffix()).$();
+            Assert.assertEquals(Files.FILES_RENAME_OK, configuration.getFilesFacade().rename(src.$(), dst.$()));
         }
     }
 
@@ -4623,6 +4647,60 @@ public class TableWriterTest extends AbstractCairoTest {
             writer.commit();
             Assert.assertEquals(30000, writer.size());
         }
+    }
+
+    // An ATTACH puts rows into the table, so one into the live range restarts its IDLE window, as a commit of rows does,
+    // and one below the live floor does not. A future-dated day makes the live day, the one holding the wall clock, a
+    // partition below the newest one, which DETACH takes and ATTACH brings back without moving the newest floor.
+    private void assertAttachIntoLiveRangeRestartsActivityStamp(boolean isWal) throws Exception {
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY" + (isWal ? " WAL" : " BYPASS WAL"));
+                execute("""
+                        INSERT INTO t VALUES
+                            (1, '2024-01-01T01:00:00.000000Z'),
+                            (2, '2024-01-02T01:00:00.000000Z'),
+                            (3, '2024-01-05T00:00:00.000000Z')
+                        """);
+                drainWalQueue();
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                setCurrentMicros(liveDay + 13 * Micros.HOUR_MICROS);
+                execute("ALTER TABLE t DETACH PARTITION LIST '2024-01-01', '2024-01-02'");
+                drainWalQueue();
+                renameDetachedToAttachable(token, "2024-01-01");
+                renameDetachedToAttachable(token, "2024-01-02");
+
+                // Below the live floor: the stamp stays as the DETACH left it.
+                final long stampBeforeAttach = readActivityStamp(token);
+                setCurrentMicros(liveDay + 14 * Micros.HOUR_MICROS);
+                execute("ALTER TABLE t ATTACH PARTITION LIST '2024-01-01'");
+                drainWalQueue();
+                assertActivityStamp(token, stampBeforeAttach);
+
+                final long attachMicros = liveDay + 15 * Micros.HOUR_MICROS;
+                setCurrentMicros(attachMicros);
+                execute("ALTER TABLE t ATTACH PARTITION LIST '2024-01-02'");
+                drainWalQueue();
+                assertActivityStamp(token, attachMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                2\t2024-01-02T01:00:00.000000Z
+                                3\t2024-01-05T00:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
     }
 
     private void assertDecimalStr(String value, int precision, int scale, long expected) {
