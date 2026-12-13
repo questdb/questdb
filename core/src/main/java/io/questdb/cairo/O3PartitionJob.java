@@ -39,6 +39,7 @@ import io.questdb.cairo.frm.FrameAlgebra;
 import io.questdb.cairo.frm.FrameColumn;
 import io.questdb.cairo.frm.file.CompositeFrameCache;
 import io.questdb.cairo.frm.file.FrameFactory;
+import io.questdb.cairo.frm.file.FrameImpl;
 import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.cairo.wal.WalTxnClusterer;
 import io.questdb.cairo.vm.api.MemoryMA;
@@ -1044,6 +1045,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         // opening a frame of its own.
         Frame source = null;
         boolean success = false;
+        boolean isSkipTrimOnFailure = false;
         try (Frame o3 = frameFactory.openROFromMemoryColumns(oooColumns, metadata, srcOooMax, sortedTimestampsAddr)) {
             if (cacheEntry != null && cacheEntry.isPopulated()) {
                 cacheEntry.getTarget().reopenRW(metadata, transientVersions, columnTopSink, partitionE);
@@ -1288,10 +1290,16 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             // Once for the whole plan, however many of its actions wrote each column file.
             target.sync();
             success = true;
+        } catch (Throwable th) {
+            isSkipTrimOnFailure = CairoException.isDataSyncFailure(th);
+            throw th;
         } finally {
             if (cacheEntry != null) {
                 if (!cacheEntry.isPopulated()) {
                     // The open failed before the frames were handed to the cache: they are still this plan's own.
+                    if ((isSkipTrimOnFailure || tableWriter.getEngine().isDurabilityFailed()) && target instanceof FrameImpl frameImpl) {
+                        frameImpl.resetReservation(false);
+                    }
                     Misc.free(source);
                     Misc.free(target);
                 }
@@ -1316,8 +1324,11 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         plainTsHi = piecesOut.getQuick(piecesOut.size() - PIECES_STRIDE + 1);
                     }
                 }
-                frameCache.release(cacheEntry, success, e, hasPlainBounds, plainTsLo, plainTsHi);
+                frameCache.release(cacheEntry, success, isSkipTrimOnFailure, e, hasPlainBounds, plainTsLo, plainTsHi);
             } else {
+                if ((isSkipTrimOnFailure || tableWriter.getEngine().isDurabilityFailed()) && target instanceof FrameImpl frameImpl) {
+                    frameImpl.resetReservation(false);
+                }
                 Misc.free(source);
                 Misc.free(target);
             }

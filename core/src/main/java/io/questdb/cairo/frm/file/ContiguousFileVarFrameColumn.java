@@ -530,11 +530,9 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     }
 
     @Override
-    public void resetReservation(boolean isTrimUnused) {
+    public boolean resetReservation(boolean isTrimUnused) {
         // See ContiguousFileFixFrameColumn#resetReservation.
-        if (isTrimUnused) {
-            trimUnusedReservation();
-        }
+        final boolean isTrimmed = !isTrimUnused || trimUnusedReservation();
         allocatedAuxBytes = 0;
         allocatedDataBytes = 0;
         usedAuxBytes = 0;
@@ -545,6 +543,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
         maxPreallocSize = 0;
         auxPreallocStep = 0;
         dataPreallocStep = 0;
+        return isTrimmed;
     }
 
     @Override
@@ -605,7 +604,15 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     }
 
     @Override
-    public void trimUnusedReservation() {
+    public boolean hasUnusedReservation() {
+        return !isReadOnly
+                && ((auxFd != -1 && isAllocatedAuxBytesKnown && allocatedAuxBytes > Files.ceilPageSize(usedAuxBytes))
+                || (dataFd != -1 && isAllocatedDataBytesKnown && allocatedDataBytes > Files.ceilPageSize(usedDataBytes)));
+    }
+
+    @Override
+    public boolean trimUnusedReservation() {
+        boolean isTrimmed = true;
         if (!isReadOnly) {
             if (auxFd != -1 && isAllocatedAuxBytesKnown) {
                 final long trimmedAux = Files.ceilPageSize(usedAuxBytes);
@@ -617,6 +624,8 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                     }
                     if (ContiguousFileFixFrameColumn.trimUnused(ff, auxFd, allocatedAuxBytes, usedAuxBytes, columnIndex)) {
                         allocatedAuxBytes = trimmedAux;
+                    } else {
+                        isTrimmed = false;
                     }
                 }
             }
@@ -630,10 +639,13 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                     }
                     if (ContiguousFileFixFrameColumn.trimUnused(ff, dataFd, allocatedDataBytes, usedDataBytes, columnIndex)) {
                         allocatedDataBytes = trimmedData;
+                    } else {
+                        isTrimmed = false;
                     }
                 }
             }
         }
+        return isTrimmed;
     }
 
     /**

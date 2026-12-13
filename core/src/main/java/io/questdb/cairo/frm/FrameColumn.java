@@ -114,8 +114,10 @@ public interface FrameColumn extends Closeable {
      * @param isTrimUnused first give back what the plan reserved and did not write, as {@link #setTrimOnClose}
      *                     would on close; only while the sizes still describe the files, right after the commit
      *                     that ran the plan
+     * @return true when no trim was needed or every file trim succeeded; false when any file trim was refused
      */
-    default void resetReservation(boolean isTrimUnused) {
+    default boolean resetReservation(boolean isTrimUnused) {
+        return true;
     }
 
     /**
@@ -189,10 +191,21 @@ public interface FrameColumn extends Closeable {
     }
 
     /**
+     * Writable file columns only. Returns true when this column currently holds reserved bytes past
+     * {@code Files.ceilPageSize(usedBytes)} that {@link #trimUnusedReservation()} would truncate.
+     */
+    default boolean hasUnusedReservation() {
+        return false;
+    }
+
+    /**
      * Writable file columns only, a no-op for every other kind. Trims bytes this open reserved above {@code usedBytes}
      * without discarding the known file length, so the next commit on a cached column still avoids an {@code fstat}.
+     *
+     * @return true when no trim was needed or every file trim succeeded; false when any file trim was refused
      */
-    default void trimUnusedReservation() {
+    default boolean trimUnusedReservation() {
+        return true;
     }
 
     /**

@@ -24,13 +24,17 @@
 
 package io.questdb.cairo.frm.file;
 
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.frm.Frame;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Files;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The writable and read-only frames a {@link io.questdb.cairo.TableWriter} last ran merge-append plans through, kept
@@ -57,12 +61,25 @@ import io.questdb.std.QuietCloseable;
  */
 public class CompositeFrameCache implements QuietCloseable {
     private static final Log LOG = LogFactory.getLog(CompositeFrameCache.class);
+    // Caps deferred retry metadata when readers continuously pin files on Windows.
+    private static final int MAX_PENDING_TRIMS = 64;
+    private final @Nullable CairoEngine engine;
     private final Entry[] entries;
+    private final TimestampDriver timestampDriver;
     private long clock;
+    private volatile boolean hasPendingTrims;
+    // Flat (partitionTimestamp, nameTxn) pairs whose trim was refused on eviction; lazily allocated on first refusal.
+    private LongList pendingTrims;
 
-    public CompositeFrameCache(int capacity) {
+    public CompositeFrameCache(int capacity, TimestampDriver timestampDriver) {
+        this(capacity, timestampDriver, null);
+    }
+
+    public CompositeFrameCache(int capacity, TimestampDriver timestampDriver, @Nullable CairoEngine engine) {
         assert capacity > 0;
+        this.engine = engine;
         this.entries = new Entry[capacity];
+        this.timestampDriver = timestampDriver;
         for (int i = 0; i < capacity; i++) {
             entries[i] = new Entry();
         }
@@ -86,10 +103,10 @@ public class CompositeFrameCache implements QuietCloseable {
             }
             if (e.partitionTimestamp == partitionTimestamp) {
                 if (e.certifiedTxn != tableTxn || e.nameTxn != nameTxn || e.metadataVersion != metadataVersion || e.extent != extent) {
-                    // Not certified at the txn this commit builds on - something committed since, or the commit that
-                    // ran the last plan never certified it - or another version of the partition, another table
-                    // shape, or an extent something other than a plan through this entry moved.
-                    e.evict(false);
+                    // Not certified at the txn this commit builds on - something committed since, or another metadata
+                    // version or extent. Trim the old frame before the fresh open when the directory is still the same
+                    // version, so the fresh open does not treat preallocated slack as used bytes.
+                    evictEntry(e, e.target != null && e.nameTxn == nameTxn);
                 }
                 return e.use(partitionTimestamp, nameTxn, metadataVersion, ++clock);
             }
@@ -101,69 +118,66 @@ public class CompositeFrameCache implements QuietCloseable {
         if (victim == null) {
             return null;
         }
-        // Only trim preallocated slack when this cache still holds the sole uncommitted/latest view of victim's files.
-        final boolean isTrimSafe = victim.target != null && (victim.marked || victim.certifiedTxn == tableTxn);
-        victim.evict(isTrimSafe);
+        evictEntry(victim, victim.target != null);
         return victim.use(partitionTimestamp, nameTxn, metadataVersion, ++clock);
     }
 
     /**
      * Run once the insert commit that ran this commit's plans has landed in {@code _txn}: stamps every marked entry
      * with {@code tableTxn} while keeping its preallocated extents warm for subsequent commits, trims non-preallocating
-     * over-reservations immediately, and closes every other entry (trimming untouched certified entries on partition
-     * rollover).
+     * over-reservations immediately, and closes every other entry (trimming any live native partition leaving the cache).
      *
-     * @param prevTableTxn the table's committed txn before this insert commit ran
-     * @param tableTxn     the table's committed txn after this insert commit landed
-     * @param canKeep      false when something other than the plans may have written the frames' files in this same
-     *                     txn; every entry is closed then
+     * @param tableTxn the table's committed txn after this insert commit landed
+     * @param canKeep  false when something other than the plans may have written the frames' files in this same
+     *                 txn; every entry is closed then
      */
-    public synchronized void certify(TxReader txReader, long prevTableTxn, long tableTxn, boolean canKeep) {
+    public synchronized void certify(TxReader txReader, long tableTxn, boolean canKeep) {
         for (int i = 0, n = entries.length; i < n; i++) {
             final Entry e = entries[i];
             if (e.inUse) {
                 // Cannot happen at a commit boundary; if it does, the entry closes when it is released.
                 e.evictOnRelease = true;
+                e.isSkipTrimOnRelease = false;
             } else if (e.target != null) {
                 final int partitionIndex = txReader.getPartitionIndex(e.partitionTimestamp);
-                final boolean isSamePartition = partitionIndex > -1 && txReader.getPartitionNameTxn(partitionIndex) == e.nameTxn;
-                if (canKeep && e.marked && isSamePartition) {
-                    // First commit on a freshly opened frame allocates exact sizes (maxPreallocSize == 0); trim any
-                    // dedup-merge over-estimate now without discarding the known file length. Reused frames keep their
-                    // geometric preallocation across commits until rollover, eviction, or writer close.
-                    if (e.target.getMaxPreallocSize() == 0) {
+                final boolean isSameNativePartition = partitionIndex > -1
+                        && txReader.getPartitionNameTxn(partitionIndex) == e.nameTxn
+                        && !txReader.isPartitionParquet(partitionIndex);
+                if (canKeep && e.marked && isSameNativePartition) {
+                    // Non-preallocating commits (first commit on a freshly opened frame with maxPreallocSize == 0, or
+                    // writerDataAppendPageSize <= PAGE_SIZE) allocate exact sizes; trim any dedup-merge over-estimate
+                    // now without discarding the known file length. Reused preallocating frames keep their geometric
+                    // slack across commits until rollover, eviction, or writer close.
+                    if (e.target.getMaxPreallocSize() <= Files.PAGE_SIZE
+                            && e.target.hasUnusedReservation()
+                            && (engine == null || !engine.isDurabilityFailed())) {
+                        // Close e.source's kept read-only mappings before trimming e.target so they do not block
+                        // ftruncate on Windows (ERROR_USER_MAPPED_FILE); e.source reopens columns lazily on MERGE.
+                        if (e.source != null) {
+                            e.source.releaseKeptColumns();
+                        }
                         e.target.trimUnusedReservation();
                     }
-                    e.liveRowCount = txReader.getPartitionSize(partitionIndex);
-                    e.geometryRef = txReader.getGeometryRef(partitionIndex);
                     if (txReader.isPartitionComposite(partitionIndex)) {
                         e.hasPlainBounds = false;
                     }
                     e.certifiedTxn = tableTxn;
                     e.marked = false;
-                } else if (e.marked) {
-                    // This plan was the writer in this txn (e.g. indexed table with canKeep == false); trim only if
-                    // the directory is still attached under the same name txn.
-                    e.evict(isSamePartition);
                 } else {
-                    // An unmarked entry (for instance, a previous hour after partition rollover) was not touched by
-                    // this commit when no other commit intervened and its partition metadata stayed identical.
-                    final boolean isUntouched = canKeep
-                            && e.certifiedTxn == prevTableTxn
-                            && isSamePartition
-                            && txReader.getPartitionSize(partitionIndex) == e.liveRowCount
-                            && txReader.getGeometryRef(partitionIndex) == e.geometryRef;
-                    e.evict(isUntouched);
+                    // TableWriter is the sole writer for this table and nothing grows a cached frame's open column
+                    // files behind the cache, so any live native partition leaving the cache trims its slack safely.
+                    evictEntry(e, isSameNativePartition);
                 }
             } else {
-                e.evict(false);
+                evictEntry(e, false);
             }
         }
     }
 
     @Override
     public void close() {
-        evictAll();
+        evictAll(false);
+        clearPendingTrims();
     }
 
     /**
@@ -171,36 +185,32 @@ public class CompositeFrameCache implements QuietCloseable {
      * version's directory being removed: the frames hold every column file of it open, and mapped.
      */
     public synchronized void evict(long partitionTimestamp, long nameTxn) {
+        removePendingTrim(partitionTimestamp, nameTxn);
         for (int i = 0, n = entries.length; i < n; i++) {
             final Entry e = entries[i];
             if (e.partitionTimestamp == partitionTimestamp && e.nameTxn == nameTxn) {
                 if (e.inUse) {
                     e.evictOnRelease = true;
+                    e.isSkipTrimOnRelease = true;
                 } else {
-                    e.evict(false);
+                    evictEntry(e, false);
                 }
             }
         }
     }
 
     /**
-     * Closes every entry nobody is using without trimming, and marks entries in use to close on release.
+     * Closes every entry nobody is using, optionally trimming preallocated tail space on populated entries, and marks
+     * entries in use to close on release.
      */
-    public synchronized void evictAll() {
-        evictAll(-1L);
-    }
-
-    /**
-     * Closes every entry nobody is using, trimming preallocated tail space on entries still certified at
-     * {@code trimCertifiedTxn} (when non-negative), and marks entries in use to close on release.
-     */
-    public synchronized void evictAll(long trimCertifiedTxn) {
+    public synchronized void evictAll(boolean isTrimUnused) {
         for (int i = 0, n = entries.length; i < n; i++) {
             final Entry e = entries[i];
             if (e.inUse) {
                 e.evictOnRelease = true;
+                e.isSkipTrimOnRelease = !isTrimUnused;
             } else {
-                e.evict(trimCertifiedTxn >= 0 && e.target != null && e.certifiedTxn == trimCertifiedTxn);
+                evictEntry(e, isTrimUnused && e.target != null);
             }
         }
     }
@@ -215,6 +225,18 @@ public class CompositeFrameCache implements QuietCloseable {
         entry.source = (FrameImpl) source;
     }
 
+    public synchronized int getPendingTrimCount() {
+        return pendingTrims != null ? pendingTrims.size() / 2 : 0;
+    }
+
+    public synchronized long getPendingTrimNameTxn(int index) {
+        return pendingTrims.getQuick(index * 2 + 1);
+    }
+
+    public synchronized long getPendingTrimPartitionTimestamp(int index) {
+        return pendingTrims.getQuick(index * 2);
+    }
+
     /**
      * The number of entries a commit building on {@code tableTxn} would reuse; for tests.
      */
@@ -226,6 +248,20 @@ public class CompositeFrameCache implements QuietCloseable {
             }
         }
         return count;
+    }
+
+    public boolean hasPendingTrims() {
+        return hasPendingTrims;
+    }
+
+    public synchronized boolean isCached(long partitionTimestamp, long nameTxn) {
+        for (int i = 0, n = entries.length; i < n; i++) {
+            final Entry e = entries[i];
+            if ((e.target != null || e.inUse) && e.partitionTimestamp == partitionTimestamp && e.nameTxn == nameTxn) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -266,6 +302,7 @@ public class CompositeFrameCache implements QuietCloseable {
     public synchronized void release(
             Entry entry,
             boolean success,
+            boolean isSkipTrimOnFailure,
             long extent,
             boolean hasPlainBounds,
             long plainTsLo,
@@ -275,7 +312,7 @@ public class CompositeFrameCache implements QuietCloseable {
         entry.inUse = false;
         entry.certifiedTxn = -1;
         if (!success || entry.evictOnRelease) {
-            entry.evict(false);
+            evictEntry(entry, entry.target != null && !entry.isSkipTrimOnRelease && !isSkipTrimOnFailure);
         } else {
             entry.extent = extent;
             entry.hasPlainBounds = hasPlainBounds;
@@ -285,20 +322,88 @@ public class CompositeFrameCache implements QuietCloseable {
         }
     }
 
+    public synchronized void removePendingTrimAt(int index) {
+        if (pendingTrims == null || index < 0) {
+            return;
+        }
+        pendingTrims.removeIndexBlock(index * 2, 2);
+        hasPendingTrims = pendingTrims.size() > 0;
+    }
+
+    public synchronized void rotateFirstPendingTrimToEnd() {
+        if (pendingTrims == null || pendingTrims.size() <= 2) {
+            return;
+        }
+        final long partitionTs = pendingTrims.getQuick(0);
+        final long nameTxn = pendingTrims.getQuick(1);
+        pendingTrims.removeIndexBlock(0, 2);
+        pendingTrims.add(partitionTs, nameTxn);
+    }
+
+    private synchronized void clearPendingTrims() {
+        if (pendingTrims != null) {
+            pendingTrims.clear();
+        }
+        hasPendingTrims = false;
+    }
+
+    private void evictEntry(Entry e, boolean isTrimUnused) {
+        final long partitionTs = e.partitionTimestamp;
+        final long nameTxn = e.nameTxn;
+        final boolean isTrim = isTrimUnused && (engine == null || !engine.isDurabilityFailed());
+        if (!e.evict(isTrim, timestampDriver)) {
+            recordPendingTrim(partitionTs, nameTxn);
+        }
+    }
+
+    private void recordPendingTrim(long partitionTs, long nameTxn) {
+        if (pendingTrims == null) {
+            pendingTrims = new LongList(16);
+        }
+        for (int i = 0, n = pendingTrims.size(); i < n; i += 2) {
+            if (pendingTrims.getQuick(i) == partitionTs && pendingTrims.getQuick(i + 1) == nameTxn) {
+                return;
+            }
+        }
+        if (pendingTrims.size() >= MAX_PENDING_TRIMS * 2) {
+            final long droppedTs = pendingTrims.getQuick(0);
+            final long droppedTxn = pendingTrims.getQuick(1);
+            pendingTrims.removeIndexBlock(0, 2);
+            LOG.info().$("deferred preallocation trim queue full, dropping oldest [partitionTimestamp=").$ts(timestampDriver, droppedTs)
+                    .$(", nameTxn=").$(droppedTxn)
+                    .I$();
+        }
+        pendingTrims.add(partitionTs, nameTxn);
+        hasPendingTrims = true;
+        LOG.info().$("could not trim preallocated partition tail, will retry [partitionTimestamp=").$ts(timestampDriver, partitionTs)
+                .$(", nameTxn=").$(nameTxn)
+                .I$();
+    }
+
+    private void removePendingTrim(long partitionTs, long nameTxn) {
+        if (pendingTrims == null) {
+            return;
+        }
+        for (int i = pendingTrims.size() - 2; i >= 0; i -= 2) {
+            if (pendingTrims.getQuick(i) == partitionTs && pendingTrims.getQuick(i + 1) == nameTxn) {
+                pendingTrims.removeIndexBlock(i, 2);
+                hasPendingTrims = pendingTrims.size() > 0;
+                return;
+            }
+        }
+    }
+
     public static final class Entry {
         // The table txn certify() stamped this entry with; -1 when not certified, which no lookup matches.
         private long certifiedTxn = -1;
         private boolean evictOnRelease;
         // The partition's physical extent E the last plan through this entry left it at.
         private long extent = -1;
-        // The partition's committed geometry ref at certification, used to detect untouched partitions on rollover.
-        private long geometryRef = -1;
         // True when plainTsLo/plainTsHi hold the exact first/last row timestamps of a plain (non-composite) partition.
         private boolean hasPlainBounds;
         private boolean inUse;
+        private boolean isSkipTrimOnRelease;
         private long lastUsed;
-        // The partition's committed live row count at certification, used to detect untouched partitions on rollover.
-        private long liveRowCount = -1;
         // Set when a plan went through this entry, cleared when certify() stamps it.
         private boolean marked;
         private long metadataVersion;
@@ -327,31 +432,32 @@ public class CompositeFrameCache implements QuietCloseable {
             return target != null;
         }
 
-        private void evict(boolean isTrimUnused) {
+        private boolean evict(boolean isTrimUnused, TimestampDriver timestampDriver) {
             if (target != null) {
-                LOG.debug().$("closing cached partition frames [partitionTimestamp=").$ts(partitionTimestamp)
+                LOG.debug().$("closing cached partition frames [partitionTimestamp=").$ts(timestampDriver, partitionTimestamp)
                         .$(", nameTxn=").$(nameTxn)
                         .$(", trim=").$(isTrimUnused)
                         .I$();
             }
             // Close the read-only source BEFORE trimming target so its read-only mappings do not block ftruncate on Windows.
             source = Misc.free(source);
+            boolean isTrimmed = true;
             if (target != null) {
-                target.resetReservation(isTrimUnused);
+                isTrimmed = target.resetReservation(isTrimUnused);
             }
             target = Misc.free(target);
             partitionTimestamp = Long.MIN_VALUE;
             nameTxn = -1;
             metadataVersion = -1;
             extent = -1;
-            liveRowCount = -1;
-            geometryRef = -1;
             hasPlainBounds = false;
             plainTsLo = 0;
             plainTsHi = 0;
             certifiedTxn = -1;
             marked = false;
             evictOnRelease = false;
+            isSkipTrimOnRelease = false;
+            return isTrimmed;
         }
 
         private Entry use(long partitionTimestamp, long nameTxn, long metadataVersion, long clock) {

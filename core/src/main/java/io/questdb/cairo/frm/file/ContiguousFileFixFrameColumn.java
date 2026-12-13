@@ -429,16 +429,15 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
     }
 
     @Override
-    public void resetReservation(boolean isTrimUnused) {
-        if (isTrimUnused) {
-            trimUnusedReservation();
-        }
+    public boolean resetReservation(boolean isTrimUnused) {
+        final boolean isTrimmed = !isTrimUnused || trimUnusedReservation();
         allocatedBytes = 0;
         usedBytes = 0;
         isAllocatedBytesKnown = false;
         isTrimOnClose = false;
         maxPreallocSize = 0;
         preallocStep = 0;
+        return isTrimmed;
     }
 
     @Override
@@ -486,7 +485,12 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
     }
 
     @Override
-    public void trimUnusedReservation() {
+    public boolean hasUnusedReservation() {
+        return fd > -1 && !isReadOnly && isAllocatedBytesKnown && allocatedBytes > Files.ceilPageSize(usedBytes);
+    }
+
+    @Override
+    public boolean trimUnusedReservation() {
         if (fd > -1 && !isReadOnly && isAllocatedBytesKnown) {
             final long trimmedSize = Files.ceilPageSize(usedBytes);
             if (allocatedBytes > trimmedSize) {
@@ -497,9 +501,12 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
                 }
                 if (trimUnused(ff, fd, allocatedBytes, usedBytes, columnIndex)) {
                     allocatedBytes = trimmedSize;
+                    return true;
                 }
+                return false;
             }
         }
+        return true;
     }
 
     /**

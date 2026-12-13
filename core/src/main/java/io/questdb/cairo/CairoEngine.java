@@ -6220,6 +6220,10 @@ public class CairoEngine implements Closeable, WriterSource {
                         .put(tableName).put(']');
             }
 
+            // Trim and close cached merge-append partition frames before hard-linking directories into the rebased
+            // table so newToken inherits no preallocated tail slack and oldWriter retains no open partition FDs.
+            oldWriter.releaseCompositeFramesBeforeRebase();
+
             try (Path src = new Path(); Path dst = new Path()) {
                 // Build the clone in a hidden ".rebase/" staging dir (mirrors ".download"/".checkpoint").
                 // Startup table-dir scans only consider immediate db-root children that are complete tables
@@ -6398,8 +6402,16 @@ public class CairoEngine implements Closeable, WriterSource {
             // do NOT rmdir here and do NOT remove the upload.pending marker: that raced the uploader's
             // in-flight read of txn_seq and lost the record. The purge job reclaims the dir later, once
             // the uploader has recorded the flag and cleared the sequencer upload.pending marker itself.
-            oldWriter.close();
+            // Destroy oldWriter before tombstoning the old directory: closes all handles without truncating
+            // shared hard-linked inodes, clears any deferred preallocation trims, releases the table lock,
+            // and evicts oldWriter from WriterPool on close().
+            final TableWriter writerToDestroy = oldWriter;
             oldWriter = null;
+            try {
+                writerToDestroy.destroy();
+            } finally {
+                writerToDestroy.close();
+            }
             try (Path p = new Path()) {
                 p.of(root).concat(oldToken);
                 WalUtils.writeRebaseSourceMarker(ff, p);
@@ -6424,10 +6436,19 @@ public class CairoEngine implements Closeable, WriterSource {
                 dependentViewGraph.removeView(oldToken);
             }
         } finally {
-            if (oldWriter != null) {
-                oldWriter.close();
+            try {
+                if (oldWriter != null) {
+                    try {
+                        if (oldTableDropped) {
+                            oldWriter.destroy();
+                        }
+                    } finally {
+                        oldWriter.close();
+                    }
+                }
+            } finally {
+                unlockTableCreate(oldToken);
             }
-            unlockTableCreate(oldToken);
         }
         enqueueCompileView(newToken);
         return newToken;

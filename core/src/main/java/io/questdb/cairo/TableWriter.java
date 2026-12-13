@@ -280,6 +280,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // modified.
     private static final ObjList<SymbolCountProvider> NO_SYMBOL_COUNTS = new ObjList<>();
     private static final int O3_ERRNO_FATAL = Integer.MAX_VALUE - 1;
+    private static final long PENDING_TRIM_INITIAL_RETRY_MICROS = 5_000_000L;
+    private static final long PENDING_TRIM_MAX_RETRY_MICROS = 60_000_000L;
     private static final int POSTING_SEAL_PURGE_CLOSE_QUEUE_RETRY_COUNT = 32;
     private static final String POSTING_SEAL_PURGE_PENDING_FILE_NAME = "_posting_seal_purge_pending.d";
     private static final int POSTING_SEAL_PURGE_PENDING_FORMAT = 1;
@@ -322,7 +324,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // Scratch for compactPartition0: the (lo, hi) file rows of every piece a REWRITE copies, sized off once up front.
     private final LongList compactionRewriteRanges = new LongList();
     // The merge-append frames of the partitions inserts keep landing on, kept open across commits; null when
-    // the cache is sized 0. Emptied by every operation that is not a plain insert - see evictCompositeFrames.
+    // the cache is sized 0 or the table does not use merge-append. Emptied by operations outside plain inserts - see evictCompositeFrames.
     private final CompositeFrameCache compositeFrameCache;
     private final CairoConfiguration configuration;
     private final ParquetCoveredColumnAccumulator coveredColumnAccumulator = new ParquetCoveredColumnAccumulator();
@@ -607,6 +609,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // compositePartitionCount > 0; the count guard in runCompaction gates every consumer.
     private long minCompositePartitionTimestamp = Long.MAX_VALUE;
     private long minSplitPartitionTimestamp;
+    private long nextPendingTrimRetryMicros;
     private long noOpRowCount;
     private ReadOnlyObjList<? extends MemoryCR> o3Columns;
     private long o3CommitBatchTimestampMin = Long.MAX_VALUE;
@@ -654,6 +657,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // they may wait for a save point, and each save point queues a purge until the older pin reaches this txn.
     private long partitionPurgeOwedTxn = -1;
     private long partitionTimestampHi;
+    private long pendingTrimRetryDelayMicros = PENDING_TRIM_INITIAL_RETRY_MICROS;
     private boolean performRecovery;
     // The highest seqTxn this writer's own flush of the sequencer log covered, -1 before one; see
     // isPostingSealCoveredBySavePoint(). Volatile: a seal on an O3 worker thread asks too.
@@ -745,10 +749,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         this.o3QuickSortEnabled = configuration.isO3QuickSortEnabled();
         this.downgradeLocked = !configuration.isCommitModeAdaptiveDowngrade();
         this.engine = cairoEngine;
-        final int frameCacheSize = configuration.getO3PartitionMergeAppendFrameCacheSize();
-        this.compositeFrameCache = frameCacheSize > 0
-                ? new CompositeFrameCache(frameCacheSize)
-                : null;
         this.lastWalCommitTimestampMicros = configuration.getMicrosecondClock().getTicks();
         this.isInCtorRecovery = true;
         try {
@@ -854,6 +854,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
             rollbackColumnVersionToTxn();
             this.o3ColumnOverrides = metadata.isWalEnabled() ? new ObjList<>() : null;
+            final int frameCacheSize = configuration.getO3PartitionMergeAppendFrameCacheSize();
+            this.compositeFrameCache = frameCacheSize > 0 && isMergeAppendTable()
+                    ? new CompositeFrameCache(frameCacheSize, timestampDriver, engine)
+                    : null;
             this.parquetBloomFilterIndexes = new DirectIntList(8, MemoryTag.NATIVE_TABLE_WRITER, true);
             this.parquetColumnIdsAndTypes = new DirectIntList(2, MemoryTag.NATIVE_TABLE_WRITER);
 
@@ -1148,6 +1152,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
 
         commit();
+        evictCompositeFrames(true);
 
         long columnNameTxn = getTxn();
         LOG.info()
@@ -1294,6 +1299,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         // Parquet partitions merged by QuestDB 9.3.4 - 10.0.1 carry stale column tops. Repair them in this same
         // transaction, so the new index is built over the tops the data really has.
+        evictCompositeFrames(true);
         prepareStaleParquetPartitionReindexes();
 
         final SymbolColumnIndexer indexer = new SymbolColumnIndexer(configuration, indexType);
@@ -1978,6 +1984,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         ConvertOperatorImpl convertOperator = getConvertOperator();
         try {
             commit();
+            evictCompositeFrames(true);
             tombstoneCoveredColumnInOtherIndexes(metadata.getColumnMetadata(existingColIndex).getWriterIndex());
 
             LOG.info().$("converting column [table=").$(tableToken).$(", column=").$safe(columnName)
@@ -2360,7 +2367,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final long wallClockMicros = configuration.getMicrosecondClock().getTicks();
 
         boolean committed;
-        final long initialTxn = txWriter.getTxn();
         final long initialCommittedRowCount = txWriter.getRowCount();
         walRowsProcessed = 0;
 
@@ -2421,7 +2427,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 // Before housekeeping, which commits on its own and so leaves whatever it touches uncertified. An
                 // indexed column's files have writers other than the plans in this very txn - the posting seal, the
                 // writer's own indexers - so a table with any index keeps nothing.
-                compositeFrameCache.certify(txWriter, initialTxn, txWriter.getTxn(), !hasIndexedColumn());
+                compositeFrameCache.certify(txWriter, txWriter.getTxn(), !hasIndexedColumn());
             }
             lastWalCommitTimestampMicros = wallClockMicros;
             housekeep(wallClockMicros);
@@ -3169,8 +3175,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     public void destroy() {
         // Closes all the files and makes this instance unusable e.g., it cannot return to the pool on close.
-        LOG.info().$("closing table files [table=").$(tableToken).I$();
         distressed = true;
+        LOG.info().$("closing table files [table=").$(tableToken).I$();
         doClose(false);
     }
 
@@ -4352,6 +4358,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     @Override
     public UpdateOperator getUpdateOperator() {
+        evictCompositeFrames(true);
         if (updateOperatorImpl == null) {
             updateOperatorImpl = new UpdateOperatorImpl(configuration, this, path, pathSize, getPurgingOperator());
         }
@@ -4441,6 +4448,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         // Before the commit, like the flag: a reader below its txn reads the native base with no catalog pin.
         engine.getTableSequencerAPI().getTxnTracker(tableToken).setDeltaCatalogInitTxn(txWriter.getTxn() + 1);
+        evictCompositeFrames(true);
         deltaWriter.initialize(this, partitionIndex);
         txWriter.setPartitionHasDelta(partitionIndex, true);
         txWriter.bumpPartitionTableVersion();
@@ -5247,6 +5255,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
 
         commit();
+        evictCompositeFrames(true);
 
         if (indexType != IndexType.NONE) {
             dropColdDeltaIndex(index, getSeqTxn());
@@ -5375,6 +5384,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 .$("' in ").$substr(pathRootSize, path).$();
 
         commit();
+        evictCompositeFrames(true);
 
         boolean committed = false;
         String newColumnName = null;
@@ -5523,7 +5533,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (o3InError || inTransaction()) {
             // Only a rollback that rolls something back: the pool calls this on every return, with nothing in
             // flight, and the cache is meant to live across exactly those returns.
-            evictCompositeFrames();
+            evictCompositeFrames(true);
             try {
                 LOG.info().$("tx rollback [name=").$(tableToken).I$();
                 partitionRemoveCandidates.clear();
@@ -5998,7 +6008,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * @param partitionIndex index of the logical partition's first physical partition
      */
     public void squashPartitionForce(int partitionIndex) {
-        evictCompositeFrames(txWriter.getTxn());
+        evictCompositeFrames(true);
         // Delta switches freeze this directory even when the logical partition has no split siblings.
         compactPartitionToPlain(partitionIndex, "forced squash");
         int lastLogicalPartitionIndex = partitionIndex;
@@ -8682,6 +8692,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             final long wallClockMicros = configuration.getMicrosecondClock().getTicks();
 
             commit00(commitMode);
+            if (compositeFrameCache != null) {
+                compositeFrameCache.certify(txWriter, txWriter.getTxn(), o3 && !hasIndexedColumn());
+            }
             housekeep(wallClockMicros);
             tableWriterMetrics().addCommittedRows(rowsAdded);
             if (!o3) {
@@ -10974,9 +10987,26 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         Misc.freeObjList(indexers);
         denseIndexers.clear();
         if (compositeFrameCache != null) {
-            if (fullyConstructed && truncate && !distressed && !o3InError) {
-                compositeFrameCache.evictAll(txWriter.getTxn());
-            } else {
+            try {
+                if (fullyConstructed && truncate && !distressed && !o3InError && !engine.isDurabilityFailed()) {
+                    final boolean hasPendingTrimsBeforeClose = compositeFrameCache.hasPendingTrims();
+                    compositeFrameCache.evictAll(true);
+                    if (hasPendingTrimsBeforeClose) {
+                        retryPendingCompositeTrims(Long.MAX_VALUE);
+                    }
+                    final int remainingTrims = compositeFrameCache.getPendingTrimCount();
+                    if (remainingTrims > 0) {
+                        LOG.info().$("closing table writer with untrimmed preallocated partitions [table=").$(tableToken)
+                                .$(", count=").$(remainingTrims)
+                                .I$();
+                    }
+                }
+            } catch (Throwable th) {
+                // Best-effort close cleanup must never unwind past Misc.free(...) and releaseLock(...) below.
+                LOG.error().$("preallocation trim close cleanup failed [table=").$(tableToken)
+                        .$(", err=").$(th)
+                        .I$();
+            } finally {
                 Misc.free(compositeFrameCache);
             }
         }
@@ -11350,20 +11380,23 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
-    /**
-     * Closes every merge-append frame the writer kept open across commits. Commits need no call - a frame is reused
-     * only by the commit right after the one that certified it, see CompositeFrameCache - so this is for what can
-     * write a partition's files before the txn moves: a failed commit, a rollback, compaction and squash.
-     */
-    private void evictCompositeFrames() {
+    void releaseCompositeFramesBeforeRebase() {
         if (compositeFrameCache != null) {
-            compositeFrameCache.evictAll();
+            final boolean hasPendingBefore = compositeFrameCache.hasPendingTrims();
+            compositeFrameCache.evictAll(true);
+            if (hasPendingBefore) {
+                retryPendingCompositeTrims(Long.MAX_VALUE);
+            }
         }
     }
 
-    private void evictCompositeFrames(long currentTableTxn) {
+    /**
+     * Closes every merge-append frame the writer kept open across commits. Operations outside plain inserts call this
+     * ahead of touching column files or changing metadata so cached handles close and preallocated tails trim.
+     */
+    private void evictCompositeFrames(boolean isTrimUnused) {
         if (compositeFrameCache != null) {
-            compositeFrameCache.evictAll(currentTableTxn);
+            compositeFrameCache.evictAll(isTrimUnused);
         }
     }
 
@@ -12744,6 +12777,20 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             tableWriterMetrics().incrementCommits();
             enforceTtl(wallClockMicros);
             scaleSymbolCapacities();
+            if (compositeFrameCache != null) {
+                if (compositeFrameCache.hasPendingTrims()) {
+                    if (nextPendingTrimRetryMicros == 0L) {
+                        // Defer the first retry by the initial backoff instead of re-attempting microseconds later
+                        // in the same commit's housekeep().
+                        nextPendingTrimRetryMicros = wallClockMicros + pendingTrimRetryDelayMicros;
+                    } else if (wallClockMicros >= nextPendingTrimRetryMicros) {
+                        retryPendingCompositeTrims(wallClockMicros);
+                    }
+                } else if (nextPendingTrimRetryMicros != 0L) {
+                    nextPendingTrimRetryMicros = 0L;
+                    pendingTrimRetryDelayMicros = PENDING_TRIM_INITIAL_RETRY_MICROS;
+                }
+            }
         } catch (Throwable e) {
             // Log the exception stack.
             handleHousekeepingException(e);
@@ -13170,6 +13217,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
             if (deltaWriter == null) {
                 return;
+            }
+            if (!hasInitialized) {
+                evictCompositeFrames(true);
             }
             deltaWriter.initialize(this, i);
             txWriter.setPartitionHasDelta(i, true);
@@ -13871,7 +13921,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             return false;
         }
         // MAKE-PLAIN clamps column tops and TRIM-FILES shortens the files: no merge-append frame stays open across it.
-        evictCompositeFrames(txWriter.getTxn());
+        evictCompositeFrames(true);
         final long partitionTs = txWriter.getPartitionTimestampByIndex(partitionIndex);
         final long partitionNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
         final long liveRows = txWriter.getPartitionSize(partitionIndex);
@@ -13980,6 +14030,82 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
+     * Retries preallocated-tail trims that were refused on eviction (for example on Windows while a reader still
+     * mapped the partition). Uses exponential backoff on {@code wallClockMicros}, skips while a backup checkpoint
+     * is in progress (so a halfway MAKE-PLAIN partition keeps its pre-lowering extent until checkpoint release),
+     * bounds per-commit housekeeping work by the compaction time budget, and skips partitions currently held in
+     * {@link #compositeFrameCache} so open cached frames never lose file backing underneath them.
+     */
+    private void retryPendingCompositeTrims(long wallClockMicros) {
+        if (isCheckpointInProgress()) {
+            if (wallClockMicros != Long.MAX_VALUE) {
+                nextPendingTrimRetryMicros = wallClockMicros + pendingTrimRetryDelayMicros;
+                pendingTrimRetryDelayMicros = Math.min(pendingTrimRetryDelayMicros << 1, PENDING_TRIM_MAX_RETRY_MICROS);
+            }
+            return;
+        }
+        final int initialCount = compositeFrameCache.getPendingTrimCount();
+        final long deadline = wallClockMicros != Long.MAX_VALUE
+                ? configuration.getMicrosecondClock().getTicks() + configuration.getPartitionCompactionTimeBudgetMs() * Micros.MILLI_MICROS
+                : Long.MAX_VALUE;
+        boolean isAnyStillPending = false;
+        boolean hasTriedIo = false;
+        for (int visited = 0; visited < initialCount; visited++) {
+            if (hasTriedIo && wallClockMicros != Long.MAX_VALUE && configuration.getMicrosecondClock().getTicks() >= deadline) {
+                isAnyStillPending = true;
+                break;
+            }
+            final long partitionTs = compositeFrameCache.getPendingTrimPartitionTimestamp(0);
+            final long nameTxn = compositeFrameCache.getPendingTrimNameTxn(0);
+            final int partitionIndex = txWriter.getPartitionIndex(partitionTs);
+            if (partitionIndex < 0
+                    || txWriter.getPartitionNameTxn(partitionIndex) != nameTxn
+                    || txWriter.isPartitionParquet(partitionIndex)
+                    || txWriter.isPartitionRemote(partitionIndex)
+                    || txWriter.isPartitionDeltaActive(partitionIndex)
+                    || txWriter.isPartitionReadOnly(partitionIndex)) {
+                compositeFrameCache.removePendingTrimAt(0);
+                continue;
+            }
+            if (compositeFrameCache.isCached(partitionTs, nameTxn)) {
+                compositeFrameCache.rotateFirstPendingTrimToEnd();
+                isAnyStillPending = true;
+                continue;
+            }
+            hasTriedIo = true;
+            final long physicalRows;
+            try {
+                physicalRows = getPartitionPhysicalRowCount(partitionIndex);
+            } catch (CairoException e) {
+                LOG.debug().$("deferred preallocation trim skipped partition [table=").$(tableToken)
+                        .$(", partitionTimestamp=").$ts(timestampDriver, partitionTs)
+                        .$(", errno=").$(e.getErrno())
+                        .I$();
+                compositeFrameCache.rotateFirstPendingTrimToEnd();
+                isAnyStillPending = true;
+                continue;
+            }
+            if (trimPartitionFiles0(partitionTs, nameTxn, physicalRows, true)) {
+                compositeFrameCache.removePendingTrimAt(0);
+                final Utf8Sequence dir = formatPartitionForTimestamp(partitionTs, nameTxn);
+                LOG.info().$("trimmed deferred preallocated partition tail [table=").$(tableToken)
+                        .$(", dir=").$(dir)
+                        .I$();
+            } else {
+                compositeFrameCache.rotateFirstPendingTrimToEnd();
+                isAnyStillPending = true;
+            }
+        }
+        if (isAnyStillPending && wallClockMicros != Long.MAX_VALUE) {
+            nextPendingTrimRetryMicros = wallClockMicros + pendingTrimRetryDelayMicros;
+            pendingTrimRetryDelayMicros = Math.min(pendingTrimRetryDelayMicros << 1, PENDING_TRIM_MAX_RETRY_MICROS);
+        } else if (!isAnyStillPending) {
+            nextPendingTrimRetryMicros = 0L;
+            pendingTrimRetryDelayMicros = PENDING_TRIM_INITIAL_RETRY_MICROS;
+        }
+    }
+
+    /**
      * TRIM-FILES (PARTITION_COMPACTION.md): shortens every real column's primary file, and a var-size column's
      * aux file, down to {@code liveRows} worth of bytes.
      *
@@ -13987,10 +14113,48 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      */
     private boolean trimPartitionFiles(long partitionTs, long partitionNameTxn, long liveRows) {
         // A cached frame knows its files' lengths; these are about to shrink.
-        evictCompositeFrames(txWriter.getTxn());
+        evictCompositeFrames(true);
+        return trimPartitionFiles0(partitionTs, partitionNameTxn, liveRows, false);
+    }
+
+    private boolean trimFixedColumnFile(
+            int plen,
+            CharSequence colName,
+            long colNameTxn,
+            int columnType,
+            long columnRows,
+            boolean isBestEffort
+    ) {
+        final long liveBytes = columnRows << ColumnType.pow2SizeOf(columnType);
+        final long targetBytes = isBestEffort
+                ? Files.ceilPageSize(liveBytes)
+                : TableUtils.alignedSize(liveBytes);
+        dFile(path.trimTo(plen), colName, colNameTxn);
+        final long knownLen;
+        if (isBestEffort) {
+            knownLen = ff.length(path.$());
+            if (knownLen < 0) {
+                return false;
+            }
+            if (knownLen <= targetBytes) {
+                return true;
+            }
+        } else {
+            knownLen = -1L;
+        }
+        final long dataFd = openRW(ff, path.$(), LOG, configuration.getWriterFileOpenOpts());
+        try {
+            return trimFileTo(dataFd, knownLen, liveBytes, isBestEffort);
+        } finally {
+            ff.close(dataFd);
+        }
+    }
+
+    private boolean trimPartitionFiles0(long partitionTs, long partitionNameTxn, long physicalRows, boolean isBestEffort) {
         path.trimTo(pathSize);
         setPathForNativePartition(path, timestampType, partitionBy, partitionTs, partitionNameTxn);
         final int plen = path.size();
+        boolean isAllTrimmed = true;
         try {
             for (int colIdx = 0; colIdx < columnCount; colIdx++) {
                 final int columnType = metadata.getColumnType(colIdx);
@@ -14002,44 +14166,39 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // Column added after this partition - no file exists here at all.
                     continue;
                 }
-                final long columnRows = liveRows - columnTop;
+                final long columnRows = physicalRows - columnTop;
                 if (columnRows <= 0) {
-                    // Row-less in this partition (added after every live row here, columnTop == liveRows) -
-                    // nothing to shorten. clampColumnTopsToLiveRows has already ruled out a HIGHER top.
+                    // Row-less in this partition (added after every physical row here) - nothing to shorten.
+                    // For MAKE-PLAIN, clampColumnTopsToLiveRows has already ruled out a HIGHER top.
                     continue;
                 }
                 final CharSequence colName = metadata.getColumnName(colIdx);
                 final long colNameTxn = columnVersionWriter.getColumnNameTxn(partitionTs, colIdx);
-                if (ColumnType.isVarSize(columnType)) {
-                    final ColumnTypeDriver driver = ColumnType.getDriver(columnType);
-                    final long auxFd = openRW(ff, iFile(path.trimTo(plen), colName, colNameTxn), LOG, configuration.getWriterFileOpenOpts());
-                    try {
-                        // The data file's target length depends on reading the aux file's own (still
-                        // untrimmed) entry for the last live row, so aux trims only after that read.
-                        final long targetDataBytes = driver.getDataVectorSizeAtFromFd(ff, auxFd, columnRows - 1);
-                        trimFileTo(auxFd, driver.getAuxVectorSize(columnRows));
-                        final long dataFd = openRW(ff, dFile(path.trimTo(plen), colName, colNameTxn), LOG, configuration.getWriterFileOpenOpts());
-                        try {
-                            trimFileTo(dataFd, targetDataBytes);
-                        } finally {
-                            ff.close(dataFd);
-                        }
-                    } finally {
-                        ff.close(auxFd);
+                try {
+                    if (ColumnType.isVarSize(columnType)) {
+                        isAllTrimmed &= trimVarColumnFiles(plen, colName, colNameTxn, columnType, columnRows, isBestEffort);
+                    } else {
+                        isAllTrimmed &= trimFixedColumnFile(plen, colName, colNameTxn, columnType, columnRows, isBestEffort);
                     }
-                } else {
-                    final long dataFd = openRW(ff, dFile(path.trimTo(plen), colName, colNameTxn), LOG, configuration.getWriterFileOpenOpts());
-                    try {
-                        trimFileTo(dataFd, columnRows << ColumnType.pow2SizeOf(columnType));
-                    } finally {
-                        ff.close(dataFd);
+                } catch (CairoException e) {
+                    if (!isBestEffort) {
+                        throw e;
                     }
+                    LOG.debug().$("deferred preallocation trim skipped column [table=").$(tableToken)
+                            .$(", path=").$(path)
+                            .$(", errno=").$(e.getErrno())
+                            .I$();
+                    isAllTrimmed = false;
                 }
             }
-            return true;
+            return isAllTrimmed;
         } catch (Throwable th) {
+            if (isBestEffort) {
+                throw th;
+            }
+            final Utf8Sequence dir = formatPartitionForTimestamp(partitionTs, partitionNameTxn);
             LOG.error().$("TRIM-FILES failed, MAKE-PLAIN declined [table=").$(tableToken)
-                    .$(", dir=").$(formatPartitionForTimestamp(partitionTs, partitionNameTxn))
+                    .$(", dir=").$(dir)
                     .$(", e=").$(th)
                     .I$();
             return false;
@@ -14048,24 +14207,100 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    private boolean trimVarColumnFiles(
+            int plen,
+            CharSequence colName,
+            long colNameTxn,
+            int columnType,
+            long columnRows,
+            boolean isBestEffort
+    ) {
+        final ColumnTypeDriver driver = ColumnType.getDriver(columnType);
+        final long targetAuxLiveBytes = driver.getAuxVectorSize(columnRows);
+        final long targetAuxBytes = isBestEffort
+                ? Files.ceilPageSize(targetAuxLiveBytes)
+                : TableUtils.alignedSize(targetAuxLiveBytes);
+        final long auxLen;
+        final long dataLen;
+        if (isBestEffort) {
+            auxLen = ff.length(iFile(path.trimTo(plen), colName, colNameTxn));
+            if (auxLen < 0) {
+                return false;
+            }
+            if (auxLen == 0) {
+                return true;
+            }
+            dataLen = ff.length(dFile(path.trimTo(plen), colName, colNameTxn));
+            if (dataLen < 0) {
+                return false;
+            }
+        } else {
+            auxLen = Long.MAX_VALUE;
+            dataLen = Long.MAX_VALUE;
+        }
+        final boolean isAuxNeedsTrim = !isBestEffort || auxLen > targetAuxBytes;
+        if (isBestEffort && !isAuxNeedsTrim && dataLen == 0) {
+            return true;
+        }
+        boolean isTrimmed = true;
+        iFile(path.trimTo(plen), colName, colNameTxn);
+        final long auxFd = isAuxNeedsTrim
+                ? openRW(ff, path.$(), LOG, configuration.getWriterFileOpenOpts())
+                : openRO(ff, path.$(), LOG);
+        final long targetDataLiveBytes;
+        try {
+            // The data file's target length depends on reading the aux file's own (still
+            // untrimmed) entry for the last row, so aux trims only after that read.
+            targetDataLiveBytes = driver.getDataVectorSizeAtFromFd(ff, auxFd, columnRows - 1);
+            if (isAuxNeedsTrim) {
+                isTrimmed &= trimFileTo(auxFd, isBestEffort ? auxLen : -1L, targetAuxLiveBytes, isBestEffort);
+            }
+        } finally {
+            ff.close(auxFd);
+        }
+        final long targetDataBytes = isBestEffort
+                ? Files.ceilPageSize(targetDataLiveBytes)
+                : TableUtils.alignedSize(targetDataLiveBytes);
+        if (!isBestEffort || dataLen > targetDataBytes) {
+            dFile(path.trimTo(plen), colName, colNameTxn);
+            final long dataFd = openRW(ff, path.$(), LOG, configuration.getWriterFileOpenOpts());
+            try {
+                isTrimmed &= trimFileTo(dataFd, isBestEffort ? dataLen : -1L, targetDataLiveBytes, isBestEffort);
+            } finally {
+                ff.close(dataFd);
+            }
+        }
+        return isTrimmed;
+    }
+
     /**
-     * Shortens an open file to {@code liveBytes} rounded up by {@link TableUtils#alignedSize(long)}, or does nothing
-     * if it is already that size or smaller. A trimmed partition can be appended to again, and on XFS growing a file
-     * that ends partway through a page waits for a synchronous write of its last block.
+     * Shortens an open file to {@code liveBytes} rounded up by {@link Files#ceilPageSize(long)} (best-effort
+     * preallocation trim) or {@link TableUtils#alignedSize(long)} (MAKE-PLAIN), or does nothing if it is already
+     * that size or smaller. A trimmed partition can be appended to again, and on XFS growing a file that ends
+     * partway through a page waits for a synchronous write of its last block.
      */
-    private void trimFileTo(long fd, long liveBytes) {
-        final long targetBytes = TableUtils.alignedSize(liveBytes);
-        final long currentBytes = ff.length(fd);
+    private boolean trimFileTo(long fd, long knownCurrentBytes, long liveBytes, boolean isBestEffort) {
+        final long targetBytes = isBestEffort ? Files.ceilPageSize(liveBytes) : TableUtils.alignedSize(liveBytes);
+        final long currentBytes = knownCurrentBytes >= 0 ? knownCurrentBytes : ff.length(fd);
         if (currentBytes <= targetBytes) {
-            return;
+            return true;
         }
         if (!ff.truncate(fd, targetBytes)) {
+            if (isBestEffort) {
+                LOG.debug().$("could not trim preallocated file [path=").$(path)
+                        .$(", from=").$(currentBytes)
+                        .$(", to=").$(targetBytes)
+                        .$(", errno=").$(ff.errno())
+                        .I$();
+                return false;
+            }
             throw CairoException.critical(ff.errno())
                     .put("could not trim file [path=").put(path)
                     .put(", from=").put(currentBytes)
                     .put(", to=").put(targetBytes)
                     .put(']');
         }
+        return true;
     }
 
     /**
@@ -14340,7 +14575,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             return COMPACTION_NONE;
         }
         // From here on no merge-append frame stays open across the tail's move.
-        evictCompositeFrames(txWriter.getTxn());
+        evictCompositeFrames(true);
 
         final long partitionTs = txWriter.getPartitionTimestampByIndex(partitionIndex);
         final long srcNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
@@ -16884,7 +17119,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             o3InError = !success || o3ErrorCount.get() > 0;
             if (o3InError) {
                 // A plan that failed part-way leaves its frames in a state nothing describes; the retry opens anew.
-                evictCompositeFrames();
+                evictCompositeFrames(o3DataSyncFailureOperation == null && !distressed);
             }
             // Rethrow a task's data-sync failure even when this thread has its own error, so the caller stops
             // the engine. Ordinary worker failures are still reported from a successful dispatch only.
@@ -16952,6 +17187,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // Whether the directory goes now or to the async purge, its files must not stay open and mapped
                     // in a frame no commit can reuse: they would keep its disk space, and on Windows block its removal.
                     compositeFrameCache.evict(timestamp, txn);
+                    if (!compositeFrameCache.hasPendingTrims()) {
+                        nextPendingTrimRetryMicros = 0L;
+                        pendingTrimRetryDelayMicros = PENDING_TRIM_INITIAL_RETRY_MICROS;
+                    }
                 }
                 setPathForNativePartition(other, timestampType, partitionBy, timestamp, txn);
                 other.$();
@@ -22679,7 +22918,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // Nothing to do
             return;
         }
-        evictCompositeFrames(txWriter.getTxn());
+        evictCompositeFrames(true);
 
         assert partitionIndexHi >= 0 && partitionIndexHi <= txWriter.getPartitionCount() && partitionIndexLo >= 0;
 

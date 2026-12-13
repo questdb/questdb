@@ -520,18 +520,39 @@ public class FrameImpl implements Frame {
         return maxPreallocSize;
     }
 
+    public boolean hasUnusedReservation() {
+        for (int i = 0, n = keptColumns.size(); i < n; i++) {
+            final FrameColumn column = keptColumns.getQuick(i);
+            if (column != null && column.hasUnusedReservation()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Closes every kept column on this frame while leaving the frame open for lazy re-opening via {@link #openColumn}.
+     */
+    public void releaseKeptColumns() {
+        Misc.freeObjListAndClear(keptColumns);
+    }
+
     /**
      * Resets every kept column's reservation; see {@link FrameColumn#resetReservation}. For a writable frame that
      * outlives the plan that wrote through it.
+     *
+     * @return true when no trim was needed or every kept column's trim succeeded; false when any trim was refused
      */
-    public void resetReservation(boolean isTrimUnused) {
+    public boolean resetReservation(boolean isTrimUnused) {
         this.maxPreallocSize = 0;
+        boolean isTrimmed = true;
         for (int i = 0, n = keptColumns.size(); i < n; i++) {
             final FrameColumn column = keptColumns.getQuick(i);
             if (column != null) {
-                column.resetReservation(isTrimUnused);
+                isTrimmed &= column.resetReservation(isTrimUnused);
             }
         }
+        return isTrimmed;
     }
 
     /**
@@ -551,14 +572,18 @@ public class FrameImpl implements Frame {
     /**
      * Trims unused reservation on every kept writable column without clearing its cached file length; see
      * {@link FrameColumn#trimUnusedReservation}.
+     *
+     * @return true when no trim was needed or every kept column's trim succeeded; false when any trim was refused
      */
-    public void trimUnusedReservation() {
+    public boolean trimUnusedReservation() {
+        boolean isTrimmed = true;
         for (int i = 0, n = keptColumns.size(); i < n; i++) {
             final FrameColumn column = keptColumns.getQuick(i);
             if (column != null) {
-                column.trimUnusedReservation();
+                isTrimmed &= column.trimUnusedReservation();
             }
         }
+        return isTrimmed;
     }
 
     @Override
