@@ -307,6 +307,13 @@ public interface TableDefinitionExtension {
         };
 
         /**
+         * Resets any per-row cached definition state before {@code tables()} moves to a new row or
+         * restarts iteration.
+         */
+        default void onNextTablesRow() {
+        }
+
+        /**
          * Appends the clauses that recreate the extension's definition of an existing table or materialized
          * view to the DDL that {@code SHOW CREATE} renders, before its terminating semicolon. Appends nothing
          * when the table has no definition of its own.

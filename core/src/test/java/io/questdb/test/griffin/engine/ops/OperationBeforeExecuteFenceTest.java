@@ -956,6 +956,78 @@ public class OperationBeforeExecuteFenceTest extends AbstractTest {
         });
     }
 
+    @Test
+    public void testQwpEgressParseTimeExecutedDdlSucceedsWhenDemoteLandsAfterCompile() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean readOnly = new AtomicBoolean(false);
+            final AtomicBoolean flipReadOnlyAfterTruncateCompile = new AtomicBoolean(false);
+            final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root);
+            final DefaultHttpServerConfiguration httpConfig = new HttpServerConfigurationBuilder()
+                    .withPort(0)
+                    .build(cfg);
+            final TestWorkerPool workerPool = new TestWorkerPool(1, httpConfig.getMetrics());
+
+            try (
+                    CairoEngine engine = new CairoEngine(cfg) {
+                        @Override
+                        public SqlCompiler getSqlCompiler() {
+                            return new SqlCompilerImpl(this) {
+                                @Override
+                                public CompiledQuery compile(@NotNull CharSequence sqlText, SqlExecutionContext executionContext) throws SqlException {
+                                    final CompiledQuery cq = super.compile(sqlText, executionContext);
+                                    if (cq.getType() == CompiledQuery.TRUNCATE && flipReadOnlyAfterTruncateCompile.compareAndSet(true, false)) {
+                                        readOnly.set(true);
+                                    }
+                                    return cq;
+                                }
+                            };
+                        }
+
+                        @Override
+                        public boolean isReadOnlyMode() {
+                            return readOnly.get();
+                        }
+                    };
+                    HttpServer httpServer = new HttpServer(httpConfig, workerPool, PlainSocketFactory.INSTANCE)
+            ) {
+                try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                    ctx.with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(cfg), null);
+                    engine.execute("CREATE TABLE qwp_trunc_race (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                    engine.execute("INSERT INTO qwp_trunc_race VALUES (1, '2024-01-01'), (2, '2024-01-02')", ctx);
+                }
+
+                httpServer.bind(new HttpRequestHandlerFactory() {
+                    @Override
+                    public ObjHashSet<String> getUrls() {
+                        return httpConfig.getContextPathQWPRead();
+                    }
+
+                    @Override
+                    public HttpRequestHandler newInstance() {
+                        return new QwpEgressHttpProcessor(engine, httpConfig, 1);
+                    }
+                });
+
+                workerPool.start(LOG);
+                try {
+                    final int port = httpServer.getPort();
+                    try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + port + ";")) {
+                        client.connect();
+                        // Demote lands right after compiler.compile() already executed TRUNCATE:
+                        // QWP egress must report EXEC_DONE rather than a spurious read-only error.
+                        flipReadOnlyAfterTruncateCompile.set(true);
+                        QwpExecResult res = sendQwpEgressExec(client, "TRUNCATE TABLE qwp_trunc_race");
+                        Assert.assertEquals(res.errorMessage, QwpConstants.STATUS_OK, res.status);
+                        Assert.assertEquals(CompiledQuery.TRUNCATE, res.opType);
+                        Assert.assertTrue(readOnly.get());
+                    }
+                } finally {
+                    workerPool.halt();
+                }
+            }
+        });
+    }
+
     private static void assertRoleSwitchWriteLockAvailable(CairoEngine engine, boolean expectedAvailable) {
         final Lock writeLock = engine.getRoleSwitchWriteLock();
         final boolean acquired = writeLock.tryLock();

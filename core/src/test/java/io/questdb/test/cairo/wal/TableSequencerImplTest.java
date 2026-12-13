@@ -439,6 +439,100 @@ public class TableSequencerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEvictSequencerAndTrackerAtomicAgainstConcurrentOpen() throws Exception {
+        final CountDownLatch closeHeld = new CountDownLatch(1);
+        final CountDownLatch releaseClose = new CountDownLatch(1);
+        final AtomicBoolean isCloseHoldArmed = new AtomicBoolean(false);
+        final java.util.concurrent.ConcurrentHashMap<Long, Boolean> txnLogFds = new java.util.concurrent.ConcurrentHashMap<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                if (txnLogFds.remove(fd) != null && isCloseHoldArmed.compareAndSet(true, false)) {
+                    closeHeld.countDown();
+                    TestUtils.await(releaseClose);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd >= 0 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                    txnLogFds.put(fd, Boolean.TRUE);
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE evict_tracker_race (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO evict_tracker_race VALUES (1, '2024-01-01')");
+            drainWalQueue();
+
+            final TableToken token = engine.verifyTableName("evict_tracker_race");
+            final TableSequencerAPI api = engine.getTableSequencerAPI();
+            Assert.assertEquals(1L, api.lastTxn(token));
+            final SeqTxnTracker oldTracker = api.getTxnTrackerIfExists(token);
+            Assert.assertNotNull(oldTracker);
+
+            final AtomicLong concurrentLastTxn = new AtomicLong(-1);
+            final AtomicReference<Throwable> evictorFailure = new AtomicReference<>();
+            final AtomicReference<Throwable> openerFailure = new AtomicReference<>();
+            final Thread evictor = new Thread(() -> {
+                try {
+                    api.evictSequencerAndTracker(token);
+                } catch (Throwable th) {
+                    evictorFailure.set(th);
+                } finally {
+                    closeHeld.countDown();
+                    Path.clearThreadLocals();
+                }
+            });
+            final Thread opener = new Thread(() -> {
+                try {
+                    concurrentLastTxn.set(api.lastTxn(token));
+                } catch (Throwable th) {
+                    openerFailure.set(th);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            });
+
+            isCloseHoldArmed.set(true);
+            evictor.start();
+            try {
+                TestUtils.await(closeHeld);
+                Assert.assertNull(evictorFailure.get());
+                Assert.assertFalse("evictor must be paused inside checkClose", isCloseHoldArmed.get());
+                // While the old sequencer is closing, a concurrent open must create and bind to a fresh
+                // live tracker rather than the purged oldTracker.
+                opener.start();
+                opener.join();
+            } finally {
+                releaseClose.countDown();
+                evictor.join();
+            }
+
+            Assert.assertNull(evictorFailure.get());
+            Assert.assertNull(openerFailure.get());
+            Assert.assertEquals(1L, concurrentLastTxn.get());
+
+            final SeqTxnTracker liveTracker = api.getTxnTrackerIfExists(token);
+            Assert.assertNotNull(liveTracker);
+            Assert.assertNotSame("concurrent open must bind to a fresh live tracker", oldTracker, liveTracker);
+
+            // Subsequent commit through the cached sequencer must notify the live tracker and apply visibly.
+            execute("INSERT INTO evict_tracker_race VALUES (2, '2024-01-02')");
+            Assert.assertEquals(2L, liveTracker.getSeqTxn());
+            drainWalQueue();
+            assertQuery("SELECT count() FROM evict_tracker_race")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n2\n");
+        });
+    }
+
+    @Test
     public void testGetCurrentWalId() throws Exception {
         assertMemoryLeak(() -> {
             String tableName = testName.getMethodName();

@@ -124,6 +124,26 @@ public class TableSequencerAPI implements QuietCloseable {
     }
 
     /**
+     * Atomically removes both the table's cached sequencer and its {@link SeqTxnTracker} under the
+     * {@code seqRegistry} bin lock, then closes the evicted sequencer outside the lock. Prevents a
+     * concurrent sequencer open from binding to the old tracker while the old sequencer is closing
+     * and then having that tracker purged underneath it.
+     */
+    public void evictSequencerAndTracker(TableToken tableToken) {
+        final String dirName = tableToken.getDirName();
+        final TableSequencerImpl[] removed = new TableSequencerImpl[1];
+        seqRegistry.compute(dirName, (k, existing) -> {
+            removed[0] = existing;
+            purgeTxnTracker(dirName);
+            return null;
+        });
+        final TableSequencerImpl sequencer = removed[0];
+        if (sequencer != null && !sequencer.isClosed()) {
+            sequencer.checkClose();
+        }
+    }
+
+    /**
      * Closes the table's cached sequencer and evicts it, so that the next use of the sequencer opens the files the
      * table's directory holds then: for a caller that has replaced the table's directory in place, under the same
      * token, while the cached sequencer still maps the files it opened before. Waits for the threads that use the
@@ -535,8 +555,7 @@ public class TableSequencerAPI implements QuietCloseable {
      */
     @TestOnly
     public void resetForReboot(TableToken tableToken) {
-        evictSequencer(tableToken);
-        purgeTxnTracker(tableToken.getDirName());
+        evictSequencerAndTracker(tableToken);
         // A reboot also discards the old epoch reservations and the scoreboard's monotonic reader floor.
         engine.getTxnScoreboardPool().remove(tableToken);
     }

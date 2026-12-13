@@ -859,11 +859,17 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
     }
 
     public interface Deleter {
+        default void beginSeqPartPurge() {
+        }
+
         void deleteSegmentDirectory(int walId, int segmentId);
 
         void deleteSequencerPart(long seqPart);
 
         void deleteWalDirectory(int walId);
+
+        default void endSeqPartPurge() {
+        }
 
         default boolean isSeqPartInUse(long seqPart) {
             return false;
@@ -914,6 +920,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
 
         public void run() {
             int i = 0, n = discovered.size();
+            boolean seqPartPurgeBegun = false;
             try {
                 // Keep the delay in the cleanup scope so a downcall failure still releases every discovered lock.
                 if (n > 0 && waitBeforeDelete > 0) {
@@ -925,9 +932,15 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
 
                     final long seqPart = getSeqPart(walId, maxSegmentLocked); // -1 if not a seq part
                     if (seqPart > -1) {
-                        if (seqPart < currentSeqPart && seqPart != backupLockedPart && !deleter.isSeqPartInUse(seqPart)) {
-                            logDebugInfo();
-                            deleter.deleteSequencerPart(seqPart);
+                        if (seqPart < currentSeqPart && seqPart != backupLockedPart) {
+                            if (!seqPartPurgeBegun) {
+                                deleter.beginSeqPartPurge();
+                                seqPartPurgeBegun = true;
+                            }
+                            if (!deleter.isSeqPartInUse(seqPart)) {
+                                logDebugInfo();
+                                deleter.deleteSequencerPart(seqPart);
+                            }
                         }
                         // Move to next discovered entry, sequencer parts are composed of 2 longs (walId, seqPart)
                         i += 2;
@@ -960,7 +973,13 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                     i += 3 + nSegments;
                 }
             } finally {
-                unlockDiscovered(i);
+                try {
+                    if (seqPartPurgeBegun) {
+                        deleter.endSeqPartPurge();
+                    }
+                } finally {
+                    unlockDiscovered(i);
+                }
             }
         }
 
@@ -1124,11 +1143,21 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
         }
 
         @Override
+        public void beginSeqPartPurge() {
+            walDirectoryPolicy.beginSeqPartPurge();
+        }
+
+        @Override
         public void deleteWalDirectory(int walId) {
             LOG.debug().$("deleting WAL directory [table=").$(tableToken)
                     .$(", walId=").$(walId)
                     .I$();
             recursiveDelete(setWalPath(tableToken, walId));
+        }
+
+        @Override
+        public void endSeqPartPurge() {
+            walDirectoryPolicy.endSeqPartPurge();
         }
 
         @Override

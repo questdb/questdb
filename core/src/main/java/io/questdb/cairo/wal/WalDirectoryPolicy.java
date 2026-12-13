@@ -28,6 +28,21 @@ import io.questdb.cairo.TableToken;
 import io.questdb.std.str.Path;
 
 public interface WalDirectoryPolicy {
+    /**
+     * Called once at the start of a {@link WalPurgeJob} sequencer-part check sweep for a single table.
+     * Policies that inspect directory state per part (such as external upload markers) may cache the
+     * table's pinned part set until {@link #endSeqPartPurge()}.
+     */
+    default void beginSeqPartPurge() {
+    }
+
+    /**
+     * Ends the sequencer-part check sweep started by {@link #beginSeqPartPurge()} and releases any
+     * per-sweep cached state.
+     */
+    default void endSeqPartPurge() {
+    }
+
     void initDirectory(Path dirPath);
 
     /**

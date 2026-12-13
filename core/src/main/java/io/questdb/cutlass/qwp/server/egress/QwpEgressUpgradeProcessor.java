@@ -1233,7 +1233,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             long requestId
     ) throws Exception {
         final short type = cq.getType();
-        if (engine.isReadOnlyMode()
+        if (!cq.executedAtParseTime()
+                && engine.isReadOnlyMode()
                 && ReadOnlyStatementGate.isRefusedOnReadOnly(type, cq.getOperation(), engine)) {
             cq.closeAllButSelect();
             Misc.free(cq.getOperation());

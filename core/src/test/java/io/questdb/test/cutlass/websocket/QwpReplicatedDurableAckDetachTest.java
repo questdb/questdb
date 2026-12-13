@@ -698,6 +698,56 @@ public class QwpReplicatedDurableAckDetachTest extends AbstractQwpBootstrapTest 
         });
     }
 
+    @Test
+    public void testUnreplicableReasonFromRegistrySurfacesInRefusalAndDetachErrors() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final ControllableReplicatedDurableAckRegistry registry = new ControllableReplicatedDurableAckRegistry(false);
+            final String sfDirRefuse = temp.newFolder("sf-reason-refuse").getAbsolutePath();
+            final String sfDirDetach = temp.newFolder("sf-reason-detach").getAbsolutePath();
+            try (TestServerMain serverMain = startFragmented()) {
+                serverMain.getEngine().setDurableAckRegistry(registry);
+                createTables(serverMain, "t_named_only", "t_named_detach");
+                final String dirRefuse = serverMain.getEngine().verifyTableName("t_named_only").getDirName();
+                final String dirDetach = serverMain.getEngine().verifyTableName("t_named_detach").getDirName();
+
+                registry.setUnreplicableReason(dirRefuse, "does not replicate to default");
+                registry.setReplicatedNowhere(dirRefuse, true);
+
+                // 1. Pre-commit refusal surfaces registry reason.
+                final CompletableFuture<SenderError> refuseFut = new CompletableFuture<>();
+                final QwpWebSocketSender refuseSender = replicatedSender(serverMain, sfDirRefuse, "replicated", refuseFut::complete);
+                try {
+                    publishRows(refuseSender, "t_named_only", 1, 0);
+                    final SenderError err = refuseFut.get(15, TimeUnit.SECONDS);
+                    Assert.assertEquals(SenderError.Category.SCHEMA_MISMATCH, err.getCategory());
+                    TestUtils.assertContains(
+                            err.getServerMessage(),
+                            "cannot acknowledge a write as replicated to a table that does not replicate to default [table=t_named_only]"
+                    );
+                } finally {
+                    closeAfterTerminal(refuseSender);
+                }
+
+                // 2. Post-commit detach error surfaces registry reason.
+                registry.setUnreplicableReason(dirDetach, "does not replicate to default");
+                registry.setCeiling(dirDetach, -1L);
+                final CompletableFuture<SenderError> detachFut = new CompletableFuture<>();
+                final QwpWebSocketSender detachSender = replicatedSender(serverMain, sfDirDetach, "replicated", detachFut::complete);
+                try {
+                    publishRows(detachSender, "t_named_detach", 1, 0);
+                    final SenderError err = detachFut.get(15, TimeUnit.SECONDS);
+                    Assert.assertEquals(SenderError.Category.SCHEMA_MISMATCH, err.getCategory());
+                    TestUtils.assertContains(
+                            err.getServerMessage(),
+                            "cannot acknowledge a write as replicated to a table that does not replicate to default [table=t_named_detach]"
+                    );
+                } finally {
+                    closeAfterTerminal(detachSender);
+                }
+            }
+        });
+    }
+
     private static void assertCount(TestServerMain serverMain, String table, int expected) {
         serverMain.awaitTable(table);
         serverMain.assertSql("SELECT count() FROM " + table, "count\n" + expected + '\n');
@@ -822,6 +872,7 @@ public class QwpReplicatedDurableAckDetachTest extends AbstractQwpBootstrapTest 
         private final ConcurrentHashMap<String, AtomicInteger> pollCounts = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<String, AtomicLong> replicatedFrontiers = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<String, AtomicBoolean> replicatedNowhere = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<String, String> unreplicableReasons = new ConcurrentHashMap<>();
 
         private ControllableReplicatedDurableAckRegistry(boolean isLocalTierSupported) {
             this.isLocalTierSupported = isLocalTierSupported;
@@ -850,6 +901,11 @@ public class QwpReplicatedDurableAckDetachTest extends AbstractQwpBootstrapTest 
             pollCounts.computeIfAbsent(key, _ -> new AtomicInteger()).incrementAndGet();
             AtomicLong v = replicatedFrontiers.get(key);
             return v != null ? v.get() : -1L;
+        }
+
+        @Override
+        public String getUnreplicableReason(CharSequence tableDirName) {
+            return unreplicableReasons.getOrDefault(tableDirName.toString(), "replicates nowhere");
         }
 
         @Override
@@ -887,6 +943,10 @@ public class QwpReplicatedDurableAckDetachTest extends AbstractQwpBootstrapTest 
 
         public void setReplicatedNowhere(String dirName, boolean isNowhere) {
             replicatedNowhere.computeIfAbsent(dirName, _ -> new AtomicBoolean(false)).set(isNowhere);
+        }
+
+        public void setUnreplicableReason(String dirName, String reason) {
+            unreplicableReasons.put(dirName, reason);
         }
     }
 }

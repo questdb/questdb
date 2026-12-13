@@ -184,6 +184,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     // seqTxns map onto the wire. Kept for the connection's lifetime -- the client keeps its per-name
     // watermarks just as long -- and populated only when durable ack is enabled.
     private final CharSequenceObjHashMap<TableIncarnation> tableIncarnations = new CharSequenceObjHashMap<>();
+    private final StringSink unreplicableReason = new StringSink();
     private final StringSink unreplicableTableName = new StringSink();
     private long bufferAddress;
     private int bufferPosition;
@@ -561,6 +562,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         final boolean hasAdditiveLocalStream = isReplicatedPrimary && DurabilityTier.hasLocal(durableAckTiers);
         if (isReplicatedPrimary && !isUnreplicableErrorSent) {
             unreplicableTableName.clear();
+            unreplicableReason.clear();
             unreplicableSequence = -1;
         }
         ObjList<CharSequence> tableNames = pendingDurableSeqTxns.keys();
@@ -860,7 +862,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     public CharSequence buildUnreplicableDurableErrorMessage() {
         rejectMsg.clear();
-        rejectMsg.put("cannot acknowledge a write as replicated to a table that replicates nowhere [table=")
+        rejectMsg.put("cannot acknowledge a write as replicated to a table that ")
+                .put(unreplicableReason.length() > 0 ? unreplicableReason : "replicates nowhere")
+                .put(" [table=")
                 .put(unreplicableTableName)
                 .put(']');
         return rejectMsg;
@@ -1680,6 +1684,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         isDurableProgressSnapshotFullyUploaded = false;
         isSendingLocalDurableAck = false;
         unreplicableTableName.clear();
+        unreplicableReason.clear();
         unreplicableSequence = -1;
         isUnreplicableErrorSent = false;
         isPipelineBrokenByUnreplicableWork = false;
@@ -2817,7 +2822,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         return coveredSeqTxn;
                     }
                     if (recordUnreplicable) {
-                        recordUnreplicableWork(tableName, retired.firstUnreplicableSequence(ceiling));
+                        recordUnreplicableWork(
+                                tableName,
+                                retired.firstUnreplicableSequence(ceiling),
+                                registry.getUnreplicableReason(retired.dirName)
+                        );
                     }
                     blockedByRetired = true;
                 }
@@ -2837,7 +2846,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 if (pendingRaw <= ceiling || (ceiling >= 0 && frontier < ceiling)) {
                     isLastResolvedAllReplicableUploaded = false;
                 } else if (recordUnreplicable) {
-                    recordUnreplicableWork(tableName, current.firstUnreplicableSequence(ceiling));
+                    recordUnreplicableWork(
+                            tableName,
+                            current.firstUnreplicableSequence(ceiling),
+                            registry.getUnreplicableReason(current.dirName)
+                    );
                 }
             }
         }
@@ -2845,16 +2858,21 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     // A connection granted the replicated tier waits for each commit to replicate. A table that
-    // replicates nowhere never does, so the rows are refused before they are appended, as a
+    // cannot reach that tier never does, so the rows are refused before they are appended, as a
     // write to a non-WAL table is: the replay of the same frame meets the same refusal, which
     // SCHEMA_MISMATCH tells the client to halt on.
     private void throwIfReplicatedAckRefused(TableToken tableToken) {
-        if (DurabilityTier.hasReplicated(durableAckTiers)
-                && engine.getDurableAckRegistry().isReplicatedNowhere(tableToken.getDirName())) {
-            throw CairoException.schemaMismatch()
-                    .put("cannot acknowledge a write as replicated to a table that replicates nowhere [table=")
-                    .put(tableToken.getTableName())
-                    .put(']');
+        if (DurabilityTier.hasReplicated(durableAckTiers)) {
+            final DurableAckRegistry registry = engine.getDurableAckRegistry();
+            if (registry.isReplicatedNowhere(tableToken.getDirName())) {
+                final String reason = registry.getUnreplicableReason(tableToken.getDirName());
+                throw CairoException.schemaMismatch()
+                        .put("cannot acknowledge a write as replicated to a table that ")
+                        .put(reason != null && !reason.isEmpty() ? reason : "replicates nowhere")
+                        .put(" [table=")
+                        .put(tableToken.getTableName())
+                        .put(']');
+            }
         }
     }
 
@@ -2892,15 +2910,23 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         return wireSeqTxn;
     }
 
-    private void recordUnreplicableWork(CharSequence tableName, long committedSequence) {
+    private void recordUnreplicableWork(CharSequence tableName, long committedSequence, CharSequence reason) {
         if (!isUnreplicableErrorSent) {
             final long seq = committedSequence >= 0 ? committedSequence : Math.max(0L, highestProcessedSequence);
             if (unreplicableSequence < 0 || seq < unreplicableSequence) {
                 unreplicableTableName.clear();
                 unreplicableTableName.put(tableName);
+                unreplicableReason.clear();
+                unreplicableReason.put(reason != null && reason.length() > 0 ? reason : "replicates nowhere");
                 unreplicableSequence = seq;
             }
         }
+    }
+
+    @TestOnly
+    public int getCommittedSeqTxnLongCount(CharSequence tableName) {
+        final TableIncarnation incarnation = tableIncarnations.get(tableName);
+        return incarnation != null ? incarnation.committedSeqTxns.size() : 0;
     }
 
     public enum Status {
@@ -2949,6 +2975,12 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
      * incarnation, the pending value it is still owed an ack for.
      */
     private static final class TableIncarnation {
+        // Cap per-incarnation un-acked (wireSeqTxn, committedFrameSeq) history at 1,024 pairs (16 KiB)
+        // so stalled uploads cannot grow connection heap without bound. When full after compaction,
+        // adjacent pairs coalesce to (maxWireSeqTxn, maxFrameSeq), preserving monotonic wireSeqTxn
+        // ordering (and the highest committed wireSeqTxn) while guaranteeing that any sequence returned
+        // by firstUnreplicableSequence(ceiling) corresponds to a genuinely post-ceiling, un-acked frame.
+        static final int MAX_COMMITTED_SEQ_TXN_LONGS = 2048;
         // Interleaved (wireSeqTxn, committedFrameSeq) pairs for un-acked replicated commits,
         // ordered by wireSeqTxn. Pruned as durable ACKs cover earlier txns so lookups find
         // the exact first frame sequence past a detach ceiling.
@@ -3012,8 +3044,34 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
 
         void recordCommit(long wireSeqTxn, long committedSequence) {
-            final int size = committedSeqTxns.size();
+            int size = committedSeqTxns.size();
             assert size == committedSeqTxnsHead || wireSeqTxn > committedSeqTxns.getQuick(size - 2);
+            if (size >= MAX_COMMITTED_SEQ_TXN_LONGS) {
+                if (committedSeqTxnsHead > 0) {
+                    final int remaining = size - committedSeqTxnsHead;
+                    committedSeqTxns.arrayCopy(committedSeqTxnsHead, 0, remaining);
+                    committedSeqTxns.setPos(remaining);
+                    committedSeqTxnsHead = 0;
+                    size = remaining;
+                }
+                if (size > MAX_COMMITTED_SEQ_TXN_LONGS / 2) {
+                    int out = 0;
+                    int i = 0;
+                    for (; i + 3 < size; i += 4) {
+                        // Keep (tMax, sMax): tMax > wireCeiling guarantees sMax itself is strictly
+                        // post-ceiling and was never durably acknowledged by STATUS_DURABLE_ACK(wireCeiling).
+                        committedSeqTxns.setQuick(out, committedSeqTxns.getQuick(i + 2));
+                        committedSeqTxns.setQuick(out + 1, committedSeqTxns.getQuick(i + 3));
+                        out += 2;
+                    }
+                    if (i + 1 < size) {
+                        committedSeqTxns.setQuick(out, committedSeqTxns.getQuick(i));
+                        committedSeqTxns.setQuick(out + 1, committedSeqTxns.getQuick(i + 1));
+                        out += 2;
+                    }
+                    committedSeqTxns.setPos(out);
+                }
+            }
             committedSeqTxns.add(wireSeqTxn, committedSequence);
         }
     }

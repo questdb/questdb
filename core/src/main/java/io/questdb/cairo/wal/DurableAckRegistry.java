@@ -96,6 +96,15 @@ public interface DurableAckRegistry {
     boolean isEnabled();
 
     /**
+     * Returns a short phrase describing why writes to {@code tableDirName} cannot be acknowledged as
+     * {@link DurabilityTier#REPLICATED} (for example, {@code "replicates nowhere"} or
+     * {@code "does not replicate to default"}). Used in QWP {@code SCHEMA_MISMATCH} error messages.
+     */
+    default String getUnreplicableReason(CharSequence tableDirName) {
+        return "replicates nowhere";
+    }
+
+    /**
      * True when no write to the table can ever be acknowledged as {@link DurabilityTier#REPLICATED}.
      * QWP refuses such a write from a connection granted that tier at once, rather
      * than leave the client waiting for an acknowledgement that never comes.

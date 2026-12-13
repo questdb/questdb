@@ -383,6 +383,64 @@ public class WalRemoteDataTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testO3DedupDataFollowedByDuplicateRemoteDataFlushesLagBeforeRemoteData() throws Exception {
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 0);
+        setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_LOOK_AHEAD_TXN_COUNT, 10);
+        assertMemoryLeak(() -> {
+            EXTENSION.reset();
+            execute("CREATE TABLE t_o3_dedup_remote (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts)");
+            final TableToken token = engine.verifyTableName("t_o3_dedup_remote");
+            final long baseTs = parseFloorPartialTimestamp("2026-01-01T00:00:00.000000Z");
+
+            // 1. Apply baseline REMOTE_DATA(1, 10) at baseTs so watermark is 10.
+            try (WalWriter writer = engine.getWalWriter(token)) {
+                appendIntRow(writer, 10, baseTs);
+                writer.commitRemoteData(1L, 10L, Numbers.LONG_NULL);
+            }
+            drainWalQueue();
+            Assert.assertEquals(0, readLagRowCount(token));
+
+            // 2. Queue O3 DATA txns followed by an already-applied duplicate REMOTE_DATA(1, 10) in one look-ahead window.
+            //    WalTxnDetails must detect the DATA -> REMOTE_DATA transition and force a full commit on the preceding
+            //    DATA txn so zero WAL lag remains before the duplicate REMOTE_DATA is skipped.
+            EXTENSION.appliedEvents.clear();
+            try (WalWriter writer = engine.getWalWriter(token)) {
+                appendIntRow(writer, 20, baseTs + 3_000_000L);
+                writer.commit();
+                appendIntRow(writer, 30, baseTs + 2_000_000L);
+                writer.commit();
+                appendIntRow(writer, 999, baseTs + 2_000_000L);
+                writer.commitRemoteData(1L, 10L, Numbers.LONG_NULL);
+            }
+
+            // Apply txn 2 (DATA at +3s), then txn 3 (O3 DATA at +2s, which precedes REMOTE_DATA so WalTxnDetails forces full commit).
+            runApplyOnce(token);
+            runApplyOnce(token);
+            Assert.assertEquals("preceding DATA txn before REMOTE_DATA must flush WAL lag via FORCE_FULL_COMMIT", 0, readLagRowCount(token));
+
+            // Apply txn 4 (duplicate REMOTE_DATA(1, 10)) and verify it skips cleanly without corrupting DEDUP rows.
+            runApplyOnce(token);
+            drainWalQueue();
+
+            assertQuery("SELECT x, ts FROM t_o3_dedup_remote ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tts
+                            10\t2026-01-01T00:00:00.000000Z
+                            30\t2026-01-01T00:00:02.000000Z
+                            20\t2026-01-01T00:00:03.000000Z
+                            """);
+            Assert.assertEquals(0, EXTENSION.appliedEvents.size());
+            Assert.assertEquals(0, readLagRowCount(token));
+        });
+    }
+
+    @Test
     public void testDuplicateRemoteDataCommitsPriorPollWalLag() throws Exception {
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);

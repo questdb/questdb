@@ -291,6 +291,9 @@ public class TablesFunctionFactory implements FunctionFactory {
             @Override
             public void toTop() {
                 iteratorIdx = -1;
+                if (record.definitionReader != null) {
+                    record.definitionReader.onNextTablesRow();
+                }
             }
 
             private static class TableListRecord implements Record {
@@ -546,6 +549,9 @@ public class TablesFunctionFactory implements FunctionFactory {
                     this.hasDelta = writeStats != null && writeStats.hasDelta();
                     this.hasTableStats = false;
                     extensionColumnStates.setAll(extensionColumnSinks.size(), EXTENSION_COLUMN_UNREAD);
+                    if (definitionReader != null) {
+                        definitionReader.onNextTablesRow();
+                    }
 
                     expiryPredicateSink.clear();
                     hasExpiryPredicate = table.getExpiryPredicate() != null;

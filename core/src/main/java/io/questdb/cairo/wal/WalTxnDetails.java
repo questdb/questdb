@@ -782,8 +782,8 @@ public class WalTxnDetails implements QuietCloseable {
             // WAL lag), so any preceding non-REMOTE_DATA transaction must flush its lag first.
             if (i >= initialSize
                     && i >= TXN_METADATA_LONGS_SIZE
-                    && walTxnTypeOf(Numbers.decodeHighInt(transactionMeta.getQuick(i + WAL_TXN_ROW_IN_ORDER_DATA_TYPE))) == WalTxnType.REMOTE_DATA
-                    && walTxnTypeOf(Numbers.decodeHighInt(transactionMeta.getQuick(i - TXN_METADATA_LONGS_SIZE + WAL_TXN_ROW_IN_ORDER_DATA_TYPE))) != WalTxnType.REMOTE_DATA) {
+                    && walTxnTypeOf(transactionMeta.getQuick(i + WAL_TXN_ROW_IN_ORDER_DATA_TYPE)) == WalTxnType.REMOTE_DATA
+                    && walTxnTypeOf(transactionMeta.getQuick(i - TXN_METADATA_LONGS_SIZE + WAL_TXN_ROW_IN_ORDER_DATA_TYPE)) != WalTxnType.REMOTE_DATA) {
                 runningMinTimestamp = FORCE_FULL_COMMIT;
             }
         }
