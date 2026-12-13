@@ -42,6 +42,7 @@ import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.Os;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -51,6 +52,7 @@ import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 import java.util.concurrent.ConcurrentHashMap;
@@ -1903,6 +1905,8 @@ public class CompositePreallocationTest extends AbstractCairoTest {
 
     @Test
     public void testDeferredTrimSkipsWhileCheckpointInProgress() throws Exception {
+        // CHECKPOINT CREATE calls sync(), which Windows does not have.
+        Assume.assumeTrue(Os.type != Os.WINDOWS);
         final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade();
         assertMemoryLeak(ff, () -> {
             final long baseClock = MicrosTimestampDriver.floor("2024-03-01T00:00:00.000000Z");
