@@ -116,8 +116,7 @@ public interface FrameColumn extends Closeable {
      *                     that ran the plan
      * @return true when no trim was needed or every file trim succeeded; false when any file trim was refused
      */
-    default boolean resetReservation(boolean isTrimUnused) {
-        return true;
+    default void resetReservation(boolean isTrimUnused) {
     }
 
     /**
@@ -135,6 +134,14 @@ public interface FrameColumn extends Closeable {
      *                  the reservation was sized from, so a var-size column grows past it instead of failing
      */
     default void reserve(long rowLo, long rowHi, long dataBytes, boolean isDedup) {
+    }
+
+    /**
+     * Writable file columns only, a no-op for every other kind. Supplies the partition's committed physical row count
+     * at open time so the column derives its initial used byte floor from committed rows rather than from a potentially
+     * preallocated on-disk file length. A negative value (the default) floors used bytes to the existing file length.
+     */
+    default void setCommittedRowCount(long rowCount) {
     }
 
     /**
@@ -201,11 +208,8 @@ public interface FrameColumn extends Closeable {
     /**
      * Writable file columns only, a no-op for every other kind. Trims bytes this open reserved above {@code usedBytes}
      * without discarding the known file length, so the next commit on a cached column still avoids an {@code fstat}.
-     *
-     * @return true when no trim was needed or every file trim succeeded; false when any file trim was refused
      */
-    default boolean trimUnusedReservation() {
-        return true;
+    default void trimUnusedReservation() {
     }
 
     /**

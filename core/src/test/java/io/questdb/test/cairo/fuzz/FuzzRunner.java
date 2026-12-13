@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.DebugUtils;
@@ -78,6 +79,8 @@ import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -1827,6 +1830,8 @@ public class FuzzRunner {
             assertCounts(tableNameWal, timestampColumnName);
             assertCounts(tableNameNoWal, timestampColumnName);
             assertStringColDensity(tableNameWal);
+            assertNoExcessColumnFileSlack(tableNameWal);
+            assertNoExcessColumnFileSlack(tableNameWal2);
             Assert.assertEquals("expected 0 errors in partition mutation control", 0, engine.getPartitionOverwriteControl().getErrorCount());
         } finally {
             Misc.freeObjListAndClear(transactions);
@@ -3730,6 +3735,105 @@ public class FuzzRunner {
         }
     }
 
+    protected void assertNoExcessColumnFileSlack(String tableName) {
+        if (Os.isWindows()
+                || ioFailureCount > 0
+                || isIoFailureOnAllocate
+                || engine.getCheckpointStatus().isInProgress()
+                || engine.getConfiguration().getFilesFacade() instanceof FailureFileFacade) {
+            return;
+        }
+        final TableToken token = engine.getTableTokenIfExists(tableName);
+        if (token == null || !token.isWal() || engine.getTableSequencerAPI().isSuspended(token)) {
+            return;
+        }
+        engine.releaseAllWriters();
+        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+        try (TableReader reader = openWithRetries(() -> getReader(tableName), false); Path path = new Path()) {
+            if (!PartitionBy.isPartitioned(reader.getPartitionedBy())) {
+                return;
+            }
+            final TxReader txReader = reader.getTxFile();
+            final TableReaderMetadata metadata = reader.getMetadata();
+            final ColumnVersionReader cvr = reader.getColumnVersionReader();
+            final int partitionCount = reader.getPartitionCount();
+            for (int p = 0; p < partitionCount; p++) {
+                if (txReader.isPartitionParquet(p)
+                        || txReader.isPartitionRemote(p)
+                        || txReader.isPartitionReadOnly(p)
+                        || txReader.isPartitionDeltaActive(p)) {
+                    continue;
+                }
+                final long partitionTs = reader.getPartitionTimestampByIndex(p);
+                final long partitionNameTxn = txReader.getPartitionNameTxn(p);
+                final long physicalRows = reader.getPartitionPhysicalRowCount(p);
+                if (physicalRows <= 0) {
+                    continue;
+                }
+                path.of(engine.getConfiguration().getDbRoot()).concat(token.getDirName());
+                TableUtils.setPathForNativePartition(
+                        path,
+                        metadata.getTimestampType(),
+                        reader.getPartitionedBy(),
+                        partitionTs,
+                        partitionNameTxn
+                );
+                final int plen = path.size();
+                for (int colIdx = 0, colCount = metadata.getColumnCount(); colIdx < colCount; colIdx++) {
+                    final int colType = metadata.getColumnType(colIdx);
+                    if (colType < 0) {
+                        continue;
+                    }
+                    final int writerIdx = metadata.getWriterIndex(colIdx);
+                    final long colTop = cvr.getColumnTop(partitionTs, writerIdx);
+                    if (colTop == -1) {
+                        continue;
+                    }
+                    final long colRows = physicalRows - colTop;
+                    if (colRows <= 0) {
+                        continue;
+                    }
+                    final CharSequence colName = metadata.getColumnName(colIdx);
+                    final long colNameTxn = cvr.getColumnNameTxn(partitionTs, writerIdx);
+                    if (ColumnType.isVarSize(colType)) {
+                        final ColumnTypeDriver driver = ColumnType.getDriver(colType);
+                        final long exactAux = driver.getAuxVectorSize(colRows);
+                        final long maxAux = Files.ceilPageSize(exactAux);
+                        final long auxLen = ff.length(TableUtils.iFile(path.trimTo(plen), colName, colNameTxn));
+                        Assert.assertTrue(
+                                "excess slack in " + tableName + "/" + colName + ".i (partition " + p
+                                        + ") [actual=" + auxLen + ", exact=" + exactAux + ", max=" + maxAux + ']',
+                                auxLen >= exactAux && auxLen <= maxAux
+                        );
+                        final long auxFd = TableUtils.openRO(ff, path.$(), LOG);
+                        final long exactData;
+                        try {
+                            exactData = driver.getDataVectorSizeAtFromFd(ff, auxFd, colRows - 1);
+                        } finally {
+                            ff.close(auxFd);
+                        }
+                        final long maxData = Files.ceilPageSize(exactData);
+                        final long dataLen = ff.length(TableUtils.dFile(path.trimTo(plen), colName, colNameTxn));
+                        Assert.assertTrue(
+                                "excess slack in " + tableName + "/" + colName + ".d (partition " + p
+                                        + ") [actual=" + dataLen + ", exact=" + exactData + ", max=" + maxData + ']',
+                                dataLen >= exactData && dataLen <= maxData
+                        );
+                    } else {
+                        final long exact = colRows << ColumnType.pow2SizeOf(colType);
+                        final long max = Files.ceilPageSize(exact);
+                        final long actual = ff.length(TableUtils.dFile(path.trimTo(plen), colName, colNameTxn));
+                        Assert.assertTrue(
+                                "excess slack in " + tableName + "/" + colName + ".d (partition " + p
+                                        + ") [actual=" + actual + ", exact=" + exact + ", max=" + max + ']',
+                                actual >= exact && actual <= max
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     protected void assertStringColDensity(String tableNameWal) {
         try (TableReader reader = openWithRetries(() -> getReader(tableNameWal), false)) {
             TableReaderMetadata metadata = reader.getMetadata();
@@ -3842,6 +3946,8 @@ public class FuzzRunner {
             assertCounts(tableNameWal, timestampColumnName);
             assertCounts(tableNameNoWal, timestampColumnName);
             assertStringColDensity(tableNameWal);
+            assertNoExcessColumnFileSlack(tableNameWal);
+            assertNoExcessColumnFileSlack(tableNameWal2);
             Assert.assertEquals("expected 0 errors in partition mutation control", 0, engine.getPartitionOverwriteControl().getErrorCount());
 
             if (followUp != null) {
@@ -3913,6 +4019,7 @@ public class FuzzRunner {
                     assertRandomIndexes(tableNameNoWal, tableNameWal, rnd);
                     assertMinMaxTimestamp(sqlExecutionContext, tableNameNoWal);
                     assertMinMaxTimestamp(sqlExecutionContext, tableNameWal);
+                    assertNoExcessColumnFileSlack(tableNameWal);
                 }
             }
         } finally {

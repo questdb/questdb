@@ -59,6 +59,8 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
     private int columnIndex;
     private long columnTop;
     private int columnType;
+    // Partition's committed physical row count at open time, or -1 to floor usedBytes to the file length on disk.
+    private long committedRowCount = -1;
     private long fd = -1;
     // False until the first write of this open asked the file for its length; allocatedBytes means nothing before.
     private boolean isAllocatedBytesKnown;
@@ -316,6 +318,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
                 fd = -1;
             }
             isTrimOnClose = false;
+            committedRowCount = -1;
             maxPreallocSize = 0;
             preallocStep = 0;
             writeBuffer.close();
@@ -386,6 +389,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
             of(columnType, columnTop, columnIndex);
             // Set whether or not there is a file to open: a pooled column must not carry its previous owner's mode.
             this.isReadOnly = true;
+            this.committedRowCount = -1;
 
             if (!isEmpty) {
                 plen = partitionPath.size();
@@ -408,6 +412,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
         allocatedBytes = 0;
         isAllocatedBytesKnown = false;
         usedBytes = 0;
+        committedRowCount = -1;
         maxPreallocSize = 0;
         preallocStep = 0;
 
@@ -429,15 +434,17 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
     }
 
     @Override
-    public boolean resetReservation(boolean isTrimUnused) {
-        final boolean isTrimmed = !isTrimUnused || trimUnusedReservation();
+    public void resetReservation(boolean isTrimUnused) {
+        if (isTrimUnused) {
+            trimUnusedReservation();
+        }
         allocatedBytes = 0;
         usedBytes = 0;
         isAllocatedBytesKnown = false;
         isTrimOnClose = false;
+        committedRowCount = -1;
         maxPreallocSize = 0;
         preallocStep = 0;
-        return isTrimmed;
     }
 
     @Override
@@ -451,6 +458,13 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
             } else {
                 mapWritable(size);
             }
+        }
+    }
+
+    @Override
+    public void setCommittedRowCount(long rowCount) {
+        if (!isReadOnly) {
+            this.committedRowCount = rowCount;
         }
     }
 
@@ -490,7 +504,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
     }
 
     @Override
-    public boolean trimUnusedReservation() {
+    public void trimUnusedReservation() {
         if (fd > -1 && !isReadOnly && isAllocatedBytesKnown) {
             final long trimmedSize = Files.ceilPageSize(usedBytes);
             if (allocatedBytes > trimmedSize) {
@@ -501,12 +515,9 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
                 }
                 if (trimUnused(ff, fd, allocatedBytes, usedBytes, columnIndex)) {
                     allocatedBytes = trimmedSize;
-                    return true;
                 }
-                return false;
             }
         }
-        return true;
     }
 
     /**
@@ -556,7 +567,13 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
                 // Positioned writes may have grown the file past what was asked for so far.
                 final long fileLength = ff.length(fd);
                 allocatedBytes = Math.max(allocatedBytes, fileLength);
-                usedBytes = Math.max(usedBytes, fileLength);
+                if (committedRowCount >= 0) {
+                    final long committedRows = committedRowCount - columnTop;
+                    final long committedBytes = committedRows > 0 ? committedRows << shl : 0;
+                    usedBytes = Math.max(usedBytes, Math.min(fileLength, committedBytes));
+                } else {
+                    usedBytes = Math.max(usedBytes, fileLength);
+                }
                 isAllocatedBytesKnown = true;
                 if (size <= allocatedBytes) {
                     return;

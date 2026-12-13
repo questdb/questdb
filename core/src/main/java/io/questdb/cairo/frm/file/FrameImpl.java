@@ -115,6 +115,9 @@ public class FrameImpl implements Frame {
     private ColumnVersionReader crv;
     private RecycleBin<FrameImpl> frameRecycleBin;
     private int frameType;
+    // When true, newly opened writable columns floor usedBytes to the existing file length (default safe mode,
+    // also kept for composite partitions while a backup checkpoint is active).
+    private boolean isFloorUsedBytesToFileLength = true;
     // See setKeepColumnsOpen: the columns openColumn hands out stay here, open, until close().
     private boolean isKeepingColumnsOpen = false;
     // Whether an append or merge under CommitMode.SYNC ran since the last sync(): without one there is nothing to
@@ -187,6 +190,7 @@ public class FrameImpl implements Frame {
         // now: it belongs to a write being abandoned.
         Misc.freeObjListAndClear(keptColumns);
         this.isSyncPending = false;
+        this.isFloorUsedBytesToFileLength = true;
         this.isKeepingColumnsOpen = false;
         this.maxPreallocSize = 0;
         this.windowLo = 0;
@@ -359,13 +363,21 @@ public class FrameImpl implements Frame {
                 // Kept for the whole plan, so it sees the reservation and every write it was for, and closes only
                 // when nothing more is going to be written: what it reserved and did not write is unused for good.
                 column.setTrimOnClose(canWrite);
-                if (canWrite && maxPreallocSize > 0) {
-                    column.setMaxPreallocSize(maxPreallocSize);
+                if (canWrite) {
+                    if (maxPreallocSize > 0) {
+                        column.setMaxPreallocSize(maxPreallocSize);
+                    }
+                    if (!isFloorUsedBytesToFileLength) {
+                        column.setCommittedRowCount(rowCount);
+                    }
                 }
                 keptColumns.extendAndSet(columnIndex, column);
             }
         } else {
             column = createColumn(columnIndex);
+            if (canWrite && !isFloorUsedBytesToFileLength) {
+                column.setCommittedRowCount(rowCount);
+            }
         }
         if (frameType == COLUMN_CONTIGUOUS_FILE && !canWrite) {
             // A kept column maps the whole extent on its first use, which is every row any window of this
@@ -538,21 +550,25 @@ public class FrameImpl implements Frame {
     }
 
     /**
+     * Controls whether newly opened writable columns floor {@code usedBytes} to the on-disk file length instead of
+     * deriving it from this frame's committed {@code rowCount}.
+     */
+    public void setFloorUsedBytesToFileLength(boolean floorUsedBytesToFileLength) {
+        this.isFloorUsedBytesToFileLength = floorUsedBytesToFileLength;
+    }
+
+    /**
      * Resets every kept column's reservation; see {@link FrameColumn#resetReservation}. For a writable frame that
      * outlives the plan that wrote through it.
-     *
-     * @return true when no trim was needed or every kept column's trim succeeded; false when any trim was refused
      */
-    public boolean resetReservation(boolean isTrimUnused) {
+    public void resetReservation(boolean isTrimUnused) {
         this.maxPreallocSize = 0;
-        boolean isTrimmed = true;
         for (int i = 0, n = keptColumns.size(); i < n; i++) {
             final FrameColumn column = keptColumns.getQuick(i);
             if (column != null) {
-                isTrimmed &= column.resetReservation(isTrimUnused);
+                column.resetReservation(isTrimUnused);
             }
         }
-        return isTrimmed;
     }
 
     /**
@@ -572,18 +588,14 @@ public class FrameImpl implements Frame {
     /**
      * Trims unused reservation on every kept writable column without clearing its cached file length; see
      * {@link FrameColumn#trimUnusedReservation}.
-     *
-     * @return true when no trim was needed or every kept column's trim succeeded; false when any trim was refused
      */
-    public boolean trimUnusedReservation() {
-        boolean isTrimmed = true;
+    public void trimUnusedReservation() {
         for (int i = 0, n = keptColumns.size(); i < n; i++) {
             final FrameColumn column = keptColumns.getQuick(i);
             if (column != null) {
-                isTrimmed &= column.trimUnusedReservation();
+                column.trimUnusedReservation();
             }
         }
-        return isTrimmed;
     }
 
     @Override

@@ -1046,9 +1046,11 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         Frame source = null;
         boolean success = false;
         boolean isSkipTrimOnFailure = false;
+        final boolean isFloorUsedBytesToFileLength = wasComposite && tableWriter.isCheckpointInProgress();
         try (Frame o3 = frameFactory.openROFromMemoryColumns(oooColumns, metadata, srcOooMax, sortedTimestampsAddr)) {
             if (cacheEntry != null && cacheEntry.isPopulated()) {
                 cacheEntry.getTarget().reopenRW(metadata, transientVersions, columnTopSink, partitionE);
+                cacheEntry.getTarget().setFloorUsedBytesToFileLength(isFloorUsedBytesToFileLength);
                 cacheEntry.getSource().reopenRO(metadata, transientVersions, partitionE);
                 target = cacheEntry.getTarget();
                 source = cacheEntry.getSource();
@@ -1057,6 +1059,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 cacheEntry.getTarget().setMaxPreallocSize(tableWriter.getDataAppendPageSize());
             } else {
                 target = frameFactory.openRW(partitionPath, partitionTimestamp, metadata, transientVersions, columnTopSink, partitionE);
+                if (target instanceof FrameImpl frameImpl) {
+                    frameImpl.setFloorUsedBytesToFileLength(isFloorUsedBytesToFileLength);
+                }
                 // Covering posting columns are indexed afterwards by the caller, once every column of the
                 // partition is on disk - see publishCoveredIndexesForAppend.
                 target.setDeferCoveredIndexing(true);

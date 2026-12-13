@@ -6402,16 +6402,8 @@ public class CairoEngine implements Closeable, WriterSource {
             // do NOT rmdir here and do NOT remove the upload.pending marker: that raced the uploader's
             // in-flight read of txn_seq and lost the record. The purge job reclaims the dir later, once
             // the uploader has recorded the flag and cleared the sequencer upload.pending marker itself.
-            // Destroy oldWriter before tombstoning the old directory: closes all handles without truncating
-            // shared hard-linked inodes, clears any deferred preallocation trims, releases the table lock,
-            // and evicts oldWriter from WriterPool on close().
-            final TableWriter writerToDestroy = oldWriter;
+            oldWriter.close();
             oldWriter = null;
-            try {
-                writerToDestroy.destroy();
-            } finally {
-                writerToDestroy.close();
-            }
             try (Path p = new Path()) {
                 p.of(root).concat(oldToken);
                 WalUtils.writeRebaseSourceMarker(ff, p);
@@ -6438,13 +6430,7 @@ public class CairoEngine implements Closeable, WriterSource {
         } finally {
             try {
                 if (oldWriter != null) {
-                    try {
-                        if (oldTableDropped) {
-                            oldWriter.destroy();
-                        }
-                    } finally {
-                        oldWriter.close();
-                    }
+                    oldWriter.close();
                 }
             } finally {
                 unlockTableCreate(oldToken);

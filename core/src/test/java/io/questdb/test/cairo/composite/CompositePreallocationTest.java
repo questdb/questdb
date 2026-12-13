@@ -30,7 +30,6 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.MicrosTimestampDriver;
-import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -655,473 +654,6 @@ public class CompositePreallocationTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDeferredTrimRetriesInHousekeepOnCloseAndTracksQueueCap() throws Exception {
-        final AtomicBoolean failNextFixedOpen = new AtomicBoolean();
-        final AtomicBoolean failNextAuxOpen = new AtomicBoolean();
-        final AtomicBoolean failNextDataOpen = new AtomicBoolean();
-        final AtomicReference<String> retryPartitionNeedle = new AtomicReference<>();
-        final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade() {
-            @Override
-            public long openRW(LPSZ name, int opts) {
-                final String needle = retryPartitionNeedle.get();
-                if (needle != null && Utf8s.containsAscii(name, needle)) {
-                    if (failNextFixedOpen.get() && Utf8s.endsWithAscii(name, "seq.d") && failNextFixedOpen.compareAndSet(true, false)) {
-                        return -1;
-                    }
-                    if (failNextAuxOpen.get() && Utf8s.endsWithAscii(name, "a.i") && failNextAuxOpen.compareAndSet(true, false)) {
-                        return -1;
-                    }
-                    if (failNextDataOpen.get() && Utf8s.endsWithAscii(name, "a.d") && failNextDataOpen.compareAndSet(true, false)) {
-                        return -1;
-                    }
-                }
-                return super.openRW(name, opts);
-            }
-        };
-        assertMemoryLeak(ff, () -> {
-            final long baseClock = MicrosTimestampDriver.floor("2026-01-01T10:00:00.000000Z");
-            setCurrentMicros(baseClock);
-            try {
-                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-                node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "2M");
-                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "8K");
-                node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_AVG_ROWS_PIECE_LIM, 32);
-                engine.resetFrameFactory();
-
-                execute("""
-                        CREATE TABLE t (
-                            ts TIMESTAMP,
-                            seq LONG,
-                            a DOUBLE[],
-                            v VARCHAR,
-                            inline_v VARCHAR,
-                            s STRING,
-                            d DOUBLE
-                        ) TIMESTAMP(ts) PARTITION BY HOUR WAL DEDUP UPSERT KEYS(ts, seq)
-                        """);
-                execute("""
-                        CREATE TABLE ref (
-                            ts TIMESTAMP,
-                            seq LONG,
-                            a DOUBLE[],
-                            v VARCHAR,
-                            inline_v VARCHAR,
-                            s STRING,
-                            d DOUBLE
-                        ) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL
-                        """);
-                final TableToken token = engine.verifyTableName("t");
-                retryPartitionNeedle.set(Files.SEPARATOR + token.getDirName() + Files.SEPARATOR + "2026-01-01T10");
-
-                // Scenario A: Grow hour 10 until fixed (seq.d), aux (a.i), and data (a.d) all hold preallocated slack
-                // across 4 KiB, 16 KiB, and 64 KiB OS page sizes, then roll over while a reader maps hour 10.
-                int commits = 0;
-                long hour10Rows = 0;
-                while (commits < 55 || (commits < 120 && (
-                        columnFileLength(token, 0, "seq.d") <= Files.ceilPageSize(hour10Rows * Long.BYTES)
-                                || columnFileLength(token, 0, "a.i") <= Files.ceilPageSize(hour10Rows * 16L)
-                                || columnFileLength(token, 0, "a.d") <= Files.ceilPageSize(hour10Rows * ARRAY_20_BYTES)))) {
-                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:"
-                            + String.format("%02d:%02d", commits / 2, (commits % 2) * 30)
-                            + "'::TIMESTAMP), " + (commits * 1000L) + " + x, " + ARRAY_20
-                            + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE FROM long_sequence(200)";
-                    execute("INSERT INTO t " + sql);
-                    execute("INSERT INTO ref " + sql);
-                    drainWalQueue();
-                    commits++;
-                    hour10Rows = commits * 200L;
-                }
-                Assert.assertTrue("expected preallocated slack on hour 10 seq.d",
-                        columnFileLength(token, 0, "seq.d") > Files.ceilPageSize(hour10Rows * Long.BYTES));
-                Assert.assertTrue("expected preallocated slack on hour 10 a.i",
-                        columnFileLength(token, 0, "a.i") > Files.ceilPageSize(hour10Rows * 16L));
-                Assert.assertTrue("expected preallocated slack on hour 10 a.d",
-                        columnFileLength(token, 0, "a.d") > Files.ceilPageSize(hour10Rows * ARRAY_20_BYTES));
-
-                // Hold reader open mapping hour 10 during rollover to hour 11.
-                // certify() refuses once and arms the initial 5s backoff WITHOUT redundantly retrying in the same commit.
-                final int refusedBeforeRollover = ff.getRefusedTruncateCount();
-                try (TableReader reader = engine.getReader(token)) {
-                    reader.openPartition(0);
-                    final String roll = "SELECT dateadd('u', x::int, '2026-01-01T11:00:00'::TIMESTAMP), 100_000 + x, "
-                            + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE FROM long_sequence(40)";
-                    execute("INSERT INTO t " + roll);
-                    execute("INSERT INTO ref " + roll);
-                    drainWalQueue();
-
-                    final int refusedOnRollover = ff.getRefusedTruncateCount() - refusedBeforeRollover;
-                    // At most 10 column files exist on hour 10 (ts, seq, a.i, a.d, v.i, v.d, inline_v.i, s.i, s.d, d.d);
-                    // if housekeep had redundantly retried in the same commit, refused count would double.
-                    Assert.assertTrue("expected refused trim on rollover [refused=" + refusedOnRollover + ']',
-                            refusedOnRollover > 0 && refusedOnRollover <= 10);
-
-                    // Commit at +1s stays inside initial 5s backoff: zero extra refused truncates.
-                    setCurrentMicros(baseClock + Micros.SECOND_MICROS);
-                    final String h11Commit2 = "SELECT dateadd('u', x::int, '2026-01-01T11:01:00'::TIMESTAMP), 101_000 + x, "
-                            + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE FROM long_sequence(40)";
-                    execute("INSERT INTO t " + h11Commit2);
-                    execute("INSERT INTO ref " + h11Commit2);
-                    drainWalQueue();
-                    Assert.assertEquals("same-window commit must not retry before 5s backoff",
-                            refusedBeforeRollover + refusedOnRollover, ff.getRefusedTruncateCount());
-                }
-                engine.releaseAllReaders();
-
-                try (TableWriter writer = getWriter("t")) {
-                    final CompositeFrameCache cache = writer.getCompositeFrameCache();
-                    Assert.assertNotNull(cache);
-                    Assert.assertTrue("hour 10 should remain queued for deferred trim", cache.hasPendingTrims());
-                    Assert.assertEquals(1, cache.getPendingTrimCount());
-                }
-
-                // Backoff is active until baseClock + 5s: a commit at +3s skips retry even after reader release.
-                setCurrentMicros(baseClock + 3 * Micros.SECOND_MICROS);
-                final String h11Commit3 = "SELECT dateadd('u', x::int, '2026-01-01T11:02:00'::TIMESTAMP), 102_000 + x, "
-                        + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE FROM long_sequence(40)";
-                execute("INSERT INTO t " + h11Commit3);
-                execute("INSERT INTO ref " + h11Commit3);
-                drainWalQueue();
-                Assert.assertTrue("hour 10 should not have retried before backoff expiry",
-                        columnFileLength(token, 0, "a.d") > Files.ceilPageSize(hour10Rows * ARRAY_20_BYTES));
-
-                // Inject transient openRW failures on best-effort retry at +6s (initial 5s backoff expired, next +10s = +16s).
-                setCurrentMicros(baseClock + 6 * Micros.SECOND_MICROS);
-                failNextFixedOpen.set(true);
-                failNextAuxOpen.set(true);
-                final String h11Commit4 = "SELECT dateadd('u', x::int, '2026-01-01T11:03:00'::TIMESTAMP), 103_000 + x, "
-                        + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE FROM long_sequence(40)";
-                execute("INSERT INTO t " + h11Commit4);
-                execute("INSERT INTO ref " + h11Commit4);
-                drainWalQueue();
-                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
-                Assert.assertFalse("expected best-effort fixed open failure to fire", failNextFixedOpen.get());
-                Assert.assertFalse("expected best-effort aux open failure to fire", failNextAuxOpen.get());
-
-                // Inject transient data openRW failure on the next retry window (+17s; backoff doubles to 20s -> +37s).
-                setCurrentMicros(baseClock + 17 * Micros.SECOND_MICROS);
-                failNextDataOpen.set(true);
-                final String h11Commit5 = "SELECT dateadd('u', x::int, '2026-01-01T11:04:00'::TIMESTAMP), 104_000 + x, "
-                        + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE FROM long_sequence(40)";
-                execute("INSERT INTO t " + h11Commit5);
-                execute("INSERT INTO ref " + h11Commit5);
-                drainWalQueue();
-                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
-                Assert.assertFalse("expected best-effort data open failure to fire", failNextDataOpen.get());
-
-                // Advance past the 20s backoff (+40s) with no reader and no injected open failure:
-                // housekeep trims every remaining untrimmed file of hour 10 (using RO aux open when aux is already trimmed).
-                setCurrentMicros(baseClock + 40 * Micros.SECOND_MICROS);
-                final String h11Commit6 = "SELECT dateadd('u', x::int, '2026-01-01T11:05:00'::TIMESTAMP), 105_000 + x, "
-                        + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE FROM long_sequence(40)";
-                execute("INSERT INTO t " + h11Commit6);
-                execute("INSERT INTO ref " + h11Commit6);
-                drainWalQueue();
-
-                assertPartitionHasNoExcessSlack(token, 0);
-                try (TableWriter writer = getWriter("t")) {
-                    Assert.assertFalse("deferred trim queue should be empty after retry succeeded",
-                            writer.getCompositeFrameCache().hasPendingTrims());
-                }
-
-                // Scenario B: Reopen-after-refused-trim + isCached guard (unpinned!) + doClose() final retry.
-                // Grow hour 11 with preallocated slack and make it composite with an O3 batch so E > liveRows.
-                for (int i = 6; i < 48; i++) {
-                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T11:" + String.format("%02d", i)
-                            + ":00'::TIMESTAMP), " + (110_000L + i * 1000L) + " + x, " + ARRAY_20
-                            + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE FROM long_sequence(40)";
-                    execute("INSERT INTO t " + sql);
-                    execute("INSERT INTO ref " + sql);
-                    drainWalQueue();
-                }
-                final String ooo = "SELECT dateadd('u', x::int, '2026-01-01T11:10:30'::TIMESTAMP), 200_000 + x, "
-                        + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE FROM long_sequence(40)";
-                execute("INSERT INTO t " + ooo);
-                execute("INSERT INTO ref " + ooo);
-                drainWalQueue();
-                // Push hour 11 again until the composite partition holds fresh preallocated slack across all page sizes.
-                int h11Batch = 0;
-                while (h11Batch < 10
-                        || (h11Batch < 60 && columnFileLength(token, 1, "a.d") <= Files.ceilPageSize(partitionPhysicalRowCount(token, 1) * ARRAY_20_BYTES))) {
-                    final String sql = "SELECT dateadd('s', " + (h11Batch * 10)
-                            + ", dateadd('u', x::int, '2026-01-01T11:48:00'::TIMESTAMP)), "
-                            + (210_000L + h11Batch * 1000L) + " + x, " + ARRAY_20
-                            + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE FROM long_sequence(80)";
-                    execute("INSERT INTO t " + sql);
-                    execute("INSERT INTO ref " + sql);
-                    drainWalQueue();
-                    h11Batch++;
-                }
-
-                final long hour11LenBeforeAlter = columnFileLength(token, 1, "a.d");
-                Assert.assertTrue("expected preallocated slack in hour 11 before ALTER",
-                        hour11LenBeforeAlter > Files.ceilPageSize(partitionPhysicalRowCount(token, 1) * ARRAY_20_BYTES));
-                try (TableReader reader = engine.getReader(token)) {
-                    reader.openPartition(1);
-                    // ALTER ADD COLUMN evicts hour 11, refused by mapped reader -> queued in pendingTrims.
-                    execute("ALTER TABLE t ADD COLUMN added_later INT");
-                    execute("ALTER TABLE ref ADD COLUMN added_later INT");
-                    drainWalQueue();
-
-                    // Reopen hour 11 into the cache while it is still in pendingTrims (bakes old tail into usedBytes).
-                    final String h11Reopen = "SELECT dateadd('u', x::int, '2026-01-01T11:58:10'::TIMESTAMP), 300_000 + x, "
-                            + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                    execute("INSERT INTO t " + h11Reopen);
-                    execute("INSERT INTO ref " + h11Reopen);
-                    drainWalQueue();
-                }
-                // Release reader BEFORE the next cached commit so housekeep() retry runs with NO reader blocking
-                // truncate: ONLY the isCached() guard prevents truncating underneath the live cached frame!
-                engine.releaseAllReaders();
-
-                setCurrentMicros(baseClock + 200 * Micros.SECOND_MICROS);
-                final String h11WhileCachedUnpinned = "SELECT dateadd('u', x::int, '2026-01-01T11:58:20'::TIMESTAMP), 310_000 + x, "
-                        + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                execute("INSERT INTO t " + h11WhileCachedUnpinned);
-                execute("INSERT INTO ref " + h11WhileCachedUnpinned);
-                drainWalQueue();
-                Assert.assertTrue("isCached guard must keep cached hour 11 from being truncated under open frame",
-                        columnFileLength(token, 1, "a.d") >= hour11LenBeforeAlter);
-                try (TableWriter writer = getWriter("t")) {
-                    Assert.assertTrue("hour 11 must remain in pendingTrims while cached",
-                            writer.getCompositeFrameCache().hasPendingTrims());
-                }
-
-                // Close writer: doClose() evicts hour 11 first, then retries pendingTrims (trimming baked-in tail to E).
-                engine.releaseAllWriters();
-                assertPartitionHasNoExcessSlack(token, 1);
-
-                // Scenario C: Still pinned at doClose() closes cleanly with INFO log, no throw/suspend.
-                for (int i = 0; i < 40; i++) {
-                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T12:" + String.format("%02d", i)
-                            + ":00'::TIMESTAMP), " + (400_000L + i * 1000L) + " + x, " + ARRAY_20
-                            + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                    execute("INSERT INTO t " + sql);
-                    execute("INSERT INTO ref " + sql);
-                    drainWalQueue();
-                }
-                try (TableReader reader = engine.getReader(token)) {
-                    reader.openPartition(2);
-                    engine.releaseAllWriters();
-                }
-                engine.releaseAllReaders();
-                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
-
-                // Scenario D: Dropped partition cleans up pendingTrims entry cleanly.
-                for (int i = 0; i < 40; i++) {
-                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T13:" + String.format("%02d", i)
-                            + ":00'::TIMESTAMP), " + (500_000L + i * 1000L) + " + x, " + ARRAY_20
-                            + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                    execute("INSERT INTO t " + sql);
-                    execute("INSERT INTO ref " + sql);
-                    drainWalQueue();
-                }
-                try (TableReader reader = engine.getReader(token)) {
-                    reader.openPartition(3);
-                    final String roll14 = "SELECT dateadd('u', x::int, '2026-01-01T14:00:00'::TIMESTAMP), 600_000 + x, "
-                            + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                    execute("INSERT INTO t " + roll14);
-                    execute("INSERT INTO ref " + roll14);
-                    drainWalQueue();
-                }
-                engine.releaseAllReaders();
-                execute("ALTER TABLE t DROP PARTITION LIST '2026-01-01T13'");
-                execute("ALTER TABLE ref DROP PARTITION LIST '2026-01-01T13'");
-                drainWalQueue();
-                try (TableWriter writer = getWriter("t")) {
-                    Assert.assertFalse("dropped partition should be removed from pendingTrims",
-                            writer.getCompositeFrameCache().hasPendingTrims());
-                }
-
-                // Scenario E: Multiple simultaneous pending trims exercise duplicate dedup, swap-with-last removal
-                // in removePendingTrimAt and removePendingTrim, and DETACH PARTITION stale-entry cleanup.
-                for (int i = 1; i < 40; i++) {
-                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T14:" + String.format("%02d", i)
-                            + ":00'::TIMESTAMP), " + (610_000L + i * 1000L) + " + x, " + ARRAY_20
-                            + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                    execute("INSERT INTO t " + sql);
-                    execute("INSERT INTO ref " + sql);
-                    drainWalQueue();
-                }
-                // Refuse trim on hour 14 twice (reopen + grow + re-evict) to exercise duplicate dedup in recordPendingTrim.
-                try (TableReader reader14 = engine.getReader(token)) {
-                    reader14.openPartition(3);
-                    final String roll15 = "SELECT dateadd('u', x::int, '2026-01-01T15:00:00'::TIMESTAMP), 700_000 + x, "
-                            + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                    execute("INSERT INTO t " + roll15);
-                    execute("INSERT INTO ref " + roll15);
-                    drainWalQueue();
-
-                    // Reopen hour 14, consume the previous untrimmed tail, and trigger a fresh geometric preallocation
-                    // step so a real second refusal occurs on 4 KiB, 16 KiB, and 64 KiB OS page sizes.
-                    final long h14LenAfterFirstRefusal = columnFileLength(token, 3, "a.d");
-                    int h14ExtraCommit = 40;
-                    while (h14ExtraCommit < 58
-                            && (columnFileLength(token, 3, "a.d") <= h14LenAfterFirstRefusal
-                            || columnFileLength(token, 3, "a.d") <= Files.ceilPageSize(partitionPhysicalRowCount(token, 3) * ARRAY_20_BYTES))) {
-                        final int batchRows = columnFileLength(token, 3, "a.d") <= h14LenAfterFirstRefusal ? 400 : 40;
-                        final String sql = "SELECT dateadd('u', x::int, '2026-01-01T14:" + String.format("%02d", h14ExtraCommit)
-                                + ":00'::TIMESTAMP), " + (610_000L + h14ExtraCommit * 1000L) + " + x, " + ARRAY_20
-                                + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(" + batchRows + ")";
-                        execute("INSERT INTO t " + sql);
-                        execute("INSERT INTO ref " + sql);
-                        drainWalQueue();
-                        h14ExtraCommit++;
-                    }
-                    Assert.assertTrue("expected fresh preallocated slack on reopened hour 14",
-                            columnFileLength(token, 3, "a.d") > h14LenAfterFirstRefusal
-                                    && columnFileLength(token, 3, "a.d") > Files.ceilPageSize(partitionPhysicalRowCount(token, 3) * ARRAY_20_BYTES));
-                    final int refusedBeforeSecondEvict = ff.getRefusedTruncateCount();
-                    final String h15Grow = "SELECT dateadd('u', x::int, '2026-01-01T15:01:00'::TIMESTAMP), 701_000 + x, "
-                            + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                    execute("INSERT INTO t " + h15Grow);
-                    execute("INSERT INTO ref " + h15Grow);
-                    drainWalQueue();
-
-                    Assert.assertTrue("expected a second refused trim on hour 14 to test dedup",
-                            ff.getRefusedTruncateCount() > refusedBeforeSecondEvict);
-                    try (TableWriter writer = getWriter("t")) {
-                        Assert.assertEquals("duplicate refused trim must not duplicate pendingTrims entry",
-                                1, writer.getCompositeFrameCache().getPendingTrimCount());
-                    }
-
-                    // Also grow hour 15 and refuse its trim on rollover to hour 16 so 2 entries sit in pendingTrims.
-                    for (int i = 2; i < 42; i++) {
-                        final String sql = "SELECT dateadd('u', x::int, '2026-01-01T15:" + String.format("%02d", i)
-                                + ":00'::TIMESTAMP), " + (710_000L + i * 1000L) + " + x, " + ARRAY_20
-                                + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                        execute("INSERT INTO t " + sql);
-                        execute("INSERT INTO ref " + sql);
-                        drainWalQueue();
-                    }
-                    try (TableReader reader15 = engine.getReader(token)) {
-                        reader15.openPartition(4);
-                        final String roll16 = "SELECT dateadd('u', x::int, '2026-01-01T16:00:00'::TIMESTAMP), 800_000 + x, "
-                                + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                        execute("INSERT INTO t " + roll16);
-                        execute("INSERT INTO ref " + roll16);
-                        drainWalQueue();
-                        try (TableWriter writer = getWriter("t")) {
-                            Assert.assertEquals(2, writer.getCompositeFrameCache().getPendingTrimCount());
-                        }
-                    }
-                }
-                engine.releaseAllReaders();
-
-                // Pin ONLY hour 15 in a fresh reader while leaving hour 14 unpinned, then retry in housekeep:
-                // hour 14 (index 0) trims and removes via swap-with-last, leaving hour 15 pending.
-                try (TableReader readerOnly15 = engine.getReader(token)) {
-                    readerOnly15.openPartition(4);
-                    setCurrentMicros(baseClock + 400 * Micros.SECOND_MICROS);
-                    final String h16More = "SELECT dateadd('u', x::int, '2026-01-01T16:01:00'::TIMESTAMP), 801_000 + x, "
-                            + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                    execute("INSERT INTO t " + h16More);
-                    execute("INSERT INTO ref " + h16More);
-                    drainWalQueue();
-
-                    assertPartitionHasNoExcessSlack(token, 3);
-                    try (TableWriter writer = getWriter("t")) {
-                        Assert.assertEquals(1, writer.getCompositeFrameCache().getPendingTrimCount());
-                    }
-
-                    // Also refuse hour 16 on rollover to hour 17 so pendingTrims has [hour15, hour16].
-                    for (int i = 2; i < 42; i++) {
-                        final String sql = "SELECT dateadd('u', x::int, '2026-01-01T16:" + String.format("%02d", i)
-                                + ":00'::TIMESTAMP), " + (810_000L + i * 1000L) + " + x, " + ARRAY_20
-                                + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                        execute("INSERT INTO t " + sql);
-                        execute("INSERT INTO ref " + sql);
-                        drainWalQueue();
-                    }
-                    try (TableReader reader16 = engine.getReader(token)) {
-                        reader16.openPartition(5);
-                        final String roll17 = "SELECT dateadd('u', x::int, '2026-01-01T17:00:00'::TIMESTAMP), 900_000 + x, "
-                                + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                        execute("INSERT INTO t " + roll17);
-                        execute("INSERT INTO ref " + roll17);
-                        drainWalQueue();
-                    }
-                }
-                engine.releaseAllReaders();
-
-                // Drop hour 15 (index 0 of [hour15, hour16]) -> exercises swap-with-last in removePendingTrim with hasPendingTrims still true.
-                execute("ALTER TABLE t DROP PARTITION LIST '2026-01-01T15'");
-                execute("ALTER TABLE ref DROP PARTITION LIST '2026-01-01T15'");
-                drainWalQueue();
-                try (TableWriter writer = getWriter("t")) {
-                    Assert.assertEquals(1, writer.getCompositeFrameCache().getPendingTrimCount());
-                }
-
-                // Detach hour 16 -> on non-adaptive tables, detachPartition eagerly calls processPartitionRemoveCandidates0 -> evict(ts, txn).
-                execute("ALTER TABLE t DETACH PARTITION LIST '2026-01-01T16'");
-                execute("ALTER TABLE ref DETACH PARTITION LIST '2026-01-01T16'");
-                drainWalQueue();
-                try (TableWriter writer = getWriter("t")) {
-                    Assert.assertFalse("detached partition should clear from pendingTrims",
-                            writer.getCompositeFrameCache().hasPendingTrims());
-                }
-                setCurrentMicros(baseClock + 600 * Micros.SECOND_MICROS);
-                final String h17More = "SELECT dateadd('u', x::int, '2026-01-01T17:01:00'::TIMESTAMP), 901_000 + x, "
-                        + ARRAY_20 + ", ('long-varchar-payload-' || x)::VARCHAR, 'in'::VARCHAR, 'str-' || x, x::DOUBLE, x::INT FROM long_sequence(40)";
-                execute("INSERT INTO t " + h17More);
-                execute("INSERT INTO ref " + h17More);
-                drainWalQueue();
-
-                TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
-            } finally {
-                setCurrentMicros(-1);
-            }
-        });
-    }
-
-    @Test
-    public void testDeferredTrimQueueCapDropsOldestWhenMoreThan64Refused() throws Exception {
-        final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade();
-        assertMemoryLeak(ff, () -> {
-            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "1");
-            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "256K");
-            engine.resetFrameFactory();
-
-            execute("CREATE TABLE t (ts TIMESTAMP, seq LONG, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR WAL DEDUP UPSERT KEYS(ts, seq)");
-            final TableToken token = engine.verifyTableName("t");
-
-            // Refuse trims across 66 distinct hours so the 64-entry pendingTrims cap drops the oldest entries cleanly.
-            // 4 commits per hour (1, 1, 400, 400 rows) push a.d to the second geometric step (128 KiB), guaranteeing
-            // preallocated slack > 0 across 4 KiB, 16 KiB, and 64 KiB OS page sizes.
-            final int[] rowsPerCommit = {1, 1, 400, 400};
-            final long baseTs = MicrosTimestampDriver.floor("2026-01-01T00:00:00.000000Z");
-            try (TableReader reader = engine.getReader(token)) {
-                for (int h = 0; h < 66; h++) {
-                    final long hourTs = baseTs + h * Micros.HOUR_MICROS;
-                    for (int c = 0; c < rowsPerCommit.length; c++) {
-                        final long ts = hourTs + c * 60L * Micros.SECOND_MICROS;
-                        execute("INSERT INTO t SELECT " + ts + "::TIMESTAMP + x, " + (h * 10_000L + c * 1000L)
-                                + " + x, " + ARRAY_20 + " FROM long_sequence(" + rowsPerCommit[c] + ")");
-                        drainWalQueue();
-                    }
-                    // Map this hour in reader before the next hour evicts it from the 1-slot cache.
-                    reader.reload();
-                    reader.openPartition(h);
-                }
-                // Evict the 66th hour too.
-                final long lastHourTs = baseTs + 66 * Micros.HOUR_MICROS;
-                execute("INSERT INTO t SELECT " + lastHourTs + "::TIMESTAMP + x, 9_000_000 + x, " + ARRAY_20 + " FROM long_sequence(40)");
-                drainWalQueue();
-            }
-            engine.releaseAllReaders();
-
-            try (TableWriter writer = getWriter("t")) {
-                final CompositeFrameCache cache = writer.getCompositeFrameCache();
-                Assert.assertNotNull(cache);
-                Assert.assertEquals("pendingTrims should cap at 64 entries", 64, cache.getPendingTrimCount());
-                // Oldest two hours (h=0 and h=1) were dropped; oldest retained entry is hour 2.
-                Assert.assertEquals(baseTs + 2 * Micros.HOUR_MICROS, cache.getPendingTrimPartitionTimestamp(0));
-            }
-            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
-        });
-    }
-
-    @Test
     public void testNonWalTableDoesNotAllocateCompositeFrameCache() throws Exception {
         assertMemoryLeak(() -> {
             node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
@@ -1576,450 +1108,6 @@ public class CompositePreallocationTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDeferredTrimGeometryFailureDoesNotLeakLockOrSuspendWal() throws Exception {
-        final AtomicBoolean failGeometryOpen = new AtomicBoolean();
-        final AtomicInteger failedGeometryOpens = new AtomicInteger();
-        final AtomicReference<String> targetDirNeedle = new AtomicReference<>();
-        final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade() {
-            @Override
-            public long openRO(LPSZ name) {
-                final String needle = targetDirNeedle.get();
-                if (failGeometryOpen.get() && needle != null
-                        && Utf8s.containsAscii(name, needle)
-                        && Utf8s.containsAscii(name, "_geometry.")) {
-                    failedGeometryOpens.incrementAndGet();
-                    return -1;
-                }
-                return super.openRO(name);
-            }
-        };
-        assertMemoryLeak(ff, () -> {
-            final long baseClock = MicrosTimestampDriver.floor("2026-01-01T10:00:00.000000Z");
-            setCurrentMicros(baseClock);
-            try {
-                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-                node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "2M");
-                engine.resetFrameFactory();
-
-                execute("CREATE TABLE t (ts TIMESTAMP, seq LONG, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR WAL DEDUP UPSERT KEYS(ts, seq)");
-                final TableToken token = engine.verifyTableName("t");
-                targetDirNeedle.set(Files.SEPARATOR + token.getDirName() + Files.SEPARATOR + "2026-01-01T10");
-
-                // Grow hour 10 until a.d holds preallocated slack across all OS page sizes.
-                int commits = 0;
-                long rows = 0;
-                while (commits < 4 || (commits < 30 && columnFileLength(token, 0, "a.d") <= Files.ceilPageSize(rows * ARRAY_20_BYTES))) {
-                    final int batchRows = commits < 2 ? 1 : 400;
-                    execute("INSERT INTO t SELECT dateadd('u', (x - 1)::int, '2026-01-01T10:"
-                            + String.format("%02d", commits) + ":00'::TIMESTAMP), "
-                            + (commits * 1000L) + " + x, " + ARRAY_20 + " FROM long_sequence(" + batchRows + ")");
-                    drainWalQueue();
-                    rows += batchRows;
-                    commits++;
-                }
-
-                // Refuse trim on hour 10 via mapped reader, turn hour 10 composite (on compaction decline backoff),
-                // then bump geometryVersion with an O3 batch on hour 11 so TableWriter.partitionGeometry must reopen
-                // hour 10's _geometry.0 when retryPendingCompositeTrims queries getPartitionPhysicalRowCount(0).
-                try (TableReader reader = engine.getReader(token)) {
-                    reader.openPartition(0);
-                    execute("INSERT INTO t SELECT dateadd('u', (x - 1)::int, '2026-01-01T11:00:00'::TIMESTAMP), 100_000 + x, "
-                            + ARRAY_20 + " FROM long_sequence(40)");
-                    drainWalQueue();
-
-                    final long lo = MicrosTimestampDriver.floor("2026-01-01T10:02:00.000000Z");
-                    final long hi = MicrosTimestampDriver.floor("2026-01-01T10:59:00.000000Z");
-                    try (WalWriter ww = engine.getWalWriter(token)) {
-                        ww.commitWithParams(lo, hi, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
-                    }
-                    drainWalQueue();
-                }
-                engine.releaseAllReaders();
-
-                // Advance +1s (inside 5s pending-trim backoff and 60s compaction decline backoff) and make hour 11 composite.
-                setCurrentMicros(baseClock + Micros.SECOND_MICROS);
-                execute("INSERT INTO t SELECT dateadd('u', x::int, '2026-01-01T11:05:00'::TIMESTAMP), 110_000 + x, "
-                        + ARRAY_20 + " FROM long_sequence(40)");
-                drainWalQueue();
-                execute("INSERT INTO t SELECT dateadd('u', x::int, '2026-01-01T11:02:00'::TIMESTAMP), 120_000 + x, "
-                        + ARRAY_20 + " FROM long_sequence(40)");
-                drainWalQueue();
-
-                // Part 1 (housekeep): advance to +10s (past 5s retry backoff, inside 60s compaction backoff) and fail _geometry openRO.
-                setCurrentMicros(baseClock + 10 * Micros.SECOND_MICROS);
-                failGeometryOpen.set(true);
-                execute("INSERT INTO t SELECT dateadd('u', x::int, '2026-01-01T11:10:00'::TIMESTAMP), 130_000 + x, "
-                        + ARRAY_20 + " FROM long_sequence(40)");
-                drainWalQueue();
-                failGeometryOpen.set(false);
-                Assert.assertTrue("expected housekeep retry to hit _geometry openRO fault", failedGeometryOpens.get() >= 1);
-                Assert.assertFalse("transient _geometry openRO failure during deferred trim must not suspend WAL",
-                        engine.getTableSequencerAPI().isSuspended(token));
-
-                // Part 2 (doClose): fail _geometry openRO on writer close -> must free all fds/memory and release .lock.
-                final int prevFails = failedGeometryOpens.get();
-                failGeometryOpen.set(true);
-                engine.releaseAllWriters();
-                failGeometryOpen.set(false);
-                Assert.assertTrue("expected doClose retry to hit _geometry openRO fault", failedGeometryOpens.get() > prevFails);
-
-                // Reopening the writer proves the table .lock fd was released cleanly.
-                try (TableWriter reopened = getWriter("t")) {
-                    Assert.assertNotNull(reopened);
-                }
-            } finally {
-                setCurrentMicros(-1);
-            }
-        });
-    }
-
-    @Test
-    public void testDeferredTrimSkipsRemoteDeltaAndReadOnlyPartitions() throws Exception {
-        final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade();
-        assertMemoryLeak(ff, () -> {
-            final long baseClock = MicrosTimestampDriver.floor("2026-01-01T10:00:00.000000Z");
-            setCurrentMicros(baseClock);
-            try {
-                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "1");
-                node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "256K");
-                engine.resetFrameFactory();
-
-                execute("CREATE TABLE t (ts TIMESTAMP, seq LONG, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR WAL");
-                final TableToken token = engine.verifyTableName("t");
-
-                // Refuse trims on hours 10..15 (each grown with 4 commits to guarantee slack on 4K/16K/64K pages).
-                final int[] rowsPerCommit = {1, 1, 400, 400};
-                final long baseTs = MicrosTimestampDriver.floor("2026-01-01T10:00:00.000000Z");
-                try (TableReader reader = engine.getReader(token)) {
-                    for (int h = 0; h < 6; h++) {
-                        final long hourTs = baseTs + h * Micros.HOUR_MICROS;
-                        for (int c = 0; c < rowsPerCommit.length; c++) {
-                            final long ts = hourTs + c * 60L * Micros.SECOND_MICROS;
-                            execute("INSERT INTO t SELECT " + ts + "::TIMESTAMP + x, " + (h * 10_000L + c * 1000L)
-                                    + " + x, " + ARRAY_20 + " FROM long_sequence(" + rowsPerCommit[c] + ")");
-                            drainWalQueue();
-                        }
-                        reader.reload();
-                        reader.openPartition(h);
-                    }
-                    // Evict hour 15 by writing hour 16.
-                    final long h16Ts = baseTs + 6 * Micros.HOUR_MICROS;
-                    execute("INSERT INTO t SELECT " + h16Ts + "::TIMESTAMP + x, 90_000 + x, " + ARRAY_20 + " FROM long_sequence(40)");
-                    drainWalQueue();
-                }
-                engine.releaseAllReaders();
-
-                final long h10LenBefore = columnFileLength(token, 0, "a.d");
-                final long h11LenBefore = columnFileLength(token, 1, "a.d");
-                final long h12LenBefore = columnFileLength(token, 2, "a.d");
-                final long h13LenBefore = columnFileLength(token, 3, "a.d");
-                final long h14LenBefore = columnFileLength(token, 4, "a.d");
-                final long h14OrigNameTxn;
-                try (TableReader reader = engine.getReader(token)) {
-                    h14OrigNameTxn = reader.getTxFile().getPartitionNameTxn(4);
-                }
-                engine.releaseAllReaders();
-
-                // Mark hour 10 remote, hour 11 delta-active, hour 12 read-only, hour 13 parquet, hour 14 bumped nameTxn,
-                // and remove hour 15 from _txn directly (simulating adaptive deferred-purge DETACH / rewrite) so all
-                // stale/non-native guards in retryPendingCompositeTrims execute on their true branches.
-                try (TableWriter writer = getWriter("t")) {
-                    Assert.assertEquals(6, writer.getCompositeFrameCache().getPendingTrimCount());
-                    writer.getTxWriter().setPartitionRemote(0, true);
-                    writer.getTxWriter().setPartitionDeltaActiveByTimestamp(baseTs + Micros.HOUR_MICROS);
-                    writer.getTxWriter().setPartitionReadOnly(2, true);
-                    writer.getTxWriter().setPartitionParquet(baseTs + 3 * Micros.HOUR_MICROS, 1024L);
-                    writer.getTxWriter().updatePartitionSizeAndTxnByRawIndex(4 * TableUtils.LONGS_PER_TX_ATTACHED_PARTITION, 802L);
-                    writer.getTxWriter().removeAttachedPartitions(baseTs + 5 * Micros.HOUR_MICROS);
-                    writer.getTxWriter().commit(writer.getDenseSymbolMapWriters());
-                }
-
-                // Trigger deferred retry in housekeep: all six must be skipped without truncating and removed from pendingTrims.
-                setCurrentMicros(baseClock + 10 * Micros.SECOND_MICROS);
-                final long h16More = baseTs + 6 * Micros.HOUR_MICROS + 60L * Micros.SECOND_MICROS;
-                execute("INSERT INTO t SELECT " + h16More + "::TIMESTAMP + x, 91_000 + x, " + ARRAY_20 + " FROM long_sequence(40)");
-                drainWalQueue();
-
-                Assert.assertEquals("remote partition must not be truncated by deferred trim", h10LenBefore, columnFileLength(token, 0, "a.d"));
-                Assert.assertEquals("delta-active partition must not be truncated by deferred trim", h11LenBefore, columnFileLength(token, 1, "a.d"));
-                Assert.assertEquals("read-only partition must not be truncated by deferred trim", h12LenBefore, columnFileLength(token, 2, "a.d"));
-                Assert.assertEquals("parquet partition must not be truncated by deferred trim", h13LenBefore, columnFileLength(token, 3, "a.d"));
-                try (Path oldH14Path = new Path()) {
-                    oldH14Path.of(configuration.getDbRoot()).concat(token.getDirName());
-                    TableUtils.setPathForNativePartition(
-                            oldH14Path,
-                            ColumnType.TIMESTAMP_MICRO,
-                            PartitionBy.HOUR,
-                            baseTs + 4 * Micros.HOUR_MICROS,
-                            h14OrigNameTxn
-                    );
-                    Assert.assertEquals("superseded nameTxn partition directory must not be truncated by deferred trim",
-                            h14LenBefore, ff.length(oldH14Path.concat("a.d").$()));
-                }
-                try (TableWriter writer = getWriter("t")) {
-                    Assert.assertFalse("remote/delta/read-only/parquet/stale entries should clear from pendingTrims",
-                            writer.getCompositeFrameCache().hasPendingTrims());
-                }
-            } finally {
-                setCurrentMicros(-1);
-            }
-        });
-    }
-
-    @Test
-    public void testDeferredTrimRoundRobinDoesNotStarveUnderZeroCompactionBudget() throws Exception {
-        final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade();
-        assertMemoryLeak(ff, () -> {
-            final long baseClock = MicrosTimestampDriver.floor("2026-01-02T00:00:00.000000Z");
-            setCurrentMicros(baseClock);
-            try {
-                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, 2);
-                node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "256K");
-                node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TIME_BUDGET, "0ms");
-                engine.resetFrameFactory();
-
-                execute("CREATE TABLE t (ts TIMESTAMP, seq LONG, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR WAL");
-                final TableToken token = engine.verifyTableName("t");
-
-                // Scenario 1: P0 (hour 10) stays pinned at index 0 while P1 (hour 11) is unpinned at index 1.
-                // Straddle commits keep BOTH hour 10 and hour 11 certified in the 2-slot cache with preallocated slack,
-                // then roll over to hour 12 while both are mapped so both enter pendingTrims in order [h10, h11].
-                final long baseTs = MicrosTimestampDriver.floor("2026-01-01T10:00:00.000000Z");
-                final int[] batchSizes = {1, 1, 400, 400};
-                for (int step = 0; step < batchSizes.length; step++) {
-                    final long h10Ts = baseTs + step * 60L * Micros.SECOND_MICROS;
-                    final long h11Ts = baseTs + Micros.HOUR_MICROS + step * 60L * Micros.SECOND_MICROS;
-                    execute("INSERT INTO t SELECT " + h10Ts + "::TIMESTAMP + x, "
-                            + (step * 1_000L) + " + x, " + ARRAY_20
-                            + " FROM long_sequence(" + batchSizes[step] + ")"
-                            + " UNION ALL SELECT " + h11Ts + "::TIMESTAMP + x, "
-                            + (10_000L + step * 1_000L) + " + x, " + ARRAY_20
-                            + " FROM long_sequence(" + batchSizes[step] + ")");
-                    drainWalQueue();
-                }
-                // Roll over to hour 12 while both hour 10 and hour 11 are mapped so both enter pendingTrims in order [h10, h11].
-                try (TableReader pinnedBoth = engine.getReader(token)) {
-                    pinnedBoth.openPartition(0);
-                    pinnedBoth.openPartition(1);
-                    final long h12Ts = baseTs + 2 * Micros.HOUR_MICROS;
-                    execute("INSERT INTO t SELECT " + h12Ts + "::TIMESTAMP + x, 50_000 + x, " + ARRAY_20 + " FROM long_sequence(10)");
-                    drainWalQueue();
-                }
-                engine.releaseAllReaders();
-                final long index0Ts;
-                final int pinnedPartitionIdx;
-                final int unpinnedPartitionIdx;
-                try (TableWriter writer = getWriter("t")) {
-                    Assert.assertEquals(2, writer.getCompositeFrameCache().getPendingTrimCount());
-                    index0Ts = writer.getCompositeFrameCache().getPendingTrimPartitionTimestamp(0);
-                }
-                if (index0Ts == baseTs) {
-                    pinnedPartitionIdx = 0;
-                    unpinnedPartitionIdx = 1;
-                } else {
-                    Assert.assertEquals(baseTs + Micros.HOUR_MICROS, index0Ts);
-                    pinnedPartitionIdx = 1;
-                    unpinnedPartitionIdx = 0;
-                }
-
-                // Re-pin ONLY whichever partition sits at index 0 and leave the other partition (index 1) unpinned.
-                try (TableReader pinnedIndex0 = engine.getReader(token)) {
-                    pinnedIndex0.openPartition(pinnedPartitionIdx);
-
-                    // Wake-up #1 (+5s): tries index 0 (refused) -> rotates to back; budget=0 stops after 1 I/O attempt,
-                    // so index 1 still holds preallocated slack until wake-up #2.
-                    setCurrentMicros(baseClock + 5 * Micros.SECOND_MICROS);
-                    execute("INSERT INTO t SELECT " + (baseTs + 2 * Micros.HOUR_MICROS + 60L * Micros.SECOND_MICROS)
-                            + "::TIMESTAMP + x, 51_000 + x, " + ARRAY_20 + " FROM long_sequence(5)");
-                    drainWalQueue();
-                    try (TableWriter writer = getWriter("t")) {
-                        Assert.assertEquals("budget=0 must stop after 1 I/O attempt on wake-up #1",
-                                2, writer.getCompositeFrameCache().getPendingTrimCount());
-                        Assert.assertNotEquals("refused index 0 must rotate to the back so index 1 is next",
-                                index0Ts, writer.getCompositeFrameCache().getPendingTrimPartitionTimestamp(0));
-                    }
-
-                    // Wake-up #2 (+15s): unpinned partition is now at index 0 -> trimmed and removed, leaving only pinned index0Ts.
-                    setCurrentMicros(baseClock + 15 * Micros.SECOND_MICROS);
-                    execute("INSERT INTO t SELECT " + (baseTs + 2 * Micros.HOUR_MICROS + 120L * Micros.SECOND_MICROS)
-                            + "::TIMESTAMP + x, 52_000 + x, " + ARRAY_20 + " FROM long_sequence(5)");
-                    drainWalQueue();
-
-                    assertPartitionHasNoExcessSlack(token, unpinnedPartitionIdx);
-                    try (TableWriter writer = getWriter("t")) {
-                        Assert.assertEquals("only the pinned partition should remain in pendingTrims",
-                                1, writer.getCompositeFrameCache().getPendingTrimCount());
-                    }
-                }
-                engine.releaseAllReaders();
-
-                // Scenario 2: Re-cached entry (0 open readers) at index 0 must not consume the I/O budget turn:
-                // grow h12 into preallocated slack, then pin h12 while writing to index0Ts + h13 so h12 enters
-                // pendingTrims behind cached index0Ts ([index0Ts (cached), h12]). On the next wake-up commit that
-                // keeps index0Ts cached, housekeep skips cached index0Ts without burning budget and trims h12 immediately.
-                for (int step = 0; step < batchSizes.length; step++) {
-                    final long startTs = baseTs + 2 * Micros.HOUR_MICROS + (3 + step) * 60L * Micros.SECOND_MICROS;
-                    execute("INSERT INTO t SELECT " + startTs + "::TIMESTAMP + x, "
-                            + (60_000L + step * 1_000L) + " + x, " + ARRAY_20
-                            + " FROM long_sequence(" + batchSizes[step] + ")");
-                    drainWalQueue();
-                }
-                try (TableReader pinnedH12 = engine.getReader(token)) {
-                    pinnedH12.openPartition(2);
-                    execute("INSERT INTO t SELECT " + (index0Ts + 30L * Micros.MINUTE_MICROS)
-                            + "::TIMESTAMP + x, 70_000 + x, " + ARRAY_20 + " FROM long_sequence(5)"
-                            + " UNION ALL SELECT " + (baseTs + 3 * Micros.HOUR_MICROS)
-                            + "::TIMESTAMP + x, 71_000 + x, " + ARRAY_20 + " FROM long_sequence(5)");
-                    drainWalQueue();
-                }
-                engine.releaseAllReaders();
-                try (TableWriter writer = getWriter("t")) {
-                    Assert.assertEquals(2, writer.getCompositeFrameCache().getPendingTrimCount());
-                    Assert.assertEquals("index0Ts should be at index 0 before wake-up",
-                            index0Ts, writer.getCompositeFrameCache().getPendingTrimPartitionTimestamp(0));
-                    Assert.assertTrue("index0Ts should be cached in compositeFrameCache",
-                            writer.getCompositeFrameCache().isCached(index0Ts, -1L));
-                }
-
-                // Single wake-up (+120s past backoff) with 0 open readers: write into index0Ts so certify() keeps
-                // index0Ts cached; housekeep skips cached index0Ts without burning the budget=0 I/O turn and trims h12 immediately.
-                setCurrentMicros(baseClock + 120 * Micros.SECOND_MICROS);
-                execute("INSERT INTO t SELECT " + (index0Ts + 31L * Micros.MINUTE_MICROS)
-                        + "::TIMESTAMP + x, 72_000 + x, " + ARRAY_20 + " FROM long_sequence(5)");
-                drainWalQueue();
-
-                assertPartitionHasNoExcessSlack(token, 2);
-                try (TableWriter writer = getWriter("t")) {
-                    Assert.assertEquals("only cached index0Ts should remain pending after h12 trims on wake-up #1",
-                            1, writer.getCompositeFrameCache().getPendingTrimCount());
-                }
-                engine.releaseAllWriters();
-                assertPartitionHasNoExcessSlack(token, pinnedPartitionIdx);
-            } finally {
-                setCurrentMicros(-1);
-            }
-        });
-    }
-
-    @Test
-    public void testDeferredTrimSkipsWhileCheckpointInProgress() throws Exception {
-        // CHECKPOINT CREATE calls sync(), which Windows does not have.
-        Assume.assumeTrue(Os.type != Os.WINDOWS);
-        final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade();
-        assertMemoryLeak(ff, () -> {
-            final long baseClock = MicrosTimestampDriver.floor("2024-03-01T00:00:00.000000Z");
-            setCurrentMicros(baseClock);
-            try {
-                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "100K");
-                node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "1M");
-                node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "64K");
-                node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "0.25");
-                engine.resetFrameFactory();
-
-                execute("CREATE TABLE x (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-                final TableToken token = engine.verifyTableName("x");
-
-                // Seed 2024-01-01 and grow it in-order so the cached frame holds >= 64 KiB of preallocated slack
-                // across 4 KiB, 16 KiB, and 64 KiB OS page sizes (34,000 rows: i.d >= 136,000 B, ts.d >= 272,000 B).
-                execute("INSERT INTO x SELECT x::INT, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20_000)");
-                drainWalQueue();
-                execute("INSERT INTO x SELECT (20_000 + x)::INT, timestamp_sequence('2024-01-01T05:33:20', 1_000_000L) FROM long_sequence(5_000)");
-                drainWalQueue();
-                execute("INSERT INTO x SELECT (25_000 + x)::INT, timestamp_sequence('2024-01-01T06:56:40', 1_000_000L) FROM long_sequence(9_000)");
-                drainWalQueue();
-
-                // Pin partition 0 while a backdated insert at 06:40:00 (24,000s) triggers inline MOVE-TAIL:
-                // - splits the 10,000-row tail out, leaving partition 0 with 1 piece at row 0, liveRows = 24,000,
-                //   and E_old >= 34,000 (where ceilPage(24,000 * width) < E_old * width even on 64 KiB pages);
-                // - certify() evicts partition 0 while pinned -> refused trim queues (2024-01-01, -1) in pendingTrims.
-                final long refusedBeforeSplit = ff.getRefusedTruncateCount();
-                try (TableReader pinned = engine.getReader(token)) {
-                    pinned.openPartition(0);
-                    execute("INSERT INTO x SELECT (100_000 + x)::INT, timestamp_sequence('2024-01-01T06:40:00', 1_000_000L) FROM long_sequence(200)");
-                    drainWalQueue();
-
-                    // Advance two adaptive durable epoch slots past MOVE-TAIL's geoWriterTxn so MAKE-PLAIN is
-                    // eligible as soon as the pinned reader closes.
-                    setCurrentMicros(baseClock + 15 * Micros.SECOND_MICROS);
-                    execute("INSERT INTO x SELECT x::INT, timestamp_sequence('2024-03-01', 1_000_000L) FROM long_sequence(2)");
-                    drainWalQueue();
-                    setCurrentMicros(baseClock + 30 * Micros.SECOND_MICROS);
-                    execute("INSERT INTO x SELECT x::INT, timestamp_sequence('2024-03-02', 1_000_000L) FROM long_sequence(2)");
-                    drainWalQueue();
-                }
-                Assert.assertTrue("pinned partition 0 trim must be refused at MOVE-TAIL eviction",
-                        ff.getRefusedTruncateCount() > refusedBeforeSplit);
-                engine.releaseAllReaders();
-
-                final long liveRows;
-                final long eOld;
-                try (TableReader r = engine.getReader(token)) {
-                    liveRows = r.getTxFile().getPartitionSize(0);
-                    eOld = r.getPartitionPhysicalRowCount(0);
-                    Assert.assertEquals("expected single-piece 24,000-row prefix after MOVE-TAIL", 24_000L, liveRows);
-                    Assert.assertTrue("fixture: expected dead rows above live rows before MAKE-PLAIN", eOld >= 34_000L);
-                }
-                final long iBytesBefore = columnFileLength(token, 0, "i.d");
-                final long tsBytesBefore = columnFileLength(token, 0, "ts.d");
-                final long minIBytesForEOld = eOld * Integer.BYTES;
-                final long minTsBytesForEOld = eOld * Long.BYTES;
-                Assert.assertTrue("precondition: i.d must cover E_old", iBytesBefore >= minIBytesForEOld);
-                Assert.assertTrue("precondition: ts.d must cover E_old", tsBytesBefore >= minTsBytesForEOld);
-                Assert.assertTrue("precondition: trimming to liveRows would violate E_old on i.d",
-                        Files.ceilPageSize(liveRows * Integer.BYTES) < minIBytesForEOld);
-                Assert.assertTrue("precondition: trimming to liveRows would violate E_old on ts.d",
-                        Files.ceilPageSize(liveRows * Long.BYTES) < minTsBytesForEOld);
-                try (TableWriter writer = getWriter("x")) {
-                    Assert.assertEquals("partition 0 must be queued in pendingTrims before CHECKPOINT CREATE",
-                            1, writer.getCompositeFrameCache().getPendingTrimCount());
-                }
-
-                // Start CHECKPOINT CREATE: snapshots E_old in checkpoint _txn/_geometry.
-                execute("CHECKPOINT CREATE");
-                try {
-                    // Advance clock past both compaction backoff (60s) and pending-trim backoff (5s) -> housekeep runs
-                    // MAKE-PLAIN (lowers E from eOld to liveRows, declines TRIM-FILES for checkpoint) and calls
-                    // retryPendingCompositeTrims(), which must skip while the checkpoint is active.
-                    setCurrentMicros(baseClock + 3 * Micros.MINUTE_MICROS);
-                    execute("INSERT INTO x SELECT x::INT, timestamp_sequence('2024-03-20', 1_000_000L) FROM long_sequence(2)");
-                    drainWalQueue();
-
-                    try (TableReader r = engine.getReader(token)) {
-                        final long eDuringCheckpoint = r.getPartitionPhysicalRowCount(0);
-                        Assert.assertEquals("MAKE-PLAIN must lower E to liveRows during active checkpoint",
-                                liveRows, eDuringCheckpoint);
-                    }
-                    Assert.assertEquals("housekeep must not truncate i.d while checkpoint is active",
-                            iBytesBefore, columnFileLength(token, 0, "i.d"));
-                    Assert.assertEquals("housekeep must not truncate ts.d while checkpoint is active",
-                            tsBytesBefore, columnFileLength(token, 0, "ts.d"));
-                    try (TableWriter writer = getWriter("x")) {
-                        Assert.assertTrue("pendingTrims entry must remain queued while checkpoint is active",
-                                writer.getCompositeFrameCache().hasPendingTrims());
-                    }
-
-                    // Writer close while checkpoint is still in progress must ALSO keep files at >= E_old.
-                    engine.releaseAllWriters();
-                    Assert.assertEquals("doClose must not truncate i.d while checkpoint is active",
-                            iBytesBefore, columnFileLength(token, 0, "i.d"));
-                    Assert.assertEquals("doClose must not truncate ts.d while checkpoint is active",
-                            tsBytesBefore, columnFileLength(token, 0, "ts.d"));
-                } finally {
-                    execute("CHECKPOINT RELEASE");
-                }
-
-                // Checkpoint recovery consistency check must succeed cleanly.
-                TestUtils.assertPhysicalRowCountsMatchFiles(engine);
-            } finally {
-                setCurrentMicros(-1);
-            }
-        });
-    }
-
-    @Test
     public void testFirstCommitDedupOverReservationTrimsAndReusesCachedFrame() throws Exception {
         final PartitionSyscallFacade ff = new PartitionSyscallFacade("2026-01-01");
         assertMemoryLeak(ff, () -> {
@@ -2126,90 +1214,6 @@ public class CompositePreallocationTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDeferredTrimRetainsEntryWhenStatReturnsNegativeOne() throws Exception {
-        final String[] faultFiles = {"v.d", "s.d", "s.i"};
-        for (int idx = 0; idx < faultFiles.length; idx++) {
-            final String faultFile = faultFiles[idx];
-            final String tableName = "t_stat_" + idx;
-            final AtomicBoolean failNextStat = new AtomicBoolean();
-            final AtomicInteger faultFired = new AtomicInteger();
-            final AtomicReference<String> needle = new AtomicReference<>();
-            final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade() {
-                @Override
-                public long length(LPSZ name) {
-                    final String target = needle.get();
-                    if (target != null && Utf8s.containsAscii(name, target) && failNextStat.compareAndSet(true, false)) {
-                        faultFired.incrementAndGet();
-                        return -1;
-                    }
-                    return super.length(name);
-                }
-            };
-            assertMemoryLeak(ff, () -> {
-                final long baseClock = MicrosTimestampDriver.floor("2026-01-01T10:00:00.000000Z");
-                setCurrentMicros(baseClock);
-                try {
-                    node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-                    node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "1");
-                    node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "256K");
-                    engine.resetFrameFactory();
-
-                    execute("CREATE TABLE " + tableName + " (ts TIMESTAMP, v LONG, s STRING) TIMESTAMP(ts) PARTITION BY HOUR WAL");
-                    final TableToken token = engine.verifyTableName(tableName);
-                    needle.set(Files.SEPARATOR + token.getDirName() + Files.SEPARATOR + "2026-01-01T10" + Files.SEPARATOR + faultFile);
-
-                    // Grow hour 10 until v.d, s.i, and s.d all have preallocated slack across 4K/16K/64K OS pages.
-                    int batch = 0;
-                    long rows = 0;
-                    while (batch < 4 || (batch < 40
-                            && (columnFileLength(token, 0, "v.d") <= Files.ceilPageSize(rows * Long.BYTES)
-                            || columnFileLength(token, 0, "s.i") <= Files.ceilPageSize((rows + 1) * Long.BYTES)))) {
-                        final int batchRows = batch < 2 ? 1 : 4_096;
-                        execute("INSERT INTO " + tableName + " SELECT dateadd('u', x::int, '2026-01-01T10:" + String.format("%02d", batch)
-                                + ":00'::TIMESTAMP), " + (batch * 10_000L) + " + x, 'payload-' || x FROM long_sequence(" + batchRows + ")");
-                        drainWalQueue();
-                        rows += batchRows;
-                        batch++;
-                    }
-
-                    // Pin hour 10 so rollover to hour 11 refuses trim and queues hour 10 into pendingTrims.
-                    try (TableReader reader = engine.getReader(token)) {
-                        reader.openPartition(0);
-                        execute("INSERT INTO " + tableName + " SELECT dateadd('u', x::int, '2026-01-01T11:00:00'::TIMESTAMP), x, 'h11-' || x FROM long_sequence(40)");
-                        drainWalQueue();
-                    }
-                    engine.releaseAllReaders();
-
-                    // Retry 1 injects a one-shot stat failure (-1) on faultFile: entry MUST stay in pendingTrims.
-                    setCurrentMicros(baseClock + 10 * Micros.SECOND_MICROS);
-                    failNextStat.set(true);
-                    execute("INSERT INTO " + tableName + " SELECT dateadd('u', x::int, '2026-01-01T11:01:00'::TIMESTAMP), x, 'h11-' || x FROM long_sequence(40)");
-                    drainWalQueue();
-
-                    Assert.assertEquals("injected stat(-1) did not fire for " + faultFile, 1, faultFired.get());
-                    try (TableWriter writer = getWriter(tableName)) {
-                        Assert.assertTrue("stat(-1) on " + faultFile + " must retain pendingTrims entry for retry",
-                                writer.getCompositeFrameCache().hasPendingTrims());
-                    }
-
-                    // Retry 2 (+30s, fault disarmed) trims the remaining file and empties pendingTrims.
-                    setCurrentMicros(baseClock + 30 * Micros.SECOND_MICROS);
-                    execute("INSERT INTO " + tableName + " SELECT dateadd('u', x::int, '2026-01-01T11:02:00'::TIMESTAMP), x, 'h11-' || x FROM long_sequence(40)");
-                    drainWalQueue();
-
-                    assertPartitionHasNoExcessSlack(token, 0);
-                    try (TableWriter writer = getWriter(tableName)) {
-                        Assert.assertFalse("pendingTrims should empty after Retry 2 succeeds for " + faultFile,
-                                writer.getCompositeFrameCache().hasPendingTrims());
-                    }
-                } finally {
-                    setCurrentMicros(-1);
-                }
-            });
-        }
-    }
-
-    @Test
     public void testRebaseWalWithCachedPreallocationDoesNotTruncateRebasedFiles() throws Exception {
         // Sub-case 1 (POSIX + releaseInactive/releaseAllWriters): pooled pre-rebase writer has warm preallocated
         // cached frames before REBASE WAL; subsequent writes to the rebased table + writer eviction must not
@@ -2263,151 +1267,243 @@ public class CompositePreallocationTest extends AbstractCairoTest {
         });
 
         // Sub-case 2 (Windows mapped reader pinning oldToken during REBASE WAL): even when trim is refused during
-        // releaseCompositeFramesBeforeRebase() leaving a pendingTrims entry, oldWriter.destroy() clears it so closing
-        // writers later never truncates newToken's shared inodes via oldToken's hard-linked path.
+        // releaseCompositeFramesBeforeRebase(), oldWriter's cache is empty so closing writers later never truncates
+        // newToken's shared inodes via oldToken's hard-linked path, and newToken's next reopen + close reclaims the slack.
         final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade();
         assertMemoryLeak(ff, () -> {
-            final long baseClock = MicrosTimestampDriver.floor("2026-01-01T10:00:00.000000Z");
-            setCurrentMicros(baseClock);
-            try {
-                node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
-                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-                node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "1M");
-                engine.resetFrameFactory();
+            node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "1M");
+            engine.resetFrameFactory();
 
-                execute("CREATE TABLE t_win (ts TIMESTAMP, v LONG, s STRING) TIMESTAMP(ts) PARTITION BY HOUR WAL");
-                execute("CREATE TABLE ref_win (ts TIMESTAMP, v LONG, s STRING) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
-                final TableToken oldToken = engine.verifyTableName("t_win");
+            execute("CREATE TABLE t_win (ts TIMESTAMP, v LONG, s STRING) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE TABLE ref_win (ts TIMESTAMP, v LONG, s STRING) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final TableToken oldToken = engine.verifyTableName("t_win");
 
-                int batch = 0;
-                long rows = 0;
-                while (batch < 4 || (batch < 30 && columnFileLength(oldToken, 0, "v.d") <= Files.ceilPageSize(rows * Long.BYTES))) {
-                    final int batchRows = batch < 2 ? 1 : 4_096;
-                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:" + String.format("%02d", batch)
-                            + ":00'::TIMESTAMP), " + (batch * 10_000L) + " + x, 'pre-rebase-' || x FROM long_sequence(" + batchRows + ")";
-                    execute("INSERT INTO t_win " + sql);
-                    execute("INSERT INTO ref_win " + sql);
-                    drainWalQueue();
-                    rows += batchRows;
-                    batch++;
-                }
-
-                // Sub-case 2a: Pre-existing pendingTrims entry (reader pinned at rollover, then released BEFORE REBASE)
-                // is flushed by releaseCompositeFramesBeforeRebase() so newToken inherits zero slack.
-                // Sub-case 2b: Partition still pinned during REBASE WAL leaves a pendingTrims entry that oldWriter.destroy()
-                // clears so closing writers later never truncates newToken's shared inodes via oldToken's hard-linked path.
-                final long refusedBeforeRollover = ff.getRefusedTruncateCount();
-                try (TableReader pinned = engine.getReader(oldToken)) {
-                    pinned.openPartition(0);
-                    // Rollover to hour 11 evicts hour 10 while pinned -> queues hour 10 in pendingTrims.
-                    final String h11Init = "SELECT dateadd('u', x::int, '2026-01-01T11:00:00'::TIMESTAMP), 500_000 + x, 'h11-' || x FROM long_sequence(40)";
-                    execute("INSERT INTO t_win " + h11Init);
-                    execute("INSERT INTO ref_win " + h11Init);
-                    drainWalQueue();
-                }
-                Assert.assertTrue("pinned hour 10 trim must be refused at rollover",
-                        ff.getRefusedTruncateCount() > refusedBeforeRollover);
-                engine.releaseAllReaders();
-
-                // Grow hour 11 into preallocated slack, then pin ONLY hour 11 during REBASE while hour 10 sits unpinned in pendingTrims.
-                int h11Batch = 1;
-                long h11Rows = 40;
-                while (h11Batch < 4 || (h11Batch < 30 && columnFileLength(oldToken, 1, "v.d") <= Files.ceilPageSize(h11Rows * Long.BYTES))) {
-                    final int batchRows = h11Batch < 2 ? 1 : 4_096;
-                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T11:" + String.format("%02d", h11Batch)
-                            + ":00'::TIMESTAMP), " + (510_000L + h11Batch * 10_000L) + " + x, 'h11-pre-' || x FROM long_sequence(" + batchRows + ")";
-                    execute("INSERT INTO t_win " + sql);
-                    execute("INSERT INTO ref_win " + sql);
-                    drainWalQueue();
-                    h11Rows += batchRows;
-                    h11Batch++;
-                }
-
-                // Preconditions before REBASE WAL: hour 10 still has untrimmed slack in pendingTrims (frozen clock kept
-                // housekeep() from flushing it early), and hour 11 has preallocated slack in the live cache.
-                Assert.assertTrue("hour 10 must still hold preallocated slack before REBASE WAL",
-                        columnFileLength(oldToken, 0, "v.d") > Files.ceilPageSize(rows * Long.BYTES));
-                Assert.assertTrue("hour 11 must hold preallocated slack before REBASE WAL",
-                        columnFileLength(oldToken, 1, "v.d") > Files.ceilPageSize(h11Rows * Long.BYTES));
-                try (TableWriter writer = getWriter("t_win")) {
-                    Assert.assertEquals("hour 10 must remain queued in pendingTrims before REBASE WAL",
-                            1, writer.getCompositeFrameCache().getPendingTrimCount());
-                }
-
-                final long refusedBeforeRebase = ff.getRefusedTruncateCount();
-                try (TableReader pinned = engine.getReader(oldToken)) {
-                    pinned.openPartition(1);
-                    execute("ALTER TABLE t_win SUSPEND WAL");
-                    execute("ALTER TABLE t_win REBASE WAL");
-                }
-                Assert.assertTrue("pinned hour 11 trim must be refused during releaseCompositeFramesBeforeRebase()",
-                        ff.getRefusedTruncateCount() > refusedBeforeRebase);
-                engine.releaseAllReaders();
-                final TableToken newToken = engine.verifyTableName("t_win");
-                // Unpinned hour 10 (queued in pendingTrims before rebase) was flushed by releaseCompositeFramesBeforeRebase().
-                assertPartitionHasNoExcessSlack(newToken, 0);
-
-                final String postRebase = "SELECT dateadd('u', x::int, '2026-01-01T11:50:00'::TIMESTAMP), 900_000 + x, 'post-rebase-' || x FROM long_sequence(10_000)";
-                execute("INSERT INTO t_win " + postRebase);
-                execute("INSERT INTO ref_win " + postRebase);
+            int batch = 0;
+            long rows = 0;
+            while (batch < 4 || (batch < 30 && columnFileLength(oldToken, 0, "v.d") <= Files.ceilPageSize(rows * Long.BYTES))) {
+                final int batchRows = batch < 2 ? 1 : 4_096;
+                final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:" + String.format("%02d", batch)
+                        + ":00'::TIMESTAMP), " + (batch * 10_000L) + " + x, 'pre-rebase-' || x FROM long_sequence(" + batchRows + ")";
+                execute("INSERT INTO t_win " + sql);
+                execute("INSERT INTO ref_win " + sql);
                 drainWalQueue();
-
-                setCurrentMicros(baseClock + 60 * Micros.SECOND_MICROS);
-                engine.releaseInactive();
-                engine.releaseAllWriters();
-
-                TestUtils.assertPhysicalRowCountsMatchFiles(engine);
-                TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref_win", "t_win", LOG);
-            } finally {
-                setCurrentMicros(-1);
+                rows += batchRows;
+                batch++;
             }
+            Assert.assertTrue("hour 10 must hold preallocated slack before REBASE WAL",
+                    columnFileLength(oldToken, 0, "v.d") > Files.ceilPageSize(rows * Long.BYTES));
+
+            final long refusedBeforeRebase = ff.getRefusedTruncateCount();
+            try (TableReader pinned = engine.getReader(oldToken)) {
+                pinned.openPartition(0);
+                execute("ALTER TABLE t_win SUSPEND WAL");
+                execute("ALTER TABLE t_win REBASE WAL");
+            }
+            Assert.assertTrue("pinned hour 10 trim must be refused during releaseCompositeFramesBeforeRebase()",
+                    ff.getRefusedTruncateCount() > refusedBeforeRebase);
+            engine.releaseAllReaders();
+            final TableToken newToken = engine.verifyTableName("t_win");
+
+            final String postRebase = "SELECT dateadd('u', x::int, '2026-01-01T10:50:00'::TIMESTAMP), 900_000 + x, 'post-rebase-' || x FROM long_sequence(10_000)";
+            execute("INSERT INTO t_win " + postRebase);
+            execute("INSERT INTO ref_win " + postRebase);
+            drainWalQueue();
+
+            engine.releaseInactive();
+            engine.releaseAllWriters();
+
+            TestUtils.assertPhysicalRowCountsMatchFiles(engine);
+            assertPartitionHasNoExcessSlack(newToken, 0);
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref_win", "t_win", LOG);
         });
     }
 
     @Test
-    public void testTimestampNsDeferredTrim() throws Exception {
+    public void testReopenReclaimsPreexistingTailSlackAfterRefusedTrim() throws Exception {
         final WindowsMappedTruncateFacade ff = new WindowsMappedTruncateFacade();
         assertMemoryLeak(ff, () -> {
-            final long baseClock = MicrosTimestampDriver.floor("2026-01-01T10:00:00.000000Z");
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "2M");
+            engine.resetFrameFactory();
+
+            execute("""
+                    CREATE TABLE t (
+                        ts TIMESTAMP,
+                        seq LONG,
+                        a DOUBLE[],
+                        v VARCHAR,
+                        s STRING
+                    ) TIMESTAMP(ts) PARTITION BY HOUR WAL DEDUP UPSERT KEYS(ts, seq)
+                    """);
+            execute("""
+                    CREATE TABLE ref (
+                        ts TIMESTAMP,
+                        seq LONG,
+                        a DOUBLE[],
+                        v VARCHAR,
+                        s STRING
+                    ) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL
+                    """);
+            final TableToken token = engine.verifyTableName("t");
+
+            // Grow hour 10 into geometric preallocation across fixed and var-size columns.
+            long rows = 0;
+            for (int i = 0; i < 45; i++) {
+                final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:" + String.format("%02d", i)
+                        + ":00'::TIMESTAMP), " + (i * 1000L) + " + x, " + ARRAY_20
+                        + ", ('varchar-payload-long-' || x)::VARCHAR, 'string-payload-' || x FROM long_sequence(40)";
+                execute("INSERT INTO t " + sql);
+                execute("INSERT INTO ref " + sql);
+                drainWalQueue();
+                rows += 40;
+            }
+            Assert.assertTrue("expected preallocated slack on a.d",
+                    columnFileLength(token, 0, "a.d") > Files.ceilPageSize(rows * ARRAY_20_BYTES));
+            Assert.assertTrue("expected preallocated slack on ts.d",
+                    columnFileLength(token, 0, "ts.d") > Files.ceilPageSize(rows * Long.BYTES));
+
+            // Pin hour 10 while closing the writer so every trim is refused, leaving slack stranded on disk
+            // (simulates a Windows reader lock across writer close or a process crash).
+            final long refusedBefore = ff.getRefusedTruncateCount();
+            try (TableReader pinned = engine.getReader(token)) {
+                pinned.openPartition(0);
+                engine.releaseAllWriters();
+            }
+            Assert.assertTrue("expected refused trim while reader pinned partition",
+                    ff.getRefusedTruncateCount() > refusedBefore);
+            engine.releaseAllReaders();
+            Assert.assertTrue("slack must remain on disk after refused close",
+                    columnFileLength(token, 0, "a.d") > Files.ceilPageSize(rows * ARRAY_20_BYTES));
+
+            // Reopen and run a dedup commit that updates existing keys (0 net new live rows, but touches
+            // target files), then close cleanly: must preserve all committed data while reclaiming the
+            // stranded tail on both fixed and var-size files.
+            final String dedupUpsert = "SELECT dateadd('u', x::int, '2026-01-01T10:00:00'::TIMESTAMP), x, "
+                    + ARRAY_20 + ", ('varchar-updated-' || x)::VARCHAR, 'string-updated-' || x FROM long_sequence(40)";
+            execute("INSERT INTO t " + dedupUpsert);
+            execute("UPDATE ref SET v = ('varchar-updated-' || seq)::VARCHAR, s = 'string-updated-' || seq WHERE ts >= '2026-01-01T10:00:00' AND ts <= '2026-01-01T10:00:00.000040'");
+            drainWalQueue();
+            engine.releaseAllWriters();
+            assertPartitionHasNoExcessSlack(token, 0);
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+
+            // Repeat with a real append after a refused close: must reuse the stranded slack and then trim cleanly on rollover.
+            for (int i = 45; i < 55; i++) {
+                final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:" + String.format("%02d", i)
+                        + ":00'::TIMESTAMP), " + (i * 1000L) + " + x, " + ARRAY_20
+                        + ", ('varchar-payload-long-' || x)::VARCHAR, 'string-payload-' || x FROM long_sequence(40)";
+                execute("INSERT INTO t " + sql);
+                execute("INSERT INTO ref " + sql);
+                drainWalQueue();
+                rows += 40;
+            }
+            try (TableReader pinned = engine.getReader(token)) {
+                pinned.openPartition(0);
+                engine.releaseAllWriters();
+            }
+            engine.releaseAllReaders();
+            Assert.assertTrue("slack must remain on disk after second refused close",
+                    columnFileLength(token, 0, "a.d") > Files.ceilPageSize(rows * ARRAY_20_BYTES));
+
+            final String appendMore = "SELECT dateadd('u', x::int, '2026-01-01T10:56:00'::TIMESTAMP), 90_000 + x, "
+                    + ARRAY_20 + ", ('varchar-payload-long-' || x)::VARCHAR, 'string-payload-' || x FROM long_sequence(40)";
+            execute("INSERT INTO t " + appendMore);
+            execute("INSERT INTO ref " + appendMore);
+            drainWalQueue();
+            final String rollover = "SELECT dateadd('u', x::int, '2026-01-01T11:00:00'::TIMESTAMP), 100_000 + x, "
+                    + ARRAY_20 + ", ('varchar-payload-long-' || x)::VARCHAR, 'string-payload-' || x FROM long_sequence(40)";
+            execute("INSERT INTO t " + rollover);
+            execute("INSERT INTO ref " + rollover);
+            drainWalQueue();
+            assertPartitionHasNoExcessSlack(token, 0);
+
+            engine.releaseAllWriters();
+            assertPartitionHasNoExcessSlack(token, 1);
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+        });
+    }
+
+    @Test
+    public void testReopenPreservesHalfwayMakePlainExtentDuringCheckpoint() throws Exception {
+        // CHECKPOINT CREATE calls sync(), which Windows does not have.
+        Assume.assumeTrue(Os.type != Os.WINDOWS);
+        assertMemoryLeak(() -> {
+            final long baseClock = MicrosTimestampDriver.floor("2024-03-01T00:00:00.000000Z");
             setCurrentMicros(baseClock);
             try {
                 node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
-                node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "256K");
+                node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "100K");
+                node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "1M");
+                node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "64K");
+                node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "0.25");
                 engine.resetFrameFactory();
 
-                execute("CREATE TABLE t (ts TIMESTAMP_NS, seq LONG, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR WAL");
-                execute("CREATE TABLE ref (ts TIMESTAMP_NS, seq LONG, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
-                final TableToken token = engine.verifyTableName("t");
+                execute("CREATE TABLE x (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken token = engine.verifyTableName("x");
 
-                final int[] rowsPerCommit = {1, 1, 400, 400};
-                for (int c = 0; c < rowsPerCommit.length; c++) {
-                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:0" + c + ":00'::TIMESTAMP_NS), "
-                            + (c * 1000L) + " + x, " + ARRAY_20 + " FROM long_sequence(" + rowsPerCommit[c] + ")";
-                    execute("INSERT INTO t " + sql);
-                    execute("INSERT INTO ref " + sql);
+                execute("INSERT INTO x SELECT x::INT, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20_000)");
+                drainWalQueue();
+                execute("INSERT INTO x SELECT (20_000 + x)::INT, timestamp_sequence('2024-01-01T05:33:20', 1_000_000L) FROM long_sequence(5_000)");
+                drainWalQueue();
+                execute("INSERT INTO x SELECT (25_000 + x)::INT, timestamp_sequence('2024-01-01T06:56:40', 1_000_000L) FROM long_sequence(9_000)");
+                drainWalQueue();
+
+                // Backdated insert triggers MOVE-TAIL leaving partition 0 with 1 piece at row 0, liveRows = 24,000, E_old >= 34,000.
+                try (TableReader pinned = engine.getReader(token)) {
+                    pinned.openPartition(0);
+                    execute("INSERT INTO x SELECT (100_000 + x)::INT, timestamp_sequence('2024-01-01T06:40:00', 1_000_000L) FROM long_sequence(200)");
                     drainWalQueue();
-                }
-
-                try (TableReader reader = engine.getReader(token)) {
-                    reader.openPartition(0);
-                    final String roll = "SELECT dateadd('u', x::int, '2026-01-01T11:00:00'::TIMESTAMP_NS), 10_000 + x, "
-                            + ARRAY_20 + " FROM long_sequence(40)";
-                    execute("INSERT INTO t " + roll);
-                    execute("INSERT INTO ref " + roll);
+                    setCurrentMicros(baseClock + 15 * Micros.SECOND_MICROS);
+                    execute("INSERT INTO x SELECT x::INT, timestamp_sequence('2024-03-01', 1_000_000L) FROM long_sequence(2)");
+                    drainWalQueue();
+                    setCurrentMicros(baseClock + 30 * Micros.SECOND_MICROS);
+                    execute("INSERT INTO x SELECT x::INT, timestamp_sequence('2024-03-02', 1_000_000L) FROM long_sequence(2)");
                     drainWalQueue();
                 }
                 engine.releaseAllReaders();
-                Assert.assertTrue("expected refused trim on TIMESTAMP_NS partition", ff.getRefusedTruncateCount() > 0);
 
-                setCurrentMicros(baseClock + 10 * Micros.SECOND_MICROS);
-                final String h11More = "SELECT dateadd('u', x::int, '2026-01-01T11:01:00'::TIMESTAMP_NS), 11_000 + x, "
-                        + ARRAY_20 + " FROM long_sequence(40)";
-                execute("INSERT INTO t " + h11More);
-                execute("INSERT INTO ref " + h11More);
+                final long liveRows;
+                final long eOld;
+                try (TableReader r = engine.getReader(token)) {
+                    liveRows = r.getTxFile().getPartitionSize(0);
+                    eOld = r.getPartitionPhysicalRowCount(0);
+                    Assert.assertEquals(24_000L, liveRows);
+                    Assert.assertTrue(eOld >= 34_000L);
+                }
+                final long minIBytesForEOld = eOld * Integer.BYTES;
+                final long minTsBytesForEOld = eOld * Long.BYTES;
+
+                // Start CHECKPOINT CREATE (snapshots E_old), then trigger halfway MAKE-PLAIN (lowers E to liveRows, declines TRIM-FILES).
+                execute("CHECKPOINT CREATE");
+                try {
+                    setCurrentMicros(baseClock + 3 * Micros.MINUTE_MICROS);
+                    execute("INSERT INTO x SELECT x::INT, timestamp_sequence('2024-03-20', 1_000_000L) FROM long_sequence(2)");
+                    drainWalQueue();
+                    try (TableReader r = engine.getReader(token)) {
+                        Assert.assertEquals(liveRows, r.getPartitionPhysicalRowCount(0));
+                    }
+
+                    // Reopen partition 0 and append a small batch while the checkpoint is STILL active, then close writer:
+                    // must NOT truncate i.d or ts.d below E_old while the checkpoint expects E_old bytes.
+                    execute("INSERT INTO x SELECT (200_000 + x)::INT, timestamp_sequence('2024-01-01T06:39:00', 1_000L) FROM long_sequence(10)");
+                    drainWalQueue();
+                    engine.releaseAllWriters();
+                    Assert.assertTrue("i.d must remain >= E_old bytes during active checkpoint",
+                            columnFileLength(token, 0, "i.d") >= minIBytesForEOld);
+                    Assert.assertTrue("ts.d must remain >= E_old bytes during active checkpoint",
+                            columnFileLength(token, 0, "ts.d") >= minTsBytesForEOld);
+                } finally {
+                    execute("CHECKPOINT RELEASE");
+                }
+
+                // After checkpoint release, reopening partition 0 and closing cleanly reclaims the dead tail.
+                execute("INSERT INTO x SELECT (300_000 + x)::INT, timestamp_sequence('2024-01-01T06:39:30', 1_000L) FROM long_sequence(10)");
                 drainWalQueue();
-
+                engine.releaseAllWriters();
                 assertPartitionHasNoExcessSlack(token, 0);
-                TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+                TestUtils.assertPhysicalRowCountsMatchFiles(engine);
             } finally {
                 setCurrentMicros(-1);
             }
