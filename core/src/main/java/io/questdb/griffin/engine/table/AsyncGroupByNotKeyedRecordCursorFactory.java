@@ -285,7 +285,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         } catch (Throwable th) {
             if (isOwnerOpenedHere) {
                 // no primary holds the owner state yet, so release it under the current tracker
-                cursor.close();
+                Misc.free(cursor, th);
             }
             throw th;
         }

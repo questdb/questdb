@@ -170,7 +170,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
             if (isOwnerOpenedHere) {
                 // This call opened the owner state, and no primary holds it yet; release it
                 // under the current per-query tracker so the next execution starts clean.
-                cursor.close();
+                Misc.free(cursor, e);
             }
             throw e;
         }
@@ -396,9 +396,14 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
             if (sharedCursorOwnership != null && !sharedCursorOwnership.releasePrimary()) {
                 return;
             }
-            baseCursor = Misc.free(baseCursor);
-            Misc.free(allocator);
-            Misc.clearObjList(groupByFunctions);
+            final RecordCursor base = baseCursor;
+            baseCursor = null;
+            try {
+                Misc.free(base);
+            } finally {
+                Misc.free(allocator);
+                Misc.clearObjList(groupByFunctions);
+            }
         }
 
         @Override

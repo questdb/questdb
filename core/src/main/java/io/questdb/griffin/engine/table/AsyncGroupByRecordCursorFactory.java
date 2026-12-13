@@ -183,6 +183,9 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
 
     @Override
     public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) throws SqlException {
+        if (sharedRecordFunctions == null) {
+            throw new UnsupportedOperationException();
+        }
         final boolean isOwnerOpenedHere = !cursor.isOpen();
         if (sharedCursors == null) {
             sharedCursors = new ObjList<>();
@@ -192,7 +195,6 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         int idx = sharedId - 1;
         AsyncGroupBySharedCursor shared = sharedCursors.getQuiet(idx);
         if (shared == null) {
-            assert sharedRecordFunctions != null;
             assert idx < sharedRecordFunctions.size();
             shared = new AsyncGroupBySharedCursor(sharedRecordFunctions.getQuick(idx), sharedCursorOwnership.newHolder());
             sharedCursors.extendAndSet(idx, shared);
@@ -208,7 +210,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         } catch (Throwable th) {
             if (isOwnerOpenedHere) {
                 // no primary holds the owner state yet, so release it under the current tracker
-                cursor.close();
+                Misc.free(cursor, th);
             }
             throw th;
         }

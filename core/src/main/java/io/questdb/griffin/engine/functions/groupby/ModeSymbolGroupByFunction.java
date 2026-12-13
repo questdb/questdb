@@ -297,4 +297,8 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     public CharSequence valueOf(int key) {
         return symbolTable != null ? symbolTable.valueOf(key) : effectiveArg.valueOf(key);
     }
+
+    SymbolFunction getEffectiveArg() {
+        return effectiveArg;
+    }
 }

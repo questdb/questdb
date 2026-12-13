@@ -41,6 +41,8 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.cast.CastToSymbolTable;
 import io.questdb.griffin.engine.functions.columns.SymbolColumn;
+import io.questdb.griffin.engine.functions.memoization.SymbolFunctionMemoizer;
+import io.questdb.griffin.engine.groupby.MapSymbolColumn;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import org.jetbrains.annotations.NotNull;
@@ -81,10 +83,21 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
 
     static @Nullable SymbolTable sharedSymbolTableOwner(SymbolFunction source) {
         SymbolTable owner = source;
-        while (owner instanceof SymbolColumn sc) {
-            owner = sc.getSourceSymbolTable();
+        for (; ; ) {
+            if (owner instanceof SymbolColumn sc) {
+                owner = sc.getSourceSymbolTable();
+            } else if (owner instanceof MapSymbolColumn msc) {
+                owner = msc.getSourceSymbolTable();
+            } else if (owner instanceof FirstSymbolGroupByFunction f) {
+                owner = f.effectiveArg;
+            } else if (owner instanceof ModeSymbolGroupByFunction m) {
+                owner = m.getEffectiveArg();
+            } else if (owner instanceof SymbolFunctionMemoizer memo) {
+                owner = memo.getArg() instanceof SymbolTable st ? st : null;
+            } else {
+                return owner;
+            }
         }
-        return owner;
     }
 
     @Override
