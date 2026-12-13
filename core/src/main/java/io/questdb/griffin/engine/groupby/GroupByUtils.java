@@ -639,7 +639,9 @@ public class GroupByUtils {
     ) {
         for (int i = 0, n = sharedFunctions.size(); i < n; i++) {
             final Function function = sharedFunctions.getQuick(i);
-            assert function != null;
+            if (function == null) {
+                continue;
+            }
             try {
                 if (function instanceof GroupByFunction gbf) {
                     gbf.cursorClosedShared();

@@ -113,7 +113,9 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                 final ObjList<Function> functions = sharedRecordFunctions.getQuick(i);
                 sharedRecordFunctions.setQuick(i, null);
                 cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, functions);
+                Misc.clear(functions);
             }
+            sharedRecordFunctions.clear();
         }
         return cleanupFailure;
     }
