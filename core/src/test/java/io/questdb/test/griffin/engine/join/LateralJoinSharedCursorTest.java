@@ -83,9 +83,11 @@ import io.questdb.griffin.engine.groupby.SimpleMapValue;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.MutationStep;
@@ -3058,6 +3060,37 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     }
                     Assert.assertEquals(1, closeableViewCloseCalls[0]);
 
+                    // Re-attach closeable view and verify initShared() clears symbolTable before
+                    // freeing prev so a throwing prev.close() never leaves a dangling view.
+                    if (isMode) {
+                        modeShared.initShared(modePrimary, dummySource, sqlExecutionContext);
+                        Assert.assertSame(closeableView, modeShared.getOwnSymbolTable());
+                    } else {
+                        firstShared.initShared(firstPrimary, dummySource, sqlExecutionContext);
+                        Assert.assertSame(closeableView, firstShared.getOwnSymbolTable());
+                    }
+                    isThrowViewClose[0] = true;
+                    try {
+                        if (isMode) {
+                            modeShared.initShared(modePrimary, dummySource, sqlExecutionContext);
+                        } else {
+                            firstShared.initShared(firstPrimary, dummySource, sqlExecutionContext);
+                        }
+                        Assert.fail("expected initShared prev view close failure");
+                    } catch (RuntimeException e) {
+                        Assert.assertEquals("view close boom", e.getMessage());
+                    } finally {
+                        isThrowViewClose[0] = false;
+                    }
+                    Assert.assertNull(isMode ? modeShared.getOwnSymbolTable() : firstShared.getOwnSymbolTable());
+                    Assert.assertEquals(2, closeableViewCloseCalls[0]);
+                    if (isMode) {
+                        modeShared.close();
+                    } else {
+                        firstShared.close();
+                    }
+                    Assert.assertEquals(2, closeableViewCloseCalls[0]);
+
                     // Re-attach closeable view and verify close() frees it even if arg.close() throws.
                     if (isMode) {
                         modeShared.initShared(modePrimary, dummySource, sqlExecutionContext);
@@ -3079,7 +3112,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     }
                     Assert.assertNull(isMode ? modeShared.getOwnSymbolTable() : firstShared.getOwnSymbolTable());
                     Assert.assertEquals("X", isMode ? modeShared.valueOf(0) : firstShared.valueOf(0));
-                    Assert.assertEquals(2, closeableViewCloseCalls[0]);
+                    Assert.assertEquals(3, closeableViewCloseCalls[0]);
 
                     // Re-attach closeable view and verify close() rethrows view close error when
                     // arg.close() succeeds.
@@ -3103,7 +3136,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                         isThrowViewClose[0] = false;
                     }
                     Assert.assertNull(isMode ? modeShared.getOwnSymbolTable() : firstShared.getOwnSymbolTable());
-                    Assert.assertEquals(3, closeableViewCloseCalls[0]);
+                    Assert.assertEquals(4, closeableViewCloseCalls[0]);
 
                     // Re-attach closeable view and verify close() suppresses view close error onto
                     // arg close error when both throw.
@@ -3130,7 +3163,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                         isThrowViewClose[0] = false;
                     }
                     Assert.assertNull(isMode ? modeShared.getOwnSymbolTable() : firstShared.getOwnSymbolTable());
-                    Assert.assertEquals(4, closeableViewCloseCalls[0]);
+                    Assert.assertEquals(5, closeableViewCloseCalls[0]);
                 }
                 isReturnCloseableView[0] = false;
             }
@@ -3289,6 +3322,19 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     return 0.0;
                 }
             });
+            final SymbolTableSource memoNonSymSource = new SymbolTableSource() {
+                @Override
+                public SymbolTable getSymbolTable(int columnIndex) {
+                    return memoNonSymbol;
+                }
+
+                @Override
+                public SymbolTable newSymbolTable(int columnIndex) {
+                    return new CastToSymbolTable(castDict);
+                }
+            };
+            final SymbolColumn memoNonSymCol = new SymbolColumn(0, false);
+            memoNonSymCol.init(memoNonSymSource, sqlExecutionContext);
             try (FirstSymbolGroupByFunction firstSelfPrimary = new FirstSymbolGroupByFunction(selfReturningSource);
                  FirstSymbolGroupByFunction firstSelfShared = new FirstSymbolGroupByFunction(unusedCloneArg);
                  ModeSymbolGroupByFunction modeSelfPrimary = new ModeSymbolGroupByFunction(configuration, selfReturningSource);
@@ -3299,13 +3345,13 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                  ModeSymbolGroupByFunction wrappedModeShared = new ModeSymbolGroupByFunction(configuration, unusedCloneArg);
                  FirstSymbolGroupByFunction mapFirstPrimary = new FirstSymbolGroupByFunction(mapSelfCol);
                  FirstSymbolGroupByFunction mapFirstShared = new FirstSymbolGroupByFunction(unusedCloneArg);
-                 FirstSymbolGroupByFunction nestedFirstPrimary = new FirstSymbolGroupByFunction(firstSelfPrimary);
+                 FirstSymbolGroupByFunction nestedFirstPrimary = new FirstSymbolGroupByFunction(firstSelfShared);
                  FirstSymbolGroupByFunction nestedFirstShared = new FirstSymbolGroupByFunction(unusedCloneArg);
-                 FirstSymbolGroupByFunction nestedModePrimary = new FirstSymbolGroupByFunction(modeSelfPrimary);
+                 FirstSymbolGroupByFunction nestedModePrimary = new FirstSymbolGroupByFunction(modeSelfShared);
                  FirstSymbolGroupByFunction nestedModeShared = new FirstSymbolGroupByFunction(unusedCloneArg);
                  FirstSymbolGroupByFunction memoFirstPrimary = new FirstSymbolGroupByFunction(memoSelf);
                  FirstSymbolGroupByFunction memoFirstShared = new FirstSymbolGroupByFunction(unusedCloneArg);
-                 FirstSymbolGroupByFunction memoNonSymPrimary = new FirstSymbolGroupByFunction(memoNonSymbol);
+                 FirstSymbolGroupByFunction memoNonSymPrimary = new FirstSymbolGroupByFunction(memoNonSymCol);
                  FirstSymbolGroupByFunction memoNonSymShared = new FirstSymbolGroupByFunction(unusedCloneArg)) {
                 firstSelfShared.initSharedFrom(firstSelfPrimary);
                 firstSelfShared.initShared(firstSelfPrimary, dummySource, sqlExecutionContext);
@@ -3336,6 +3382,9 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 Assert.assertNull(mapFirstShared.getOwnSymbolTable());
                 Assert.assertEquals("SELF", mapFirstShared.valueOf(0));
 
+                // Wrap shared FirstSymbol/ModeSymbol instances (where arg == unusedCloneArg !=
+                // effectiveArg == selfReturningSource) to prove sharedSymbolTableOwner unwraps
+                // effectiveArg rather than arg.
                 nestedFirstShared.initSharedFrom(nestedFirstPrimary);
                 nestedFirstShared.initShared(nestedFirstPrimary, dummySource, sqlExecutionContext);
                 Assert.assertNull(nestedFirstShared.getOwnSymbolTable());
@@ -3351,9 +3400,14 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 Assert.assertNull(memoFirstShared.getOwnSymbolTable());
                 Assert.assertEquals("SELF", memoFirstShared.valueOf(0));
 
+                // SymbolFunctionMemoizer wrapping a non-SymbolTable unwraps to null owner, so
+                // CastToSymbolTable views must not falsely reuse across initShared() calls.
                 memoNonSymShared.initSharedFrom(memoNonSymPrimary);
-                memoNonSymShared.initShared(memoNonSymPrimary, dummySource, sqlExecutionContext);
-                Assert.assertNull(memoNonSymShared.getOwnSymbolTable());
+                memoNonSymShared.initShared(memoNonSymPrimary, memoNonSymSource, sqlExecutionContext);
+                final SymbolTable memoNonSymView1 = memoNonSymShared.getOwnSymbolTable();
+                Assert.assertTrue(memoNonSymView1 instanceof CastToSymbolTable);
+                memoNonSymShared.initShared(memoNonSymPrimary, memoNonSymSource, sqlExecutionContext);
+                Assert.assertNotSame(memoNonSymView1, memoNonSymShared.getOwnSymbolTable());
 
                 firstSelfShared.close();
                 modeSelfShared.close();
@@ -4564,10 +4618,10 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             try (RecordCursorFactory baseFactory = select("orders")) {
                 try (RecordCursor cursor1 = baseFactory.getCursor(sqlExecutionContext);
                      FirstSymbolGroupByFunction firstPrimary = new FirstSymbolGroupByFunction(new SymbolColumn(1, true));
-                     FirstSymbolGroupByFunction firstShared = new FirstSymbolGroupByFunction(new SymbolColumn(1, true));
-                     FirstSymbolGroupByFunction firstShared2 = new FirstSymbolGroupByFunction(new SymbolColumn(1, true));
+                     FirstSymbolGroupByFunction firstShared = new FirstSymbolGroupByFunction(new SymbolColumn(1, false));
+                     FirstSymbolGroupByFunction firstShared2 = new FirstSymbolGroupByFunction(new SymbolColumn(1, false));
                      ModeSymbolGroupByFunction modePrimary = new ModeSymbolGroupByFunction(configuration, new SymbolColumn(1, true));
-                     ModeSymbolGroupByFunction modeShared = new ModeSymbolGroupByFunction(configuration, new SymbolColumn(1, true))) {
+                     ModeSymbolGroupByFunction modeShared = new ModeSymbolGroupByFunction(configuration, new SymbolColumn(1, false))) {
                     firstShared.initSharedFrom(firstPrimary);
                     firstShared2.initSharedFrom(firstPrimary);
                     modeShared.initSharedFrom(modePrimary);
@@ -5057,7 +5111,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     1,
                     sharedRecordFunctions
             )) {
-                assertSharedCursorFactoryLifecycle(factory, base, shared, 1);
+                assertSharedCursorFactoryLifecycle(factory, base, primary, shared, 1, true);
             }
         }
 
@@ -5095,7 +5149,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     1,
                     sharedRecordFunctions
             )) {
-                assertSharedCursorFactoryLifecycle(factory, base, shared, 1);
+                assertSharedCursorFactoryLifecycle(factory, base, primary, shared, 1, false);
             }
         }
 
@@ -5139,7 +5193,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     recordFunctions,
                     sharedRecordFunctions
             )) {
-                assertSharedCursorFactoryLifecycle(factory, base, shared, 2);
+                assertSharedCursorFactoryLifecycle(factory, base, primary, shared, 2, true);
             }
         }
 
@@ -5194,7 +5248,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     1,
                     sharedRecordFunctions
             )) {
-                assertSharedCursorFactoryLifecycle(factory, base, shared, 2);
+                assertSharedCursorFactoryLifecycle(factory, base, primary, shared, 2, false);
             }
         }
 
@@ -5347,12 +5401,17 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     private static void assertSharedCursorFactoryLifecycle(
             RecordCursorFactory factory,
             ThrowingCloseBaseFactory base,
+            SharedLifecycleProbeGroupByFunction primary,
             SharedLifecycleProbeGroupByFunction shared,
-            int expectedRows
+            int expectedRows,
+            boolean isAllocatorClosedOnCursorClose
     ) throws Exception {
         // 1. Failure inside initSharedFunctions when isOwnerOpenedHere == true rolls back
-        // the owner cleanly, suppressing any owner close failure without masking the init failure.
+        // the owner cleanly, suppressing any owner close failure without masking the init failure,
+        // freeing allocator memory and clearing primary group-by functions even when base close throws.
         Assert.assertTrue(factory.supportsSharedCursors());
+        final long memBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION);
+        final int clearBeforeStep1 = primary.clearCount;
         shared.isThrowOnInitShared = true;
         base.isThrowOnCursorClose = true;
         try {
@@ -5369,16 +5428,27 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
         Assert.assertEquals(1, shared.cursorClosedSharedCount);
         Assert.assertEquals(0, shared.cursorClosedCount);
         Assert.assertEquals(0, engine.getBusyReaderCount());
+        if (isAllocatorClosedOnCursorClose) {
+            Assert.assertEquals(memBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
+        }
+        Assert.assertTrue(primary.clearCount > clearBeforeStep1);
+        if (primary.allocator != null) {
+            Assert.assertEquals(0, primary.allocator.allocated());
+        }
 
         // 2. Normal read + toTop() dispatches toTopShared() (never toTop()), and close()
         // runs cursorClosedShared(), still releases ownerHolder even when closeSharedFunctions
-        // fails, and folds any ownerHolder.release() failure onto cleanupFailure.
+        // fails, and folds any ownerHolder.release() failure onto cleanupFailure while freeing
+        // native allocator memory and clearing primary group-by functions.
         final RecordCursor cursor = factory.getSharedCursor(sqlExecutionContext, 1);
         int rows = 0;
         while (cursor.hasNext()) {
             rows++;
         }
         Assert.assertEquals(expectedRows, rows);
+        if (primary.allocator != null) {
+            Assert.assertTrue(primary.allocator.allocated() > 0);
+        }
 
         cursor.toTop();
         Assert.assertEquals(1, shared.toTopSharedCount);
@@ -5389,6 +5459,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
         }
         Assert.assertEquals(expectedRows, rows);
 
+        final int clearBeforeStep2 = primary.clearCount;
         shared.isThrowOnCursorClosedShared = true;
         base.isThrowOnCursorClose = true;
         try {
@@ -5405,6 +5476,13 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
         Assert.assertEquals(2, shared.cursorClosedSharedCount);
         Assert.assertEquals(0, shared.cursorClosedCount);
         Assert.assertEquals(0, engine.getBusyReaderCount());
+        if (isAllocatorClosedOnCursorClose) {
+            Assert.assertEquals(memBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
+        }
+        Assert.assertTrue(primary.clearCount > clearBeforeStep2);
+        if (primary.allocator != null) {
+            Assert.assertEquals(0, primary.allocator.allocated());
+        }
 
         // 3. Factory remains clean and reusable after both init and close failures.
         try (RecordCursor reused = factory.getSharedCursor(sqlExecutionContext, 1)) {
@@ -5415,6 +5493,9 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             Assert.assertEquals(expectedRows, rows);
         }
         Assert.assertEquals(0, engine.getBusyReaderCount());
+        if (isAllocatorClosedOnCursorClose) {
+            Assert.assertEquals(memBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
+        }
     }
 
     // a INNER joins the GROUP BY of t, the LATERAL reads u for each key of t, and d is the side that a later
@@ -5530,6 +5611,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     }
 
     private static final class SharedLifecycleProbeGroupByFunction extends ProbeGroupByFunction {
+        GroupByAllocator allocator;
+        int clearCount;
         int cursorClosedCount;
         int cursorClosedSharedCount;
         boolean isThrowOnCursorClosedShared;
@@ -5537,6 +5620,18 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
         int toTopCount;
         int toTopSharedCount;
         private int valueIndex;
+
+        @Override
+        public void clear() {
+            clearCount++;
+        }
+
+        @Override
+        public void computeFirst(MapValue mapValue, Record record, long rowId) {
+            if (allocator != null) {
+                allocator.malloc(64);
+            }
+        }
 
         @Override
         public void cursorClosed() {
@@ -5581,6 +5676,11 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
         @Override
         public boolean isThreadSafe() {
             return true;
+        }
+
+        @Override
+        public void setAllocator(GroupByAllocator allocator) {
+            this.allocator = allocator;
         }
 
         @Override
