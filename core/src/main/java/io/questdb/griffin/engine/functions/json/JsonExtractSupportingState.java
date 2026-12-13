@@ -148,9 +148,14 @@ public class JsonExtractSupportingState extends SqlExecutionResource implements 
     }
 
     private void initPaddedJsonSlow(@NotNull Utf8Sequence json) {
+        final int size = json.size();
+        if (size > Integer.MAX_VALUE - SimdJsonParser.SIMDJSON_PADDING) {
+            throw CairoException.critical(0).put("buffer overflow, buffer capacity is requested to be over 2 GiB");
+        }
+        final int requiredCapacity = size + SimdJsonParser.SIMDJSON_PADDING;
         if (jsonSink == null) {
             @SuppressWarnings("resource") final DirectUtf8Sink sink = new DirectUtf8Sink(
-                    (long) json.size() + SimdJsonParser.SIMDJSON_PADDING,
+                    requiredCapacity,
                     false
             );
             sink.setMemoryTracker(memoryTracker);
@@ -163,7 +168,7 @@ public class JsonExtractSupportingState extends SqlExecutionResource implements 
             jsonSink = sink;
         } else {
             jsonSink.clear();
-            jsonSink.reserve((long) json.size() + SimdJsonParser.SIMDJSON_PADDING);
+            jsonSink.reserve(requiredCapacity);
         }
         jsonSink.put(json);
         jsonSeq = jsonSink;

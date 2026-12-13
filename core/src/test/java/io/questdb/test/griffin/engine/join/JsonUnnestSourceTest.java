@@ -456,6 +456,138 @@ public class JsonUnnestSourceTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testPaddedJsonOver2GiBThrowsOverflowWithoutAllocating() throws Exception {
+        assertMemoryLeak(() -> {
+            final int maxPaddedInput = Integer.MAX_VALUE - SimdJsonParser.SIMDJSON_PADDING;
+            final Utf8String smallArray = new Utf8String("[42]");
+            final DocumentFunction document = new DocumentFunction();
+            final long sinkBeforeAll = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+            final long defBeforeAll = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+
+            for (boolean isTracked : new boolean[]{false, true}) {
+                try (LimitedMemoryTracker tracker = isTracked ? new LimitedMemoryTracker(64 * 1024L) : null) {
+                    for (boolean isWarmFirstRow : new boolean[]{false, true}) {
+                        for (int overflowSize : new int[]{maxPaddedInput + 1, 2_147_483_600, Integer.MAX_VALUE}) {
+                            try (
+                                    JsonUnnestSource countOnly = JsonUnnestSource.newCountOnly(document);
+                                    JsonUnnestSource full = newSource(document)
+                            ) {
+                                if (tracker != null) {
+                                    countOnly.setMemoryTracker(tracker);
+                                    full.setMemoryTracker(tracker);
+                                }
+                                if (isWarmFirstRow) {
+                                    document.value = smallArray;
+                                    Assert.assertEquals(1, countOnly.count(null));
+                                    Assert.assertEquals(1, full.init(null));
+                                    Assert.assertEquals(42, full.getInt(0, 0));
+                                }
+
+                                final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                                final long usedBefore = tracker != null ? tracker.getUsed() : 0L;
+                                final long countParsesBefore = countOnly.getNativeParseCount();
+                                final long fullParsesBefore = full.getNativeParseCount();
+
+                                // Starts with "[1" so hasNoArrayElements() returns false and initPaddedJson() runs.
+                                document.value = syntheticArraySequence(overflowSize);
+
+                                try {
+                                    countOnly.count(null);
+                                    Assert.fail("expected buffer overflow in count() for size=" + overflowSize + ", warm=" + isWarmFirstRow);
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(e.isCritical());
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "buffer overflow, buffer capacity is requested to be over 2 GiB");
+                                }
+                                Assert.assertEquals(countParsesBefore, countOnly.getNativeParseCount());
+                                Assert.assertEquals(sinkBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+                                if (tracker != null) {
+                                    Assert.assertEquals(usedBefore, tracker.getUsed());
+                                }
+
+                                try {
+                                    full.init(null);
+                                    Assert.fail("expected buffer overflow in init() for size=" + overflowSize + ", warm=" + isWarmFirstRow);
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(e.isCritical());
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "buffer overflow, buffer capacity is requested to be over 2 GiB");
+                                }
+                                Assert.assertEquals(fullParsesBefore, full.getNativeParseCount());
+                                Assert.assertEquals(sinkBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+                                if (tracker != null) {
+                                    Assert.assertEquals(usedBefore, tracker.getUsed());
+                                }
+
+                                // Both sources remain usable after the overflow error.
+                                document.value = smallArray;
+                                Assert.assertEquals(1, countOnly.count(null));
+                                Assert.assertEquals(1, full.init(null));
+                                Assert.assertEquals(42, full.getInt(0, 0));
+
+                                countOnly.clear();
+                                full.clear();
+                                if (tracker != null) {
+                                    Assert.assertEquals(0L, tracker.getUsed());
+                                }
+                            }
+                        }
+
+                        // Exact boundary Integer.MAX_VALUE - SIMDJSON_PADDING passes the overflow check
+                        // and hits the 64 KiB MemoryTracker before allocating native memory.
+                        if (tracker != null) {
+                            try (
+                                    JsonUnnestSource countOnly = JsonUnnestSource.newCountOnly(document);
+                                    JsonUnnestSource full = newSource(document)
+                            ) {
+                                countOnly.setMemoryTracker(tracker);
+                                full.setMemoryTracker(tracker);
+                                if (isWarmFirstRow) {
+                                    document.value = smallArray;
+                                    Assert.assertEquals(1, countOnly.count(null));
+                                    Assert.assertEquals(1, full.init(null));
+                                    Assert.assertEquals(42, full.getInt(0, 0));
+                                }
+
+                                final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                                document.value = syntheticArraySequence(maxPaddedInput);
+
+                                try {
+                                    countOnly.count(null);
+                                    Assert.fail("expected query memory limit exceeded in count() at max boundary, warm=" + isWarmFirstRow);
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(e.isOutOfMemory());
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                                }
+                                Assert.assertEquals(sinkBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+
+                                try {
+                                    full.init(null);
+                                    Assert.fail("expected query memory limit exceeded in init() at max boundary, warm=" + isWarmFirstRow);
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(e.isOutOfMemory());
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                                }
+                                Assert.assertEquals(sinkBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+
+                                document.value = smallArray;
+                                Assert.assertEquals(1, countOnly.count(null));
+                                Assert.assertEquals(1, full.init(null));
+                                Assert.assertEquals(42, full.getInt(0, 0));
+
+                                countOnly.clear();
+                                full.clear();
+                                Assert.assertEquals(0L, tracker.getUsed());
+                            }
+                        }
+                    }
+                }
+            }
+
+            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeAll);
+            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBeforeAll);
+        });
+    }
+
     private static int init(JsonUnnestSource source, DocumentFunction document, String doc) {
         document.value = new Utf8String(doc);
         return source.init(null);
@@ -472,6 +604,36 @@ public class JsonUnnestSourceTest extends AbstractCairoTest {
                 columnTypes,
                 JsonUnnestSource.DEFAULT_MAX_JSON_UNNEST_VALUE_SIZE
         );
+    }
+
+    private static Utf8Sequence syntheticArraySequence(int size) {
+        final String prefix = "[1,2]";
+        return new Utf8Sequence() {
+            @Override
+            public CharSequence asAsciiCharSequence() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public byte byteAt(int index) {
+                return index < prefix.length() ? (byte) prefix.charAt(index) : (byte) ' ';
+            }
+
+            @Override
+            public boolean isAscii() {
+                return true;
+            }
+
+            @Override
+            public int size() {
+                return size;
+            }
+
+            @Override
+            public void writeTo(long addr, int lo, int hi) {
+                throw new AssertionError("unexpected writeTo [lo=" + lo + ", hi=" + hi + "]");
+            }
+        };
     }
 
     // the VARCHAR expression of UNNEST, which returns the document of the test for every row

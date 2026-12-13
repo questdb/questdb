@@ -617,9 +617,14 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         ) {
             jsonSeq = (DirectUtf8Sequence) json;
         } else {
+            final int size = json.size();
+            if (size > Integer.MAX_VALUE - SimdJsonParser.SIMDJSON_PADDING) {
+                throw CairoException.critical(0).put("buffer overflow, buffer capacity is requested to be over 2 GiB");
+            }
+            final int requiredCapacity = size + SimdJsonParser.SIMDJSON_PADDING;
             if (jsonSink == null) {
                 @SuppressWarnings("resource") final DirectUtf8Sink sink = new DirectUtf8Sink(
-                        json.size() + SimdJsonParser.SIMDJSON_PADDING,
+                        requiredCapacity,
                         false
                 );
                 sink.setMemoryTracker(memoryTracker);
@@ -632,9 +637,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
                 jsonSink = sink;
             } else {
                 jsonSink.clear();
-                jsonSink.reserve(
-                        json.size() + SimdJsonParser.SIMDJSON_PADDING
-                );
+                jsonSink.reserve(requiredCapacity);
             }
             jsonSink.put(json);
             jsonSeq = jsonSink;

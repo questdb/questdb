@@ -166,6 +166,142 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPaddedJsonOver2GiBThrowsOverflowWithoutAllocating() throws Exception {
+        assertMemoryLeak(() -> {
+            final int maxPaddedInput = Integer.MAX_VALUE - SimdJsonParser.SIMDJSON_PADDING;
+            final Utf8String smallDoc = new Utf8String("{\"a\":42,\"k\":\"hit\"}");
+            final Utf8Sequence[] activeDoc = new Utf8Sequence[1];
+            final Function docFn = new VarcharFunction() {
+                @Override
+                public Utf8Sequence getVarcharA(Record rec) {
+                    return activeDoc[0];
+                }
+
+                @Override
+                public Utf8Sequence getVarcharB(Record rec) {
+                    return activeDoc[0];
+                }
+            };
+
+            final QueryRegistry registry = engine.getQueryRegistry();
+            final long sinkBeforeAll = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+            final long defBeforeAll = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+
+            // Exercise both untracked (default config) and tracked (64 KiB limit) executions,
+            // covering Row 1 (jsonSink == null) and Row 2+ (jsonSink != null) across stateA and stateB.
+            for (long memLimit : new long[]{0L, 64L * 1024}) {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, memLimit);
+                final long queryId = memLimit > 0 ? registry.registerOwner("json-extract-2gib", sqlExecutionContext) : -1L;
+                try {
+                    final MemoryTracker tracker = memLimit > 0 ? sqlExecutionContext.getMemoryTracker() : null;
+                    for (boolean isWarmFirstRow : new boolean[]{false, true}) {
+                        for (int overflowSize : new int[]{maxPaddedInput + 1, 2_147_483_600, Integer.MAX_VALUE}) {
+                            // 1. Typed INT extraction (stateA)
+                            try (JsonExtractFunction fn = new JsonExtractFunction(
+                                    ColumnType.INT,
+                                    docFn,
+                                    new VarcharConstant(new Utf8String("$.a")),
+                                    4096
+                            )) {
+                                fn.init(null, sqlExecutionContext);
+                                if (isWarmFirstRow) {
+                                    activeDoc[0] = smallDoc;
+                                    Assert.assertEquals(42, fn.getInt(null));
+                                }
+                                final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                                final long usedBefore = tracker != null ? tracker.getUsed() : 0L;
+                                activeDoc[0] = syntheticJsonSequence(overflowSize, "{\"a\":1}");
+                                try {
+                                    fn.getInt(null);
+                                    Assert.fail("expected buffer overflow for size=" + overflowSize + ", warm=" + isWarmFirstRow);
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(e.isCritical());
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "buffer overflow, buffer capacity is requested to be over 2 GiB");
+                                }
+                                Assert.assertEquals(sinkBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+                                if (tracker != null) {
+                                    Assert.assertEquals(usedBefore, tracker.getUsed());
+                                }
+                                // Function stays usable after the overflow error.
+                                activeDoc[0] = smallDoc;
+                                Assert.assertEquals(42, fn.getInt(null));
+                            }
+
+                            // 2. VARCHAR extraction via stateB (getVarcharB)
+                            try (JsonExtractFunction fn = new JsonExtractFunction(
+                                    ColumnType.VARCHAR,
+                                    docFn,
+                                    new VarcharConstant(new Utf8String("$.k")),
+                                    4096
+                            )) {
+                                fn.init(null, sqlExecutionContext);
+                                if (isWarmFirstRow) {
+                                    activeDoc[0] = smallDoc;
+                                    TestUtils.assertEquals("hit", fn.getVarcharB(null).toString());
+                                }
+                                final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                                activeDoc[0] = syntheticJsonSequence(overflowSize, "{\"k\":\"v\"}");
+                                try {
+                                    fn.getVarcharB(null);
+                                    Assert.fail("expected buffer overflow on stateB for size=" + overflowSize + ", warm=" + isWarmFirstRow);
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(e.isCritical());
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "buffer overflow, buffer capacity is requested to be over 2 GiB");
+                                }
+                                // Only destUtf8Sink (<= 4096 B) may have opened before initPaddedJsonSlow; jsonSink must not allocate.
+                                Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore <= 4096L);
+                                activeDoc[0] = smallDoc;
+                                TestUtils.assertEquals("hit", fn.getVarcharB(null).toString());
+                            }
+                        }
+
+                        // Exact boundary Integer.MAX_VALUE - SIMDJSON_PADDING fits within 2 GiB:
+                        // under a 64 KiB tracker it passes the overflow check and fails on MemoryTracker
+                        // without allocating native memory.
+                        if (tracker != null) {
+                            try (JsonExtractFunction fn = new JsonExtractFunction(
+                                    ColumnType.INT,
+                                    docFn,
+                                    new VarcharConstant(new Utf8String("$.a")),
+                                    4096
+                            )) {
+                                fn.init(null, sqlExecutionContext);
+                                if (isWarmFirstRow) {
+                                    activeDoc[0] = smallDoc;
+                                    Assert.assertEquals(42, fn.getInt(null));
+                                }
+                                final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                                activeDoc[0] = syntheticJsonSequence(maxPaddedInput, "{\"a\":1}");
+                                try {
+                                    fn.getInt(null);
+                                    Assert.fail("expected query memory limit exceeded at exact max boundary, warm=" + isWarmFirstRow);
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(e.isOutOfMemory());
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                                }
+                                Assert.assertEquals(sinkBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+                                activeDoc[0] = smallDoc;
+                                Assert.assertEquals(42, fn.getInt(null));
+                            }
+                        }
+                    }
+                    if (tracker != null) {
+                        Assert.assertEquals(0L, tracker.getUsed());
+                    }
+                } finally {
+                    if (queryId >= 0 && registry.getEntry(queryId) != null) {
+                        registry.unregister(queryId, sqlExecutionContext);
+                    }
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+            }
+
+            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeAll);
+            Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBeforeAll);
+        });
+    }
+
+    @Test
     public void testParallelWhereAndGroupByBindJsonExtractParsesOnceAndDeflatesInInit() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 8);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 8);
@@ -905,6 +1041,35 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                 new VarcharConstant(new Utf8String(path)),
                 configuration.getStrFunctionMaxBufferLength()
         );
+    }
+
+    private static Utf8Sequence syntheticJsonSequence(int size, String prefix) {
+        return new Utf8Sequence() {
+            @Override
+            public CharSequence asAsciiCharSequence() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public byte byteAt(int index) {
+                return index < prefix.length() ? (byte) prefix.charAt(index) : (byte) ' ';
+            }
+
+            @Override
+            public boolean isAscii() {
+                return true;
+            }
+
+            @Override
+            public int size() {
+                return size;
+            }
+
+            @Override
+            public void writeTo(long addr, int lo, int hi) {
+                throw new AssertionError("unexpected writeTo [lo=" + lo + ", hi=" + hi + "]");
+            }
+        };
     }
 
     private void assertBindQueryParsesOnceAndDeflatesInInit(
