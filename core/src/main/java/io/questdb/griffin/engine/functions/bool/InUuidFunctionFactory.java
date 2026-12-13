@@ -128,6 +128,11 @@ public final class InUuidFunctionFactory implements MembershipFunctionFactory {
     }
 
     @Override
+    public short getComparedType() {
+        return ColumnType.UUID;
+    }
+
+    @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
     }
@@ -189,10 +194,7 @@ public final class InUuidFunctionFactory implements MembershipFunctionFactory {
                 long lo = keyFunc.getLong128Lo(null);
                 long hi = keyFunc.getLong128Hi(null);
                 Misc.freeObjList(args);
-                if (Uuid.isNull(lo, hi)) {
-                    return BooleanConstant.FALSE;
-                }
-                return BooleanConstant.of(set.contains(lo, hi));
+                return BooleanConstant.of(Uuid.isNull(lo, hi) ? set.hasNull() : set.contains(lo, hi));
             }
             for (int i = 1; i < n; i++) {
                 Misc.free(args.getQuick(i));
@@ -205,6 +207,14 @@ public final class InUuidFunctionFactory implements MembershipFunctionFactory {
         return new InUUIDRuntimeConstFunction(args.getQuick(0), new ObjList<>(args), positions, makeUUIDHashSet(argCount));
     }
 
+    private static void addParsedUUID(LongLongHashSet set, long lo, long hi) {
+        if (Uuid.isNull(lo, hi)) {
+            set.addNull();
+        } else {
+            set.add(lo, hi);
+        }
+    }
+
     private static void addUUIDToSet(Function func, int argPosition, LongLongHashSet set) throws SqlException {
         switch (ColumnType.tagOf(func.getType())) {
             case ColumnType.VARCHAR:
@@ -214,7 +224,7 @@ public final class InUuidFunctionFactory implements MembershipFunctionFactory {
                 } else {
                     try {
                         Uuid.checkDashesAndLength(value2);
-                        set.add(Uuid.parseLo(value2, 0), Uuid.parseHi(value2, 0));
+                        addParsedUUID(set, Uuid.parseLo(value2, 0), Uuid.parseHi(value2, 0));
                     } catch (NumericException e) {
                         throw SqlException.$(argPosition, "invalid UUID value [").put(value2).put(']');
                     }
@@ -229,7 +239,7 @@ public final class InUuidFunctionFactory implements MembershipFunctionFactory {
                 } else {
                     try {
                         Uuid.checkDashesAndLength(value);
-                        set.add(Uuid.parseLo(value), Uuid.parseHi(value));
+                        addParsedUUID(set, Uuid.parseLo(value), Uuid.parseHi(value));
                     } catch (NumericException e) {
                         throw SqlException.$(argPosition, "invalid UUID value [").put(value).put(']');
                     }

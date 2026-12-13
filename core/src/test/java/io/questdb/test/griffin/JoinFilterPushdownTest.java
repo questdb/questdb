@@ -272,6 +272,33 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullUuidTextMembershipKeepsNullExtendedInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE nu_a (k INT, u UUID)");
+            execute("CREATE TABLE nu_b (k INT)");
+            execute("""
+                    INSERT INTO nu_a VALUES
+                        (1, '11111111-1111-1111-1111-111111111111'),
+                        (2, '22222222-2222-2222-2222-222222222222'),
+                        (3, NULL)
+                    """);
+            execute("INSERT INTO nu_b VALUES (1), (2), (3), (4)");
+            assertQuery("""
+                    SELECT a.k, b.k
+                    FROM nu_a a RIGHT JOIN nu_b b ON a.k = b.k
+                    WHERE a.u IN ('80000000-0000-0000-8000-000000000000', '22222222-2222-2222-2222-222222222222')
+                    ORDER BY b.k
+                    """)
+                    .returns("""
+                            k\tk1
+                            2\t2
+                            3\t3
+                            null\t4
+                            """);
+        });
+    }
+
+    @Test
     public void testOrRemainsIndivisibleAndConstantsKeepTheirBoundary() throws Exception {
         assertMemoryLeak(() -> {
             createRows();

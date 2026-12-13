@@ -88,8 +88,11 @@ public class NullArgumentValueTest extends AbstractCairoTest {
         }
     };
     // the text a constant of a call over a NULL-extended row holds: a number, a time, an IPv4 address, a geohash,
-    // a pattern, and the empty text
-    private static final String[] ROW_TEXTS = {"3", "2024-01-01T00:00:00.000000Z", "1.2.3.4", "sp05", "%a", ""};
+    // a pattern, the empty text, a UUID, and the text of the NULL UUID
+    private static final String[] ROW_TEXTS = {
+            "3", "2024-01-01T00:00:00.000000Z", "1.2.3.4", "sp05", "%a", "", "11111111-1111-1111-1111-111111111111",
+            "80000000-0000-0000-8000-000000000000"
+    };
     private static final String[] STATE_NAMES = {"val", "null", "nullLiteral"};
     // the names of the comparisons and predicates whose every overload declares the value of a call over NULL
     // arguments, see FunctionFactory.getNullArgumentValue(), unless the test lists it as one that declares none

@@ -34,6 +34,15 @@ import io.questdb.test.tools.BindVarTuple;
 import org.junit.Test;
 
 public class InUUIDTest extends AbstractCairoTest {
+    private static final String NULL_UUID_TABLE = """
+            CREATE TABLE test AS (
+                SELECT x, CASE x
+                    WHEN 1 THEN 'aa7dc4ec-cb68-446f-b37f-1ec82752c7d7'::uuid
+                    WHEN 3 THEN 'b5b2159a-2356-4217-965d-4c984f0ffa8a'::uuid
+                END a
+                FROM long_sequence(3)
+            )
+            """;
 
     @Test
     public void testBindVarConstants() throws Exception {
@@ -265,5 +274,67 @@ public class InUUIDTest extends AbstractCairoTest {
         execute("create table test as (select x, rnd_uuid4(1) a from long_sequence(100))");
         assertQuery("test where a in (0.1323)")
                 .fails(17, "cannot compare UUID with type DOUBLE");
+    }
+
+    @Test
+    public void testNullKeyConstant() throws Exception {
+        assertQuery("""
+                SELECT
+                    NULL::uuid IN ('80000000-0000-0000-8000-000000000000') null_text,
+                    NULL::uuid IN (NULL::string, 'aa7dc4ec-cb68-446f-b37f-1ec82752c7d7') null_element,
+                    NULL::uuid IN ('aa7dc4ec-cb68-446f-b37f-1ec82752c7d7') no_null,
+                    'aa7dc4ec-cb68-446f-b37f-1ec82752c7d7'::uuid IN ('aa7dc4ec-cb68-446f-b37f-1ec82752c7d7') same
+                """)
+                .expectSize()
+                .returns("""
+                        null_text\tnull_element\tno_null\tsame
+                        true\ttrue\tfalse\ttrue
+                        """);
+    }
+
+    @Test
+    public void testNullUuidTextBindVariable() throws Exception {
+        final String expected = """
+                x\ta
+                1\taa7dc4ec-cb68-446f-b37f-1ec82752c7d7
+                2\t
+                """;
+        final ObjList<BindVarTuple> cases = new ObjList<>();
+        cases.add(BindVarTuple.ok(
+                "string",
+                expected,
+                bindVariableService -> bindVariableService.setStr(0, "80000000-0000-0000-8000-000000000000")
+        ));
+        cases.add(BindVarTuple.ok(
+                "varchar",
+                expected,
+                bindVariableService -> bindVariableService.setVarchar(0, new Utf8String("80000000-0000-0000-8000-000000000000"))
+        ));
+        assertQuery("test WHERE a IN ($1, 'aa7dc4ec-cb68-446f-b37f-1ec82752c7d7')")
+                .ddl(NULL_UUID_TABLE)
+                .assertBinds(cases);
+    }
+
+    @Test
+    public void testNullUuidTextConstant() throws Exception {
+        assertMemoryLeak(() -> {
+            execute(NULL_UUID_TABLE);
+            assertQuery("test WHERE a IN ('80000000-0000-0000-8000-000000000000')")
+                    .returns("""
+                            x\ta
+                            2\t
+                            """);
+            assertQuery("test WHERE a IN ('80000000-0000-0000-8000-000000000000'::varchar, 'b5b2159a-2356-4217-965d-4c984f0ffa8a'::varchar)")
+                    .returns("""
+                            x\ta
+                            2\t
+                            3\tb5b2159a-2356-4217-965d-4c984f0ffa8a
+                            """);
+            assertQuery("test WHERE NOT a IN ('80000000-0000-0000-8000-000000000000', 'aa7dc4ec-cb68-446f-b37f-1ec82752c7d7')")
+                    .returns("""
+                            x\ta
+                            3\tb5b2159a-2356-4217-965d-4c984f0ffa8a
+                            """);
+        });
     }
 }
