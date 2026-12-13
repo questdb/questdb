@@ -4155,46 +4155,9 @@ impl ParquetDecoder {
                     })
                 }
             }
-            PhysicalType::FixedLenByteArray(size) => {
-                let size = *size;
-                if size == 0 {
-                    return Ok(false);
-                }
-                Self::validate_filter_span(ptr, count, size, filter_desc.buf_end)?;
-                let (min_b, max_b) = match (min_bytes, max_bytes) {
-                    (Some(min_b), Some(max_b))
-                        if min_b.len() == size && max_b.len() == size && min_b <= max_b =>
-                    {
-                        (min_b, max_b)
-                    }
-                    _ => return Ok(false),
-                };
-                if is_between {
-                    let bytes1 = unsafe { slice::from_raw_parts(ptr, size) };
-                    let bytes2 = unsafe { slice::from_raw_parts(ptr.add(size), size) };
-                    if is_fixed_len_null(bytes1) || is_fixed_len_null(bytes2) {
-                        return Ok(false);
-                    }
-                    let (lo, hi) = if bytes1 > bytes2 {
-                        (bytes2, bytes1)
-                    } else {
-                        (bytes1, bytes2)
-                    };
-                    Ok(max_b < lo || min_b > hi)
-                } else {
-                    let bytes = unsafe { slice::from_raw_parts(ptr, size) };
-                    if is_fixed_len_null(bytes) {
-                        return Ok(false);
-                    }
-                    Ok(match op {
-                        FILTER_OP_LT => min_b >= bytes,
-                        FILTER_OP_LE => min_b > bytes,
-                        FILTER_OP_GT => max_b <= bytes,
-                        FILTER_OP_GE => max_b < bytes,
-                        _ => false,
-                    })
-                }
-            }
+            // The planner does not push ranges on UUID, LONG128 or LONG256. Keep the
+            // group if a caller supplies one. Raw bytes do not establish SQL order or
+            // a common NULL encoding. The decimal path above handles fixed decimals.
             _ => Ok(false),
         }
     }
@@ -7023,7 +6986,7 @@ mod legacy_stats_tests {
 }
 
 #[cfg(test)]
-mod inverted_bounds_tests {
+mod range_bounds_tests {
     use super::*;
 
     fn desc(buf: &[u8], count: usize) -> ColumnFilterValues {
@@ -7090,6 +7053,48 @@ mod inverted_bounds_tests {
             .unwrap(),
             "{label}: BETWEEN must not prune with inverted bounds"
         );
+    }
+
+    #[test]
+    fn non_decimal_fixed_bytes_do_not_prove_range_exclusion() {
+        // A raw byte comparison cannot establish SQL order for UUID, LONG128 or LONG256.
+        for width in [16, 32] {
+            let ty = PhysicalType::FixedLenByteArray(width);
+            let min = vec![0x40; width];
+            let max = vec![0x60; width];
+            let low = vec![0x10; width];
+            let high = vec![0x70; width];
+            let le_null = i64::MIN.to_le_bytes().repeat(width / 8);
+            let be_null = i64::MIN.to_be_bytes().repeat(width / 8);
+            let check = |op, values: &[u8]| {
+                assert!(
+                    !ParquetDecoder::value_outside_range(
+                        &ty,
+                        &desc(values, values.len() / width),
+                        None,
+                        false,
+                        false,
+                        op,
+                        Some(&min),
+                        Some(&max),
+                    )
+                    .unwrap(),
+                    "width {width}, op {op}, values {values:?}"
+                );
+            };
+            check(FILTER_OP_LT, &low);
+            check(FILTER_OP_LE, &low);
+            check(FILTER_OP_GT, &high);
+            check(FILTER_OP_GE, &high);
+            check(FILTER_OP_LT, &le_null);
+            check(FILTER_OP_GT, &be_null);
+            for pair in [[&low, &low], [&high, &be_null], [&le_null, &low]] {
+                check(
+                    FILTER_OP_BETWEEN,
+                    &[pair[0].as_slice(), pair[1].as_slice()].concat(),
+                );
+            }
+        }
     }
 
     #[test]

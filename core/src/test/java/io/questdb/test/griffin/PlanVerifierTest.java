@@ -1855,6 +1855,26 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParquetPushdownLong256() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pp (ts TIMESTAMP, id INT, h LONG256) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO pp VALUES (1, 1, NULL), (2, 2, 255::LONG256), (3, 3, 256::LONG256)");
+            bindVariableService.setLong256(0, 256, 0, 0, 0);
+            assertPushdown("SELECT * FROM pp WHERE h < 256::LONG256", "");
+            assertPushdown("SELECT * FROM pp WHERE h = $1", "");
+            assertPushdown("SELECT * FROM pp WHERE 255::LONG256 < h AND id > 1", "id > 1 values");
+            assertPushdown("SELECT * FROM pp WHERE id > 1 AND NOT (h >= $1)", "id > 1 values");
+            assertPushdown("SELECT * FROM pp WHERE h IS NULL", "h IS NULL 0 values");
+            assertPushdown("SELECT * FROM pp WHERE h IS NOT NULL", "h IS NOT NULL 0 values");
+
+            final String sql = "SELECT id FROM pp WHERE h < $1";
+            assertQuery(sql).returns("id\n2\n");
+            execute("ALTER TABLE pp CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            assertQuery(sql).returns("id\n2\n");
+        });
+    }
+
+    @Test
     public void testParquetPushdownRecordsPredicateConditions() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE pp (ts TIMESTAMP, t2 TIMESTAMP, x LONG, d DOUBLE, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1867,6 +1887,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
             assertPushdown("SELECT * FROM pp WHERE d = NULL", "");
             assertPushdown("SELECT * FROM pp WHERE d != NULL", "d IS NOT NULL 0 values");
             assertPushdown("SELECT * FROM pp WHERE x IN (1, 2, 3)", "x = 3 values");
+            assertPushdown("SELECT * FROM pp WHERE s IN (SELECT s FROM pp) AND x > 2", "x > 1 values");
             assertPushdown("SELECT * FROM pp WHERE x = 1 OR x = 2", "x = 2 values");
             assertPushdown("SELECT * FROM pp WHERE x = 1 OR d = 2", "");
             assertPushdown("SELECT * FROM pp WHERE x BETWEEN 1 AND 3", "x BETWEEN 2 values");

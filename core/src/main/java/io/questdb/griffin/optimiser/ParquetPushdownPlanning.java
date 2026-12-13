@@ -332,7 +332,9 @@ final class ParquetPushdownPlanning {
         final int columnType = input.getColumnType(input.getColumnIndexById(columnId));
         for (int i = valueMark, n = target.valueMark(); i < n; i++) {
             final BoundExpression value = target.getValue(i);
-            if (LogicalPlans.hasSubquery(value) || !value.isConstantOrRuntimeConstant()
+            // ParquetRowGroupFilter cannot encode LONG256 values. IS [NOT] NULL needs no value.
+            if (columnType == ColumnType.LONG256
+                    || LogicalPlans.hasSubquery(value) || !value.isConstantOrRuntimeConstant()
                     || ColumnType.isDecimal(columnType) && ColumnType.isDecimal(value.getDataType()) && !isSameDecimalStorage(columnType, value.getDataType())
                     && !value.isConstant()) {
                 target.truncateValues(valueMark);
