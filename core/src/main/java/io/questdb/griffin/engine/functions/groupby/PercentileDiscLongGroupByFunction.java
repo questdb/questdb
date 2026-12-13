@@ -235,4 +235,9 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements U
     public void toTop() {
         UnaryFunction.super.toTop();
     }
+
+    @Override
+    public void toTopShared() {
+        percentileFunc.toTop();
+    }
 }

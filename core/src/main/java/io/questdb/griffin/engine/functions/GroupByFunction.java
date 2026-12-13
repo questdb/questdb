@@ -504,4 +504,12 @@ public interface GroupByFunction extends Function, Mutable {
     default boolean supportsParallelism() {
         return false;
     }
+
+    /**
+     * Rewinds cursor-scoped state that {@link #initShared} initialized for a shared consumer clone.
+     * The default implementation is a no-op because shared clones never evaluate or initialize
+     * their input argument expressions.
+     */
+    default void toTopShared() {
+    }
 }

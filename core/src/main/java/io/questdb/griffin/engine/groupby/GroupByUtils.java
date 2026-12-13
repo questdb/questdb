@@ -608,6 +608,27 @@ public class GroupByUtils {
     }
 
     /**
+     * Closes a shared GROUP BY cursor's functions and releases its owner holder, folding all
+     * cleanup failures onto {@code cleanupFailure} before rethrowing.
+     */
+    public static void closeSharedCursor(
+            @Nullable Throwable cleanupFailure,
+            ObjList<Function> sharedFunctions,
+            SharedCursorOwnership.Holder ownerHolder
+    ) {
+        try {
+            cleanupFailure = closeSharedFunctions(cleanupFailure, sharedFunctions);
+        } finally {
+            try {
+                ownerHolder.release();
+            } catch (Throwable th) {
+                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+            }
+        }
+        CairoException.rethrowCleanupFailure(cleanupFailure);
+    }
+
+    /**
      * Releases cursor-scoped state and clears per-execution buffers for every function of a shared
      * GROUP BY consumer in a single pass, folding any cleanup failure onto {@code cleanupFailure}
      * so the remaining functions still clean up.
@@ -1051,6 +1072,23 @@ public class GroupByUtils {
 
     public static void toTop(ObjList<? extends Function> args) {
         PerWorkerFunctionList.toTop(args);
+    }
+
+    /**
+     * Rewinds every function of a shared GROUP BY consumer, dispatching {@link GroupByFunction}
+     * clones to {@link GroupByFunction#toTopShared()} without touching uninitialized input
+     * arguments.
+     */
+    public static void toTopSharedFunctions(ObjList<Function> sharedFunctions) {
+        for (int i = 0, n = sharedFunctions.size(); i < n; i++) {
+            final Function function = sharedFunctions.getQuick(i);
+            assert function != null;
+            if (function instanceof GroupByFunction gbf) {
+                gbf.toTopShared();
+            } else {
+                function.toTop();
+            }
+        }
     }
 
     public static void validateGroupByColumns(

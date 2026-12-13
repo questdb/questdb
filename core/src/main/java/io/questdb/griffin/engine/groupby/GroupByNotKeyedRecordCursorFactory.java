@@ -289,13 +289,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public void close() {
-            Throwable cleanupFailure;
-            try {
-                cleanupFailure = GroupByUtils.closeSharedFunctions(null, groupByFunctions);
-            } finally {
-                ownerHolder.release();
-            }
-            CairoException.rethrowCleanupFailure(cleanupFailure);
+            GroupByUtils.closeSharedCursor(null, groupByFunctions, ownerHolder);
         }
 
         @Override
@@ -336,7 +330,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
         @Override
         public void toTop() {
             isExhausted = false;
-            GroupByUtils.toTop(groupByFunctions);
+            GroupByUtils.toTopSharedFunctions(groupByFunctions);
         }
 
         void of() {

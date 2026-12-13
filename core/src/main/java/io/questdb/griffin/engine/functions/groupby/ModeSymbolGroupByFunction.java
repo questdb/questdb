@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
@@ -47,6 +48,8 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.io.Closeable;
+
 import static io.questdb.std.Numbers.LONG_NULL;
 
 public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFunction, GroupByFunction {
@@ -54,8 +57,6 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     private final GroupByLongLongHashMap mapA;
     private final GroupByLongLongHashMap mapB;
     private SymbolFunction effectiveArg;
-    private boolean isShared;
-    private SymbolTable resolvedSymbolTable;
     private @Nullable SymbolTable symbolTable;
     private @Nullable SymbolTable symbolTableOwner;
     private int valueIndex;
@@ -63,7 +64,6 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     public ModeSymbolGroupByFunction(@NotNull CairoConfiguration configuration, @NotNull SymbolFunction arg) {
         this.arg = arg;
         this.effectiveArg = arg;
-        this.resolvedSymbolTable = arg;
         int initialCapacity = 4;
         double loadFactor = configuration.getSqlFastMapLoadFactor();
         mapA = new GroupByLongLongHashMap(initialCapacity, loadFactor, LONG_NULL, LONG_NULL);
@@ -78,10 +78,14 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
 
     @Override
     public void close() {
-        UnaryFunction.super.close();
-        symbolTable = Misc.freeIfCloseable(symbolTable);
+        final SymbolTable prev = symbolTable;
+        symbolTable = null;
         symbolTableOwner = null;
-        resolvedSymbolTable = effectiveArg;
+        Throwable failure = Misc.freeBestEffort(null, arg);
+        if (prev instanceof Closeable closeable) {
+            failure = Misc.freeBestEffort(failure, closeable);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -187,13 +191,12 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
         final SymbolTable prev = symbolTable;
         symbolTable = null;
         symbolTableOwner = null;
-        resolvedSymbolTable = effectiveArg;
         Misc.freeIfCloseable(prev);
         final SymbolTable view = effectiveArg.newSymbolTable();
-        if (view != null && view != effectiveArg) {
+        final SymbolTable owner = FirstSymbolGroupByFunction.sharedSymbolTableOwner(effectiveArg);
+        if (view != null && view != effectiveArg && view != owner) {
             symbolTable = view;
-            symbolTableOwner = FirstSymbolGroupByFunction.sharedSymbolTableOwner(effectiveArg);
-            resolvedSymbolTable = view;
+            symbolTableOwner = owner;
         }
     }
 
@@ -201,8 +204,6 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     public void initSharedFrom(GroupByFunction primary) {
         this.valueIndex = primary.getValueIndex();
         this.effectiveArg = ((ModeSymbolGroupByFunction) primary).arg;
-        this.resolvedSymbolTable = this.effectiveArg;
-        this.isShared = true;
     }
 
     @Override
@@ -288,20 +289,12 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     }
 
     @Override
-    public void toTop() {
-        if (isShared) {
-            return;
-        }
-        UnaryFunction.super.toTop();
-    }
-
-    @Override
     public CharSequence valueBOf(int key) {
-        return resolvedSymbolTable.valueBOf(key);
+        return symbolTable != null ? symbolTable.valueBOf(key) : effectiveArg.valueBOf(key);
     }
 
     @Override
     public CharSequence valueOf(int key) {
-        return resolvedSymbolTable.valueOf(key);
+        return symbolTable != null ? symbolTable.valueOf(key) : effectiveArg.valueOf(key);
     }
 }

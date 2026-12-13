@@ -286,4 +286,9 @@ public class MultiPercentileDiscDoubleGroupByFunction extends ArrayFunction impl
     public void toTop() {
         UnaryFunction.super.toTop();
     }
+
+    @Override
+    public void toTopShared() {
+        percentileFunc.toTop();
+    }
 }

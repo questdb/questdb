@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.ArrayColumnTypes;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.map.MapValue;
@@ -46,12 +47,12 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.io.Closeable;
+
 public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupByFunction, UnaryFunction {
     protected final SymbolFunction arg;
     protected int valueIndex;
     private SymbolFunction effectiveArg;
-    private boolean isShared;
-    private SymbolTable resolvedSymbolTable;
     // A view of its own: first(s) and last(s) would otherwise resolve through the one reader of
     // column s and rebind each other's values inside nullif(first(s), last(s)) and alike.
     private @Nullable SymbolTable symbolTable;
@@ -60,7 +61,6 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     public FirstSymbolGroupByFunction(@NotNull SymbolFunction arg) {
         this.arg = arg;
         this.effectiveArg = arg;
-        this.resolvedSymbolTable = arg;
     }
 
     static boolean isReusableSharedSymbolTable(
@@ -89,10 +89,14 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
 
     @Override
     public void close() {
-        UnaryFunction.super.close();
-        symbolTable = Misc.freeIfCloseable(symbolTable);
+        final SymbolTable prev = symbolTable;
+        symbolTable = null;
         symbolTableOwner = null;
-        resolvedSymbolTable = effectiveArg;
+        Throwable failure = Misc.freeBestEffort(null, arg);
+        if (prev instanceof Closeable closeable) {
+            failure = Misc.freeBestEffort(failure, closeable);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -157,11 +161,11 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
         UnaryFunction.super.init(symbolTableSource, executionContext);
         // A non-static argument never gets a view, so symbolTable stays null for it.
         if (arg.isSymbolTableStatic() && !SymbolMapReaderImpl.isViewOfSameReader(symbolTable, arg.getStaticSymbolTable())) {
-            resolvedSymbolTable = arg;
-            symbolTable = Misc.freeIfCloseable(symbolTable);
+            final SymbolTable prev = symbolTable;
+            symbolTable = null;
+            Misc.freeIfCloseable(prev);
             symbolTable = arg.newSymbolTable();
         }
-        resolvedSymbolTable = symbolTable != null ? symbolTable : arg;
     }
 
     @Override
@@ -179,13 +183,12 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
         final SymbolTable prev = symbolTable;
         symbolTable = null;
         symbolTableOwner = null;
-        resolvedSymbolTable = effectiveArg;
         Misc.freeIfCloseable(prev);
         final SymbolTable view = effectiveArg.newSymbolTable();
-        if (view != null && view != effectiveArg) {
+        final SymbolTable owner = sharedSymbolTableOwner(effectiveArg);
+        if (view != null && view != effectiveArg && view != owner) {
             symbolTable = view;
-            symbolTableOwner = sharedSymbolTableOwner(effectiveArg);
-            resolvedSymbolTable = view;
+            symbolTableOwner = owner;
         }
     }
 
@@ -193,8 +196,6 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     public void initSharedFrom(GroupByFunction primary) {
         this.valueIndex = primary.getValueIndex();
         this.effectiveArg = ((FirstSymbolGroupByFunction) primary).arg;
-        this.resolvedSymbolTable = this.effectiveArg;
-        this.isShared = true;
     }
 
     @Override
@@ -266,20 +267,12 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     }
 
     @Override
-    public void toTop() {
-        if (isShared) {
-            return;
-        }
-        UnaryFunction.super.toTop();
-    }
-
-    @Override
     public CharSequence valueBOf(int key) {
-        return resolvedSymbolTable.valueBOf(key);
+        return symbolTable != null ? symbolTable.valueBOf(key) : effectiveArg.valueBOf(key);
     }
 
     @Override
     public CharSequence valueOf(int key) {
-        return resolvedSymbolTable.valueOf(key);
+        return symbolTable != null ? symbolTable.valueOf(key) : effectiveArg.valueOf(key);
     }
 }

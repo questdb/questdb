@@ -25,16 +25,29 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.SymbolMapReaderImpl;
+import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.arr.ArrayView;
+import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.map.MapValue;
+import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
@@ -42,7 +55,9 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.cast.CastToSymbolDictionary;
 import io.questdb.griffin.engine.functions.cast.CastToSymbolTable;
+import io.questdb.griffin.engine.functions.columns.LongColumn;
 import io.questdb.griffin.engine.functions.columns.SymbolColumn;
+import io.questdb.griffin.engine.functions.groupby.ArrayAggDoubleGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.FirstSymbolGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.ModeSymbolGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.MultiApproxPercentileDoubleGroupByFunction;
@@ -56,13 +71,21 @@ import io.questdb.griffin.engine.functions.groupby.PercentileDiscDoubleGroupByFu
 import io.questdb.griffin.engine.functions.groupby.PercentileDiscLongGroupByFunction;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.groupby.FastGroupByAllocator;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
+import io.questdb.griffin.engine.groupby.GroupByNotKeyedRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
+import io.questdb.griffin.engine.groupby.SimpleMapValue;
+import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
+import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.MutationStep;
-import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -123,6 +146,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.k
                     """)
                     .noLeakCheck()
+                    .withPlanContaining(enableParallelGroupBy ? "Async Group By" : "GroupBy vectorized: false")
+                    .withPlanNotContaining("(Shared)")
                     .returns("""
                             k\ts\tcnt
                             1\t11.0\t1
@@ -2538,13 +2563,16 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
         Assume.assumeFalse(enableParallelGroupBy);
         assertMemoryLeak(() -> {
             // 1. GroupByUtils.initSharedFunctions rollback invokes cursorClosedShared() on
-            // GroupByFunction entries and cursorClosed() on non-GroupByFunction entries, folding
-            // rollback close failures as suppressed exceptions without masking the init failure.
+            // GroupByFunction entries and cursorClosed() on non-GroupByFunction entries up to
+            // initializedCount (never touching unreached trailing entries), folding rollback
+            // close failures as suppressed exceptions without masking the init failure.
             final int[] gbf0ClosedShared = {0};
             final int[] gbf0ClosedNormal = {0};
             final int[] nonGbf1Closed = {0};
             final int[] nonGbf1Offered = {0};
             final int[] gbf2ClosedShared = {0};
+            final int[] gbf3InitShared = {0};
+            final int[] gbf3ClosedShared = {0};
             final boolean[] isGbf0ThrowOnClose = {false};
 
             final GroupByFunction gbf0 = new ProbeGroupByFunction() {
@@ -2594,15 +2622,28 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     throw CairoException.nonCritical().put("injected initShared failure");
                 }
             };
+            final GroupByFunction gbf3NotReached = new ProbeGroupByFunction() {
+                @Override
+                public void cursorClosedShared() {
+                    gbf3ClosedShared[0]++;
+                }
+
+                @Override
+                public void initShared(GroupByFunction primary, SymbolTableSource source, SqlExecutionContext ctx) {
+                    gbf3InitShared[0]++;
+                }
+            };
 
             final ObjList<Function> owners = new ObjList<>();
             owners.add(gbf0);
             owners.add(nonGbf1Owner);
             owners.add(gbf2Failing);
+            owners.add(gbf3NotReached);
             final ObjList<Function> shareds = new ObjList<>();
             shareds.add(gbf0);
             shareds.add(nonGbf1Shared);
             shareds.add(gbf2Failing);
+            shareds.add(gbf3NotReached);
             final SymbolTableSource dummySource = new SymbolTableSource() {
                 @Override
                 public SymbolTable getSymbolTable(int columnIndex) {
@@ -2629,10 +2670,15 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             Assert.assertEquals(0, gbf0ClosedNormal[0]);
             Assert.assertEquals(1, nonGbf1Closed[0]);
             Assert.assertEquals(1, gbf2ClosedShared[0]);
+            Assert.assertEquals(0, gbf3InitShared[0]);
+            Assert.assertEquals(0, gbf3ClosedShared[0]);
 
             // 2. GroupByUtils.closeSharedFunctions runs cursorClosedShared/cursorClosed + clear
-            // in a single best-effort pass so a throwing entry cannot skip remaining entries.
+            // in a single best-effort pass, preserving any incoming cleanupFailure; and
+            // GroupByUtils.toTopSharedFunctions dispatches GroupByFunction -> toTopShared()
+            // and non-GroupByFunction -> toTop().
             final int[] clearCounts = {0, 0};
+            final int[] toTopCounts = {0, 0, 0};
             final ObjList<Function> closeList = new ObjList<>();
             closeList.add(new ProbeGroupByFunction() {
                 @Override
@@ -2644,6 +2690,16 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 @Override
                 public void cursorClosedShared() {
                     throw new RuntimeException("close boom 0");
+                }
+
+                @Override
+                public void toTop() {
+                    toTopCounts[0]++;
+                }
+
+                @Override
+                public void toTopShared() {
+                    toTopCounts[1]++;
                 }
             });
             closeList.add(new DoubleFunction() {
@@ -2661,7 +2717,17 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 public double getDouble(Record rec) {
                     return 0.0;
                 }
+
+                @Override
+                public void toTop() {
+                    toTopCounts[2]++;
+                }
             });
+            GroupByUtils.toTopSharedFunctions(closeList);
+            Assert.assertEquals(0, toTopCounts[0]);
+            Assert.assertEquals(1, toTopCounts[1]);
+            Assert.assertEquals(1, toTopCounts[2]);
+
             final Throwable folded = GroupByUtils.closeSharedFunctions(null, closeList);
             Assert.assertNotNull(folded);
             Assert.assertEquals("close boom 0", folded.getMessage());
@@ -2669,10 +2735,24 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             Assert.assertEquals(1, clearCounts[0]);
             Assert.assertEquals(1, clearCounts[1]);
 
+            final RuntimeException incoming = new RuntimeException("incoming failure");
+            final Throwable foldedWithIncoming = GroupByUtils.closeSharedFunctions(incoming, closeList);
+            Assert.assertSame(incoming, foldedWithIncoming);
+            Assert.assertEquals(3, incoming.getSuppressed().length);
+
+            // Direct lifecycle & cleanup-folding check across all four shared GROUP BY cursor
+            // factories: initShared failure rollback, toTopShared dispatch, and closeSharedCursor
+            // folding both function cleanup failures and ownerHolder.release() failures.
+            execute("CREATE TABLE probe_t (k LONG, v LONG)");
+            execute("INSERT INTO probe_t VALUES (1, 10), (2, 20)");
+            assertAllFourSharedFactoriesLifecycle();
+
             // 3. FirstSymbolGroupByFunction & ModeSymbolGroupByFunction shared view lifecycle:
-            // reuse on CastToSymbolTable, view != effectiveArg guard, field cleared before
-            // throwing newSymbolTable(), and toTop() skipping uninitialized clone arg.
+            // reuse on CastToSymbolTable, view != effectiveArg/owner guard, field cleared before
+            // throwing newSymbolTable(), close() freeing symbolTable even if arg.close() throws,
+            // and toTopShared() skipping uninitialized clone arg.
             final int[] argToTopCalls = {0};
+            final boolean[] isThrowArgClose = {false};
             final int[] closeableViewCloseCalls = {0};
             final int[] selfReturningSourceCloseCalls = {0};
             final boolean[] isThrowNewView = {false};
@@ -2734,6 +2814,13 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 }
             };
             final SymbolFunction unusedCloneArg = new SymbolFunction() {
+                @Override
+                public void close() {
+                    if (isThrowArgClose[0]) {
+                        throw new RuntimeException("arg close boom");
+                    }
+                }
+
                 @Override
                 public int getInt(Record rec) {
                     return VALUE_IS_NULL;
@@ -2818,7 +2905,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 firstShared.initSharedFrom(firstPrimary);
                 modeShared.initSharedFrom(modePrimary);
 
-                // Dynamic CastToSymbolTable view is reused across re-executions (0 new allocations).
+                // FirstSymbol and ModeSymbol reuse dynamic CastToSymbolTable views across re-executions.
                 firstShared.initShared(firstPrimary, dummySource, sqlExecutionContext);
                 final SymbolTable firstView1 = firstShared.getOwnSymbolTable();
                 Assert.assertTrue(firstView1 instanceof CastToSymbolTable);
@@ -2831,12 +2918,11 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 modeShared.initShared(modePrimary, dummySource, sqlExecutionContext);
                 Assert.assertSame(modeView1, modeShared.getOwnSymbolTable());
 
-                // Shared toTop() does not touch unused clone arg.
-                firstShared.toTop();
-                modeShared.toTop();
+                // Shared toTopShared() skips unused clone arg while primary toTop() reaches arg.
+                firstShared.toTopShared();
+                modeShared.toTopShared();
                 Assert.assertEquals(0, argToTopCalls[0]);
 
-                // Non-shared primary toTop() does reach arg.
                 try (FirstSymbolGroupByFunction primaryWithToTop = new FirstSymbolGroupByFunction(unusedCloneArg);
                      ModeSymbolGroupByFunction modePrimaryWithToTop = new ModeSymbolGroupByFunction(configuration, unusedCloneArg)) {
                     primaryWithToTop.toTop();
@@ -2844,40 +2930,91 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     Assert.assertEquals(2, argToTopCalls[0]);
                 }
 
-                // Closeable view freed once even when subsequent newSymbolTable() throws.
+                // FirstSymbol and ModeSymbol both free closeable views once even when a subsequent
+                // newSymbolTable() throws, fall back to effectiveArg, and still free symbolTable
+                // when arg.close() throws.
                 isReturnCloseableView[0] = true;
-                firstShared.close();
-                firstShared.initShared(firstPrimary, dummySource, sqlExecutionContext);
-                Assert.assertSame(closeableView, firstShared.getOwnSymbolTable());
-                isThrowNewView[0] = true;
-                try {
-                    firstShared.initShared(firstPrimary, dummySource, sqlExecutionContext);
-                    Assert.fail("expected newSymbolTable failure");
-                } catch (RuntimeException e) {
-                    Assert.assertEquals("newSymbolTable boom", e.getMessage());
+                for (int kind = 0; kind < 2; kind++) {
+                    final boolean isMode = kind == 1;
+                    closeableViewCloseCalls[0] = 0;
+                    if (isMode) {
+                        modeShared.close();
+                        modeShared.initShared(modePrimary, dummySource, sqlExecutionContext);
+                        Assert.assertSame(closeableView, modeShared.getOwnSymbolTable());
+                        Assert.assertEquals("A", modeShared.valueOf(0));
+                        Assert.assertEquals("B", modeShared.valueBOf(0));
+                    } else {
+                        firstShared.close();
+                        firstShared.initShared(firstPrimary, dummySource, sqlExecutionContext);
+                        Assert.assertSame(closeableView, firstShared.getOwnSymbolTable());
+                        Assert.assertEquals("A", firstShared.valueOf(0));
+                        Assert.assertEquals("B", firstShared.valueBOf(0));
+                    }
+                    isThrowNewView[0] = true;
+                    try {
+                        if (isMode) {
+                            modeShared.initShared(modePrimary, dummySource, sqlExecutionContext);
+                        } else {
+                            firstShared.initShared(firstPrimary, dummySource, sqlExecutionContext);
+                        }
+                        Assert.fail("expected newSymbolTable failure");
+                    } catch (RuntimeException e) {
+                        Assert.assertEquals("newSymbolTable boom", e.getMessage());
+                    } finally {
+                        isThrowNewView[0] = false;
+                    }
+                    Assert.assertNull(isMode ? modeShared.getOwnSymbolTable() : firstShared.getOwnSymbolTable());
+                    Assert.assertEquals("X", isMode ? modeShared.valueOf(0) : firstShared.valueOf(0));
+                    Assert.assertEquals(1, closeableViewCloseCalls[0]);
+                    if (isMode) {
+                        modeShared.close();
+                    } else {
+                        firstShared.close();
+                    }
+                    Assert.assertEquals(1, closeableViewCloseCalls[0]);
+
+                    // Re-attach closeable view and verify close() frees it even if arg.close() throws.
+                    if (isMode) {
+                        modeShared.initShared(modePrimary, dummySource, sqlExecutionContext);
+                    } else {
+                        firstShared.initShared(firstPrimary, dummySource, sqlExecutionContext);
+                    }
+                    isThrowArgClose[0] = true;
+                    try {
+                        if (isMode) {
+                            modeShared.close();
+                        } else {
+                            firstShared.close();
+                        }
+                        Assert.fail("expected arg close failure");
+                    } catch (RuntimeException e) {
+                        Assert.assertEquals("arg close boom", e.getMessage());
+                    } finally {
+                        isThrowArgClose[0] = false;
+                    }
+                    Assert.assertNull(isMode ? modeShared.getOwnSymbolTable() : firstShared.getOwnSymbolTable());
+                    Assert.assertEquals("X", isMode ? modeShared.valueOf(0) : firstShared.valueOf(0));
+                    Assert.assertEquals(2, closeableViewCloseCalls[0]);
                 }
-                Assert.assertNull(firstShared.getOwnSymbolTable());
-                Assert.assertEquals(1, closeableViewCloseCalls[0]);
-                firstShared.close();
-                Assert.assertEquals(1, closeableViewCloseCalls[0]);
-                isThrowNewView[0] = false;
                 isReturnCloseableView[0] = false;
             }
 
             // SymbolColumn dynamic CastToSymbolTable reuse: null owner must not falsely match,
             // same non-null owner reuses, and switching to a different owner refreshes the view.
             final CastToSymbolDictionary castDict2 = new CastToSymbolDictionary(false);
-            final SymbolTable[] currentSourceOwner = {null};
-            final CastToSymbolDictionary[] currentSourceDict = {castDict};
+            final ObjList<SymbolTable> currentSourceOwner = new ObjList<>();
+            currentSourceOwner.add(null);
+            final ObjList<CastToSymbolDictionary> currentSourceDict = new ObjList<>();
+            currentSourceDict.add(castDict);
             final SymbolTableSource dynamicColumnSource = new SymbolTableSource() {
                 @Override
                 public SymbolTable getSymbolTable(int columnIndex) {
-                    return currentSourceOwner[0];
+                    return currentSourceOwner.getQuick(0);
                 }
 
                 @Override
                 public SymbolTable newSymbolTable(int columnIndex) {
-                    return new CastToSymbolTable(currentSourceDict[0]);
+                    return new CastToSymbolTable(currentSourceDict.getQuick(0));
                 }
             };
             final SymbolColumn dynCol = new SymbolColumn(0, false);
@@ -2893,25 +3030,43 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 Assert.assertNotSame(nullOwnerView1, colShared.getOwnSymbolTable());
 
                 // Non-null source owner: same owner reuses; different owner refreshes.
-                currentSourceOwner[0] = new CastToSymbolTable(castDict);
+                currentSourceOwner.setQuick(0, new CastToSymbolTable(castDict));
                 dynCol.init(dynamicColumnSource, sqlExecutionContext);
                 colShared.initShared(colPrimary, dynamicColumnSource, sqlExecutionContext);
                 final SymbolTable ownedView1 = colShared.getOwnSymbolTable();
                 colShared.initShared(colPrimary, dynamicColumnSource, sqlExecutionContext);
                 Assert.assertSame(ownedView1, colShared.getOwnSymbolTable());
 
-                currentSourceOwner[0] = new CastToSymbolTable(castDict2);
-                currentSourceDict[0] = castDict2;
+                currentSourceOwner.setQuick(0, new CastToSymbolTable(castDict2));
+                currentSourceDict.setQuick(0, castDict2);
                 dynCol.init(dynamicColumnSource, sqlExecutionContext);
                 colShared.initShared(colPrimary, dynamicColumnSource, sqlExecutionContext);
                 Assert.assertNotSame(ownedView1, colShared.getOwnSymbolTable());
             }
 
-            // view == effectiveArg must not alias symbolTable or close the primary's arg.
+            // view == effectiveArg AND view == unwrapped owner (SymbolColumn over self-returning
+            // SymbolFunction) must never alias symbolTable or close the live source function.
+            final SymbolTableSource selfColumnSource = new SymbolTableSource() {
+                @Override
+                public SymbolTable getSymbolTable(int columnIndex) {
+                    return selfReturningSource;
+                }
+
+                @Override
+                public SymbolTable newSymbolTable(int columnIndex) {
+                    return selfReturningSource.newSymbolTable();
+                }
+            };
+            final SymbolColumn wrappedSelfCol = new SymbolColumn(0, false);
+            wrappedSelfCol.init(selfColumnSource, sqlExecutionContext);
             try (FirstSymbolGroupByFunction firstSelfPrimary = new FirstSymbolGroupByFunction(selfReturningSource);
                  FirstSymbolGroupByFunction firstSelfShared = new FirstSymbolGroupByFunction(unusedCloneArg);
                  ModeSymbolGroupByFunction modeSelfPrimary = new ModeSymbolGroupByFunction(configuration, selfReturningSource);
-                 ModeSymbolGroupByFunction modeSelfShared = new ModeSymbolGroupByFunction(configuration, unusedCloneArg)) {
+                 ModeSymbolGroupByFunction modeSelfShared = new ModeSymbolGroupByFunction(configuration, unusedCloneArg);
+                 FirstSymbolGroupByFunction wrappedFirstPrimary = new FirstSymbolGroupByFunction(wrappedSelfCol);
+                 FirstSymbolGroupByFunction wrappedFirstShared = new FirstSymbolGroupByFunction(unusedCloneArg);
+                 ModeSymbolGroupByFunction wrappedModePrimary = new ModeSymbolGroupByFunction(configuration, wrappedSelfCol);
+                 ModeSymbolGroupByFunction wrappedModeShared = new ModeSymbolGroupByFunction(configuration, unusedCloneArg)) {
                 firstSelfShared.initSharedFrom(firstSelfPrimary);
                 firstSelfShared.initShared(firstSelfPrimary, dummySource, sqlExecutionContext);
                 Assert.assertNull(firstSelfShared.getOwnSymbolTable());
@@ -2924,18 +3079,47 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 Assert.assertEquals("SELF", modeSelfShared.valueOf(0));
                 Assert.assertEquals("SELF", modeSelfShared.valueBOf(0));
 
+                wrappedFirstShared.initSharedFrom(wrappedFirstPrimary);
+                wrappedFirstShared.initShared(wrappedFirstPrimary, selfColumnSource, sqlExecutionContext);
+                Assert.assertNull(wrappedFirstShared.getOwnSymbolTable());
+                Assert.assertEquals("SELF", wrappedFirstShared.valueOf(0));
+                wrappedFirstShared.initShared(wrappedFirstPrimary, selfColumnSource, sqlExecutionContext);
+
+                wrappedModeShared.initSharedFrom(wrappedModePrimary);
+                wrappedModeShared.initShared(wrappedModePrimary, selfColumnSource, sqlExecutionContext);
+                Assert.assertNull(wrappedModeShared.getOwnSymbolTable());
+                Assert.assertEquals("SELF", wrappedModeShared.valueOf(0));
+                wrappedModeShared.initShared(wrappedModePrimary, selfColumnSource, sqlExecutionContext);
+
                 firstSelfShared.close();
                 modeSelfShared.close();
+                wrappedFirstShared.close();
+                wrappedModeShared.close();
                 Assert.assertEquals(0, selfReturningSourceCloseCalls[0]);
             }
 
             // 4. Percentile GroupByFunction offerStateTo() rejects mismatched UnaryFunction,
-            // donates both arg and percentileFunc to matching clones, cursorClosed() closes both,
-            // and cursorClosedShared() closes only percentileFunc.
+            // donates arg -> clone.arg and percentileFunc -> clone.percentileFunc (distinct
+            // instances catch swapped args), cursorClosed() closes both, and
+            // cursorClosedShared()/toTopShared() touch only percentileFunc.
             final int[] argOffers = {0};
             final int[] argClosed = {0};
+            final int[] argToTop = {0};
             final int[] pctOffers = {0};
             final int[] pctClosed = {0};
+            final int[] pctToTop = {0};
+            final Function cloneArg = new DoubleFunction() {
+                @Override
+                public double getDouble(Record rec) {
+                    return 0.0;
+                }
+            };
+            final Function clonePct = new DoubleFunction() {
+                @Override
+                public double getDouble(Record rec) {
+                    return 0.5;
+                }
+            };
             final Function probeArg = new DoubleFunction() {
                 @Override
                 public void cursorClosed() {
@@ -2949,7 +3133,13 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
 
                 @Override
                 public void offerStateTo(Function that) {
+                    Assert.assertSame(cloneArg, that);
                     argOffers[0]++;
+                }
+
+                @Override
+                public void toTop() {
+                    argToTop[0]++;
                 }
             };
             final Function probePct = new DoubleFunction() {
@@ -2965,7 +3155,13 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
 
                 @Override
                 public void offerStateTo(Function that) {
+                    Assert.assertSame(clonePct, that);
                     pctOffers[0]++;
+                }
+
+                @Override
+                public void toTop() {
+                    pctToTop[0]++;
                 }
             };
             final UnaryFunction mismatchedUnary = new MismatchedUnaryProbe(probeArg);
@@ -2976,6 +3172,13 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             parallelPercentiles.add(new PercentileContDoubleGroupByFunction(configuration, probeArg, probePct, 0));
             parallelPercentiles.add(new MultiPercentileDiscDoubleGroupByFunction(configuration, probeArg, probePct, 0));
             parallelPercentiles.add(new MultiPercentileContDoubleGroupByFunction(configuration, probeArg, probePct, 0));
+
+            final ObjList<GroupByFunction> parallelPercentileClones = new ObjList<>();
+            parallelPercentileClones.add(new PercentileDiscLongGroupByFunction(configuration, cloneArg, clonePct, 0));
+            parallelPercentileClones.add(new PercentileDiscDoubleGroupByFunction(configuration, cloneArg, clonePct, 0));
+            parallelPercentileClones.add(new PercentileContDoubleGroupByFunction(configuration, cloneArg, clonePct, 0));
+            parallelPercentileClones.add(new MultiPercentileDiscDoubleGroupByFunction(configuration, cloneArg, clonePct, 0));
+            parallelPercentileClones.add(new MultiPercentileContDoubleGroupByFunction(configuration, cloneArg, clonePct, 0));
 
             final ObjList<GroupByFunction> nonParallelPercentiles = new ObjList<>();
             nonParallelPercentiles.add(new MultiApproxPercentileLongGroupByFunction(probeArg, probePct, 1, 0));
@@ -2994,28 +3197,152 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
 
                 for (int i = 0, n = parallelPercentiles.size(); i < n; i++) {
                     final GroupByFunction fn = parallelPercentiles.getQuick(i);
-                    fn.offerStateTo(fn);
+                    fn.offerStateTo(parallelPercentileClones.getQuick(i));
                     fn.cursorClosed();
                     fn.cursorClosedShared();
+                    fn.toTopShared();
                 }
                 Assert.assertEquals(parallelPercentiles.size(), argOffers[0]);
                 Assert.assertEquals(parallelPercentiles.size(), pctOffers[0]);
                 Assert.assertEquals(parallelPercentiles.size(), argClosed[0]);
                 Assert.assertEquals(parallelPercentiles.size() * 2, pctClosed[0]);
+                Assert.assertEquals(0, argToTop[0]);
+                Assert.assertEquals(parallelPercentiles.size(), pctToTop[0]);
 
                 argClosed[0] = 0;
                 pctClosed[0] = 0;
+                pctToTop[0] = 0;
                 for (int i = 0, n = nonParallelPercentiles.size(); i < n; i++) {
                     final GroupByFunction fn = nonParallelPercentiles.getQuick(i);
                     fn.cursorClosed();
                     fn.cursorClosedShared();
+                    fn.toTopShared();
                 }
                 Assert.assertEquals(nonParallelPercentiles.size(), argClosed[0]);
                 Assert.assertEquals(nonParallelPercentiles.size() * 2, pctClosed[0]);
+                Assert.assertEquals(0, argToTop[0]);
+                Assert.assertEquals(nonParallelPercentiles.size(), pctToTop[0]);
             } finally {
                 Misc.freeObjList(parallelPercentiles);
+                Misc.freeObjList(parallelPercentileClones);
                 Misc.freeObjList(nonParallelPercentiles);
             }
+
+            // 5. AbstractArrayAggDoubleGroupByFunction.cursorClosedShared() invalidates
+            // primary.cachedSrcPtr without calling cursorClosed() on the shared clone's arg.
+            final double[] sampleVal = {1.0};
+            final int[] arrayAggArgClosed = {0};
+            final Function arrayAggPrimaryArg = new DoubleFunction() {
+                @Override
+                public double getDouble(Record rec) {
+                    return sampleVal[0];
+                }
+            };
+            final Function arrayAggSharedArg = new DoubleFunction() {
+                @Override
+                public void cursorClosed() {
+                    arrayAggArgClosed[0]++;
+                }
+
+                @Override
+                public double getDouble(Record rec) {
+                    return Double.NaN;
+                }
+            };
+            final ArrayColumnTypes aggTypes = new ArrayColumnTypes();
+            try (ArrayAggDoubleGroupByFunction aggPrimary = new ArrayAggDoubleGroupByFunction(arrayAggPrimaryArg, configuration);
+                 ArrayAggDoubleGroupByFunction aggShared = new ArrayAggDoubleGroupByFunction(arrayAggSharedArg, configuration);
+                 GroupByAllocator allocator = new FastGroupByAllocator(64, Numbers.SIZE_1MB);
+                 SimpleMapValue mapValue = new SimpleMapValue(5)) {
+                aggPrimary.initValueTypes(aggTypes);
+                aggPrimary.initValueIndex(0);
+                aggShared.initSharedFrom(aggPrimary);
+                aggPrimary.setAllocator(allocator);
+                aggPrimary.setEmpty(mapValue);
+
+                aggPrimary.computeFirst(mapValue, null, 0);
+                final long firstPtr = mapValue.getLong(0);
+                final ArrayView firstView = aggShared.getArray(mapValue);
+                Assert.assertEquals(1.0, firstView.getDouble(0), 0.0);
+
+                // Reset allocator without calling aggPrimary.clear() so the allocator hands back
+                // the same buffer address for a new value.
+                allocator.clear();
+                sampleVal[0] = 99.0;
+                aggPrimary.computeFirst(mapValue, null, 0);
+                Assert.assertEquals(firstPtr, mapValue.getLong(0));
+
+                aggShared.cursorClosedShared();
+                Assert.assertEquals(0, arrayAggArgClosed[0]);
+                Assert.assertEquals(99.0, aggShared.getArray(mapValue).getDouble(0), 0.0);
+            }
+        });
+    }
+
+    @Test
+    public void testSharedGroupByToTopDoesNotTouchUninitializedCloneArgs() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT)");
+            execute("CREATE TABLE orders (grp INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE rates (min_ts TIMESTAMP, rate DOUBLE)");
+            execute("INSERT INTO a VALUES (1), (2)");
+            execute("""
+                    INSERT INTO orders VALUES
+                    (1, '2024-01-01T00:00:00.000000Z'),
+                    (2, '2024-01-01T01:00:00.000000Z')
+                    """);
+            execute("INSERT INTO rates VALUES ('2023-01-01T00:00:00.000000Z', 0.1)");
+
+            // Non-keyed outer GROUP BY whose shared cursor sits on the slave side of a nested-loop
+            // LEFT JOIN (causing slaveCursor.toTop() during execution). timestamp_shuffle() throws
+            // NPE if toTop() reaches its uninitialized clone arg.
+            assertQuery("""
+                    SELECT a.id, sub.rate
+                    FROM a
+                    LEFT JOIN (
+                        SELECT max(timestamp_shuffle('2024-01-01T00:00:00.000000Z'::timestamp, '2024-01-02T00:00:00.000000Z'::timestamp)) AS mx
+                        FROM orders
+                    ) o ON o.mx > dateadd('d', a.id, '2020-01-01T00:00:00.000000Z'::timestamp)
+                    LEFT JOIN LATERAL (
+                        SELECT rate FROM rates WHERE min_ts <= o.mx AND rate > a.id * 0.01
+                    ) sub
+                    ORDER BY a.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)", "Nested Loop Left Join")
+                    .returns("""
+                            id\trate
+                            1\t0.1
+                            2\t0.1
+                            """);
+
+            // Keyed outer GROUP BY covering both regular aggregates and percentile aggregates
+            // whose arguments wrap timestamp_shuffle().
+            assertQuery("""
+                    SELECT a.id, o.grp, sub.rate
+                    FROM a
+                    LEFT JOIN (
+                        SELECT grp,
+                               max(timestamp_shuffle('2024-01-01T00:00:00.000000Z'::timestamp, '2024-01-02T00:00:00.000000Z'::timestamp)) AS mx,
+                               percentile_disc(timestamp_shuffle('2024-01-01T00:00:00.000000Z'::timestamp, '2024-01-02T00:00:00.000000Z'::timestamp)::double, 0.5) AS pd,
+                               approx_percentile(timestamp_shuffle('2024-01-01T00:00:00.000000Z'::timestamp, '2024-01-02T00:00:00.000000Z'::timestamp)::double, 0.5) AS ap
+                        FROM orders
+                        GROUP BY grp
+                    ) o ON o.mx > dateadd('d', a.id, '2020-01-01T00:00:00.000000Z'::timestamp)
+                    LEFT JOIN LATERAL (
+                        SELECT rate FROM rates WHERE min_ts <= o.mx AND o.pd > 0.0 AND o.ap > 0.0 AND rate > a.id * 0.01
+                    ) sub
+                    ORDER BY a.id, o.grp
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)", "Nested Loop Left Join")
+                    .returns("""
+                            id\tgrp\trate
+                            1\t1\t0.1
+                            1\t2\t0.1
+                            2\t1\t0.1
+                            2\t2\t0.1
+                            """);
         });
     }
 
@@ -3202,11 +3529,12 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             // Empty input table on both keyed and non-keyed shared approx_percentile
             assertQuery("""
                     SELECT o.grp, l.qty, l.op
-                    FROM (SELECT grp, approx_percentile(v_long, 0.9) AS p FROM orders WHERE 1 = 0 GROUP BY grp) o
+                    FROM (SELECT grp, approx_percentile(v_long, 0.9) AS p FROM orders WHERE grp = 999 GROUP BY grp) o
                     LEFT JOIN LATERAL (SELECT f.qty, o.p AS op FROM fills f WHERE f.order_id = o.grp) l
                     ORDER BY o.grp
                     """)
                     .noLeakCheck()
+                    .withPlanContaining("(Shared)")
                     .returns("""
                             grp\tqty\top
                             """);
@@ -3253,17 +3581,18 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     2\tMSFT\t5500\t100\tMSFT\t5500
                     3\tNVDA\t10\tnull\t\tnull
                     """;
-            assertQuery(sql).noLeakCheck().assertsPlanContaining("(Shared)");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("(Shared)", enableParallelGroupBy ? "Async Group By" : "GroupBy vectorized: false");
+            final int expectedInits = enableParallelGroupBy ? 1 + sqlExecutionContext.getSharedQueryWorkerCount() : 1;
             try (RecordCursorFactory factory = select(sql)) {
                 int failureCount = 0;
                 for (int failAfter = 0; ; failAfter++) {
                     TestFaultFunctionFactory.armToFailAfterInits(failAfter);
                     try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                        // In serial mode only the owner initializes test_fault() (1 call total),
-                        // confirming shared sum() skips unused argument initialization.
-                        if (!enableParallelGroupBy) {
-                            Assert.assertEquals(1, failAfter);
-                        }
+                        // Confirms shared sum() skips unused argument initialization in both
+                        // serial (1 owner init) and parallel (1 owner + workerCount worker inits).
+                        Assert.assertEquals(expectedInits, failAfter);
                         break;
                     } catch (CairoException e) {
                         Assert.assertTrue(e.getMessage().contains("test_fault: injected init failure"));
@@ -3274,12 +3603,57 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                 }
-                Assert.assertTrue(failureCount > 0);
+                Assert.assertEquals(expectedInits, failureCount);
 
                 // The cached factory must remain clean and reusable after the init failures.
                 new QueryAssertion(engine, factory)
                         .withContext(sqlExecutionContext)
                         .returns(expected);
+            }
+
+            // Same exact init-count check on non-keyed shared GROUP BY (GroupByNotKeyed / AsyncGroupByNotKeyed).
+            final String nonKeyedSql = """
+                    SELECT o.s, l.qty, l.os
+                    FROM (
+                        SELECT sum(CASE WHEN test_fault() THEN v_long ELSE 0 END) AS s
+                        FROM orders
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.s AS os
+                        FROM fills f
+                        WHERE f.qty <= o.s
+                    ) l
+                    ORDER BY l.qty
+                    """;
+            assertQuery(nonKeyedSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("(Shared)", enableParallelGroupBy ? "Async Group By" : "GroupBy vectorized: false");
+            try (RecordCursorFactory factory = select(nonKeyedSql)) {
+                int failureCount = 0;
+                for (int failAfter = 0; ; failAfter++) {
+                    TestFaultFunctionFactory.armToFailAfterInits(failAfter);
+                    try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(expectedInits, failAfter);
+                        break;
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.getMessage().contains("test_fault: injected init failure"));
+                        Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+                        failureCount++;
+                    } finally {
+                        TestFaultFunctionFactory.disarm();
+                    }
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                }
+                Assert.assertEquals(expectedInits, failureCount);
+
+                new QueryAssertion(engine, factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("""
+                                s\tqty\tos
+                                6060\t50\t6060
+                                6060\t100\t6060
+                                6060\t200\t6060
+                                """);
             }
         });
     }
@@ -3500,6 +3874,93 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                 2\t100\t100.0\t190.0\t100\t100\t100.0\t190.0
                                 3\t10\t10.0\t10.0\tnull\tnull\tnull\tnull
                                 """);
+            }
+
+            // DOUBLE[] bind-variable re-execution across all six array-percentile functions
+            // (exercises percentileFunc.init() on shared clones for MultiPercentileDisc/Cont and
+            // all four MultiApproxPercentile variants).
+            final String arrayBindSql = """
+                    SELECT o.grp, o.pdd, o.pcd, o.apl, o.apd, o.aplp, o.apdp,
+                           l.qty, l.opdd, l.opcd, l.oapl, l.oapd, l.oaplp, l.oapdp
+                    FROM (
+                        SELECT grp,
+                               percentile_disc(v_double, $1) AS pdd,
+                               percentile_cont(v_double, $1) AS pcd,
+                               approx_percentile(v_long, $1) AS apl,
+                               approx_percentile(v_double, $1) AS apd,
+                               approx_percentile(v_long, $1, 4) AS aplp,
+                               approx_percentile(v_double, $1, 4) AS apdp
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty,
+                               o.pdd AS opdd,
+                               o.pcd AS opcd,
+                               o.apl AS oapl,
+                               o.apd AS oapd,
+                               o.aplp AS oaplp,
+                               o.apdp AS oapdp
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """;
+            final String arrayBindOracleSql = """
+                    SELECT o.grp, o.pdd, o.pcd, o.apl, o.apd, o.aplp, o.apdp, f.qty,
+                           CASE WHEN f.qty IS NOT NULL THEN o.pdd END AS opdd,
+                           CASE WHEN f.qty IS NOT NULL THEN o.pcd END AS opcd,
+                           CASE WHEN f.qty IS NOT NULL THEN o.apl END AS oapl,
+                           CASE WHEN f.qty IS NOT NULL THEN o.apd END AS oapd,
+                           CASE WHEN f.qty IS NOT NULL THEN o.aplp END AS oaplp,
+                           CASE WHEN f.qty IS NOT NULL THEN o.apdp END AS oapdp
+                    FROM (
+                        SELECT grp,
+                               percentile_disc(v_double, $1) AS pdd,
+                               percentile_cont(v_double, $1) AS pcd,
+                               approx_percentile(v_long, $1) AS apl,
+                               approx_percentile(v_double, $1) AS apd,
+                               approx_percentile(v_long, $1, 4) AS aplp,
+                               approx_percentile(v_double, $1, 4) AS apdp
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN fills f ON f.order_id = o.grp
+                    ORDER BY o.grp, f.qty
+                    """;
+            try (DirectArray percentiles = new DirectArray()) {
+                percentiles.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1));
+                percentiles.setDimLen(0, 2);
+                percentiles.applyShape();
+                percentiles.putDouble(0, 0.5);
+                percentiles.putDouble(1, 0.9);
+                bindVariableService.clear();
+                bindVariableService.setArray(0, percentiles);
+                assertQuery(arrayBindSql).noLeakCheck().assertsPlanContaining("(Shared)");
+                try (RecordCursorFactory factory = select(arrayBindSql)) {
+                    new QueryAssertion(engine, factory)
+                            .withContext(sqlExecutionContext)
+                            .returns("""
+                                    grp\tpdd\tpcd\tapl\tapd\taplp\tapdp\tqty\topdd\topcd\toapl\toapd\toaplp\toapdp
+                                    1\t[50.0,90.0]\t[55.0,91.0]\t[51.0,91.0]\t[51.5,91.5]\t[50.0,90.0]\t[50.00146484375,90.00341796875]\t50\t[50.0,90.0]\t[55.0,91.0]\t[51.0,91.0]\t[51.5,91.5]\t[50.0,90.0]\t[50.00146484375,90.00341796875]
+                                    1\t[50.0,90.0]\t[55.0,91.0]\t[51.0,91.0]\t[51.5,91.5]\t[50.0,90.0]\t[50.00146484375,90.00341796875]\t200\t[50.0,90.0]\t[55.0,91.0]\t[51.0,91.0]\t[51.5,91.5]\t[50.0,90.0]\t[50.00146484375,90.00341796875]
+                                    2\t[500.0,900.0]\t[550.0,910.0]\t[511.0,927.0]\t[508.0,924.0]\t[500.0,900.0]\t[500.01171875,900.02734375]\t100\t[500.0,900.0]\t[550.0,910.0]\t[511.0,927.0]\t[508.0,924.0]\t[500.0,900.0]\t[500.01171875,900.02734375]
+                                    3\t[10.0,10.0]\t[10.0,10.0]\t[10.0,10.0]\t[10.0,10.0]\t[10.0,10.0]\t[10.0,10.0]\tnull\tnull\tnull\tnull\tnull\tnull\tnull
+                                    """);
+
+                    percentiles.putDouble(0, 0.1);
+                    percentiles.putDouble(1, 0.2);
+                    new QueryAssertion(engine, factory)
+                            .withContext(sqlExecutionContext)
+                            .returns("""
+                                    grp\tpdd\tpcd\tapl\tapd\taplp\tapdp\tqty\topdd\topcd\toapl\toapd\toaplp\toapdp
+                                    1\t[10.0,20.0]\t[19.0,28.0]\t[10.0,20.0]\t[10.0,20.5]\t[10.0,20.0]\t[10.0,20.00048828125]\t50\t[10.0,20.0]\t[19.0,28.0]\t[10.0,20.0]\t[10.0,20.5]\t[10.0,20.0]\t[10.0,20.00048828125]
+                                    1\t[10.0,20.0]\t[19.0,28.0]\t[10.0,20.0]\t[10.0,20.5]\t[10.0,20.0]\t[10.0,20.00048828125]\t200\t[10.0,20.0]\t[19.0,28.0]\t[10.0,20.0]\t[10.0,20.5]\t[10.0,20.0]\t[10.0,20.00048828125]
+                                    2\t[100.0,200.0]\t[190.0,280.0]\t[103.0,207.0]\t[100.0,204.0]\t[100.0,200.0]\t[100.0,200.00390625]\t100\t[100.0,200.0]\t[190.0,280.0]\t[103.0,207.0]\t[100.0,204.0]\t[100.0,200.0]\t[100.0,200.00390625]
+                                    3\t[10.0,10.0]\t[10.0,10.0]\t[10.0,10.0]\t[10.0,10.0]\t[10.0,10.0]\t[10.0,10.0]\tnull\tnull\tnull\tnull\tnull\tnull\tnull
+                                    """);
+                    assertSqlCursors(arrayBindOracleSql, arrayBindSql);
+                }
             }
 
             // Scalar sub-queries in percentileFunc and aggregate args must execute once per query
@@ -4015,33 +4476,33 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             """);
 
             // Two sibling LEFT JOIN LATERAL consumers sharing one keyed GROUP BY CTE across
-            // first/last and mode aggregates (including nullif across sibling shared views).
+            // first/last and mode aggregates, verifying non-null nullif across distinct sibling
+            // shared views (first vs last and mode vs first).
             assertQuery("""
                     WITH o AS (
                         SELECT grp,
                                first(sym) AS fs,
                                last(sym) AS ls,
-                               mode(sym) AS ms1,
-                               mode(sym_null) AS ms2
+                               mode(sym) AS ms
                         FROM orders
                         GROUP BY grp
                     )
                     SELECT o.grp, o.fs, l1.qty,
                            nullif(l1.ofs, l2.ols) AS diff_fl,
-                           nullif(l1.oms1, l2.oms2) AS diff_mm,
+                           nullif(l1.oms, l2.ofs2) AS diff_mf,
                            l1.inner_eq_fl,
-                           l1.inner_eq_mm
+                           l1.inner_eq_mf
                     FROM o
                     LEFT JOIN LATERAL (
                         SELECT f.qty,
                                o.fs AS ofs,
-                               o.ms1 AS oms1,
+                               o.ms AS oms,
                                o.fs::STRING = o.ls::STRING AS inner_eq_fl,
-                               o.ms1::STRING = o.ms2::STRING AS inner_eq_mm
+                               o.ms::STRING = o.fs::STRING AS inner_eq_mf
                         FROM fills f WHERE f.order_id = o.grp
                     ) l1
                     LEFT JOIN LATERAL (
-                        SELECT f.qty, o.ls AS ols, o.ms2 AS oms2
+                        SELECT f.qty, o.ls AS ols, o.fs AS ofs2
                         FROM fills f WHERE f.order_id = o.grp
                     ) l2
                     ORDER BY o.grp, l1.qty, l2.ols
@@ -4049,12 +4510,12 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("(Shared)")
                     .returns("""
-                            grp\tfs\tqty\tdiff_fl\tdiff_mm\tinner_eq_fl\tinner_eq_mm
-                            1\tAAPL\t50\tAAPL\t\tfalse\ttrue
-                            1\tAAPL\t50\tAAPL\t\tfalse\ttrue
-                            1\tAAPL\t200\tAAPL\t\tfalse\ttrue
-                            1\tAAPL\t200\tAAPL\t\tfalse\ttrue
-                            2\tMSFT\t100\tMSFT\t\tfalse\ttrue
+                            grp\tfs\tqty\tdiff_fl\tdiff_mf\tinner_eq_fl\tinner_eq_mf
+                            1\tAAPL\t50\tAAPL\tMSFT\tfalse\tfalse
+                            1\tAAPL\t50\tAAPL\tMSFT\tfalse\tfalse
+                            1\tAAPL\t200\tAAPL\tMSFT\tfalse\tfalse
+                            1\tAAPL\t200\tAAPL\tMSFT\tfalse\tfalse
+                            2\tMSFT\t100\tMSFT\tAAPL\tfalse\tfalse
                             3\tNVDA\tnull\t\t\tfalse\tfalse
                             """);
 
@@ -4276,6 +4737,173 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertAllFourSharedFactoriesLifecycle() throws Exception {
+        // 1. GroupByNotKeyedRecordCursorFactory
+        {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("p", ColumnType.DOUBLE));
+            final SharedLifecycleProbeGroupByFunction primary = new SharedLifecycleProbeGroupByFunction();
+            final SharedLifecycleProbeGroupByFunction shared = new SharedLifecycleProbeGroupByFunction();
+            primary.initValueIndex(0);
+            shared.initSharedFrom(primary);
+            final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+            groupByFunctions.add(primary);
+            final ObjList<Function> sharedFuncs = new ObjList<>();
+            sharedFuncs.add(shared);
+            final ObjList<ObjList<Function>> sharedRecordFunctions = new ObjList<>();
+            sharedRecordFunctions.add(sharedFuncs);
+            final ThrowingCloseBaseFactory base = new ThrowingCloseBaseFactory(select("SELECT k, v FROM probe_t"));
+            try (GroupByNotKeyedRecordCursorFactory factory = new GroupByNotKeyedRecordCursorFactory(
+                    new BytecodeAssembler(),
+                    configuration,
+                    base,
+                    metadata,
+                    groupByFunctions,
+                    1,
+                    sharedRecordFunctions
+            )) {
+                assertSharedCursorFactoryLifecycle(factory, base, shared, 1);
+            }
+        }
+
+        // 2. AsyncGroupByNotKeyedRecordCursorFactory
+        {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("p", ColumnType.DOUBLE));
+            final SharedLifecycleProbeGroupByFunction primary = new SharedLifecycleProbeGroupByFunction();
+            final SharedLifecycleProbeGroupByFunction shared = new SharedLifecycleProbeGroupByFunction();
+            primary.initValueIndex(0);
+            shared.initSharedFrom(primary);
+            final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+            groupByFunctions.add(primary);
+            final ObjList<Function> sharedFuncs = new ObjList<>();
+            sharedFuncs.add(shared);
+            final ObjList<ObjList<Function>> sharedRecordFunctions = new ObjList<>();
+            sharedRecordFunctions.add(sharedFuncs);
+            final ThrowingCloseBaseFactory base = new ThrowingCloseBaseFactory(select("SELECT k, v FROM probe_t"));
+            try (AsyncGroupByNotKeyedRecordCursorFactory factory = new AsyncGroupByNotKeyedRecordCursorFactory(
+                    engine,
+                    new BytecodeAssembler(),
+                    configuration,
+                    engine.getMessageBus(),
+                    base,
+                    metadata,
+                    groupByFunctions,
+                    null,
+                    1,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    1,
+                    sharedRecordFunctions
+            )) {
+                assertSharedCursorFactoryLifecycle(factory, base, shared, 1);
+            }
+        }
+
+        // 3. GroupByRecordCursorFactory (keyed)
+        {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("k", ColumnType.LONG));
+            metadata.add(new TableColumnMetadata("p", ColumnType.DOUBLE));
+            final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+            keyTypes.add(ColumnType.LONG);
+            final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+            final SharedLifecycleProbeGroupByFunction primary = new SharedLifecycleProbeGroupByFunction();
+            primary.initValueTypes(valueTypes);
+            final SharedLifecycleProbeGroupByFunction shared = new SharedLifecycleProbeGroupByFunction();
+            shared.initSharedFrom(primary);
+            final ListColumnFilter keyFilter = new ListColumnFilter();
+            keyFilter.add(1);
+            final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+            groupByFunctions.add(primary);
+            final ObjList<Function> keyFunctions = new ObjList<>();
+            keyFunctions.add(LongColumn.newInstance(0));
+            final ObjList<Function> recordFunctions = new ObjList<>();
+            recordFunctions.add(LongColumn.newInstance(1));
+            recordFunctions.add(primary);
+            final ObjList<Function> sharedFuncs = new ObjList<>();
+            sharedFuncs.add(LongColumn.newInstance(1));
+            sharedFuncs.add(shared);
+            final ObjList<ObjList<Function>> sharedRecordFunctions = new ObjList<>();
+            sharedRecordFunctions.add(sharedFuncs);
+            final ThrowingCloseBaseFactory base = new ThrowingCloseBaseFactory(select("SELECT k, v FROM probe_t"));
+            try (GroupByRecordCursorFactory factory = new GroupByRecordCursorFactory(
+                    new BytecodeAssembler(),
+                    configuration,
+                    base,
+                    keyFilter,
+                    keyTypes,
+                    valueTypes,
+                    metadata,
+                    groupByFunctions,
+                    keyFunctions,
+                    recordFunctions,
+                    sharedRecordFunctions
+            )) {
+                assertSharedCursorFactoryLifecycle(factory, base, shared, 2);
+            }
+        }
+
+        // 4. AsyncGroupByRecordCursorFactory (keyed)
+        {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("k", ColumnType.LONG));
+            metadata.add(new TableColumnMetadata("p", ColumnType.DOUBLE));
+            final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+            keyTypes.add(ColumnType.LONG);
+            final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+            final SharedLifecycleProbeGroupByFunction primary = new SharedLifecycleProbeGroupByFunction();
+            primary.initValueTypes(valueTypes);
+            final SharedLifecycleProbeGroupByFunction shared = new SharedLifecycleProbeGroupByFunction();
+            shared.initSharedFrom(primary);
+            final ListColumnFilter keyFilter = new ListColumnFilter();
+            keyFilter.add(1);
+            final ObjList<GroupByFunction> groupByFunctions = new ObjList<>();
+            groupByFunctions.add(primary);
+            final ObjList<Function> keyFunctions = new ObjList<>();
+            keyFunctions.add(LongColumn.newInstance(0));
+            final ObjList<Function> recordFunctions = new ObjList<>();
+            recordFunctions.add(LongColumn.newInstance(1));
+            recordFunctions.add(primary);
+            final ObjList<Function> sharedFuncs = new ObjList<>();
+            sharedFuncs.add(LongColumn.newInstance(1));
+            sharedFuncs.add(shared);
+            final ObjList<ObjList<Function>> sharedRecordFunctions = new ObjList<>();
+            sharedRecordFunctions.add(sharedFuncs);
+            final ThrowingCloseBaseFactory base = new ThrowingCloseBaseFactory(select("SELECT k, v FROM probe_t"));
+            try (AsyncGroupByRecordCursorFactory factory = new AsyncGroupByRecordCursorFactory(
+                    engine,
+                    new BytecodeAssembler(),
+                    configuration,
+                    engine.getMessageBus(),
+                    base,
+                    metadata,
+                    keyFilter,
+                    keyTypes,
+                    valueTypes,
+                    groupByFunctions,
+                    null,
+                    keyFunctions,
+                    null,
+                    recordFunctions,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    1,
+                    sharedRecordFunctions
+            )) {
+                assertSharedCursorFactoryLifecycle(factory, base, shared, 2);
+            }
+        }
+    }
+
     // Runs one factory of the query with $1 false, true, false and true. While $1 is false, the execution opens only
     // the tables outside the gate, falseTableCount of them, and reads no row of test_latched_counter(); while it is
     // true, it reads trueCounterRows of them.
@@ -4309,6 +4937,74 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                         .returns(expected);
             }
         }
+    }
+
+    private static void assertSharedCursorFactoryLifecycle(
+            RecordCursorFactory factory,
+            ThrowingCloseBaseFactory base,
+            SharedLifecycleProbeGroupByFunction shared,
+            int expectedRows
+    ) throws Exception {
+        // 1. Failure inside initSharedFunctions when isOwnerOpenedHere == true rolls back
+        // the owner cleanly and leaves zero busy readers.
+        shared.isThrowOnInitShared = true;
+        try {
+            factory.getSharedCursor(sqlExecutionContext, 1);
+            Assert.fail("expected initShared failure");
+        } catch (CairoException e) {
+            Assert.assertTrue(e.getMessage().contains("factory initShared boom"));
+        } finally {
+            shared.isThrowOnInitShared = false;
+        }
+        Assert.assertEquals(1, shared.cursorClosedSharedCount);
+        Assert.assertEquals(0, shared.cursorClosedCount);
+        Assert.assertEquals(0, engine.getBusyReaderCount());
+
+        // 2. Normal read + toTop() dispatches toTopShared() (never toTop()), and close()
+        // runs cursorClosedShared(), still releases ownerHolder even when closeSharedFunctions
+        // fails, and folds any ownerHolder.release() failure onto cleanupFailure.
+        final RecordCursor cursor = factory.getSharedCursor(sqlExecutionContext, 1);
+        int rows = 0;
+        while (cursor.hasNext()) {
+            rows++;
+        }
+        Assert.assertEquals(expectedRows, rows);
+
+        cursor.toTop();
+        Assert.assertEquals(1, shared.toTopSharedCount);
+        Assert.assertEquals(0, shared.toTopCount);
+        rows = 0;
+        while (cursor.hasNext()) {
+            rows++;
+        }
+        Assert.assertEquals(expectedRows, rows);
+
+        shared.isThrowOnCursorClosedShared = true;
+        base.isThrowOnCursorClose = true;
+        try {
+            cursor.close();
+            Assert.fail("expected close cleanup failure");
+        } catch (RuntimeException e) {
+            Assert.assertEquals("shared close boom", e.getMessage());
+            Assert.assertEquals(1, e.getSuppressed().length);
+            Assert.assertEquals("owner close boom", e.getSuppressed()[0].getMessage());
+        } finally {
+            shared.isThrowOnCursorClosedShared = false;
+            base.isThrowOnCursorClose = false;
+        }
+        Assert.assertEquals(2, shared.cursorClosedSharedCount);
+        Assert.assertEquals(0, shared.cursorClosedCount);
+        Assert.assertEquals(0, engine.getBusyReaderCount());
+
+        // 3. Factory remains clean and reusable after both init and close failures.
+        try (RecordCursor reused = factory.getSharedCursor(sqlExecutionContext, 1)) {
+            rows = 0;
+            while (reused.hasNext()) {
+                rows++;
+            }
+            Assert.assertEquals(expectedRows, rows);
+        }
+        Assert.assertEquals(0, engine.getBusyReaderCount());
     }
 
     // a INNER joins the GROUP BY of t, the LATERAL reads u for each key of t, and d is the side that a later
@@ -4420,6 +5116,229 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
 
         @Override
         public void setNull(MapValue mapValue) {
+        }
+    }
+
+    private static final class SharedLifecycleProbeGroupByFunction extends ProbeGroupByFunction {
+        int cursorClosedCount;
+        int cursorClosedSharedCount;
+        boolean isThrowOnCursorClosedShared;
+        boolean isThrowOnInitShared;
+        int toTopCount;
+        int toTopSharedCount;
+        private int valueIndex;
+
+        @Override
+        public void cursorClosed() {
+            cursorClosedCount++;
+        }
+
+        @Override
+        public void cursorClosedShared() {
+            cursorClosedSharedCount++;
+            if (isThrowOnCursorClosedShared) {
+                throw new RuntimeException("shared close boom");
+            }
+        }
+
+        @Override
+        public int getValueIndex() {
+            return valueIndex;
+        }
+
+        @Override
+        public void initShared(
+                GroupByFunction primary,
+                SymbolTableSource symbolTableSource,
+                SqlExecutionContext executionContext
+        ) {
+            if (isThrowOnInitShared) {
+                throw CairoException.nonCritical().put("factory initShared boom");
+            }
+        }
+
+        @Override
+        public void initValueIndex(int valueIndex) {
+            this.valueIndex = valueIndex;
+        }
+
+        @Override
+        public void initValueTypes(ArrayColumnTypes columnTypes) {
+            this.valueIndex = columnTypes.getColumnCount();
+            columnTypes.add(ColumnType.DOUBLE);
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return true;
+        }
+
+        @Override
+        public boolean supportsParallelism() {
+            return true;
+        }
+
+        @Override
+        public void toTop() {
+            toTopCount++;
+        }
+
+        @Override
+        public void toTopShared() {
+            toTopSharedCount++;
+        }
+    }
+
+    private static final class ThrowingCloseBaseFactory extends AbstractRecordCursorFactory {
+        private final RecordCursorFactory delegate;
+        boolean isThrowOnCursorClose;
+
+        private ThrowingCloseBaseFactory(RecordCursorFactory delegate) {
+            super(delegate.getMetadata());
+            this.delegate = delegate;
+        }
+
+        @Override
+        public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+            final RecordCursor inner = delegate.getCursor(executionContext);
+            return new RecordCursor() {
+                @Override
+                public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
+                    inner.calculateSize(circuitBreaker, counter);
+                }
+
+                @Override
+                public void close() {
+                    Misc.free(inner);
+                    if (isThrowOnCursorClose) {
+                        throw new RuntimeException("owner close boom");
+                    }
+                }
+
+                @Override
+                public Record getRecord() {
+                    return inner.getRecord();
+                }
+
+                @Override
+                public Record getRecordB() {
+                    return inner.getRecordB();
+                }
+
+                @Override
+                public SymbolTable getSymbolTable(int columnIndex) {
+                    return inner.getSymbolTable(columnIndex);
+                }
+
+                @Override
+                public boolean hasNext() {
+                    return inner.hasNext();
+                }
+
+                @Override
+                public SymbolTable newSymbolTable(int columnIndex) {
+                    return inner.newSymbolTable(columnIndex);
+                }
+
+                @Override
+                public long preComputedStateSize() {
+                    return inner.preComputedStateSize();
+                }
+
+                @Override
+                public void recordAt(Record record, long atRowId) {
+                    inner.recordAt(record, atRowId);
+                }
+
+                @Override
+                public long size() {
+                    return inner.size();
+                }
+
+                @Override
+                public void toTop() {
+                    inner.toTop();
+                }
+            };
+        }
+
+        @Override
+        public PageFrameCursor getPageFrameCursor(SqlExecutionContext executionContext, int order) throws SqlException {
+            final PageFrameCursor inner = delegate.getPageFrameCursor(executionContext, order);
+            return new PageFrameCursor() {
+                @Override
+                public void calculateSize(RecordCursor.Counter counter) {
+                    inner.calculateSize(counter);
+                }
+
+                @Override
+                public void close() {
+                    Misc.free(inner);
+                    if (isThrowOnCursorClose) {
+                        throw new RuntimeException("owner close boom");
+                    }
+                }
+
+                @Override
+                public ColumnMapping getColumnMapping() {
+                    return inner.getColumnMapping();
+                }
+
+                @Override
+                public long getRemainingRowsInInterval() {
+                    return inner.getRemainingRowsInInterval();
+                }
+
+                @Override
+                public StaticSymbolTable getSymbolTable(int columnIndex) {
+                    return inner.getSymbolTable(columnIndex);
+                }
+
+                @Override
+                public boolean isExternal() {
+                    return inner.isExternal();
+                }
+
+                @Override
+                public SymbolTable newSymbolTable(int columnIndex) {
+                    return inner.newSymbolTable(columnIndex);
+                }
+
+                @Override
+                public PageFrame next(long skipTarget) {
+                    return inner.next(skipTarget);
+                }
+
+                @Override
+                public long size() {
+                    return inner.size();
+                }
+
+                @Override
+                public boolean supportsSizeCalculation() {
+                    return inner.supportsSizeCalculation();
+                }
+
+                @Override
+                public void toTop() {
+                    inner.toTop();
+                }
+            };
+        }
+
+        @Override
+        public boolean recordCursorSupportsRandomAccess() {
+            return delegate.recordCursorSupportsRandomAccess();
+        }
+
+        @Override
+        public boolean supportsPageFrameCursor() {
+            return delegate.supportsPageFrameCursor();
+        }
+
+        @Override
+        protected void _close() {
+            Misc.free(delegate);
         }
     }
 }

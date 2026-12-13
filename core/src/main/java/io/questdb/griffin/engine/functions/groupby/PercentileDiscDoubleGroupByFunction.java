@@ -236,4 +236,9 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     public void toTop() {
         UnaryFunction.super.toTop();
     }
+
+    @Override
+    public void toTopShared() {
+        percentileFunc.toTop();
+    }
 }

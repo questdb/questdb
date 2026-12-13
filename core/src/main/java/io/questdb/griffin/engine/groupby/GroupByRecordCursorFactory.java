@@ -319,14 +319,9 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
-            Throwable cleanupFailure = Misc.freeBestEffort(null, baseCursor);
+            final Throwable cleanupFailure = Misc.freeBestEffort(null, baseCursor);
             baseCursor = null;
-            try {
-                cleanupFailure = GroupByUtils.closeSharedFunctions(cleanupFailure, getFunctions());
-            } finally {
-                ownerHolder.release();
-            }
-            CairoException.rethrowCleanupFailure(cleanupFailure);
+            GroupByUtils.closeSharedCursor(cleanupFailure, getFunctions(), ownerHolder);
         }
 
         @Override
@@ -344,6 +339,14 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public long preComputedStateSize() {
             return 0;
+        }
+
+        @Override
+        public void toTop() {
+            if (baseCursor != null) {
+                baseCursor.toTop();
+                GroupByUtils.toTopSharedFunctions(getFunctions());
+            }
         }
 
         private void buildMapConditionally() {
