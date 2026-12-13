@@ -292,7 +292,7 @@ public class NativePartitionSeqTxnTest extends AbstractCairoTest {
 
     @Test
     public void testConversionLicenceLapsesWithTheRows() throws Exception {
-        // Bit 57 licenses TO PARQUET of a partition's current rows. A commit, a write of another partition and a
+        // Bit 56 licenses TO PARQUET of a partition's current rows. A commit, a write of another partition and a
         // conversion to parquet keep it; a write of the rows, parquet ones included, a new stamp and a flip back to
         // native clear it. A reader open throughout sees every change, an older partition's too, whose entry it
         // reloads only when the partition table version moves.
