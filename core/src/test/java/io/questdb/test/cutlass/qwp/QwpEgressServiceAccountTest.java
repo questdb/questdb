@@ -75,13 +75,18 @@ import java.util.concurrent.ConcurrentHashMap;
  * security context that assumes them the way Enterprise does stands in, and
  * the open-source default refuses every account. questdb-enterprise checks the
  * same against its access control, with {@code ASSUME SERVICE ACCOUNT} and
- * {@code EXIT SERVICE ACCOUNT}. The wire tests at the end pin the frames.
+ * {@code EXIT SERVICE ACCOUNT}, and with the {@code qdbServiceAccount} cookie
+ * that makes a browser's connection open as a service account. The wire tests
+ * at the end pin the frames.
  */
 public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
     // the service accounts the principal may assume; tests revoke them while the server runs
     private static final Set<String> ASSUMABLE = ConcurrentHashMap.newKeySet();
     private static final String PRINCIPAL = "admin";
     private static final String WHO = "SELECT current_user() u, session_user() s FROM long_sequence(1)";
+    // the service account each HTTP connection opens as, as the qdbServiceAccount cookie of a browser's
+    // upgrade makes it in Enterprise; null opens it as the principal
+    private static volatile String openingServiceAccount;
 
     @Before
     @Override
@@ -92,11 +97,13 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
         ASSUMABLE.clear();
         ASSUMABLE.add("sa");
         ASSUMABLE.add("s\u00e9rvice \u20ac\uD834\uDD1E");
+        openingServiceAccount = null;
     }
 
     @After
     public void tearDownServiceAccounts() {
         ASSUMABLE.clear();
+        openingServiceAccount = null;
         QwpEgressUpgradeProcessor.DEBUG_FORCE_TRANSPORT_FAILURE_AFTER_BATCHES = 0;
     }
 
@@ -196,6 +203,47 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
                 client.setServiceAccount(null);
                 Assert.assertEquals(Arrays.asList(PRINCIPAL, PRINCIPAL), who(client));
                 serverMain.assertSql("SELECT count() c FROM tables() WHERE table_name = 'sa_t'", "c\n1\n");
+            }
+        });
+    }
+
+    @Test
+    public void testQueryNamingNoAccountRunsAsTheOpeningAccount() throws Exception {
+        // A browser's connection opens as the service account that the
+        // qdbServiceAccount cookie of its upgrade names. A query that names no
+        // account runs as that one, checked again, rather than as the principal,
+        // and reports it, so the client names it from then on.
+        assertMemoryLeak(() -> {
+            openingServiceAccount = "sa";
+            try (TestServerMain ignored = startWithServiceAccounts();
+                 QwpQueryClient client = newClient()) {
+                client.connect();
+                Assert.assertNull(client.getServiceAccount());
+                Assert.assertEquals(Arrays.asList("sa", PRINCIPAL), who(client));
+                Assert.assertEquals("sa", client.getServiceAccount());
+
+                // another account, and back
+                client.setServiceAccount("s\u00e9rvice \u20ac\uD834\uDD1E");
+                Assert.assertEquals(Arrays.asList("s\u00e9rvice \u20ac\uD834\uDD1E", PRINCIPAL), who(client));
+                client.setServiceAccount(null);
+                Assert.assertEquals(Arrays.asList("sa", PRINCIPAL), who(client));
+                Assert.assertEquals("sa", client.getServiceAccount());
+
+                // Revoked: every query that names no account fails, as /exec fails
+                // every request whose cookie names an account the user may not
+                // assume. The connection runs as the principal meanwhile.
+                ASSUMABLE.remove("sa");
+                client.setServiceAccount(null);
+                for (int i = 0; i < 2; i++) {
+                    final Rows refused = new Rows(client);
+                    client.execute(WHO, refused);
+                    Assert.assertEquals(QwpConstants.STATUS_SECURITY_ERROR, refused.errorStatus);
+                    Assert.assertEquals("[-1] User cannot assume service account [user=admin, service account=sa]", refused.error);
+                    Assert.assertNull(refused.accountAtEnd);
+                    Assert.assertNull(client.getServiceAccount());
+                }
+                ASSUMABLE.add("sa");
+                Assert.assertEquals(Arrays.asList("sa", PRINCIPAL), who(client));
             }
         });
     }
@@ -319,7 +367,8 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
 
     /**
      * Starts a server whose HTTP security contexts assume the service accounts
-     * of {@link #ASSUMABLE}, see {@link ServiceAccountSecurityContext}.
+     * of {@link #ASSUMABLE}, see {@link ServiceAccountSecurityContext}, and open
+     * as {@link #openingServiceAccount}.
      */
     private static TestServerMain startWithServiceAccounts() {
         final SecurityContextFactory factory = new SecurityContextFactory() {
@@ -327,7 +376,10 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
             public SecurityContext getInstance(@NotNull PrincipalContext principalContext, byte interfaceId) {
                 final CharSequence principal = principalContext.getPrincipal();
                 return interfaceId == SecurityContextFactory.HTTP
-                        ? new ServiceAccountSecurityContext(principal != null ? Chars.toString(principal) : PRINCIPAL)
+                        ? new ServiceAccountSecurityContext(
+                        principal != null ? Chars.toString(principal) : PRINCIPAL,
+                        openingServiceAccount
+                )
                         : AllowAllSecurityContext.INSTANCE;
             }
         };
@@ -442,15 +494,18 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
      * Runs as the principal, or as the service account it assumed, as
      * Enterprise's security context does; allows every operation. It may assume
      * the accounts of {@link #ASSUMABLE}, which the tests change while it runs,
-     * so it refuses an account it may no longer assume.
+     * so it refuses an account it may no longer assume. It starts as
+     * {@code assumed}, as Enterprise's does once the qdbServiceAccount cookie of
+     * the request has run.
      */
     private static final class ServiceAccountSecurityContext extends AllowAllSecurityContext {
         private final String principal;
         private String assumed;
 
-        ServiceAccountSecurityContext(String principal) {
+        ServiceAccountSecurityContext(String principal, String assumed) {
             super(false, principal);
             this.principal = principal;
+            this.assumed = assumed;
         }
 
         @Override
@@ -483,7 +538,7 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
 
         @Override
         protected SecurityContext newPrincipalContext(CharSequence principal) {
-            return new ServiceAccountSecurityContext(Chars.toString(principal));
+            return new ServiceAccountSecurityContext(Chars.toString(principal), null);
         }
     }
 

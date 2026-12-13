@@ -60,6 +60,7 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Zstd;
 import io.questdb.std.datetime.NanosecondClock;
+import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -114,6 +115,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     // Measures the QUERY_FLAG_STATS durations. The egress processor passes the
     // HTTP clock, the one /exec times its queries with.
     private final NanosecondClock nanosecondClock;
+    // The service account the connection opened as, which the qdbServiceAccount
+    // cookie of its upgrade assumed; empty when it opened as its principal. Set
+    // by of(), cleared by clear().
+    private final StringSink openingServiceAccount = new StringSink();
     // Receives the rows calculateSize() counts past the end of a row window.
     private final RecordCursor.Counter rowCounter = new RecordCursor.Counter();
     /**
@@ -624,6 +629,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         pendingHandshakeBytes = 0;
         fd = -1;
         securityContext = null;
+        openingServiceAccount.clear();
         negotiatedVersion = QwpConstants.VERSION;
         maxBatchRows = 0;  // reset to "unset"; will be set per-connection in onHeadersReady
         batchBuffer.reset();
@@ -873,10 +879,6 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
 
     /**
-     * The read-ahead of a backward page-frame stream, bound to the frame
-     * {@link #advanceToPageFrame} returned last.
-     */
-    /**
      * The service account the connection runs as, which the trailer of
      * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} reports; null when it
      * runs as its principal. Valid between {@link #of} and {@link #clear()}.
@@ -885,6 +887,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return securityContext.getAssumedServiceAccount();
     }
 
+    /**
+     * The read-ahead of a backward page-frame stream, bound to the frame
+     * {@link #advanceToPageFrame} returned last.
+     */
     public QwpBackwardReadAhead getBackwardReadAhead() {
         return backwardReadAhead;
     }
@@ -946,6 +952,17 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
 
     public byte getNegotiatedVersion() {
         return negotiatedVersion;
+    }
+
+    /**
+     * The service account the connection opened as: the one the
+     * {@code qdbServiceAccount} cookie of its WebSocket upgrade assumed, empty
+     * when it opened as its principal. A request that names no account under
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} runs as it. Valid
+     * between {@link #of} and {@link #clear()}.
+     */
+    public CharSequence getOpeningServiceAccount() {
+        return openingServiceAccount;
     }
 
     public byte getPendingCacheResetMask() {
@@ -1234,6 +1251,9 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     public void of(long fd, SecurityContext securityContext) {
         this.fd = fd;
         this.securityContext = securityContext;
+        openingServiceAccount.clear();
+        // the upgrade has run its qdbServiceAccount cookie, if any, by now
+        openingServiceAccount.put(securityContext.getAssumedServiceAccount());
     }
 
     public void onDisconnected() {

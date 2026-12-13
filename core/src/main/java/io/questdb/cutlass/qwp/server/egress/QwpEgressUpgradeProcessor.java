@@ -141,7 +141,8 @@ import org.jetbrains.annotations.TestOnly;
  * <p>
  * A request can also name the service account it runs as, through
  * {@code QUERY_FLAG_SERVICE_ACCOUNT}, as an /exec request does with its
- * {@code qdbServiceAccount} cookie. Its {@code RESULT_END}, {@code EXEC_DONE}
+ * {@code qdbServiceAccount} cookie; a request that names none runs as the
+ * account the connection opened as. Its {@code RESULT_END}, {@code EXEC_DONE}
  * and {@code QUERY_ERROR} then report the account the connection runs as
  * afterwards, which {@code ASSUME SERVICE ACCOUNT}, {@code EXIT SERVICE ACCOUNT}
  * and a grant the principal loses change. A client that sends that account
@@ -2032,24 +2033,28 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
 
     /**
      * Runs the current request as the service account it names under
-     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}, or as the
-     * connection's principal when it names none, as /exec does with the
-     * {@code qdbServiceAccount} cookie of each request. Every request checks the
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}, as /exec does with the
+     * {@code qdbServiceAccount} cookie of each request. A request that names
+     * none runs as the account the connection opened as: the one the cookie of
+     * its upgrade assumed, or else its principal. Every request checks the
      * account again, see {@link SecurityContext#assumeServiceAccount}: when the
      * principal may no longer assume it, or it no longer exists or is disabled,
      * the request fails with a {@code QUERY_ERROR}, and the connection runs as
      * its principal, which the error's trailer reports. The error points nowhere
-     * in the SQL text: the account comes from the request.
+     * in the SQL text: the account comes from the request or the upgrade.
      *
      * @return false when the request failed, and its {@code QUERY_ERROR} went out
      */
     private boolean runAsRequestedServiceAccount(
             HttpConnectionContext context,
             QwpEgressProcessorState state,
-            CharSequence serviceAccount,
+            CharSequence requestedServiceAccount,
             long requestId
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         final SecurityContext securityContext = context.getSecurityContext();
+        final CharSequence serviceAccount = requestedServiceAccount.length() > 0
+                ? requestedServiceAccount
+                : state.getOpeningServiceAccount();
         try {
             if (serviceAccount.length() > 0) {
                 securityContext.assumeServiceAccount(serviceAccount);
