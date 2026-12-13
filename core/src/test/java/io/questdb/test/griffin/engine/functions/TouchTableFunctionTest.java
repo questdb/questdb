@@ -182,6 +182,249 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testExplainParallelAndSerialSubqueriesSkipTouch() throws Exception {
+        final TargetTrackingFilesFacade tff = new TargetTrackingFilesFacade();
+        final DefaultTestCairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+            @Override
+            public FilesFacade getFilesFacade() {
+                return tff;
+            }
+
+            @Override
+            public int getSqlPageFrameMaxRows() {
+                return 1_000_000;
+            }
+
+            @Override
+            public int getSqlPageFrameMinRows() {
+                return 100_000;
+            }
+        };
+        final WorkerPool pool = new WorkerPool(() -> 4);
+        TestUtils.execute(
+                pool,
+                (eng, compiler, ctx) -> {
+                    setupLazyTestTables(eng, ctx);
+                    eng.execute(
+                            """
+                                    CREATE TABLE inner_t AS (
+                                        SELECT
+                                            x::int AS id,
+                                            ('k' || (x % 5))::symbol AS k,
+                                            timestamp_sequence('2024-01-01T00:00:00.000000Z', 864_000_000L) AS ts
+                                        FROM long_sequence(1_000)
+                                    ) TIMESTAMP(ts) PARTITION BY DAY
+                                    """,
+                            ctx
+                    );
+
+                    final String initialTouch;
+                    try (RecordCursorFactory f = compiler.compile("SELECT touch(SELECT * FROM target)", ctx).getRecordCursorFactory();
+                         RecordCursor c = f.getCursor(ctx)) {
+                        Assert.assertTrue(c.hasNext());
+                        initialTouch = c.getRecord().getStrA(0).toString();
+                    }
+                    final int initialLen = initialTouch.length();
+                    Assert.assertTrue(initialLen > 10 && initialLen < 1_000);
+
+                    // Each row: {whereClause, expectedPlanToken, expectedCount}
+                    final String[][] cases = {
+                            {
+                                    "id < (SELECT max(length(touch(SELECT * FROM target))) FROM inner_t)",
+                                    "Async Group By workers: 4",
+                                    Integer.toString(initialLen - 1),
+                            },
+                            {
+                                    "id < (SELECT sum(id) FROM inner_t WHERE id > 0 AND touch(SELECT * FROM target) != '')",
+                                    "Async Group By workers: 4",
+                                    "1000",
+                            },
+                            {
+                                    "(SELECT sum(id) > 0 FROM inner_t WHERE id > 0 AND touch(SELECT * FROM target) != '')",
+                                    "Async Group By workers: 4",
+                                    "1000",
+                            },
+                            {
+                                    "id < (SELECT id FROM inner_t WHERE touch(SELECT * FROM target) != '' AND id = 1000)",
+                                    "Async Filter workers: 4",
+                                    "999",
+                            },
+                            {
+                                    "id < (SELECT count() FROM inner_t WHERE id > 0 AND touch(SELECT * FROM target) != '' GROUP BY k LIMIT 1)",
+                                    "Async Group By workers: 4",
+                                    "199",
+                            },
+                            {
+                                    "id < (SELECT count() FROM inner_t GROUP BY length(touch(SELECT * FROM target)) LIMIT 1)",
+                                    "Async Group By workers: 4",
+                                    "999",
+                            },
+                            {
+                                    "id < (SELECT count() FROM inner_t GROUP BY coalesce(touch(SELECT * FROM target), ''::VARCHAR) LIMIT 1)",
+                                    "Async Group By workers: 4",
+                                    "999",
+                            },
+                            {
+                                    "ts = (SELECT max(ts) FROM inner_t WHERE touch(SELECT * FROM target) != '' AND id = 1)",
+                                    "Interval forward scan on: inner_t",
+                                    "1",
+                            },
+                            {
+                                    "k IN (SELECT k FROM inner_t WHERE touch(SELECT * FROM target) != '' AND id = 1000)",
+                                    "Async Filter workers: 4",
+                                    "200",
+                            },
+                            {
+                                    "id < (SELECT id FROM inner_t WHERE id > 0 AND touch(SELECT * FROM target) != '' ORDER BY id DESC LIMIT 1)",
+                                    "Async Top K",
+                                    "999",
+                            },
+                    };
+
+                    // 1. Parallel EXPLAIN on eagerly evaluated subqueries must succeed without crashing or touching target.
+                    for (String[] c : cases) {
+                        final String explainSql = "EXPLAIN SELECT id FROM inner_t WHERE " + c[0];
+                        final String plan = readExplainWithZeroTargetIo(compiler, ctx, eng, tff, explainSql);
+                        TestUtils.assertContains(plan, c[1]);
+                    }
+
+                    // Self-referencing single-table parallel EXPLAIN shape.
+                    final String selfExplain = "EXPLAIN SELECT id FROM inner_t WHERE id < (SELECT max(length(touch(SELECT * FROM inner_t))) FROM inner_t)";
+                    try (RecordCursorFactory f = compiler.compile(selfExplain, ctx).getRecordCursorFactory();
+                         RecordCursor c = f.getCursor(ctx)) {
+                        final StringBuilder plan = new StringBuilder();
+                        while (c.hasNext()) {
+                            plan.append(c.getRecord().getStrA(0)).append('\n');
+                        }
+                        TestUtils.assertContains(plan, "Async Group By workers: 4");
+                        TestUtils.assertContains(plan, "[state-shared]");
+                    }
+
+                    // 2. Serial EXPLAIN on the same eagerly evaluated subqueries must also skip touching target.
+                    final boolean savedFilter = ctx.isParallelFilterEnabled();
+                    final boolean savedGroupBy = ctx.isParallelGroupByEnabled();
+                    final boolean savedTopK = ctx.isParallelTopKEnabled();
+                    ctx.setParallelFilterEnabled(false);
+                    ctx.setParallelGroupByEnabled(false);
+                    ctx.setParallelTopKEnabled(false);
+                    try {
+                        for (String[] c : cases) {
+                            final String explainSql = "EXPLAIN SELECT id FROM inner_t WHERE " + c[0];
+                            final String plan = readExplainWithZeroTargetIo(compiler, ctx, eng, tff, explainSql);
+                            Assert.assertFalse("expected non-empty plan for " + explainSql, plan.isEmpty());
+                        }
+                    } finally {
+                        ctx.setParallelFilterEnabled(savedFilter);
+                        ctx.setParallelGroupByEnabled(savedGroupBy);
+                        ctx.setParallelTopKEnabled(savedTopK);
+                    }
+
+                    // 3. Regular (non-EXPLAIN) parallel execution still evaluates touch() and returns exact results.
+                    for (String[] c : cases) {
+                        final String countSql = "SELECT count() FROM inner_t WHERE " + c[0];
+                        assertQuery(countSql)
+                                .withEngine(eng)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("count\n" + c[2] + "\n");
+                    }
+
+                    // 4. Cached factory reuse across interleaved EXPLAIN and real runs, plus EIO/ALTER/DROP resilience.
+                    final String aggSql = "SELECT count() FROM inner_t WHERE id < (SELECT max(length(touch(SELECT * FROM target))) FROM inner_t)";
+                    final String aggExplainSql = "EXPLAIN " + aggSql;
+                    try (RecordCursorFactory explainFactory = compiler.compile(aggExplainSql, ctx).getRecordCursorFactory();
+                         RecordCursorFactory runFactory = compiler.compile(aggSql, ctx).getRecordCursorFactory()) {
+                        for (int i = 0; i < 2; i++) {
+                            eng.releaseAllReaders();
+                            tff.reset();
+                            final long bhBefore = AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum();
+                            Assert.assertTrue(drainFactory(explainFactory, ctx) > 0);
+                            Assert.assertEquals(0, tff.targetOpenRO.get());
+                            Assert.assertEquals(0, tff.targetMmap.get());
+                            Assert.assertEquals(0L, AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum() - bhBefore);
+                        }
+
+                        // Real run touches target and observes initialLen.
+                        eng.releaseAllReaders();
+                        tff.reset();
+                        try (RecordCursor c = runFactory.getCursor(ctx)) {
+                            Assert.assertTrue(c.hasNext());
+                            Assert.assertEquals(initialLen - 1, c.getRecord().getLong(0));
+                            Assert.assertFalse(c.hasNext());
+                        }
+                        Assert.assertTrue(tff.targetOpenRO.get() > 0);
+
+                        // Add 14 new daily partitions to target so data_pages crosses from 2 digits to 3 digits.
+                        eng.execute(
+                                "INSERT INTO target SELECT (10_000 + x)::int, (10_000 + x)::long, 'bbbb', 'k1', "
+                                        + "timestamp_sequence('2024-01-10T00:00:00.000000Z', 86_400_000_000L) "
+                                        + "FROM long_sequence(14)",
+                                ctx
+                        );
+                        final String updatedTouch;
+                        try (RecordCursorFactory f = compiler.compile("SELECT touch(SELECT * FROM target)", ctx).getRecordCursorFactory();
+                             RecordCursor c = f.getCursor(ctx)) {
+                            Assert.assertTrue(c.hasNext());
+                            updatedTouch = c.getRecord().getStrA(0).toString();
+                        }
+                        Assert.assertTrue(
+                                "expected touch() length to grow after adding partitions: before=" + initialTouch + ", after=" + updatedTouch,
+                                updatedTouch.length() > initialLen
+                        );
+
+                        // Cached EXPLAIN still skips target I/O, and cached real factory refreshes to the new length.
+                        eng.releaseAllReaders();
+                        tff.reset();
+                        Assert.assertTrue(drainFactory(explainFactory, ctx) > 0);
+                        Assert.assertEquals(0, tff.targetOpenRO.get());
+                        Assert.assertEquals(0, tff.targetMmap.get());
+
+                        try (RecordCursor c = runFactory.getCursor(ctx)) {
+                            Assert.assertTrue(c.hasNext());
+                            Assert.assertEquals(updatedTouch.length() - 1, c.getRecord().getLong(0));
+                            Assert.assertFalse(c.hasNext());
+                        }
+
+                        // Cached EXPLAIN survives openRO EIO, ALTER TABLE, and DROP TABLE on target.
+                        eng.releaseAllReaders();
+                        tff.reset();
+                        tff.isFailTargetOpenRO.set(true);
+                        try {
+                            Assert.assertTrue(drainFactory(explainFactory, ctx) > 0);
+                            Assert.assertEquals(0, tff.targetOpenRO.get());
+                        } finally {
+                            tff.isFailTargetOpenRO.set(false);
+                        }
+
+                        eng.execute("ALTER TABLE target ADD COLUMN extra INT", ctx);
+                        eng.releaseAllReaders();
+                        tff.reset();
+                        Assert.assertTrue(drainFactory(explainFactory, ctx) > 0);
+                        Assert.assertEquals(0, tff.targetOpenRO.get());
+
+                        eng.execute("DROP TABLE target", ctx);
+                        eng.releaseAllReaders();
+                        tff.reset();
+                        Assert.assertTrue(drainFactory(explainFactory, ctx) > 0);
+                        Assert.assertEquals(0, tff.targetOpenRO.get());
+                    }
+
+                    assertQuery("SELECT count() FROM inner_t")
+                            .withEngine(eng)
+                            .withContext(ctx)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n1000\n");
+                },
+                cfg,
+                LOG
+        );
+    }
+
+    @Test
     public void testLazyTouchSkipsExplainZeroRowAndUnreachedBranches() throws Exception {
         final TargetTrackingFilesFacade tff = new TargetTrackingFilesFacade();
         final DefaultTestCairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {

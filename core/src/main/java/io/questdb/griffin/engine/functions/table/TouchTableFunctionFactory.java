@@ -182,8 +182,16 @@ public class TouchTableFunctionFactory implements FunctionFactory {
                 return;
             }
             sqlExecutionContext = executionContext;
-            isTouched = false;
             isStateShared = false;
+            if (executionContext.getIntervalPlanGeneration() < 0) {
+                // ExplainPlanFactory opens the base cursor with a negative intervalPlanGeneration.
+                // Freeze an empty result so neither the owner nor worker clones touch pages when
+                // EXPLAIN eagerly evaluates a subquery.
+                result.clear();
+                isTouched = true;
+            } else {
+                isTouched = false;
+            }
         }
 
         @Override
@@ -198,18 +206,13 @@ public class TouchTableFunctionFactory implements FunctionFactory {
         @Override
         public void offerStateTo(Function that) {
             if (that instanceof TouchTableFunc thatF) {
-                // Shared consumers can receive offerStateTo() before openOwner() runs init(),
-                // leaving sqlExecutionContext null; ExplainPlanFactory opens the base cursor with
-                // a negative intervalPlanGeneration to prepare plans without reading rows. Skip
-                // touching in both cases while still marking the clone state-inherited.
-                if (sqlExecutionContext != null && sqlExecutionContext.getIntervalPlanGeneration() >= 0) {
-                    ensureTouched();
-                    thatF.result.clear();
-                    thatF.result.put(result);
-                    thatF.isTouched = true;
-                } else {
-                    thatF.isTouched = false;
-                }
+                // Under ExplainPlanFactory (intervalPlanGeneration < 0), init() already froze an
+                // empty result with isTouched = true, so ensureTouched() is a no-op and worker
+                // clones inherit the empty result without touching pages.
+                ensureTouched();
+                thatF.result.clear();
+                thatF.result.put(result);
+                thatF.isTouched = true;
                 thatF.isStateInherited = this.isStateShared = true;
             }
             UnaryFunction.super.offerStateTo(that);
