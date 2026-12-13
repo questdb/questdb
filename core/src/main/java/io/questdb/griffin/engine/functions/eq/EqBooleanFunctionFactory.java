@@ -62,7 +62,7 @@ public class EqBooleanFunctionFactory implements FunctionFactory {
      */
     @Override
     public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.isNullLiteral(args.getQuick(0)) || NullValue.isNullLiteral(args.getQuick(1)) ? NullValue.FALSE : NullValue.equality(argValues);
+        return NullValue.isNullLiteral(args.getQuick(0)) || NullValue.isNullLiteral(args.getQuick(1)) ? NullValue.FALSE : NullValue.equality(argValues.getQuick(0), argValues.getQuick(1));
     }
 
     @Override

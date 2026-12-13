@@ -50,20 +50,6 @@ final class SymbolKeyTranslationPlanning {
     }
 
     /**
-     * Whether each key records the translation the rule derives from the master output {@code master} and the slave
-     * output {@code slave}.
-     */
-    boolean isPlanned(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave) {
-        derive(keys, master, slave);
-        for (int k = 0, n = keys.size(); k < n; k++) {
-            if (keys.getQuick(k).isSymbolKeyTranslated() != isTranslated.get(k)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
      * Records on each key whether the join compares it by translated symbol key, as the rule derives it from the
      * master output {@code master} and the slave output {@code slave}.
      */

@@ -207,7 +207,7 @@ public class CountFunctionFactoryHelper {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new CountOverCurrentRowFunction(args.get(0), isRecordNotNull);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -292,7 +292,7 @@ public class CountFunctionFactoryHelper {
                 else if (rowsLo == 0 && rowsHi == 0) {
                     return new CountOverCurrentRowFunction(args.get(0), isRecordNotNull);
                 } // whole result set
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     return new CountOverWholeResultSetFunction(args.get(0), isRecordNotNull);
                 } // between [unbounded | x] preceding and [x preceding | current row]
                 else {

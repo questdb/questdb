@@ -189,8 +189,8 @@ final class HashJoinAggregationPlanning implements Mutable {
 
     /**
      * True when the fused operator computes the aggregate call, as it decides for the function the call builds: the
-     * factory of the call declares {@link BoundExpression#HASH_JOIN_FUSIBLE} for the types of its arguments, and the
-     * workers can evaluate the call and each of its arguments in parallel within one execution.
+     * call carries {@link BoundExpression#HASH_JOIN_FUSIBLE}, and the workers can evaluate the call and each of its
+     * arguments in parallel within one execution.
      */
     private static boolean isFusible(FunctionExpression call) {
         if ((call.getFunctionFlags() & BoundExpression.HASH_JOIN_FUSIBLE) == 0 || !isParallelStable(call)) {

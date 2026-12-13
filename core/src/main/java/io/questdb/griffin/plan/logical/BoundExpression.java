@@ -56,8 +56,8 @@ public abstract sealed class BoundExpression implements Mutable
     public static final int EARLY_EXIT = 256;
     /**
      * The aggregate function of the call is one the fused hash join GROUP BY computes over arguments of the types the
-     * call passes: its factory declares it, see
-     * {@link io.questdb.griffin.engine.functions.groupby.HashJoinGroupByAggregates}, and the function it builds agrees.
+     * call passes: {@link io.questdb.griffin.engine.functions.groupby.HashJoinGroupByAggregates} names the class its
+     * factory builds for them, and the function the factory builds agrees.
      */
     public static final int HASH_JOIN_FUSIBLE = 262144;
     /**

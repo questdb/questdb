@@ -289,7 +289,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new MaxMinOverCurrentRowFunction(args.get(0), NAME);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -413,7 +413,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                 else if (rowsLo == 0 && rowsHi == 0) {
                     return new MaxMinOverCurrentRowFunction(args.get(0), NAME);
                 } // whole result set
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     return new MaxMinOverWholeResultSetFunction(args.get(0), GREATER_THAN, NAME);
                 } // between {unbounded | x} preceding and {x preceding | current row}
                 else {

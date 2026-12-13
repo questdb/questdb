@@ -60,4 +60,14 @@ public final class RetainedCapacity {
         }
         return retained;
     }
+
+    /**
+     * Ends a use that needed {@code used} values and returns the most room a collection that grows by doubling keeps:
+     * the floor while it keeps no more than the floor, and twice what it keeps above the floor, as doubling leaves a
+     * collection room for up to twice the values its uses needed.
+     */
+    public int endUseMaxCapacity(int used) {
+        final int retained = endUse(used);
+        return retained > floor ? retained * 2 : floor;
+    }
 }

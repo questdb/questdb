@@ -221,7 +221,7 @@ public class CountConstWindowFunctionFactory extends AbstractWindowFunctionFacto
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new CountFunctionFactoryHelper.CountOverCurrentRowFunction(null, isRecordNotNull);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -298,7 +298,7 @@ public class CountConstWindowFunctionFactory extends AbstractWindowFunctionFacto
                 else if (rowsLo == 0 && rowsHi == 0) {
                     return new CountFunctionFactoryHelper.CountOverCurrentRowFunction(null, isRecordNotNull);
                 } // whole result set
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     return new CountFunctionFactoryHelper.CountOverWholeResultSetFunction(null, isRecordNotNull);
                 } // between [unbounded | x] preceding and [x preceding | current row]
                 else {

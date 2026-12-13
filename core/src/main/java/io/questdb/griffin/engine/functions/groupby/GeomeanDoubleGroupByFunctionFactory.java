@@ -40,9 +40,7 @@ public class GeomeanDoubleGroupByFunctionFactory implements FunctionFactory {
 
     @Override
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
-        // the geometric mean of a constant is the constant, which a function of another class returns
-        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE
-                | (args.getQuick(0).isConstant() ? 0 : HashJoinGroupByAggregates.fusibleOver(args, ColumnType.DOUBLE));
+        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE;
     }
 
     @Override

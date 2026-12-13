@@ -1015,7 +1015,7 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         }
 
         @Override
-        public ObjList<io.questdb.griffin.engine.table.PushdownFilterExtractor.PushdownFilterCondition> getPushdownFilterConditions() {
+        public ObjList<io.questdb.griffin.engine.table.PushdownFilterCondition> getPushdownFilterConditions() {
             return delegate.getPushdownFilterConditions();
         }
 
@@ -1037,7 +1037,7 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         @Override
         public void setPushdownFilterCondition(
                 long partitionTableVersion,
-                @Nullable ObjList<io.questdb.griffin.engine.table.PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions
+                @Nullable ObjList<io.questdb.griffin.engine.table.PushdownFilterCondition> pushdownFilterConditions
         ) {
             delegate.setPushdownFilterCondition(partitionTableVersion, pushdownFilterConditions);
         }

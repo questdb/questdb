@@ -52,6 +52,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.engine.window.WindowContextImpl;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -177,6 +178,9 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             return result;
         }
 
+        WindowContextImpl.validateRowsFrameWidth(windowContext.getFramingMode(), rowsLo, windowContext.getRowsLoKindPos(),
+                rowsHi, windowContext.getRowsHiKindPos());
+
         final Function result = switch (tag) {
             case ColumnType.DECIMAL8 -> newInstanceDecimal8(position, args, configuration, windowContext, n, argType);
             case ColumnType.DECIMAL16 -> newInstanceDecimal16(position, args, configuration, windowContext, n, argType);
@@ -203,15 +207,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
-
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
         ColumnTypes partitionByKeyTypes = windowContext.getPartitionByKeyTypes();
@@ -278,7 +273,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal128NthValueOverCurrentRowFunction(args.get(0), n, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, NTH_VALUE_DECIMAL128_TYPES);
                     try {
                         return new Decimal128NthValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), n, argType);
@@ -323,8 +318,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 if (windowContext.isWholePartitionFrame()) {
                     return new Decimal128NthValueOverWholeResultSetFunction(args.get(0), n, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
-                    return new Decimal128NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal128NthValueOverUnboundedRowsFrameFunction(args.get(0), n, argType);
                 } else {
@@ -335,7 +328,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     return new Decimal128NthValueOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, n, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal128NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal128NthValueOverUnboundedRowsFrameFunction(args.get(0), n, argType);
@@ -369,15 +362,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
-
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
         ColumnTypes partitionByKeyTypes = windowContext.getPartitionByKeyTypes();
@@ -444,7 +428,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal16NthValueOverCurrentRowFunction(args.get(0), n, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, NTH_VALUE_DECIMAL64_TYPES);
                     try {
                         return new Decimal16NthValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), n, argType);
@@ -489,8 +473,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 if (windowContext.isWholePartitionFrame()) {
                     return new Decimal16NthValueOverWholeResultSetFunction(args.get(0), n, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
-                    return new Decimal16NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal16NthValueOverUnboundedRowsFrameFunction(args.get(0), n, argType);
                 } else {
@@ -501,7 +483,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     return new Decimal16NthValueOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, n, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal16NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal16NthValueOverUnboundedRowsFrameFunction(args.get(0), n, argType);
@@ -535,15 +517,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
-
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
         ColumnTypes partitionByKeyTypes = windowContext.getPartitionByKeyTypes();
@@ -610,7 +583,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal256NthValueOverCurrentRowFunction(args.get(0), n, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, NTH_VALUE_DECIMAL256_TYPES);
                     try {
                         return new Decimal256NthValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), n, argType);
@@ -655,8 +628,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 if (windowContext.isWholePartitionFrame()) {
                     return new Decimal256NthValueOverWholeResultSetFunction(args.get(0), n, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
-                    return new Decimal256NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal256NthValueOverUnboundedRowsFrameFunction(args.get(0), n, argType);
                 } else {
@@ -667,7 +638,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     return new Decimal256NthValueOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, n, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal256NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal256NthValueOverUnboundedRowsFrameFunction(args.get(0), n, argType);
@@ -701,15 +672,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
-
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
         ColumnTypes partitionByKeyTypes = windowContext.getPartitionByKeyTypes();
@@ -776,7 +738,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal32NthValueOverCurrentRowFunction(args.get(0), n, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, NTH_VALUE_DECIMAL64_TYPES);
                     try {
                         return new Decimal32NthValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), n, argType);
@@ -821,8 +783,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 if (windowContext.isWholePartitionFrame()) {
                     return new Decimal32NthValueOverWholeResultSetFunction(args.get(0), n, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
-                    return new Decimal32NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal32NthValueOverUnboundedRowsFrameFunction(args.get(0), n, argType);
                 } else {
@@ -833,7 +793,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     return new Decimal32NthValueOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, n, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal32NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal32NthValueOverUnboundedRowsFrameFunction(args.get(0), n, argType);
@@ -867,15 +827,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -943,7 +894,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal64NthValueOverCurrentRowFunction(args.get(0), n, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, NTH_VALUE_DECIMAL64_TYPES);
                     try {
                         return new Decimal64NthValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), n, argType);
@@ -988,8 +939,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 if (windowContext.isWholePartitionFrame()) {
                     return new Decimal64NthValueOverWholeResultSetFunction(args.get(0), n, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
-                    return new Decimal64NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal64NthValueOverUnboundedRowsFrameFunction(args.get(0), n, argType);
                 } else {
@@ -1000,7 +949,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     return new Decimal64NthValueOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, n, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal64NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal64NthValueOverUnboundedRowsFrameFunction(args.get(0), n, argType);
@@ -1034,15 +983,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
-
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
         ColumnTypes partitionByKeyTypes = windowContext.getPartitionByKeyTypes();
@@ -1109,7 +1049,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal8NthValueOverCurrentRowFunction(args.get(0), n, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, NTH_VALUE_DECIMAL64_TYPES);
                     try {
                         return new Decimal8NthValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), n, argType);
@@ -1154,8 +1094,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 if (windowContext.isWholePartitionFrame()) {
                     return new Decimal8NthValueOverWholeResultSetFunction(args.get(0), n, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
-                    return new Decimal8NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal8NthValueOverUnboundedRowsFrameFunction(args.get(0), n, argType);
                 } else {
@@ -1166,7 +1104,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     return new Decimal8NthValueOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, n, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal8NthValueOverWholeResultSetFunction(args.get(0), n, argType);
                 } else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal8NthValueOverUnboundedRowsFrameFunction(args.get(0), n, argType);

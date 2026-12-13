@@ -395,7 +395,7 @@ public class YearTimestampSamplerTest {
     }
 
     private static void testOffsetMatchesFloorWithOffset(TimestampDriver driver) throws NumericException, SqlException {
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorMethod = driver.getTimestampFloorWithOffsetMethod('y');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorMethod = driver.getTimestampFloorWithOriginMethod('y');
         final long[] offsets = {
                 driver.fromMinutes(-(23 * 60 + 59)),
                 driver.fromMinutes(-60),
@@ -485,7 +485,7 @@ public class YearTimestampSamplerTest {
     }
 
     private static void testStartMatchesFloorWithOffset(TimestampDriver driver) throws NumericException, SqlException {
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorMethod = driver.getTimestampFloorWithOffsetMethod('y');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorMethod = driver.getTimestampFloorWithOriginMethod('y');
         final String[] anchors = {
                 "2018-03-15T08:00:00.000000Z",
                 "2019-01-01T00:00:00.000001Z",
@@ -564,7 +564,7 @@ public class YearTimestampSamplerTest {
 
         final TimestampDriver.TimestampFloorMethod floorMethod = timestampDriver.getTimestampFloorMethod("year");
         final TimestampDriver.TimestampFloorWithStrideMethod floorWithStrideMethod = timestampDriver.getTimestampFloorWithStrideMethod("year");
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorWithOffsetMethod = timestampDriver.getTimestampFloorWithOffsetMethod('y');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorWithOffsetMethod = timestampDriver.getTimestampFloorWithOriginMethod('y');
         for (int i = 0; i < src.length; i++) {
             final long ts = timestampDriver.parseFloorLiteral(src[i]);
             final long roundedTs = sampler.round(ts);

@@ -117,7 +117,7 @@ public class TimeZoneRulesNanos extends AbstractTimeZoneRules {
 
     @Override
     protected boolean isLeapYear(int year) {
-        return Nanos.isLeapYear(year);
+        return CommonUtils.isLeapYear(year);
     }
 
     @Override

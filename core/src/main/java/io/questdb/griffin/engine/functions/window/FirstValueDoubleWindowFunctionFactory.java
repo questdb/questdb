@@ -238,7 +238,7 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new FirstValueOverCurrentRowFunction(args.get(0), true);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -317,7 +317,7 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 // between unbounded preceding and [current row | unbounded following]
-                if (rowsLo == Long.MIN_VALUE && (rowsHi == 0 || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame() || rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new FirstNotNullValueOverWholeResultSetFunction(args.get(0));
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {
@@ -454,7 +454,7 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new FirstValueOverCurrentRowFunction(args.get(0), false);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -533,7 +533,7 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 // between unbounded preceding and [current row | unbounded following]
-                if (rowsLo == Long.MIN_VALUE && (rowsHi == 0 || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame() || rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new FirstValueOverWholeResultSetFunction(args.get(0));
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {

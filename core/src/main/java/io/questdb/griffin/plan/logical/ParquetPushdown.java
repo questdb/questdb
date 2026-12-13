@@ -107,6 +107,13 @@ public final class ParquetPushdown implements Mutable {
     }
 
     /**
+     * The number of conditions that search a timestamp range, see {@link #RANGE}.
+     */
+    public int getRangeCount() {
+        return ranges.size() / 2;
+    }
+
+    /**
      * The upper bound of the timestamp range of the {@code range}-th condition that searches one, see {@link #RANGE}.
      */
     public long getRangeHi(int range) {
@@ -150,28 +157,6 @@ public final class ParquetPushdown implements Mutable {
      */
     public boolean isPushed() {
         return isPushed;
-    }
-
-    /**
-     * Whether the pushdown records the same conditions over the same values as {@code other}.
-     */
-    public boolean isSame(ParquetPushdown other) {
-        if (isPushed != other.isPushed || !columnIds.equals(other.columnIds) || !operations.equals(other.operations)
-                || !nullMatching.equals(other.nullMatching) || !valueCounts.equals(other.valueCounts)
-                || !ranges.equals(other.ranges) || readings.size() != other.readings.size() || values.size() != other.values.size()) {
-            return false;
-        }
-        for (int i = 0, n = readings.size(); i < n; i++) {
-            if (readings.getQuick(i) != other.readings.getQuick(i)) {
-                return false;
-            }
-        }
-        for (int i = 0, n = values.size(); i < n; i++) {
-            if (values.getQuick(i) != other.values.getQuick(i)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     public void setPushed(boolean isPushed) {

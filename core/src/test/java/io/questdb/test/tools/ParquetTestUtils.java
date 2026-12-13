@@ -36,7 +36,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.parquet.ParquetEncoding;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetMetadataWriter;
@@ -313,9 +313,9 @@ public final class ParquetTestUtils {
     ) {
         final boolean[] canSkip = new boolean[1];
         withDecoder(parquetFilePath, ff, decoder -> {
-            final ObjList<PushdownFilterExtractor.PushdownFilterCondition> conditions = new ObjList<>();
+            final ObjList<PushdownFilterCondition> conditions = new ObjList<>();
             try (
-                    PushdownFilterExtractor.PushdownFilterCondition condition = new PushdownFilterExtractor.PushdownFilterCondition(columnName, -1, ColumnType.SYMBOL);
+                    PushdownFilterCondition condition = new PushdownFilterCondition(columnName, -1, ColumnType.SYMBOL);
                     DirectLongList filterList = new DirectLongList(ParquetRowGroupFilter.LONGS_PER_FILTER, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
                     MemoryCARWImpl filterValues = new MemoryCARWImpl(
                             ParquetRowGroupFilter.FILTER_BUFFER_PAGE_SIZE,

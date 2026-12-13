@@ -26,7 +26,6 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
-import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -35,9 +34,10 @@ import io.questdb.std.Uuid;
 
 /**
  * What the optimiser knows of the value of an expression on a row whose every column the expression reads is NULL, as
- * the row a join NULL-extends: a column reads the NULL of its type, see {@link #ofNullColumn}, a constant reads its value, and a call reads the value its factory declares over the values of its
- * arguments, see {@link io.questdb.griffin.FunctionFactory#getNullArgumentValue}. A predicate whose value is
- * {@link #FALSE} drops that row.
+ * the row a join NULL-extends: a column reads the NULL of its type, see {@link #ofNullColumn}, a constant reads its
+ * value, and a call reads the value its factory declares over the values of its arguments, see
+ * {@link io.questdb.griffin.FunctionFactory#getNullArgumentValue}. A predicate whose value is {@link #FALSE} drops that
+ * row.
  */
 public final class NullValue {
     /**
@@ -60,6 +60,10 @@ public final class NullValue {
      * The value depends on more than whether the arguments are NULL.
      */
     public static final int UNKNOWN = 0;
+    /**
+     * What {@link #ofConversion} returns for a conversion this class does not model, see {@link #ofConstant}.
+     */
+    private static final int UNMODELLED = -1;
 
     private NullValue() {
     }
@@ -72,13 +76,6 @@ public final class NullValue {
             return FALSE;
         }
         return left == TRUE && right == TRUE ? TRUE : UNKNOWN;
-    }
-
-    /**
-     * The value of {@link #equality(int, int)} of the two arguments of a comparison.
-     */
-    public static int equality(IntList argValues) {
-        return equality(argValues.getQuick(0), argValues.getQuick(1));
     }
 
     /**
@@ -99,9 +96,10 @@ public final class NullValue {
     }
 
     /**
-     * The value of an equality of two arguments of a function that reads both as {@code type}, see {@link #readAs}.
+     * The value of {@link #equality(int, int)} of the two arguments of a comparison that reads both as {@code type},
+     * see {@link #readAs}.
      */
-    public static int equalityAs(ObjList<BoundExpression> args, IntList argValues, short type) {
+    public static int equality(ObjList<BoundExpression> args, IntList argValues, short type) {
         return equality(readAs(args.getQuick(0), argValues.getQuick(0), type), readAs(args.getQuick(1), argValues.getQuick(1), type));
     }
 
@@ -120,68 +118,17 @@ public final class NullValue {
     }
 
     /**
-     * The value of an argument of {@code argumentType} as a parameter of {@code parameterType} reads it. A BYTE or
-     * SHORT parameter, of a type without a NULL, reads NULL as zero, while a function may treat a NULL it reads as
-     * BOOLEAN apart from false, and a NULL read as CHAR is the character zero, see {@link #of}, so their values are
-     * unknown. A value that is not NULL stays so only through a conversion that keeps every value, such as an INT read
-     * as a LONG or a STRING read as a VARCHAR; text parsed as another type, for one, may read as NULL.
-     */
-    public static int asParameter(int value, int argumentType, int parameterType) {
-        final short argumentTag = ColumnType.tagOf(argumentType);
-        final short parameterTag = ColumnType.tagOf(parameterType);
-        if (value == NULL) {
-            return switch (parameterTag) {
-                case ColumnType.BYTE, ColumnType.SHORT -> NOT_NULL;
-                case ColumnType.BOOLEAN, ColumnType.CHAR -> UNKNOWN;
-                default -> NULL;
-            };
-        }
-        return value == UNKNOWN || isSameType(argumentType, parameterTag) || isValueKept(argumentTag, parameterTag) ? value : UNKNOWN;
-    }
-
-    /**
-     * The value of an argument as a parameter of {@code parameterType} reads it, where {@code value} is the value of
-     * the argument itself. A constant of another type reads through the implicit conversion the parameter applies, see
-     * {@link ConstantExpression#getTimestamp()} for one: text that parses to a number, a time or an address is not
-     * NULL, and text that does not parse fails the call. Every other argument reads as {@link #asParameter} says.
-     */
-    public static int ofArgument(BoundExpression argument, int value, int parameterType) {
-        if (argument instanceof ConstantExpression constant) {
-            final short argumentTag = ColumnType.tagOf(constant.getDataType());
-            final short parameterTag = ColumnType.tagOf(parameterType);
-            if (!isSameType(constant.getDataType(), parameterTag) && argumentTag != ColumnType.NULL && argumentTag != ColumnType.CHAR && value != UNKNOWN) {
-                try {
-                    final int converted = ofConversion(constant, parameterTag);
-                    if (converted != UNKNOWN) {
-                        return converted;
-                    }
-                } catch (ImplicitCastException | UnsupportedOperationException e) {
-                    return UNKNOWN;
-                }
-            }
-        }
-        return asParameter(value, argument.getDataType(), parameterType);
-    }
-
-    /**
-     * The type the parameter of the overload at {@code index} reads, or the type of the argument for a parameter of
-     * any type.
-     */
-    public static int parameterType(FunctionFactoryDescriptor overload, int index, BoundExpression argument) {
-        final int count = overload.getSigArgCount();
-        if (count == 0) {
-            return argument.getDataType();
-        }
-        final int typeWithFlags = overload.getArgTypeWithFlags(Math.min(index, count - 1));
-        final short tag = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
-        return FunctionFactoryDescriptor.isArray(typeWithFlags) || tag == ColumnType.VAR_ARG ? argument.getDataType() : tag;
-    }
-
-    /**
      * Whether any of the values is NULL.
      */
     public static boolean isAnyNull(IntList argValues) {
         return argValues.contains(NULL);
+    }
+
+    /**
+     * Whether the argument is the NULL literal, a constant of no type.
+     */
+    public static boolean isNullLiteral(BoundExpression argument) {
+        return argument instanceof ConstantExpression && ColumnType.tagOf(argument.getDataType()) == ColumnType.NULL;
     }
 
     /**
@@ -197,7 +144,7 @@ public final class NullValue {
         }
         int value = FALSE;
         for (int i = 1, n = argValues.size(); i < n; i++) {
-            final int element = elementType == ColumnType.UNDEFINED ? argValues.getQuick(i) : ofArgument(args.getQuick(i), argValues.getQuick(i), elementType);
+            final int element = ofArgument(args.getQuick(i), argValues.getQuick(i), elementType);
             if (element == NULL) {
                 return TRUE;
             }
@@ -220,6 +167,15 @@ public final class NullValue {
     }
 
     /**
+     * The value of the negation of a comparison for order of two arguments it reads as {@code type}, see
+     * {@link #readAs}, such as {@code >=} for {@code <}, under which NULL equals NULL and no other value: true when
+     * both are NULL, false when exactly one is.
+     */
+    public static int negatedOrdering(ObjList<BoundExpression> args, IntList argValues, short type) {
+        return negatedOrdering(readAs(args.getQuick(0), argValues.getQuick(0), type), readAs(args.getQuick(1), argValues.getQuick(1), type));
+    }
+
+    /**
      * The value of the negation of a boolean of the value.
      */
     public static int not(int value) {
@@ -228,16 +184,6 @@ public final class NullValue {
             case FALSE -> TRUE;
             default -> UNKNOWN;
         };
-    }
-
-    /**
-     * The value of a disjunction of booleans of the values: true when either is true, false when both are false.
-     */
-    public static int or(int left, int right) {
-        if (left == TRUE || right == TRUE) {
-            return TRUE;
-        }
-        return left == FALSE && right == FALSE ? FALSE : UNKNOWN;
     }
 
     /**
@@ -257,6 +203,23 @@ public final class NullValue {
     }
 
     /**
+     * The value of an argument as a parameter of {@code parameterType} reads it, where {@code value} is the value of
+     * the argument itself. A constant reads from its own value through the implicit conversion the parameter applies,
+     * see {@link #ofConstant}: text that parses to a number, a time or an address is not NULL, and text that does not
+     * parse fails the call. Every other argument reads as {@link #asParameter} says. A parameter of
+     * {@link ColumnType#UNDEFINED} type keeps the value.
+     */
+    public static int ofArgument(BoundExpression argument, int value, int parameterType) {
+        if (parameterType == ColumnType.UNDEFINED) {
+            return value;
+        }
+        if (argument instanceof ConstantExpression constant) {
+            return ofConstant(constant, parameterType, true);
+        }
+        return asParameter(value, argument.getDataType(), parameterType);
+    }
+
+    /**
      * The value of a column of the type on a row that holds NULL in it, as a NULL-extended row reads it: false for a
      * BOOLEAN and zero for BYTE and SHORT, which have no NULL, the character zero for a CHAR, whose value is unknown,
      * see {@link #of}, and the NULL of every other type.
@@ -271,81 +234,45 @@ public final class NullValue {
     }
 
     /**
-     * The value of the negation of a comparison for order of its two arguments, such as {@code >=} for {@code <}, under
-     * which NULL equals NULL and no other value: true when both are NULL, false when exactly one is.
+     * The value of a disjunction of booleans of the values: true when either is true, false when both are false.
      */
-    public static int negatedOrdering(IntList argValues) {
-        return negatedOrdering(argValues.getQuick(0), argValues.getQuick(1));
-    }
-
-    /**
-     * The value of {@link #negatedOrdering} of two arguments a function reads as {@code type}, see {@link #readAs}.
-     */
-    public static int negatedOrderingAs(ObjList<BoundExpression> args, IntList argValues, short type) {
-        return negatedOrdering(readAs(args.getQuick(0), argValues.getQuick(0), type), readAs(args.getQuick(1), argValues.getQuick(1), type));
-    }
-
-    private static int negatedOrdering(int left, int right) {
-        if (left == NULL && right == NULL) {
+    public static int or(int left, int right) {
+        if (left == TRUE || right == TRUE) {
             return TRUE;
         }
-        return left == NULL && right != UNKNOWN || right == NULL && left != UNKNOWN ? FALSE : UNKNOWN;
+        return left == FALSE && right == FALSE ? FALSE : UNKNOWN;
     }
 
     /**
-     * The value of a comparison for order of its two arguments, which no NULL satisfies: false when either is NULL.
+     * The value of a comparison for order of two arguments it reads as {@code type}, see {@link #readAs}, which no
+     * NULL satisfies: false when either is NULL.
      */
-    public static int ordering(IntList argValues) {
-        return falseOnNull(argValues);
-    }
-
-    /**
-     * The value of {@link #ordering} of two arguments a function reads as {@code type}, see {@link #readAs}.
-     */
-    public static int orderingAs(ObjList<BoundExpression> args, IntList argValues, short type) {
+    public static int ordering(ObjList<BoundExpression> args, IntList argValues, short type) {
         return readAs(args.getQuick(0), argValues.getQuick(0), type) == NULL || readAs(args.getQuick(1), argValues.getQuick(1), type) == NULL ? FALSE : UNKNOWN;
     }
 
     /**
-     * The value of an argument a function reads as {@code type}, by parsing text for one: a constant reads through
-     * the implicit conversion to the type, and its value is unknown when the conversion fails or this class does not
-     * model it. Text that is not NULL may parse to NULL, so a constant never keeps its own value here; any other
-     * argument keeps it.
+     * The value of an argument of {@code argumentType} as a parameter of {@code parameterType} reads it. A BYTE or
+     * SHORT parameter, of a type without a NULL, reads NULL as zero, while a function may treat a NULL it reads as
+     * BOOLEAN apart from false, and a NULL read as CHAR is the character zero, see {@link #of}, so their values are
+     * unknown. A value that is not NULL stays so only through a conversion that keeps every value, such as an INT read
+     * as a LONG or a STRING read as a VARCHAR; text parsed as another type, for one, may read as NULL.
      */
-    public static int readAs(BoundExpression argument, int value, short type) {
-        if (!(argument instanceof ConstantExpression constant)) {
-            return value;
+    private static int asParameter(int value, int argumentType, int parameterType) {
+        final short argumentTag = ColumnType.tagOf(argumentType);
+        final short parameterTag = ColumnType.tagOf(parameterType);
+        if (value == NULL) {
+            return switch (parameterTag) {
+                case ColumnType.BYTE, ColumnType.SHORT -> NOT_NULL;
+                case ColumnType.BOOLEAN, ColumnType.CHAR -> UNKNOWN;
+                default -> NULL;
+            };
         }
-        if (ColumnType.tagOf(constant.getDataType()) == ColumnType.NULL) {
-            return NULL;
-        }
-        try {
-            return ofConversion(constant, type);
-        } catch (ImplicitCastException | UnsupportedOperationException e) {
-            return UNKNOWN;
-        }
+        return value == UNKNOWN || isSameType(argumentType, parameterTag) || isValueKept(argumentTag, parameterTag) ? value : UNKNOWN;
     }
 
-    private static int ofConversion(ConstantExpression constant, short parameterTag) {
-        return switch (parameterTag) {
-            case ColumnType.INT -> constant.getInt() == Numbers.INT_NULL ? NULL : NOT_NULL;
-            case ColumnType.LONG -> constant.getLong() == Numbers.LONG_NULL ? NULL : NOT_NULL;
-            case ColumnType.DATE -> constant.getDate() == Numbers.LONG_NULL ? NULL : NOT_NULL;
-            case ColumnType.TIMESTAMP -> constant.getTimestamp() == Numbers.LONG_NULL ? NULL : NOT_NULL;
-            case ColumnType.IPv4 -> constant.getIPv4() == Numbers.IPv4_NULL ? NULL : NOT_NULL;
-            case ColumnType.UUID -> ofUuid(constant);
-            case ColumnType.LONG256 -> ofLong256(constant);
-            case ColumnType.DOUBLE -> ofDouble(constant.getDouble());
-            case ColumnType.FLOAT -> ofDouble(constant.getFloat());
-            default -> UNKNOWN;
-        };
-    }
-
-    /**
-     * Whether the argument is the NULL literal, a constant of no type.
-     */
-    public static boolean isNullLiteral(BoundExpression argument) {
-        return argument instanceof ConstantExpression && ColumnType.tagOf(argument.getDataType()) == ColumnType.NULL;
+    private static boolean isBoolean(int value) {
+        return value == TRUE || value == FALSE;
     }
 
     private static boolean isSameType(int argumentType, short parameterTag) {
@@ -360,64 +287,105 @@ public final class NullValue {
     private static boolean isValueKept(short from, short to) {
         return switch (from) {
             case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> switch (to) {
-                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG ->
-                        integerRank(from) <= integerRank(to);
+                // the tags order BYTE < SHORT < INT < LONG
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> from <= to;
                 case ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DATE, ColumnType.TIMESTAMP -> true;
                 default -> false;
             };
             case ColumnType.FLOAT -> to == ColumnType.DOUBLE;
             case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL, ColumnType.CHAR ->
-                    to == ColumnType.STRING || to == ColumnType.VARCHAR || to == ColumnType.SYMBOL;
+                    ColumnType.isSymbolOrStringOrVarchar(to);
             default -> false;
         };
     }
 
-    private static int integerRank(short tag) {
+    private static int negatedOrdering(int left, int right) {
+        if (left == NULL && right == NULL) {
+            return TRUE;
+        }
+        return left == NULL && right != UNKNOWN || right == NULL && left != UNKNOWN ? FALSE : UNKNOWN;
+    }
+
+    /**
+     * The value of a constant read as {@code type}: its own value as its own type, the NULL of the type for the NULL
+     * literal, see {@link #asParameter}, and otherwise the value of the implicit conversion to the type, see
+     * {@link #ofConversion}, which is unknown when the conversion fails; text that is not NULL may parse to NULL, so a
+     * constant of another type does not keep its own value. The type is that of a parameter when {@code isParameter}
+     * holds and that of a comparison otherwise, and the two read two kinds of constant apart: a parameter reads a CHAR
+     * as {@link #asParameter} says, where a comparison parses the digit it spells, and a parameter reads a constant
+     * through a conversion this class does not model as {@link #asParameter} says, where a comparison reads it as
+     * unknown.
+     */
+    private static int ofConstant(ConstantExpression constant, int type, boolean isParameter) {
+        final int value = of(constant);
+        final int constantType = constant.getDataType();
+        final short constantTag = ColumnType.tagOf(constantType);
+        final short tag = ColumnType.tagOf(type);
+        if (isSameType(constantType, tag) || constantTag == ColumnType.NULL || (isParameter && constantTag == ColumnType.CHAR)) {
+            return asParameter(value, constantType, type);
+        }
+        final int converted;
+        try {
+            converted = ofConversion(constant, constantTag, tag);
+        } catch (ImplicitCastException e) {
+            return UNKNOWN;
+        }
+        if (converted != UNMODELLED) {
+            return converted;
+        }
+        return isParameter ? asParameter(value, constantType, type) : UNKNOWN;
+    }
+
+    /**
+     * The value of a constant of {@code constantTag}, of another type, read through the implicit conversion to
+     * {@code tag} that the getter of {@link ConstantExpression} for an INT, a LONG, a DATE, a TIMESTAMP, an IPv4, a
+     * FLOAT or a DOUBLE applies: unknown for a constant the getter does not convert. Text reads as a UUID or a LONG256
+     * as {@link #ofUuid} and {@link #ofLong256} say, and every other conversion is {@link #UNMODELLED}.
+     *
+     * @throws ImplicitCastException when the conversion fails, as for text that does not parse
+     */
+    private static int ofConversion(ConstantExpression constant, short constantTag, short tag) {
         return switch (tag) {
-            case ColumnType.BYTE -> 0;
-            case ColumnType.SHORT -> 1;
-            case ColumnType.INT -> 2;
-            default -> 3;
-        };
-    }
-
-    private static boolean isBoolean(int value) {
-        return value == TRUE || value == FALSE;
-    }
-
-    /**
-     * The value of a constant read as a LONG256: its own value, or NULL for NULL text. The implicit conversion and the
-     * comparison of a LONG256 with text decode other text apart, the empty text for one, so its value is unknown.
-     */
-    private static int ofLong256(ConstantExpression constant) {
-        return switch (ColumnType.tagOf(constant.getDataType())) {
-            case ColumnType.LONG256 -> of(constant);
-            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR -> constant.isNull() ? NULL : UNKNOWN;
-            default -> UNKNOWN;
-        };
-    }
-
-    /**
-     * The value of a constant read as a UUID: its own value, or the value of the UUID that text spells, NULL for NULL
-     * text. The implicit conversion reads the empty text as NULL while a comparison with text reads it as no UUID, so
-     * its value, as that of text that spells no UUID, is unknown.
-     */
-    private static int ofUuid(ConstantExpression constant) {
-        return switch (ColumnType.tagOf(constant.getDataType())) {
-            case ColumnType.UUID -> of(constant);
-            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR -> {
-                final CharSequence text = constant.getStr();
-                if (text == null) {
-                    yield NULL;
-                }
-                try {
-                    Uuid.checkDashesAndLength(text);
-                    yield Uuid.isNull(Uuid.parseLo(text), Uuid.parseHi(text)) ? NULL : NOT_NULL;
-                } catch (NumericException e) {
-                    yield UNKNOWN;
-                }
-            }
-            default -> UNKNOWN;
+            case ColumnType.INT -> switch (constantTag) {
+                case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.IPv4,
+                     ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR ->
+                        constant.getInt() == Numbers.INT_NULL ? NULL : NOT_NULL;
+                default -> UNKNOWN;
+            };
+            case ColumnType.LONG -> switch (constantTag) {
+                case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                     ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.IPv4, ColumnType.LONG256, ColumnType.STRING,
+                     ColumnType.SYMBOL, ColumnType.VARCHAR -> constant.getLong() == Numbers.LONG_NULL ? NULL : NOT_NULL;
+                default -> UNKNOWN;
+            };
+            case ColumnType.DATE -> switch (constantTag) {
+                case ColumnType.BOOLEAN, ColumnType.INT, ColumnType.LONG, ColumnType.TIMESTAMP, ColumnType.STRING,
+                     ColumnType.VARCHAR -> constant.getDate() == Numbers.LONG_NULL ? NULL : NOT_NULL;
+                default -> UNKNOWN;
+            };
+            case ColumnType.TIMESTAMP -> switch (constantTag) {
+                case ColumnType.BOOLEAN, ColumnType.INT, ColumnType.LONG, ColumnType.DATE, ColumnType.STRING,
+                     ColumnType.SYMBOL, ColumnType.VARCHAR -> constant.getTimestamp() == Numbers.LONG_NULL ? NULL : NOT_NULL;
+                default -> UNKNOWN;
+            };
+            case ColumnType.IPv4 -> ColumnType.isSymbolOrStringOrVarchar(constantTag)
+                    ? (constant.getIPv4() == Numbers.IPv4_NULL ? NULL : NOT_NULL)
+                    : UNKNOWN;
+            case ColumnType.FLOAT -> switch (constantTag) {
+                case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                     ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.DOUBLE, ColumnType.STRING,
+                     ColumnType.VARCHAR -> ofDouble(constant.getFloat());
+                default -> UNKNOWN;
+            };
+            case ColumnType.DOUBLE -> switch (constantTag) {
+                case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                     ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.FLOAT, ColumnType.STRING,
+                     ColumnType.SYMBOL, ColumnType.VARCHAR -> ofDouble(constant.getDouble());
+                default -> UNKNOWN;
+            };
+            case ColumnType.UUID -> ColumnType.isSymbolOrStringOrVarchar(constantTag) ? ofUuid(constant.getStr()) : UNMODELLED;
+            case ColumnType.LONG256 -> ColumnType.isSymbolOrStringOrVarchar(constantTag) ? ofLong256(constant) : UNMODELLED;
+            default -> UNMODELLED;
         };
     }
 
@@ -426,5 +394,42 @@ public final class NullValue {
             return NULL;
         }
         return Numbers.isFinite(value) ? NOT_NULL : UNKNOWN;
+    }
+
+    /**
+     * The value of a constant of text read as a LONG256: NULL for NULL text. The implicit conversion and the comparison
+     * of a LONG256 with text decode other text apart, the empty text for one, so its value is unknown.
+     */
+    private static int ofLong256(ConstantExpression constant) {
+        return constant.isNull() ? NULL : UNKNOWN;
+    }
+
+    /**
+     * The value of text read as a UUID: the value of the UUID it spells, NULL for NULL text. The implicit conversion
+     * reads the empty text as NULL while a comparison with text reads it as no UUID, so its value, as that of text
+     * that spells no UUID, is unknown.
+     */
+    private static int ofUuid(CharSequence text) {
+        if (text == null) {
+            return NULL;
+        }
+        try {
+            Uuid.checkDashesAndLength(text);
+            return Uuid.isNull(Uuid.parseLo(text), Uuid.parseHi(text)) ? NULL : NOT_NULL;
+        } catch (NumericException e) {
+            return UNKNOWN;
+        }
+    }
+
+    /**
+     * The value of an argument a comparison reads as {@code type}, by parsing text for one: a constant reads as
+     * {@link #ofConstant} says, and every other argument keeps its value, as every argument does for
+     * {@link ColumnType#UNDEFINED}.
+     */
+    private static int readAs(BoundExpression argument, int value, int type) {
+        if (type != ColumnType.UNDEFINED && argument instanceof ConstantExpression constant) {
+            return ofConstant(constant, type, false);
+        }
+        return value;
     }
 }

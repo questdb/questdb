@@ -493,21 +493,25 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
             // function reads the frame and whether or not it keeps a buffer at all.
             for (String function : new String[]{"avg(j)", "count(*)", "first_value(j)", "max(j)", "sum(j)"}) {
                 final String prefix = "SELECT ts, " + function + " OVER (ORDER BY ts ";
-                assertQuery(prefix + WIDEST_LAGGING_END_ROWS + " FROM tab")
-                        .noLeakCheck()
-                        .fails(prefix.length() + 64, "frame end exceeds maximum supported size");
-                assertQuery(prefix + "ROWS BETWEEN 10 PRECEDING AND 9_223_372_036_854_775_807 PRECEDING) FROM tab")
-                        .noLeakCheck()
-                        .fails(prefix.length() + 56, "frame end exceeds maximum supported size");
-                assertQuery(prefix + "ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING) FROM tab")
-                        .noLeakCheck()
-                        .fails(prefix.length() + 51, "frame end exceeds maximum supported size");
-                assertQuery(prefix + "ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW) FROM tab")
-                        .noLeakCheck()
-                        .fails(prefix.length() + 27, "frame start exceeds maximum supported size");
-                assertQuery(prefix + "ROWS BETWEEN 9_223_372_036_854_775_806 PRECEDING AND CURRENT ROW) FROM tab")
-                        .noLeakCheck()
-                        .fails(prefix.length() + 39, "frame start exceeds maximum supported size");
+                for (String frameEnd : new String[]{
+                        WIDEST_LAGGING_END_ROWS + " FROM tab",
+                        "ROWS BETWEEN 10 PRECEDING AND 9_223_372_036_854_775_807 PRECEDING) FROM tab",
+                        "ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING) FROM tab"
+                }) {
+                    final String sql = prefix + frameEnd;
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .fails(sql.lastIndexOf("PRECEDING"), "frame end exceeds maximum supported size");
+                }
+                for (String frameStart : new String[]{
+                        "ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW) FROM tab",
+                        "ROWS BETWEEN 9_223_372_036_854_775_806 PRECEDING AND CURRENT ROW) FROM tab"
+                }) {
+                    final String sql = prefix + frameStart;
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .fails(sql.indexOf("PRECEDING"), "frame start exceeds maximum supported size");
+                }
             }
 
             // Integer.MAX_VALUE itself is the widest width a ROWS frame takes, and with three rows

@@ -254,7 +254,7 @@ public class MonthTimestampSamplerTest {
         // at the last day of December 1969 and used to put the end of a month shorter than 31 days into the
         // previous bucket.
         final TimestampDriver timestampDriver = timestampType.getDriver();
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorMethod = timestampDriver.getTimestampFloorWithOffsetMethod('M');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorMethod = timestampDriver.getTimestampFloorWithOriginMethod('M');
         final long[] offsets = {
                 timestampDriver.fromMinutes(-(23 * 60 + 59)),
                 timestampDriver.fromMinutes(-60),
@@ -385,7 +385,7 @@ public class MonthTimestampSamplerTest {
 
         final TimestampDriver.TimestampFloorMethod floorMethod = timestampDriver.getTimestampFloorMethod("month");
         final TimestampDriver.TimestampFloorWithStrideMethod floorWithStrideMethod = timestampDriver.getTimestampFloorWithStrideMethod("month");
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorWithOffsetMethod = timestampDriver.getTimestampFloorWithOffsetMethod('M');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorWithOffsetMethod = timestampDriver.getTimestampFloorWithOriginMethod('M');
         for (int i = 0; i < src.length; i++) {
             final long ts = timestampDriver.parseFloorLiteral(src[i]);
             final long roundedTs = sampler.round(ts);
@@ -681,7 +681,7 @@ public class MonthTimestampSamplerTest {
         // earlier in their month than the anchor, and it counted multi-month strides from January.
         // timestamp_floor_utc() on the GROUP BY path counts months from the anchor that FROM sets.
         final TimestampDriver timestampDriver = timestampType.getDriver();
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorMethod = timestampDriver.getTimestampFloorWithOffsetMethod('M');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorMethod = timestampDriver.getTimestampFloorWithOriginMethod('M');
         final String[] anchors = {
                 "2018-01-15T08:00:00.000000Z",
                 "2018-02-15T08:00:00.000000Z",

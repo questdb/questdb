@@ -76,7 +76,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     private final MemoryCARWImpl filterValues;
     private final TableReaderPageFrame frame = new TableReaderPageFrame();
     private final LongList pageSizes = new LongList();
-    private final @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions;
+    private final @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
     private final int sharedQueryWorkerCount;
     private long cachedBaseRowStart;
     private int cachedRowGroupIndex;
@@ -107,7 +107,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     public FwdTableReaderPageFrameCursor(
             IntList columnIndexes,
             IntList columnSizeShifts,
-            @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions,
+            @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions,
             int sharedQueryWorkerCount
     ) {
         this.columnIndexes = columnIndexes;

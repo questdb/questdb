@@ -113,10 +113,7 @@ final class HashJoinGroupByFactoryGenerator {
                                      OutputSchema output, SqlExecutionContext executionContext) throws SqlException {
         final Function filter = frame.own(instantiator.instantiate(gate, output, executionContext));
         assert GenerationFault.HASH_JOIN_GATE.isClear();
-        final RecordCursorFactory gated = new RuntimeConstGateRecordCursorFactory(input, filter);
-        frame.untrack(mark, filter);
-        frame.untrack(mark, input);
-        return frame.own(gated);
+        return frame.adopt(mark, filter, input, new RuntimeConstGateRecordCursorFactory(input, filter));
     }
 
     private AsyncHashJoinGroupByRecordCursorFactory generateOrientation(GenerationFrame frame, HashJoinAggregation hashJoin,

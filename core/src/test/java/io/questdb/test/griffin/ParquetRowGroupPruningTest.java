@@ -2618,7 +2618,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
         // reads that as "no row can match" and discards the group, dropping 500 rows.
         //
         // Parquet nulls encode column tops for these types, not SQL NULLs, so
-        // PushdownFilterExtractor must not push a null op for them at all. The CHAR sibling
+        // ParquetPushdownPlanning must not push a null op for them at all. The CHAR sibling
         // below is the control: CHAR has a real sentinel, its column-top rows genuinely are
         // NULL, and its pruning must survive the gate.
         assertMemoryLeak(() -> {
@@ -2888,14 +2888,14 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
         //
         // BYTE carries no null sentinel, so EqByteFunctionFactory folds "val IS NOT NULL" to
         // constant TRUE and the code generator drops the filter, leaving the page-frame factory
-        // unwrapped. That used to pair with active pushdown, because PushdownFilterExtractor
+        // unwrapped. That used to pair with active pushdown, because the pushdown extractor
         // read the expression node before the compiler folded it. filter == null together with
         // active pushdown is the single state that reaches PageFrameRecordCursorImpl
         // .skipRows()'s slow path with the decode clamp armed, and it under-counted the nested
         // LIMIT: the walk charged its own rows against a clamp of 0, so the skip skipped
         // nothing and calculateSize() reported 0 for a cursor yielding 16.
         //
-        // PushdownFilterExtractor.isNullOpPushable() now refuses to push a null op for BYTE,
+        // ParquetPushdownPlanning.isNullOpPushable() now refuses to push a null op for BYTE,
         // because a parquet null bit denotes a column top there rather than a SQL NULL. That
         // closes the route: pushdown stays inactive, so size() reports the real row count and
         // the outer LIMIT never has to size itself through skipRows(). The skipRows() guard
@@ -3321,7 +3321,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
 
     @Test
     public void testMinMaxPruningDecimalRescaleScaleUp() throws Exception {
-        // PushdownFilterExtractor#rescaleDecimalForPushdown rebuilds the literal at
+        // PushdownFilterConditionBuilder#rescaleDecimalForPushdown rebuilds the literal at
         // the column's scale when the literal scale is smaller. Pushdown still works
         // because the rescaled raw value matches the column's row group statistics.
         assertMemoryLeak(() -> {
@@ -4411,7 +4411,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
 
     @Test
     public void testNonFiniteBindVariableBoundPruningMatchesNative() throws Exception {
-        // PushdownFilterExtractor accepts any isConstantOrRuntimeConstant() bound and reads it at
+        // ParquetPushdownPlanning accepts any isConstantOrRuntimeConstant() bound and reads it at
         // scan time, and nothing between the PGWire binder (Double.longBitsToDouble of the raw
         // wire bits) and the pruner normalises it - so a bind variable delivers a genuine
         // +/-Infinity where a constant expression could only deliver NULL.
@@ -5904,7 +5904,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
 
     @Test
     public void testUnmaterialisableConditionKeepsPruningForOtherConditions() throws Exception {
-        // PushdownFilterExtractor compiles each bound standalone with no target type, so a
+        // PushdownFilterConditionBuilder compiles each bound standalone with no target type, so a
         // string literal against a non-designated TIMESTAMP column arrives as a StrConstant
         // and getLong() raises ImplicitCastException. That one bound must decline on its own;
         // it must not cost every other condition in the same query its pruning.
@@ -6992,7 +6992,7 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
         // the clamp where it lands, which must still skip all 16 rows under a clamp of 0.
         //
         // The route that originally reached this state, a BYTE "IS NOT NULL" that folds to TRUE
-        // while leaving pushdown active, is gone now that PushdownFilterExtractor refuses null
+        // while leaving pushdown active, is gone now that ParquetPushdownPlanning refuses null
         // ops on BYTE. So drive the cursor directly instead of through a LIMIT. A non-constant
         // "val >= 0" is extracted as OP_GE and keeps pushdown active on the scan, while
         // SqlCodeGenerator still hands that scan filter == null because the filter lives in the

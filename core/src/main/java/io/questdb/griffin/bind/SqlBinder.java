@@ -282,18 +282,35 @@ public final class SqlBinder implements Mutable {
         ctx.isRejectingBareNoArgCalls = isRejectingBareNoArgCalls;
     }
 
+    /**
+     * Ends the statement: resets the binder state and ends the statement's retention window.
+     */
     @Override
     public void clear() {
-        resetScratch();
+        ctx.clear();
+        resetScratch(true);
         ctx.trimSelectOverrides();
         referencedColumns.clear();
     }
 
+    @TestOnly
+    public int getFunctionBinderFrameCount() {
+        return ctx.functionBinder.getFrameCount();
+    }
+
     /**
-     * Empties the temporaries of the function binder, which the compiler clears with the expression stages it owns.
+     * Returns the number of objects each pool of the binder holds, by pool name.
      */
-    public void clearExpressions() {
-        ctx.functionBinder.clear();
+    @TestOnly
+    public String getPoolCapacities() {
+        return "hintScopes=" + hintScopes.getCapacity()
+                + ", joinChildren=" + joinBinder.getChildrenPoolCapacity()
+                + ", lateralScopes=" + lateralBinder.getScopePoolCapacity()
+                + ", pivotForColumns=" + pivotBinder.getForColumnsPoolCapacity()
+                + ", pivotWindowJoinAggregates=" + pivotBinder.getWindowJoinAggregatePoolCapacity()
+                + ", syntheticNodes=" + ctx.syntheticNodes.getCapacity()
+                + ", windowJoinConjuncts=" + temporalJoinBinder.getWindowJoinConjunctPoolCapacity()
+                + ", windowSyntax=" + ctx.windowSyntax.getCapacity();
     }
 
     @TestOnly
@@ -315,7 +332,8 @@ public final class SqlBinder implements Mutable {
      * Resets binder state without ending the statement's retention window.
      */
     public void reset() {
-        resetScratch();
+        ctx.reset();
+        resetScratch(false);
         referencedColumns.reset();
     }
 
@@ -326,26 +344,29 @@ public final class SqlBinder implements Mutable {
         ctx.resetExpressions();
     }
 
-    private void resetScratch() {
-        ctx.clear();
+    private void resetScratch(boolean isEndOfStatement) {
         expiryReadBinder.clear();
         expiryPolicyBinder.clear();
         orderBinder.clear();
         aggregateBinder.clear();
         windowBinder.clear();
-        pivotBinder.clear();
-        joinBinder.clear();
-        temporalJoinBinder.clear();
-        lateralBinder.clear();
-        hintScopes.clear();
+        if (isEndOfStatement) {
+            pivotBinder.clear();
+            joinBinder.clear();
+            temporalJoinBinder.clear();
+            lateralBinder.clear();
+            hintScopes.clear();
+        } else {
+            pivotBinder.reset();
+            joinBinder.reset();
+            temporalJoinBinder.reset();
+            lateralBinder.reset();
+            hintScopes.rewind(0);
+        }
         updateBinder.clear();
         wildcardReads.clear();
-        if (parsedAliasSequences.size() > 0) {
-            parsedAliasSequences.clear();
-        }
-        if (tmpIds.size() > 0) {
-            tmpIds.clear();
-        }
+        parsedAliasSequences.clear();
+        tmpIds.clear();
         consumedSubqueryDepth = 0;
         modelDepth = 0;
         predicateSource = null;

@@ -916,7 +916,7 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         }
 
         @Override
-        public ObjList<PushdownFilterExtractor.PushdownFilterCondition> getPushdownFilterConditions() {
+        public ObjList<PushdownFilterCondition> getPushdownFilterConditions() {
             return delegate.getPushdownFilterConditions();
         }
 
@@ -947,7 +947,7 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         @Override
         public void setPushdownFilterCondition(
                 long partitionTableVersion,
-                @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions
+                @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions
         ) {
             delegate.setPushdownFilterCondition(partitionTableVersion, pushdownFilterConditions);
         }

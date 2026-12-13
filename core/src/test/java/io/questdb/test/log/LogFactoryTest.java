@@ -535,7 +535,7 @@ public class LogFactoryTest {
         // of WorkerPool, which calls getLog() again. A second factory would read the configuration
         // again and open every log file a second time, which Windows refuses for an appended file.
         final String output = runFirstLogFactoryUse("rolling-writer");
-        Assert.assertEquals(output, 1, countOccurrences(output, "Reading log configuration from"));
+        Assert.assertEquals(output, 1, TestUtils.countOccurrences(output, "Reading log configuration from"));
     }
 
     @Test
@@ -2408,14 +2408,6 @@ public class LogFactoryTest {
                 record.$();
             }
         }
-    }
-
-    private static int countOccurrences(String text, String token) {
-        int count = 0;
-        for (int i = text.indexOf(token); i > -1; i = text.indexOf(token, i + token.length())) {
-            count++;
-        }
-        return count;
     }
 
     private static Log getLogger() {

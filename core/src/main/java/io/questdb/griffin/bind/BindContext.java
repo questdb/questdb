@@ -200,28 +200,13 @@ final class BindContext implements Mutable {
         this.selectOverrideMapRoom = new RetainedRoom(selectOverrides.capacity());
     }
 
+    /**
+     * Ends the statement: resets what its binding filled and ends the retention window of the function binder, see
+     * {@link FunctionBinder#clear()}.
+     */
     @Override
     public void clear() {
-        activeViewExpr = null;
-        expandedViews.clear();
-        valueSubqueryDepth = 0;
-        functionBinder.clear();
-        namedObjects.clear();
-        wildcardColumnIds.clear();
-        rowCountAnswers.clear();
-        rowCountCalls.clear();
-        if (selectOverrideCount > 0) {
-            for (int i = 0; i < selectOverrideCount; i++) {
-                selectOverridePool.getQuick(i).clear();
-            }
-            selectOverrides.clear();
-            peakSelectOverrideCount = Math.max(peakSelectOverrideCount, selectOverrideCount);
-            selectOverrideCount = 0;
-        }
-        syntheticNodes.clear();
-        windowSyntax.clear();
-        unsupportedKeys.clear();
-        isSetOperationBranch = false;
+        reset(true);
     }
 
     /**
@@ -801,6 +786,14 @@ final class BindContext implements Mutable {
     }
 
     /**
+     * Resets what the binding of a statement filled without ending the retention window of the function binder, which
+     * {@link #clear()} ends.
+     */
+    void reset() {
+        reset(false);
+    }
+
+    /**
      * Resets what binding a stand-alone expression fills, the function binder's temporaries and the row-count
      * classifications, without ending the statement's retention window.
      */
@@ -932,12 +925,7 @@ final class BindContext implements Mutable {
         for (int i = 0, n = selectOverridePool.size(); i < n; i++) {
             selectOverridePool.getQuick(i).trim();
         }
-        final int mapCapacity = selectOverrides.capacity();
-        final int retainedMapCapacity = selectOverrideMapRoom.endUse(mapCapacity);
-        if (mapCapacity > retainedMapCapacity) {
-            selectOverrides.clearAndTrim(retainedMapCapacity);
-        }
-        selectOverrideMapRoom.startUse(selectOverrides.capacity());
+        selectOverrideMapRoom.clearAndTrim(selectOverrides);
     }
 
     /**
@@ -1103,6 +1091,35 @@ final class BindContext implements Mutable {
                 && !isCountedAsNull(count, argument, executionContext);
     }
 
+    private void reset(boolean isEndOfStatement) {
+        activeViewExpr = null;
+        expandedViews.clear();
+        valueSubqueryDepth = 0;
+        if (isEndOfStatement) {
+            functionBinder.clear();
+            syntheticNodes.clear();
+            windowSyntax.clear();
+        } else {
+            functionBinder.reset();
+            syntheticNodes.rewind(0);
+            windowSyntax.rewind(0);
+        }
+        namedObjects.clear();
+        wildcardColumnIds.clear();
+        rowCountAnswers.clear();
+        rowCountCalls.clear();
+        if (selectOverrideCount > 0) {
+            for (int i = 0; i < selectOverrideCount; i++) {
+                selectOverridePool.getQuick(i).clear();
+            }
+            selectOverrides.clear();
+            peakSelectOverrideCount = Math.max(peakSelectOverrideCount, selectOverrideCount);
+            selectOverrideCount = 0;
+        }
+        unsupportedKeys.clear();
+        isSetOperationBranch = false;
+    }
+
     private int rowCountIndex(ExpressionNode call) {
         for (int i = 0, n = rowCountCalls.size(); i < n; i++) {
             final ExpressionNode classified = rowCountCalls.getQuick(i);
@@ -1165,16 +1182,9 @@ final class BindContext implements Mutable {
 
         // Ends the statement of the emptied override: each collection keeps the room its recent statements grew it to.
         void trim() {
-            final int aliasSetCapacity = aliasSet.capacity();
-            final int retainedAliasSet = aliasSetRoom.endUse(aliasSetCapacity);
-            if (aliasSetCapacity > retainedAliasSet) {
-                aliasSet.clearAndTrim(retainedAliasSet);
-            }
-            aliasSetRoom.startUse(aliasSet.capacity());
-            aliases.clearAndTrim(aliasesRoom.endUse(aliases.capacity()));
-            aliasesRoom.startUse(aliases.capacity());
-            asts.clearAndTrim(astsRoom.endUse(asts.capacity()));
-            astsRoom.startUse(asts.capacity());
+            aliasSetRoom.clearAndTrim(aliasSet);
+            aliasesRoom.clearAndTrim(aliases);
+            astsRoom.clearAndTrim(asts);
         }
     }
 }

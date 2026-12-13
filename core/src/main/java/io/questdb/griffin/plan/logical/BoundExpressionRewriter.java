@@ -341,11 +341,12 @@ public final class BoundExpressionRewriter implements Mutable {
     /**
      * Copies the expression with the value itself at the first reference to the column, so its preparation is
      * adopted there, and its own copy at every further reference; preparations of rewritten calls stay with the
-     * original.
+     * original. Rejects the statement, at the value, when the move nests the value deeper than the limit, see
+     * {@link #checkDepth}: for a rewrite the planner cannot decline.
      */
-    public BoundExpression moveToColumn(BoundExpression expression, int columnId, BoundExpression value) {
+    public BoundExpression moveToColumnChecked(BoundExpression expression, int columnId, BoundExpression value) throws SqlException {
         isReplacementPlaced = false;
-        return substituteColumn0(expression, columnId, value);
+        return checkDepth(expression, substituteColumn0(expression, columnId, value), value.getPosition());
     }
 
     public BoundExpression newFalseConstant(int position) {
@@ -420,11 +421,13 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
-     * Substitutes as {@link #substituteColumn} does, and rejects the statement when the substitution deepens the
+     * Copies the expression with every reference to the column replaced by its own copy of the replacement, which
+     * stays untouched; preparations stay with the original. Rejects the statement when the substitution deepens the
      * expression past the limit, see {@link #checkDepth}: for a rewrite the planner cannot decline.
      */
     public BoundExpression substituteColumnChecked(BoundExpression expression, int columnId, BoundExpression replacement) throws SqlException {
-        return checkDepth(expression, substituteColumn(expression, columnId, replacement));
+        isReplacementPlaced = true;
+        return checkDepth(expression, substituteColumn0(expression, columnId, replacement), expression.getPosition());
     }
 
     /**
@@ -433,7 +436,7 @@ public final class BoundExpressionRewriter implements Mutable {
      */
     public BoundExpression substituteColumnsChecked(BoundExpression expression, IntList columnIds, ObjList<BoundExpression> replacements)
             throws SqlException {
-        return checkDepth(expression, substituteColumns(expression, columnIds, replacements));
+        return checkDepth(expression, substituteColumns(expression, columnIds, replacements), expression.getPosition());
     }
 
     /**
@@ -484,15 +487,6 @@ public final class BoundExpressionRewriter implements Mutable {
             split.matched = null;
             split.remainder = predicate;
         }
-    }
-
-    /**
-     * Copies the expression with every reference to the column replaced by its own copy of the replacement,
-     * which stays untouched; preparations stay with the original.
-     */
-    public BoundExpression substituteColumn(BoundExpression expression, int columnId, BoundExpression replacement) {
-        isReplacementPlaced = true;
-        return substituteColumn0(expression, columnId, replacement);
     }
 
     /**
@@ -810,13 +804,13 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
-     * Rejects the statement when the rewrite of {@code original} into {@code rewritten} deepens the expression past
-     * the limit, see {@link #isDeepened}, else returns the rewrite. The error points at the original, the expression
-     * the statement wrote.
+     * Rejects the statement, at {@code position}, an expression the statement wrote, when the rewrite of
+     * {@code original} into {@code rewritten} deepens the expression past the limit, see {@link #isDeepened}, else
+     * returns the rewrite.
      */
-    private BoundExpression checkDepth(BoundExpression original, BoundExpression rewritten) throws SqlException {
+    private BoundExpression checkDepth(BoundExpression original, BoundExpression rewritten, int position) throws SqlException {
         if (isDeepened(original, rewritten)) {
-            throw SqlException.$(original.getPosition(), "expression is too deeply nested [max=")
+            throw SqlException.$(position, "expression is too deeply nested [max=")
                     .put(configuration.getSqlExpressionMaxDepth()).put(']');
         }
         return rewritten;

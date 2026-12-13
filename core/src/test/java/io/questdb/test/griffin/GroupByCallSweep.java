@@ -24,10 +24,21 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.ObjList;
 
 import java.util.TreeSet;
@@ -35,7 +46,7 @@ import java.util.function.Predicate;
 
 /**
  * Calls group by overloads over the columns of the {@code czw_prices} table, for tests that compare what each
- * aggregate reports over no rows on two paths. {@link #PRICES_COLUMNS} declares the table's columns but its designated
+ * aggregate reports over no rows, or declares at bind time, on two paths. {@link #PRICES_COLUMNS} declares the table's columns but its designated
  * timestamp {@code ts}, and {@link #PRICES_VALUES} selects three rows of them from {@code long_sequence(3)}: {@code sym}
  * reads 'a', 'a' and 'b', and {@code i} reads 1, 2 and 3.
  */
@@ -53,6 +64,59 @@ public final class GroupByCallSweep {
             x::decimal(38,2), x::decimal(76,2)""";
 
     private GroupByCallSweep() {
+    }
+
+    /**
+     * Creates {@code czw_prices}, binds as an aggregate over its columns each call of {@link #collectCalls} over every
+     * group by overload, each group by function over each column and over each of {@code extraArguments}, and each of
+     * {@code extraCalls}, and passes each call that binds to {@code check} with the aggregate built for it. A call the
+     * binder rejects takes no such arguments, and the sweep skips it.
+     */
+    public static void bindAggregateCalls(
+            CairoEngine engine,
+            SqlExecutionContext executionContext,
+            String[] extraArguments,
+            String[] extraCalls,
+            BoundAggregateCheck check
+    ) throws SqlException {
+        engine.execute("CREATE TABLE czw_prices (" + PRICES_COLUMNS + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", executionContext);
+        final FunctionFactoryCache cache = engine.getFunctionFactoryCache();
+        final TreeSet<String> calls = new TreeSet<>();
+        final TreeSet<String> functionNames = new TreeSet<>();
+        collectCalls(cache, "", FunctionFactory::isGroupBy, calls, functionNames);
+        try (
+                RecordCursorFactory table = engine.select("czw_prices", executionContext);
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                FunctionBindingHarness harness = new FunctionBindingHarness(engine, new FunctionParser(engine.getConfiguration(), cache))
+        ) {
+            final RecordMetadata metadata = table.getMetadata();
+            final OutputSchema schema = FunctionBindingHarness.schema(metadata, 0);
+            // Every aggregate over every column, so that an argument the binder passes to a parameter of a wider type
+            // without a cast, such as a FLOAT to avg(DOUBLE), reaches the factory too.
+            for (String name : functionNames) {
+                for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                    calls.add(name + '(' + metadata.getColumnName(i) + ')');
+                }
+                for (String argument : extraArguments) {
+                    calls.add(name + '(' + argument + ')');
+                }
+            }
+            for (String call : extraCalls) {
+                calls.add(call);
+            }
+            for (String call : calls) {
+                harness.clear();
+                final FunctionExpression bound;
+                try {
+                    bound = harness.bindAggregate(compiler.testParseExpression(call, QueryModel.FACTORY.newInstance()), schema, null, executionContext);
+                } catch (SqlException e) {
+                    continue;
+                }
+                try (Function aggregate = harness.instantiateAggregate(bound, schema, metadata, executionContext)) {
+                    check.check(call, bound, aggregate);
+                }
+            }
+        }
     }
 
     /**
@@ -185,5 +249,10 @@ public final class GroupByCallSweep {
             addCalls(functionName, argsPerPosition, position + 1, argList, calls);
             argList.setLength(length);
         }
+    }
+
+    @FunctionalInterface
+    public interface BoundAggregateCheck {
+        void check(String call, FunctionExpression bound, Function aggregate);
     }
 }

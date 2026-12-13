@@ -100,8 +100,6 @@ public class ScalarSubqueryBoundSingleEvaluationTest extends AbstractCairoTest {
         });
     }
 
-    // Both BETWEEN bounds prune AND both are read from the shared holder in the residual (rendered
-    // twice as scalar_subquery_bound), rather than re-opening the two sub-queries independently.
     // The predicate pushed into both branches of the EXCEPT carries the same sub-query node. Only the scan with a
     // designated timestamp prunes by the bound and publishes it; the branch without one opens its own sub-query
     // rather than reading the other scan's bound, which EXCEPT reads before the publishing branch opens.
@@ -220,6 +218,8 @@ public class ScalarSubqueryBoundSingleEvaluationTest extends AbstractCairoTest {
         });
     }
 
+    // Both BETWEEN bounds prune AND both are read from the shared holder in the residual (rendered
+    // twice as scalar_subquery_bound), rather than re-opening the two sub-queries independently.
     @Test
     public void testMonotonicBetweenBoundsShareValueWithResidual() throws Exception {
         assertMemoryLeak(() -> {

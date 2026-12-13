@@ -461,8 +461,8 @@ public class TimestampFloorFromFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testUnsupportedOriginUnit() {
-        Assert.assertNull(ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO).getTimestampFloorWithOffsetMethod('?'));
-        Assert.assertNull(ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO).getTimestampFloorWithOffsetMethod('?'));
+        Assert.assertNull(ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_MICRO).getTimestampFloorWithOriginMethod('?'));
+        Assert.assertNull(ColumnType.getTimestampDriver(ColumnType.TIMESTAMP_NANO).getTimestampFloorWithOriginMethod('?'));
     }
 
     @Test

@@ -26,20 +26,12 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionFactory;
-import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
-import io.questdb.griffin.FunctionParser;
-import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateConstructors;
-import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.FunctionExpression;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
@@ -60,44 +52,18 @@ public class VectorGroupByDeclarationTest extends AbstractCairoTest {
     @Test
     public void testEveryGroupByOverloadDeclaresItsVectorImplementation() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE czw_prices (" + GroupByCallSweep.PRICES_COLUMNS + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            final FunctionFactoryCache cache = engine.getFunctionFactoryCache();
-            final TreeSet<String> calls = new TreeSet<>();
-            final TreeSet<String> functionNames = new TreeSet<>();
-            GroupByCallSweep.collectCalls(cache, "", FunctionFactory::isGroupBy, calls, functionNames);
             final StringBuilder mismatches = new StringBuilder();
             final TreeSet<String> vectorCalls = new TreeSet<>();
-            try (
-                    RecordCursorFactory table = select("czw_prices");
-                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
-                    FunctionBindingHarness harness = new FunctionBindingHarness(engine, new FunctionParser(configuration, cache))
-            ) {
-                final RecordMetadata metadata = table.getMetadata();
-                final OutputSchema schema = FunctionBindingHarness.schema(metadata, 0);
-                for (String name : functionNames) {
-                    for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-                        calls.add(name + '(' + metadata.getColumnName(i) + ')');
-                    }
+            GroupByCallSweep.bindAggregateCalls(engine, sqlExecutionContext, new String[0], new String[0], (call, bound, aggregate) -> {
+                final boolean hasVectorImplementation = VectorAggregateConstructors.of(bound.getName(), bound.getArguments()) != null;
+                final boolean isDeclared = (bound.getFunctionFlags() & BoundExpression.VECTOR_AGGREGATE) != 0;
+                if (isDeclared != hasVectorImplementation) {
+                    mismatches.append(call).append(" declared=").append(isDeclared).append('\n');
                 }
-                for (String call : calls) {
-                    harness.clear();
-                    final FunctionExpression bound;
-                    try {
-                        bound = harness.bindAggregate(compiler.testParseExpression(call, QueryModel.FACTORY.newInstance()), schema, null, sqlExecutionContext);
-                    } catch (SqlException e) {
-                        // the aggregate takes no such arguments
-                        continue;
-                    }
-                    final boolean hasVectorImplementation = VectorAggregateConstructors.of(bound.getName(), bound.getArguments()) != null;
-                    final boolean isDeclared = (bound.getFunctionFlags() & BoundExpression.VECTOR_AGGREGATE) != 0;
-                    if (isDeclared != hasVectorImplementation) {
-                        mismatches.append(call).append(" declared=").append(isDeclared).append('\n');
-                    }
-                    if (isDeclared) {
-                        vectorCalls.add(call);
-                    }
+                if (isDeclared) {
+                    vectorCalls.add(call);
                 }
-            }
+            });
             Assert.assertEquals("", mismatches.toString());
             // every entry of the vector implementations: count(), and each name over a column of each type it reads; a
             // SYMBOL casts to the DOUBLE that avg() and sum() read, a cast the vector GROUP BY does not compute

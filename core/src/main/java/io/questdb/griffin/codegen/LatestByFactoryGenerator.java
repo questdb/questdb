@@ -128,10 +128,13 @@ final class LatestByFactoryGenerator {
     }
 
     /**
-     * Consumes frames and filter, including on failure; the frame's keyTypes and listColumnFilterA describe the ordered key tuple.
+     * Builds LATEST BY over all keys over the frames and the filter, which the frame owns from {@code mark} on until
+     * this hands them to the factory it builds; the frame's keyTypes and listColumnFilterA describe the ordered key
+     * tuple.
      */
     private RecordCursorFactory generateLatestByAll(
             GenerationFrame frame,
+            int mark,
             RecordMetadata metadata,
             PartitionFrameCursorFactory frames,
             IntList columnIndexes,
@@ -142,38 +145,28 @@ final class LatestByFactoryGenerator {
     ) {
         final ListColumnFilter listColumnFilterA = frame.listColumnFilterA;
         if (hasOnlySymbolKeys) {
-            final IntList partitionByColumnIndexes;
-            final IntList copiedKeyValueCounts;
-            try {
-                partitionByColumnIndexes = new IntList(listColumnFilterA.size());
-                for (int i = 0, n = listColumnFilterA.size(); i < n; i++) {
-                    partitionByColumnIndexes.add(listColumnFilterA.getColumnIndexFactored(i));
-                }
-                copiedKeyValueCounts = keyValueCounts.size() == 0 ? null : new IntList(keyValueCounts);
-            } catch (Throwable th) {
-                Misc.free(frames, th);
-                Misc.free(filter, th);
-                throw th;
+            final IntList partitionByColumnIndexes = new IntList(listColumnFilterA.size());
+            for (int i = 0, n = listColumnFilterA.size(); i < n; i++) {
+                partitionByColumnIndexes.add(listColumnFilterA.getColumnIndexFactored(i));
             }
+            final IntList copiedKeyValueCounts = keyValueCounts.size() == 0 ? null : new IntList(keyValueCounts);
+            frame.commitResources(mark);
             return new LatestByAllSymbolsFilteredRecordCursorFactory(configuration, metadata, frames, partitionByColumnIndexes,
                     copiedKeyValueCounts, filter, columnIndexes, columnSizeShifts);
         }
-        final RecordSink sink;
-        try {
-            sink = RecordSinkFactory.getInstance(configuration, asm, metadata, listColumnFilterA);
-        } catch (Throwable th) {
-            Misc.free(frames, th);
-            Misc.free(filter, th);
-            throw th;
-        }
+        final RecordSink sink = RecordSinkFactory.getInstance(configuration, asm, metadata, listColumnFilterA);
+        frame.commitResources(mark);
         return new LatestByAllFilteredRecordCursorFactory(configuration, metadata, frames,
                 sink, frame.keyTypes, filter, columnIndexes, columnSizeShifts);
     }
 
     /**
-     * Consumes frames, both key lists and the filter, including on failure.
+     * Builds LATEST BY over a list of keys over the frames, both key lists and the filter, which the frame owns from
+     * {@code mark} on until this hands them to the factory it builds.
      */
     private RecordCursorFactory generateLatestByKeyList(
+            GenerationFrame frame,
+            int mark,
             TableAccessInfo table,
             RecordMetadata metadata,
             PartitionFrameCursorFactory frames,
@@ -187,34 +180,20 @@ final class LatestByFactoryGenerator {
     ) {
         final ScanPlan.IndexRead indexRead = scan.getIndexRead();
         if (indexRead == ScanPlan.IndexRead.NONE) {
+            frame.commitResources(mark);
             return new LatestByDeferredListValuesFilteredRecordCursorFactory(configuration,
                     metadata, frames, keyIndex, keys, excludedKeys, filter, columnIndexes, columnSizeShifts);
         }
-        assert excludedKeys == null || excludedKeys.size() == 0;
-        if (excludedKeys != null) {
-            try {
-                Misc.freeObjList(excludedKeys);
-            } catch (Throwable th) {
-                Misc.free(frames, th);
-                Misc.free(filter, th);
-                Misc.freeObjList(keys, th);
-                throw th;
-            }
-        }
+        assert excludedKeys.size() == 0;
+        CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, excludedKeys));
         if (indexRead == ScanPlan.IndexRead.INDEX) {
+            frame.commitResources(mark);
             return new LatestByValuesIndexedFilteredRecordCursorFactory(configuration,
                     metadata, frames, keyIndex, keys, filter, columnIndexes, columnSizeShifts);
         }
         final int readerKeyIndex = columnIndexes.getQuick(keyIndex);
-        final int[] coveringMapping;
-        try {
-            coveringMapping = ScanFactoryGenerator.buildCoveringMapping(table, readerKeyIndex, columnIndexes);
-        } catch (Throwable th) {
-            Misc.free(frames, th);
-            Misc.free(filter, th);
-            Misc.freeObjList(keys, th);
-            throw th;
-        }
+        final int[] coveringMapping = ScanFactoryGenerator.buildCoveringMapping(table, readerKeyIndex, columnIndexes);
+        frame.commitResources(mark);
         final RecordCursorFactory backup = scan.hasCoveringBackup()
                 ? new LatestByValuesIndexedFilteredRecordCursorFactory(configuration, metadata,
                 frames, keyIndex, keys, filter, columnIndexes, columnSizeShifts)
@@ -223,26 +202,13 @@ final class LatestByFactoryGenerator {
                 coveringMapping, keys, true, filter, null, backup, scan.isCoveringBackupSuppressed());
     }
 
-    private RecordCursorFactory generateLatestByPrepared(GenerationFrame frame, RecordCursorFactory factory, int timestampIndex,
-                                                         LatestByPlan.Algorithm algorithm) {
-        final ArrayColumnTypes keyTypes = frame.keyTypes;
-        final RecordSink recordSink;
-        try {
-            recordSink = RecordSinkFactory.getInstance(configuration, asm, factory.getMetadata(), frame.listColumnFilterA);
-        } catch (Throwable th) {
-            Misc.free(factory, th);
-            throw th;
-        }
-        return algorithm == LatestByPlan.Algorithm.MATERIALIZED
-                ? new LatestByRecordCursorFactory(configuration, factory, recordSink, keyTypes, timestampIndex)
-                : new LatestByLightRecordCursorFactory(configuration, factory, recordSink, keyTypes, timestampIndex,
-                algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT);
-    }
-
     /**
-     * Consumes frames, key and filter, including on failure.
+     * Builds LATEST BY over a single key over the frames, the key and the filter, which the frame owns from
+     * {@code mark} on until this hands them to the factory it builds.
      */
     private RecordCursorFactory generateLatestBySingleKey(
+            GenerationFrame frame,
+            int mark,
             TableAccessInfo table,
             RecordMetadata metadata,
             PartitionFrameCursorFactory frames,
@@ -255,22 +221,17 @@ final class LatestByFactoryGenerator {
     ) {
         final ScanPlan.IndexRead indexRead = scan.getIndexRead();
         if (indexRead == ScanPlan.IndexRead.NONE) {
+            frame.commitResources(mark);
             return new LatestByValueDeferredFilteredRecordCursorFactory(configuration, metadata, frames,
                     keyIndex, key, filter, columnIndexes, columnSizeShifts);
         }
         if (indexRead == ScanPlan.IndexRead.INDEX) {
+            frame.commitResources(mark);
             return buildLatestByIndexScan(configuration, metadata, frames, keyIndex, key, filter, columnIndexes, columnSizeShifts);
         }
         final int readerKeyIndex = columnIndexes.getQuick(keyIndex);
-        final int[] coveringMapping;
-        try {
-            coveringMapping = ScanFactoryGenerator.buildCoveringMapping(table, readerKeyIndex, columnIndexes);
-        } catch (Throwable th) {
-            Misc.free(frames, th);
-            Misc.free(filter, th);
-            Misc.free(key, th);
-            throw th;
-        }
+        final int[] coveringMapping = ScanFactoryGenerator.buildCoveringMapping(table, readerKeyIndex, columnIndexes);
+        frame.commitResources(mark);
         final RecordCursorFactory backup = scan.hasCoveringBackup()
                 ? buildLatestByIndexScan(configuration, metadata, frames, keyIndex, key, filter, columnIndexes, columnSizeShifts)
                 : null;
@@ -285,10 +246,12 @@ final class LatestByFactoryGenerator {
         final LogicalPlan input = latest.getChild();
         // LATEST BY locates its timestamp by position; a declaration alone adds nothing.
         final RecordCursorFactory base = codeGenerator.generate(frame, PlanToFactoryRules.latestByBase(latest), executionContext);
-        final OutputSchema schema = input.getOutput();
-        final ArrayColumnTypes keyTypes = frame.keyTypes;
-        final ListColumnFilter listColumnFilterA = frame.listColumnFilterA;
+        final int mark = frame.markResources();
+        frame.own(base);
         try {
+            final OutputSchema schema = input.getOutput();
+            final ArrayColumnTypes keyTypes = frame.keyTypes;
+            final ListColumnFilter listColumnFilterA = frame.listColumnFilterA;
             final RecordMetadata metadata = base.getMetadata();
             keyTypes.clear();
             listColumnFilterA.clear();
@@ -297,19 +260,27 @@ final class LatestByFactoryGenerator {
                 keyTypes.add(metadata.getColumnType(index));
                 listColumnFilterA.add(index + 1);
             }
+            final RecordSink recordSink = RecordSinkFactory.getInstance(configuration, asm, metadata, listColumnFilterA);
+            final int timestampIndex = schema.getColumnIndexById(latest.getTimestampColumnId());
+            final LatestByPlan.Algorithm algorithm = latest.getAlgorithm();
+            frame.commitResources(mark);
+            return algorithm == LatestByPlan.Algorithm.MATERIALIZED
+                    ? new LatestByRecordCursorFactory(configuration, base, recordSink, keyTypes, timestampIndex)
+                    : new LatestByLightRecordCursorFactory(configuration, base, recordSink, keyTypes, timestampIndex,
+                    algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT);
         } catch (Throwable th) {
-            Misc.free(base, th);
+            frame.releaseResources(mark, th);
             throw th;
         }
-        return generateLatestByPrepared(frame, base, schema.getColumnIndexById(latest.getTimestampColumnId()), latest.getAlgorithm());
     }
 
     /**
-     * Consumes the frames, filter and key functions, including on failure; builds the LATEST BY access path the scan
-     * records.
+     * Builds the LATEST BY access path the scan records over the frames, the filter and the key functions, which the
+     * frame owns from {@code mark} on until this hands them to the factory it builds.
      */
     RecordCursorFactory generateLatestByScan(
             GenerationFrame frame,
+            int mark,
             ScanPlan scan,
             PartitionFrameCursorFactory frames,
             RecordMetadata queryMetadata,
@@ -322,76 +293,49 @@ final class LatestByFactoryGenerator {
             ObjList<Function> excludedKeys,
             SqlExecutionContext executionContext
     ) {
-        try {
-            tmpLongs.clear();
-            if (scan.getWithin() != null) {
-                PlanToFactoryRules.withinPrefixes(scan.getWithin(), scan.getOutput(), tmpLongs);
-            }
-            final ArrayColumnTypes keyTypes = frame.keyTypes;
-            final ListColumnFilter listColumnFilterA = frame.listColumnFilterA;
-            keyTypes.clear();
-            listColumnFilterA.clear();
-            for (int i = 0, n = keyColumnIds.size(); i < n; i++) {
-                final int index = scan.getOutput().getColumnIndexById(keyColumnIds.getQuick(i));
-                keyTypes.add(queryMetadata.getColumnType(index));
-                listColumnFilterA.add(index + 1);
-            }
-        } catch (Throwable th) {
-            Misc.free(frames, th);
-            Misc.free(filter, th);
-            Misc.freeObjList(keys, th);
-            Misc.freeObjList(excludedKeys, th);
-            throw th;
+        tmpLongs.clear();
+        if (scan.getWithin() != null) {
+            PlanToFactoryRules.withinPrefixes(scan.getWithin(), scan.getOutput(), tmpLongs);
+        }
+        final ArrayColumnTypes keyTypes = frame.keyTypes;
+        final ListColumnFilter listColumnFilterA = frame.listColumnFilterA;
+        keyTypes.clear();
+        listColumnFilterA.clear();
+        for (int i = 0, n = keyColumnIds.size(); i < n; i++) {
+            final int index = scan.getOutput().getColumnIndexById(keyColumnIds.getQuick(i));
+            keyTypes.add(queryMetadata.getColumnType(index));
+            listColumnFilterA.add(index + 1);
         }
         final int keyIndex = keyColumnIds.size() == 0 ? -1 : scan.getOutput().getColumnIndexById(keyColumnIds.getQuick(0));
         final ScanPlan.AccessPath accessPath = scan.getAccessPath();
         return switch (accessPath) {
             case LATEST_BY_VALUE -> {
-                assert keys != null && keys.size() == 1 && (excludedKeys == null || excludedKeys.size() == 0);
-                if (excludedKeys != null && excludedKeys.size() > 0) {
-                    final Throwable failure = Misc.freeObjListBestEffort(null, excludedKeys);
-                    if (failure != null) {
-                        Misc.free(frames, failure);
-                        Misc.free(filter, failure);
-                        Misc.freeObjList(keys, failure);
-                        CairoException.rethrowCleanupFailure(failure);
-                    }
-                }
-                yield generateLatestBySingleKey(table, queryMetadata, frames, keyIndex, keys.getQuick(0), filter,
+                assert keys.size() == 1 && excludedKeys.size() == 0;
+                CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, excludedKeys));
+                yield generateLatestBySingleKey(frame, mark, table, queryMetadata, frames, keyIndex, keys.getQuick(0), filter,
                         columnIndexes, columnSizeShifts, scan);
             }
-            case LATEST_BY_VALUES -> generateLatestByKeyList(table, queryMetadata, frames, keyIndex, keys, excludedKeys,
+            case LATEST_BY_VALUES -> generateLatestByKeyList(frame, mark, table, queryMetadata, frames, keyIndex, keys, excludedKeys,
                     filter, columnIndexes, columnSizeShifts, scan);
             case LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL, LATEST_BY_SYMBOLS, LATEST_BY_ALL -> {
-                assert (keys == null || keys.size() == 0) && (excludedKeys == null || excludedKeys.size() == 0);
-                if (keys != null && keys.size() > 0 || excludedKeys != null && excludedKeys.size() > 0) {
-                    Throwable failure = Misc.freeObjListBestEffort(null, keys);
-                    failure = Misc.freeObjListBestEffort(failure, excludedKeys);
-                    if (failure != null) {
-                        Misc.free(frames, failure);
-                        Misc.free(filter, failure);
-                        CairoException.rethrowCleanupFailure(failure);
-                    }
-                }
+                assert keys.size() == 0 && excludedKeys.size() == 0;
+                CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(Misc.freeObjListBestEffort(null, keys), excludedKeys));
                 yield switch (accessPath) {
-                    case LATEST_BY_ALL_INDEXED ->
-                            new LatestByAllIndexedRecordCursorFactory(executionContext.getCairoEngine(), configuration,
-                                    queryMetadata, frames, keyIndex, columnIndexes, columnSizeShifts, tmpLongs);
-                    case LATEST_BY_STATIC_SYMBOL -> new LatestByDeferredListValuesFilteredRecordCursorFactory(
-                            configuration, queryMetadata, frames, keyIndex, filter, columnIndexes, columnSizeShifts);
-                    default ->
-                            generateLatestByAll(frame, queryMetadata, frames, columnIndexes, columnSizeShifts, filter,
-                                    scan.getLatestKeyValueCounts(), accessPath == ScanPlan.AccessPath.LATEST_BY_SYMBOLS);
+                    case LATEST_BY_ALL_INDEXED -> {
+                        frame.commitResources(mark);
+                        yield new LatestByAllIndexedRecordCursorFactory(executionContext.getCairoEngine(), configuration,
+                                queryMetadata, frames, keyIndex, columnIndexes, columnSizeShifts, tmpLongs);
+                    }
+                    case LATEST_BY_STATIC_SYMBOL -> {
+                        frame.commitResources(mark);
+                        yield new LatestByDeferredListValuesFilteredRecordCursorFactory(
+                                configuration, queryMetadata, frames, keyIndex, filter, columnIndexes, columnSizeShifts);
+                    }
+                    default -> generateLatestByAll(frame, mark, queryMetadata, frames, columnIndexes, columnSizeShifts, filter,
+                            scan.getLatestKeyValueCounts(), accessPath == ScanPlan.AccessPath.LATEST_BY_SYMBOLS);
                 };
             }
-            default -> {
-                final IllegalStateException failure = new IllegalStateException("scan access path is not a LATEST BY scan");
-                Misc.free(frames, failure);
-                Misc.free(filter, failure);
-                Misc.freeObjList(keys, failure);
-                Misc.freeObjList(excludedKeys, failure);
-                throw failure;
-            }
+            default -> throw new IllegalStateException("scan access path is not a LATEST BY scan");
         };
     }
 }

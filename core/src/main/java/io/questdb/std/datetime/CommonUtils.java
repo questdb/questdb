@@ -297,7 +297,19 @@ public class CommonUtils {
      * lies beyond it.
      */
     public static long ceilWithStep(long value, long step) {
-        return value > Long.MAX_VALUE - step ? Long.MAX_VALUE : value + step;
+        return Numbers.saturatedAddNonNegative(step, value);
+    }
+
+    /**
+     * Returns the latest point at or before {@code value} of the grid {@code origin + k * width}, or of the grid
+     * {@code gridOrigin + k * width} for a NULL origin. A value below the origin floors to the origin. NULL when
+     * that point lies below the smallest non-NULL value.
+     */
+    public static long floorFromOrigin(long value, long width, long gridOrigin, long origin) {
+        if (origin == Numbers.LONG_NULL) {
+            return floorToGrid(value, width, gridOrigin);
+        }
+        return value < origin ? origin : floorToGrid(value, width, origin);
     }
 
     /**
@@ -586,6 +598,14 @@ public class CommonUtils {
 
     public static long nanosToMicros(long nanos) {
         return nanos == Numbers.LONG_NULL ? Numbers.LONG_NULL : nanos / 1000L;
+    }
+
+    /**
+     * Returns the origin of the floor grid that an offset from the epoch anchors: the offset itself, or
+     * {@link Numbers#LONG_NULL}, the calendar grid, for a zero offset.
+     */
+    public static long originFromOffset(long offset) {
+        return offset != 0 ? offset : Numbers.LONG_NULL;
     }
 
     public static void parseDigits(int assertRemainingIndex, int parseIntIndex, int digitCount, BytecodeAssembler asm, int localPos, int pHi, int pInputStr) {

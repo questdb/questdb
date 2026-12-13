@@ -51,6 +51,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.engine.window.WindowContextImpl;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -107,14 +108,8 @@ public class NthValueWindowFunctionFactoryHelper {
         final int framingMode = windowContext.getFramingMode();
         final long rowsLo = windowContext.getRowsLo();
         final long rowsHi = windowContext.getRowsHi();
-        if (framingMode == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        WindowContextImpl.validateRowsFrameWidth(framingMode, rowsLo, windowContext.getRowsLoKindPos(), rowsHi,
+                windowContext.getRowsHiKindPos());
 
         if (windowContext.isPartitioned()) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
@@ -131,7 +126,7 @@ public class NthValueWindowFunctionFactoryHelper {
                 return 0;
             }
             if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return BoundExpression.MULTI_PASS;
                 }
                 return 0;
@@ -139,9 +134,6 @@ public class NthValueWindowFunctionFactoryHelper {
         } else {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 if (windowContext.isWholePartitionFrame()) {
-                    return BoundExpression.MULTI_PASS;
-                }
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
                     return BoundExpression.MULTI_PASS;
                 }
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -154,7 +146,7 @@ public class NthValueWindowFunctionFactoryHelper {
                 return 0;
             }
             if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return BoundExpression.MULTI_PASS;
                 }
                 return 0;
@@ -225,16 +217,8 @@ public class NthValueWindowFunctionFactoryHelper {
                     Numbers.LONG_NULL
             );
         }
-        // ROWS frame bounds map to int-sized ring-buffer indices; RANGE uses time deltas
-        // (microseconds/nanoseconds) and only ever participates in long arithmetic.
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        WindowContextImpl.validateRowsFrameWidth(windowContext.getFramingMode(), rowsLo, windowContext.getRowsLoKindPos(),
+                rowsHi, windowContext.getRowsHiKindPos());
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -368,7 +352,7 @@ public class NthValueWindowFunctionFactoryHelper {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return currentRowConstructor.newFunction(args.get(0), n);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -457,9 +441,6 @@ public class NthValueWindowFunctionFactoryHelper {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 if (windowContext.isWholePartitionFrame()) {
                     return wholeResultSetConstructor.newFunction(args.get(0), n);
-                } // between unbounded preceding and unbounded following -- whole result set
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
-                    return wholeResultSetConstructor.newFunction(args.get(0), n);
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return unboundedRowsConstructor.newFunction(args.get(0), n);
@@ -482,7 +463,7 @@ public class NthValueWindowFunctionFactoryHelper {
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 // between unbounded preceding and unbounded following -- whole result set
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return wholeResultSetConstructor.newFunction(args.get(0), n);
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {

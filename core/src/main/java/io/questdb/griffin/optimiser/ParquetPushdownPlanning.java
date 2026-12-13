@@ -22,13 +22,12 @@
  *
  ******************************************************************************/
 
-
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.TemporalReading;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -53,6 +52,65 @@ import org.jetbrains.annotations.Nullable;
  */
 final class ParquetPushdownPlanning {
     private ParquetPushdownPlanning() {
+    }
+
+    /**
+     * Reports whether a null predicate over this column type may drive row group pruning.
+     * <p>
+     * Pruning is exact only where the parquet null bit and the SQL NULL denote the same rows.
+     * The parquet writer marks column-top rows - rows that predate the ADD COLUMN - with
+     * definition level 0, and decides every other row's null bit through its {@code Nullable}
+     * impl in {@code core/rust/qdbr/src/parquet_write/mod.rs}. Two type groups break the
+     * correspondence, in opposite directions:
+     * <ul>
+     * <li>BOOLEAN, BYTE and SHORT carry no null sentinel, so {@code EqBooleanFunctionFactory},
+     * {@code EqByteFunctionFactory} and {@code EqShortFunctionFactory} fold a null constant to
+     * {@code BooleanConstant.FALSE} and every stored row is non-null - a column-top row reads
+     * back as 0/false, a legitimate value. A row group built entirely from column-top rows
+     * reports {@code null_count == num_values}, which
+     * {@link io.questdb.griffin.engine.table.ParquetRowGroupFilter ParquetRowGroupFilter} would
+     * discard for IS NOT NULL even though every one of its rows matches. Neither direction may
+     * consult the file's null bit.</li>
+     * <li>CHAR, FLOAT and DOUBLE call more values NULL than the writer marks null, so parquet
+     * nulls are a strict subset of SQL NULLs. IS NOT NULL still prunes exactly - a row group
+     * with {@code null_count == num_values} holds only NULLs, so no row matches - but IS NULL
+     * does not: {@code null_count == 0} no longer implies the group holds no NULL. CHAR's null
+     * is {@code Numbers.CHAR_NULL} while the writer's {@code Nullable} impl for {@code u16}
+     * reports every stored value non-null; {@code Numbers.isNull(double)} masks
+     * {@code EXP_BIT_MASK} and {@code isNull(float)} tests {@code isInfinite}, so both count
+     * +/-Infinity as NULL, while the writer's impls for {@code f32}/{@code f64} test only
+     * {@code is_nan()} and {@code simd.rs} compares strictly greater than the infinity bits.
+     * A stored CHAR_NULL or infinity therefore reaches the file as a non-null value, and a row
+     * group of them reports {@code null_count == 0} while every row matches IS NULL.</li>
+     * </ul>
+     * Every other type's null detection - a {@code Nullable} impl for the fixed-size types, a
+     * length or key check for the variable-size ones, which do not implement that trait -
+     * recognises the same values SQL does, so both directions stay exact. That includes IPv4,
+     * whose in-band 0 the writer does map to a parquet null.
+     * <p>
+     * This gates on the column's <em>metadata</em> type; soundness also needs the file's stored
+     * type to agree, which {@code ParquetRowGroupFilter} enforces separately by dropping any
+     * condition whose parquet column type differs, before it reaches the null-op branch.
+     * <p>
+     * Relaxing either arm would recover no pruning, so the two {@code false} answers cost nothing.
+     * The native side declines the same skips independently: {@code writer_undercounts_nulls}
+     * refuses the {@code null_count == 0} skip for CHAR, FLOAT and DOUBLE, and
+     * {@code is_null_free_type} refuses the {@code null_count == num_values} skip for BOOLEAN, BYTE
+     * and SHORT, both in {@code parquet_read::row_groups} and its {@code parquet_metadata::skip}
+     * twin. A newly pushed condition would therefore prune nothing and merely mark pushdown active,
+     * which costs the page frame cursor its up-front {@code size()}. For BOOLEAN, BYTE and SHORT it
+     * would also reopen the {@code filter == null} alongside active pushdown state that
+     * {@code ParquetRowGroupPruningTest.testLimitOverConstantFoldedByteNullFilter} pins closed,
+     * because {@code b IS NOT NULL} folds to a constant TRUE the code generator drops. The
+     * remaining pair - IS NULL over those three - folds to a constant FALSE that
+     * {@code SqlCodeGenerator} replaces with an empty factory, so no scan runs there to prune.
+     */
+    static boolean isNullOpPushable(int columnType, int opType) {
+        return switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT -> false;
+            case ColumnType.CHAR, ColumnType.FLOAT, ColumnType.DOUBLE -> opType == PushdownFilterCondition.OP_IS_NOT_NULL;
+            default -> true;
+        };
     }
 
     /**
@@ -95,7 +153,7 @@ final class ParquetPushdownPlanning {
         } else if (call.isOr()) {
             final int valueMark = target.valueMark();
             final int columnId = collectOrValues(call, input, sourceIndexes, -1, target);
-            commit(target, columnId, PushdownFilterExtractor.OP_EQ, TemporalReading.EXACT, false, valueMark, input);
+            commit(target, columnId, PushdownFilterCondition.OP_EQ, TemporalReading.EXACT, false, valueMark, input);
         } else if (call.isMembershipTest() && call.getArgumentCount() >= 2) {
             final int columnId = columnId(call.argumentAt(0), input, sourceIndexes);
             if (columnId >= 0) {
@@ -107,7 +165,7 @@ final class ParquetPushdownPlanning {
                 final int valueMark = target.valueMark();
                 target.addValue(call.argumentAt(1));
                 target.addValue(call.argumentAt(2));
-                commit(target, columnId, PushdownFilterExtractor.OP_BETWEEN, call.getOverload().getFactory().getTemporalReading(1),
+                commit(target, columnId, PushdownFilterCondition.OP_BETWEEN, call.getOverload().getFactory().getTemporalReading(1),
                         false, valueMark, input);
             }
         } else if (call.getArgumentCount() == 2) {
@@ -125,7 +183,7 @@ final class ParquetPushdownPlanning {
     private static void collectComparison(FunctionExpression call, boolean isNegated, OutputSchema input, @Nullable IntList sourceIndexes,
                                           ParquetPushdown target) {
         final int operation = operation(call.getName());
-        if (operation == PushdownFilterExtractor.OP_UNSUPPORTED || isNegated && complement(operation) == PushdownFilterExtractor.OP_UNSUPPORTED) {
+        if (operation == PushdownFilterCondition.OP_UNSUPPORTED || isNegated && complement(operation) == PushdownFilterCondition.OP_UNSUPPORTED) {
             return;
         }
         int columnId = columnId(call.argumentAt(0), input, sourceIndexes);
@@ -152,13 +210,13 @@ final class ParquetPushdownPlanning {
                 target.addValue(value);
                 commit(target, columnId, complement(effective), reading, true, valueMark, input);
             }
-        } else if (operation == PushdownFilterExtractor.OP_IS_NOT_NULL) {
-            if (isNull(value) && PushdownFilterExtractor.isNullOpPushable(type, PushdownFilterExtractor.OP_IS_NOT_NULL)) {
-                commit(target, columnId, PushdownFilterExtractor.OP_IS_NOT_NULL, reading, false, valueMark, input);
+        } else if (operation == PushdownFilterCondition.OP_IS_NOT_NULL) {
+            if (isNull(value) && isNullOpPushable(type, PushdownFilterCondition.OP_IS_NOT_NULL)) {
+                commit(target, columnId, PushdownFilterCondition.OP_IS_NOT_NULL, reading, false, valueMark, input);
             }
-        } else if (operation == PushdownFilterExtractor.OP_EQ && isNull(value)) {
-            if (PushdownFilterExtractor.isNullOpPushable(type, PushdownFilterExtractor.OP_IS_NULL)) {
-                commit(target, columnId, PushdownFilterExtractor.OP_IS_NULL, reading, false, valueMark, input);
+        } else if (operation == PushdownFilterCondition.OP_EQ && isNull(value)) {
+            if (isNullOpPushable(type, PushdownFilterCondition.OP_IS_NULL)) {
+                commit(target, columnId, PushdownFilterCondition.OP_IS_NULL, reading, false, valueMark, input);
             }
         } else {
             target.addValue(value);
@@ -195,7 +253,7 @@ final class ParquetPushdownPlanning {
         for (int i = 1; i < count; i++) {
             target.addValue(call.argumentAt(i));
         }
-        commit(target, columnId, PushdownFilterExtractor.OP_EQ, TemporalReading.EXACT, false, valueMark, input);
+        commit(target, columnId, PushdownFilterCondition.OP_EQ, TemporalReading.EXACT, false, valueMark, input);
     }
 
     /**
@@ -245,15 +303,15 @@ final class ParquetPushdownPlanning {
         }
         if (isNullSearched) {
             if (lo > hi) {
-                assert PushdownFilterExtractor.isNullOpPushable(type, PushdownFilterExtractor.OP_IS_NULL) : "temporal NULL not pushable";
-                target.addCondition(columnId, PushdownFilterExtractor.OP_IS_NULL, TemporalReading.EXACT, false, target.valueMark());
+                assert isNullOpPushable(type, PushdownFilterCondition.OP_IS_NULL) : "temporal NULL not pushable";
+                target.addCondition(columnId, PushdownFilterCondition.OP_IS_NULL, TemporalReading.EXACT, false, target.valueMark());
             }
             return;
         }
         if (lo > hi) {
             return;
         }
-        target.addRangeCondition(columnId, PushdownFilterExtractor.OP_BETWEEN, TemporalReading.SYMMETRIC, lo, hi);
+        target.addRangeCondition(columnId, PushdownFilterCondition.OP_BETWEEN, TemporalReading.SYMMETRIC, lo, hi);
     }
 
     /**
@@ -328,20 +386,20 @@ final class ParquetPushdownPlanning {
 
     private static int complement(int operation) {
         return switch (operation) {
-            case PushdownFilterExtractor.OP_LT -> PushdownFilterExtractor.OP_GE;
-            case PushdownFilterExtractor.OP_LE -> PushdownFilterExtractor.OP_GT;
-            case PushdownFilterExtractor.OP_GT -> PushdownFilterExtractor.OP_LE;
-            case PushdownFilterExtractor.OP_GE -> PushdownFilterExtractor.OP_LT;
-            default -> PushdownFilterExtractor.OP_UNSUPPORTED;
+            case PushdownFilterCondition.OP_LT -> PushdownFilterCondition.OP_GE;
+            case PushdownFilterCondition.OP_LE -> PushdownFilterCondition.OP_GT;
+            case PushdownFilterCondition.OP_GT -> PushdownFilterCondition.OP_LE;
+            case PushdownFilterCondition.OP_GE -> PushdownFilterCondition.OP_LT;
+            default -> PushdownFilterCondition.OP_UNSUPPORTED;
         };
     }
 
     private static int flip(int operation) {
         return switch (operation) {
-            case PushdownFilterExtractor.OP_LT -> PushdownFilterExtractor.OP_GT;
-            case PushdownFilterExtractor.OP_LE -> PushdownFilterExtractor.OP_GE;
-            case PushdownFilterExtractor.OP_GT -> PushdownFilterExtractor.OP_LT;
-            case PushdownFilterExtractor.OP_GE -> PushdownFilterExtractor.OP_LE;
+            case PushdownFilterCondition.OP_LT -> PushdownFilterCondition.OP_GT;
+            case PushdownFilterCondition.OP_LE -> PushdownFilterCondition.OP_GE;
+            case PushdownFilterCondition.OP_GT -> PushdownFilterCondition.OP_LT;
+            case PushdownFilterCondition.OP_GE -> PushdownFilterCondition.OP_LE;
             default -> operation;
         };
     }
@@ -357,18 +415,18 @@ final class ParquetPushdownPlanning {
     private static boolean isUnrescalableDecimal(int columnType, BoundExpression value) {
         final int valueType = value.getDataType();
         return ColumnType.isDecimal(columnType) && ColumnType.isDecimal(valueType)
-                && !PushdownFilterExtractor.isSameDecimalStorage(columnType, valueType) && !value.isConstant();
+                && !PushdownFilterCondition.isSameDecimalStorage(columnType, valueType) && !value.isConstant();
     }
 
     private static int operation(String name) {
         return switch (name) {
-            case "=" -> PushdownFilterExtractor.OP_EQ;
-            case "<" -> PushdownFilterExtractor.OP_LT;
-            case "<=" -> PushdownFilterExtractor.OP_LE;
-            case ">" -> PushdownFilterExtractor.OP_GT;
-            case ">=" -> PushdownFilterExtractor.OP_GE;
-            case "!=", "<>" -> PushdownFilterExtractor.OP_IS_NOT_NULL;
-            default -> PushdownFilterExtractor.OP_UNSUPPORTED;
+            case "=" -> PushdownFilterCondition.OP_EQ;
+            case "<" -> PushdownFilterCondition.OP_LT;
+            case "<=" -> PushdownFilterCondition.OP_LE;
+            case ">" -> PushdownFilterCondition.OP_GT;
+            case ">=" -> PushdownFilterCondition.OP_GE;
+            case "!=", "<>" -> PushdownFilterCondition.OP_IS_NOT_NULL;
+            default -> PushdownFilterCondition.OP_UNSUPPORTED;
         };
     }
 }

@@ -93,6 +93,29 @@ public class IntHashSetTest {
     }
 
     @Test
+    public void testClearAfterRemovingEveryKey() {
+        final IntHashSet set = new IntHashSet();
+        Assert.assertTrue(set.excludes(0));
+        for (int i = 0; i < 100; i++) {
+            Assert.assertTrue(set.add(i));
+        }
+        for (int i = 0; i < 100; i++) {
+            Assert.assertTrue(set.remove(i) > -1);
+        }
+        set.clear();
+        Assert.assertEquals(0, set.size());
+        for (int i = 0; i < 100; i++) {
+            Assert.assertTrue(set.excludes(i));
+        }
+        Assert.assertTrue(set.add(7));
+        Assert.assertEquals(1, set.size());
+        Assert.assertEquals(7, set.get(0));
+        set.clear();
+        Assert.assertEquals(0, set.size());
+        Assert.assertTrue(set.excludes(7));
+    }
+
+    @Test
     public void testRemove() {
         Rnd rnd = new Rnd();
         IntHashSet set = new IntHashSet();

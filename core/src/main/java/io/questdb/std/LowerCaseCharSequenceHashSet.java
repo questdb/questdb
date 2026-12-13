@@ -24,7 +24,7 @@
 
 package io.questdb.std;
 
-public class LowerCaseCharSequenceHashSet extends AbstractLowerCaseCharSequenceHashSet {
+public class LowerCaseCharSequenceHashSet extends AbstractLowerCaseCharSequenceHashSet implements Trimmable {
     private static final int MIN_INITIAL_CAPACITY = 16;
 
     public LowerCaseCharSequenceHashSet() {
@@ -63,18 +63,6 @@ public class LowerCaseCharSequenceHashSet extends AbstractLowerCaseCharSequenceH
         }
     }
 
-    /**
-     * Empties the set, and gives it back its initial capacity when it has room for more than
-     * {@code maxRetainedCapacity} keys, so that a set one large use grew does not keep that memory.
-     */
-    public void clearAndTrim(int maxRetainedCapacity) {
-        if (capacity > maxRetainedCapacity) {
-            restoreInitialCapacity();
-        } else {
-            clear();
-        }
-    }
-
     // returns the first non-null key, in arbitrary order
     public CharSequence getAny() {
         for (int i = 0, n = keys.length; i < n; i++) {
@@ -87,6 +75,11 @@ public class LowerCaseCharSequenceHashSet extends AbstractLowerCaseCharSequenceH
 
     public CharSequence keyAt(int index) {
         return keys[-index - 1];
+    }
+
+    @Override
+    public void restoreInitialCapacity() {
+        restoreInitialKeys();
     }
 
     private void rehash() {

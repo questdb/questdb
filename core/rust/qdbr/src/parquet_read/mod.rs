@@ -1896,7 +1896,7 @@ mod tests {
         // the one read_parquet() takes. Its twin in parquet_metadata::skip, which a CONVERT
         // PARTITION TO PARQUET table reads, carries its own guard coverage in
         // parquet_metadata::skip::tests::no_skip_is_not_null_over_column_top_of_null_free_type.
-        // PushdownFilterExtractor.isNullOpPushable refuses a null op for these three types, so no
+        // ParquetPushdownPlanning.isNullOpPushable refuses a null op for these three types, so no
         // SQL query reaches the guard - see its doc comment for why opening that gate would recover
         // nothing.
         let data: Vec<i64> = vec![];

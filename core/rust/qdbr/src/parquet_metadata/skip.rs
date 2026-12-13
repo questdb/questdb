@@ -716,7 +716,7 @@ mod tests {
         // null_count == num_values, yet those rows decode back as 0/false and `IS NOT NULL` is a
         // constant TRUE over them. See ParquetDecoder::is_null_free_type.
         //
-        // This test is the guard's only coverage on this arm. PushdownFilterExtractor
+        // This test is the guard's only coverage on this arm. ParquetPushdownPlanning
         // .isNullOpPushable refuses IS NOT NULL for these three types, so no SQL query reaches it.
         let (parquet_meta, fo) = build_long_parquet_meta(&[(100, 100, 0, 0, true)])?;
         let reader = ParquetMetaReader::from_file_size(&parquet_meta, fo)?;

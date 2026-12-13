@@ -116,7 +116,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                 return 0;
             }
             if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return ignoreNulls ? BoundExpression.MULTI_PASS : 0;
                 }
                 return 0;
@@ -136,7 +136,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                 return 0;
             }
             if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && (rowsHi == 0 || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame() || rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return ignoreNulls ? BoundExpression.MULTI_PASS : 0;
                 }
                 return 0;
@@ -349,7 +349,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return currentRowConstructor.newFunction(args.get(0), true);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = null;
                     try {
                         map = MapFactory.createUnorderedMap(
@@ -432,7 +432,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 // between unbounded preceding and [current row | unbounded following]
-                if (rowsLo == Long.MIN_VALUE && (rowsHi == 0 || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame() || rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return notNullWholeResultSetConstructor.newFunction(args.get(0));
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {
@@ -601,7 +601,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return currentRowConstructor.newFunction(args.get(0), false);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = null;
                     try {
                         map = MapFactory.createUnorderedMap(
@@ -684,7 +684,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 // between unbounded preceding and [current row | unbounded following]
-                if (rowsLo == Long.MIN_VALUE && (rowsHi == 0 || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame() || rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return wholeResultSetConstructor.newFunction(args.get(0));
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {

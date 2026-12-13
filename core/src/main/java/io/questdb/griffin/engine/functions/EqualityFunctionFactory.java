@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.engine.functions;
 
-import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
@@ -33,15 +32,13 @@ import io.questdb.std.Transient;
 
 /**
  * Declared by a factory of a comparison for equality of two arguments under which NULL equals NULL and no other value,
- * see {@link NullValue#equality}: the call is true when both arguments are NULL and false when exactly one is. A
- * factory that reads both arguments as another type names it, see {@link #getComparedType()} and
- * {@link NullValue#equalityAs}.
+ * see {@link NullValue#equality(ObjList, IntList, short)}: the call is true when both arguments are NULL and false when
+ * exactly one is. A factory that reads both arguments as another type names it, see {@link #getComparedType()}.
  */
 public interface EqualityFunctionFactory extends ComparisonFunctionFactory {
 
     @Override
     default int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        final short type = getComparedType();
-        return type == ColumnType.UNDEFINED ? NullValue.equality(argValues) : NullValue.equalityAs(args, argValues, type);
+        return NullValue.equality(args, argValues, getComparedType());
     }
 }

@@ -132,14 +132,14 @@ public final class FunctionInstantiator implements Mutable {
 
     /**
      * Configures the window context of {@code executionContext} for a function of the window {@code spec}, whose rows
-     * arrive in {@code scanDirection}: the partition keys of {@code keyTypes}, which {@code partitionRecord} computes
-     * and {@code partitionSink} copies, null without keys, then the order and frame of the window, over an input whose
-     * designated timestamp is column {@code timestampIndex} of {@code timestampType}.
+     * arrive in {@code scanDirection}: the partitioning and order of the spec, the partition keys of {@code keyTypes},
+     * which {@code partitionRecord} computes and {@code partitionSink} copies, both null when binding or without keys,
+     * then the frame of the window, over an input whose designated timestamp is column {@code timestampIndex} of
+     * {@code timestampType}.
      */
     public static void configureWindowContext(
             SqlExecutionContext executionContext,
             WindowSpec spec,
-            boolean isPartitioned,
             @Nullable VirtualRecord partitionRecord,
             @Nullable RecordSink partitionSink,
             @Transient ColumnTypes keyTypes,
@@ -147,6 +147,7 @@ public final class FunctionInstantiator implements Mutable {
             int timestampIndex,
             int timestampType
     ) throws SqlException {
+        final boolean isPartitioned = spec.getPartitionBy().size() > 0;
         final boolean isOrdered = spec.getOrderByColumnIds().size() > 0;
         executionContext.configureWindowContext(isPartitioned, partitionRecord, partitionSink, keyTypes, isOrdered, scanDirection,
                 isOrdered ? spec.getOrderByPositions().getQuick(0) : -1, spec.getFramingMode(),
@@ -724,7 +725,7 @@ public final class FunctionInstantiator implements Mutable {
                 }
                 // Optimiser-built calls may record a weaker stability than the built function proves; the bound
                 // flags stay the conservative ones optimisations relied on. The function does not report the binding's
-                // designated timestamp and ordered input flags, nor the vector implementation its factory declares, and
+                // designated timestamp and ordered input flags, nor the vector implementation the binder records, and
                 // static symbol table capability follows the final input metadata (verified against generated factories
                 // by SqlCodeGenerator.physicalPropertyMismatch).
                 final int ignored = BoundExpression.DESIGNATED_TIMESTAMP

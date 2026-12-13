@@ -224,7 +224,7 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new SumOverCurrentRowFunction(args.get(0));
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -309,7 +309,7 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 else if (rowsLo == 0 && rowsHi == 0) {
                     return new SumOverCurrentRowFunction(args.get(0));
                 } // whole result set
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     return new SumOverWholeResultSetFunction(args.get(0));
                 } // between [unbounded | x] preceding and [x preceding | current row]
                 else {

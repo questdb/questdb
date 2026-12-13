@@ -55,6 +55,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.Trimmable;
 import io.questdb.std.datetime.microtime.Micros;
 import org.jetbrains.annotations.Nullable;
 
@@ -100,7 +101,7 @@ public final class IntervalExtractor implements Mutable {
         isBoundSpeculationAllowed = false;
         timestampType = 0;
         identityColumn.clear();
-        points.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        points.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         Throwable failure = Misc.clearBestEffort(null, offsetIntervals);
         failure = Misc.clearBestEffort(failure, intervals);
         failure = Misc.clearBestEffort(failure, analysis);

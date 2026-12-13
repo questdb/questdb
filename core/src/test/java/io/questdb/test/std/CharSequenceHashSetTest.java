@@ -69,6 +69,19 @@ public class CharSequenceHashSetTest {
     }
 
     @Test
+    public void testClearOnlyNull() {
+        final CharSequenceHashSet set = new CharSequenceHashSet();
+        Assert.assertTrue(set.addNull());
+        Assert.assertEquals(1, set.size());
+        set.clear();
+        Assert.assertEquals(0, set.size());
+        Assert.assertEquals(0, set.getList().size());
+        Assert.assertTrue(set.excludes(null));
+        Assert.assertTrue(set.addNull());
+        Assert.assertEquals(1, set.size());
+    }
+
+    @Test
     public void testNullBeforeRehash() {
         for (int nullPosition : new int[]{0, 15, 16}) {
             for (int mode = 0; mode < 2; mode++) {

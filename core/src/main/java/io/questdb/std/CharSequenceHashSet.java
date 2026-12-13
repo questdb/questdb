@@ -32,7 +32,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.Arrays;
 
-public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements Sinkable {
+public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements Sinkable, Trimmable {
     private static final int MIN_INITIAL_CAPACITY = 16;
     private final ObjList<CharSequence> list;
     private boolean hasNull = false;
@@ -142,21 +142,11 @@ public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements 
 
     @Override
     public final void clear() {
-        free = capacity;
-        Arrays.fill(keys, null);
-        list.clear();
-        hasNull = false;
-    }
-
-    /**
-     * Empties the set, and gives it back its initial capacity when it has room for more than
-     * {@code maxRetainedCapacity} keys, so that a set one large use grew does not keep that memory.
-     */
-    public void clearAndTrim(int maxRetainedCapacity) {
-        if (capacity > maxRetainedCapacity) {
-            restoreInitialCapacity();
-        } else {
-            clear();
+        if (free != capacity) {
+            Arrays.fill(keys, null);
+            free = capacity;
+            list.clear();
+            hasNull = false;
         }
     }
 
@@ -223,6 +213,13 @@ public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements 
     }
 
     @Override
+    public void restoreInitialCapacity() {
+        restoreInitialKeys();
+        list.restoreInitialCapacity();
+        hasNull = false;
+    }
+
+    @Override
     public void toSink(@NotNull CharSink<?> sink) {
         sink.put(list);
     }
@@ -257,11 +254,5 @@ public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements 
     protected void move(int from, int to) {
         keys[to] = keys[from];
         erase(from);
-    }
-
-    @Override
-    protected void restoreInitialCapacity() {
-        super.restoreInitialCapacity();
-        list.restoreInitialCapacity();
     }
 }

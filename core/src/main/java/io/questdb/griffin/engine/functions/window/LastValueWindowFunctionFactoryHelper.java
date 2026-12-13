@@ -123,7 +123,7 @@ public class LastValueWindowFunctionFactoryHelper {
             return 0;
         }
         if (framingMode == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+            if (windowContext.isWholePartitionFrame()) {
                 return BoundExpression.MULTI_PASS;
             }
             return 0;
@@ -328,7 +328,7 @@ public class LastValueWindowFunctionFactoryHelper {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return notNullCurrentRowConstructor.newFunction(args.get(0));
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = null;
                     try {
                         map = MapFactory.createUnorderedMap(
@@ -414,7 +414,7 @@ public class LastValueWindowFunctionFactoryHelper {
                 else if (rowsLo == 0 && rowsHi == 0) {
                     return notNullCurrentRowConstructor.newFunction(args.get(0));
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     return notNullWholeResultSetConstructor.newFunction(args.get(0));
                 } // between [unbounded | x] preceding and [y preceding | current row]
                 else {
@@ -544,7 +544,7 @@ public class LastValueWindowFunctionFactoryHelper {
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 // whole partition
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = null;
                     try {
                         map = MapFactory.createUnorderedMap(
@@ -639,7 +639,7 @@ public class LastValueWindowFunctionFactoryHelper {
                     );
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return wholeResultSetConstructor.newFunction(args.get(0));
                 } else if (rowsHi == 0) {
                     return includeCurrentConstructor.newFunction(rowsLo, false, args.get(0));

@@ -163,7 +163,24 @@ final class CorrelatedChainRewriter {
         }
     }
 
-    private void prependPartitions(WindowSpec spec, OutputSchema input, int base, int position) {
+    /**
+     * Partitions each window of the plan by the mapped columns, ahead of its own keys, and binds each call whose window
+     * gains a key again under the window it ends up with, see {@link OptimiserContext#rebindWindow}.
+     */
+    private void partitionByMappedColumns(WindowPlan window, OutputSchema input, int base) throws SqlException {
+        final ObjList<FunctionExpression> functions = window.getFunctions();
+        for (int i = 0, n = window.getSpecs().size(); i < n; i++) {
+            final WindowSpec spec = window.getSpecs().getQuick(i);
+            if (prependPartitions(spec, input, base, window.getPosition()) > 0) {
+                functions.setQuick(i, context.rebindWindow(functions.getQuick(i), spec, input));
+            }
+        }
+    }
+
+    /**
+     * Inserts the mapped columns the window does not partition by ahead of its keys; returns how many it inserted.
+     */
+    private int prependPartitions(WindowSpec spec, OutputSchema input, int base, int position) {
         final ObjList<BoundExpression> partitionBy = spec.getPartitionBy();
         int inserted = 0;
         for (int k = base, n = mapping.mark(); k < n; k++) {
@@ -176,6 +193,7 @@ final class CorrelatedChainRewriter {
                 partitionBy.insert(inserted++, 1, context.column(input, columnId, position));
             }
         }
+        return inserted;
     }
 
     /**
@@ -272,9 +290,7 @@ final class CorrelatedChainRewriter {
             }
             case WindowPlan window -> {
                 if (isCorrelated) {
-                    for (int s = 0, n = window.getSpecs().size(); s < n; s++) {
-                        prependPartitions(window.getSpecs().getQuick(s), input.getOutput(), base, window.getPosition());
-                    }
+                    partitionByMappedColumns(window, input.getOutput(), base);
                 }
                 ctx.realign(window);
                 yield window;

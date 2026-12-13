@@ -54,7 +54,6 @@ import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
-import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -272,6 +271,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
+     * The metadata of a factory that outputs the columns of the output schema and designates its timestamp. It names
+     * the columns as {@link #selectPaired} does, without the quotes that protect an alias, see
+     * {@link SqlUtil#toColumnName}.
+     */
+    public static GenericRecordMetadata outputMetadata(OutputSchema output) {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            metadata.add(new TableColumnMetadata(SqlUtil.toColumnName(output.getColumnName(i)), output.getColumnType(i),
+                    IndexType.NONE, 0, output.isSymbolTableStatic(i), null));
+        }
+        metadata.setTimestampIndex(output.getTimestampIndex());
+        return metadata;
+    }
+
+    /**
      * Consumes the generated query factory, or null for a statement without a query.
      */
     public RecordCursorFactory generateExplain(ExecutionModel model, @Nullable RecordCursorFactory factory, int format) {
@@ -368,25 +382,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     public void setEnableJitNullChecks(boolean value) {
         filterGenerator.setEnableJitNullChecks(value);
-    }
-
-    /**
-     * A factory of no rows with the read's output columns, for a source read of a source the generator freed.
-     */
-    private static RecordCursorFactory emptyRead(OutputSchema output) {
-        final GenericRecordMetadata metadata = new GenericRecordMetadata();
-        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-            final int type = output.getColumnType(i);
-            metadata.add(new TableColumnMetadata(
-                    SqlUtil.toColumnName(output.getColumnName(i)),
-                    type,
-                    IndexType.NONE,
-                    0,
-                    output.isSymbolTableStatic(i),
-                    null
-            ));
-        }
-        return new EmptyTableRecordCursorFactory(metadata);
     }
 
     /**
@@ -620,7 +615,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 throw new IllegalStateException("source read precedes its source");
             }
             if (frame.isFreed(entry)) {
-                return emptyRead(read.getOutput());
+                return new EmptyTableRecordCursorFactory(outputMetadata(read.getOutput()));
             }
             base = frame.shareSourceCursor(entry, read.getSource().getBindingAlias());
         }
@@ -668,8 +663,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
                 }
                 return filterGenerator.generate(frame, residual, input.getOutput(), base, predicate, placementLo,
-                        executionContext, LogicalPlans.hasUpdateScan(filter.getChild()), filter.getAlgorithm(),
-                        filter.isJitEligible(), filter.getLimitCount(), false);
+                        executionContext, filter.getAlgorithm(), filter.isJitEligible(), filter.getLimitCount(), false);
             }
             case ProjectPlan project -> {
                 return projectionGenerator.generateProjection(frame, project, base, executionContext);
@@ -689,16 +683,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 throw failure;
             }
         }
-    }
-
-    static RecordCursorFactory clearAfter(Mutable state, RecordCursorFactory factory) {
-        try {
-            state.clear();
-        } catch (Throwable th) {
-            Misc.free(factory, th);
-            throw th;
-        }
-        return factory;
     }
 
     static <T extends RecordCursorFactory> T closeAfter(Closeable resource, T factory) {
@@ -804,8 +788,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             leaf = generate(frame, input, executionContext);
             try {
                 final Function function = functionInstantiator.instantiate(predicate, input.getOutput(), leaf.getMetadata(), executionContext);
-                target.of(predicate, input.getOutput(), function, FilterFactoryGenerator.verifyJitEligibility(filter.isJitEligible(),
-                        filter.getAlgorithm().isParallel(), LogicalPlans.hasUpdateScan(filter.getChild()), executionContext));
+                target.of(predicate, input.getOutput(), function, filter.isJitEligible());
                 if (input instanceof FunctionSourcePlan source) {
                     scanGenerator.configurePushdown(source, leaf, predicate, executionContext);
                 }

@@ -24,26 +24,20 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.GenericRecordMetadata;
-import io.questdb.cairo.IndexType;
-import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.codegen.SqlCodeGenerator;
 import io.questdb.griffin.plan.logical.OutputSchema;
-import io.questdb.std.Chars;
 
 /**
  * The sub-query of a worker clone of a sub-query consumer: it describes the output the sub-query bound to and opens no
  * cursor, since the clone inherits its owner's sub-query value.
  */
 final class SubqueryOutputFactory implements RecordCursorFactory {
-    private final GenericRecordMetadata metadata = new GenericRecordMetadata();
+    private final GenericRecordMetadata metadata;
 
     SubqueryOutputFactory(OutputSchema output) {
-        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-            metadata.add(new TableColumnMetadata(Chars.toString(output.getColumnName(i)), output.getColumnType(i),
-                    IndexType.NONE, 0, output.isSymbolTableStatic(i), null));
-        }
-        metadata.setTimestampIndex(output.getTimestampIndex());
+        this.metadata = SqlCodeGenerator.outputMetadata(output);
     }
 
     @Override

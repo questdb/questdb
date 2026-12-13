@@ -35,6 +35,7 @@ import io.questdb.griffin.NonDeterministicCalls;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.window.WindowContextImpl;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
@@ -109,28 +110,6 @@ final class WindowBinder implements Mutable {
             signatureSink.putAscii(';');
         }
         return signatureSink.toString();
-    }
-
-    /**
-     * Rejects the frame bounds the frame encoding cannot carry. A frame end of Long.MAX_VALUE FOLLOWING would read as
-     * UNBOUNDED FOLLOWING, which no other number FOLLOWING at the frame's end compiles to. A ROWS frame sizes its row
-     * buffers in int, so it takes no width above Integer.MAX_VALUE, bar Long.MAX_VALUE PRECEDING at its start, which
-     * reaches past every row as UNBOUNDED PRECEDING does.
-     */
-    private static void validateFrameBoundValues(WindowExpression syntax, long rowsLo, long rowsHi) throws SqlException {
-        if (syntax.getRowsHiExpr() != null && syntax.getRowsHiKind() == WindowExpression.FOLLOWING && rowsHi == Long.MAX_VALUE) {
-            throw SqlException.$(syntax.getRowsHiKindPos(), "frame end supports _number_ PRECEDING and CURRENT ROW only");
-        }
-        if (syntax.getFramingMode() != WindowExpression.FRAMING_ROWS) {
-            return;
-        }
-        if (syntax.getRowsLoExpr() != null && syntax.getRowsLoKind() == WindowExpression.PRECEDING
-                && rowsLo > Integer.MAX_VALUE && rowsLo != Long.MAX_VALUE) {
-            throw SqlException.$(syntax.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-        }
-        if (syntax.getRowsHiExpr() != null && syntax.getRowsHiKind() == WindowExpression.PRECEDING && rowsHi > Integer.MAX_VALUE) {
-            throw SqlException.$(syntax.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-        }
     }
 
     private static void validateWindowNesting(ExpressionNode expression, int depth) throws SqlException {
@@ -358,24 +337,7 @@ final class WindowBinder implements Mutable {
     private FunctionExpression bindWindowFunction(ExpressionNode expression, WindowSpec spec, OutputSchema input, OutputSchema bindingScope,
                                                   QueryModel source, SqlExecutionContext executionContext) throws SqlException {
         try {
-            final ArrayColumnTypes keyTypes = ctx.scope().window().keyTypes;
-            keyTypes.clear();
-            for (int i = 0, n = spec.getPartitionBy().size(); i < n; i++) {
-                final BoundExpression partition = spec.getPartitionBy().getQuick(i);
-                if (!LogicalPlans.hasOuterColumn(partition)) {
-                    keyTypes.add(partition.getDataType());
-                }
-            }
-            final boolean isPartitioned = keyTypes.getColumnCount() > 0;
-            final boolean isTimestampOrdered = spec.getOrderByColumnIds().size() == 1
-                    && spec.getOrderByColumnIds().getQuick(0) == input.getTimestampColumnId();
-            final int direction = isTimestampOrdered
-                    ? spec.getOrderByDirections().getQuick(0) == SortDirection.ASCENDING ? RecordCursorFactory.SCAN_DIRECTION_FORWARD : RecordCursorFactory.SCAN_DIRECTION_BACKWARD
-                    : RecordCursorFactory.SCAN_DIRECTION_OTHER;
-            final int timestampIndex = input.getTimestampIndex();
-            FunctionInstantiator.configureWindowContext(executionContext, spec, isPartitioned, null, null, keyTypes,
-                    direction, timestampIndex,
-                    timestampIndex < 0 ? ColumnType.UNDEFINED : input.getColumnType(timestampIndex));
+            configureWindowContext(executionContext, spec, input, ctx.scope().window().keyTypes);
             return ctx.functionBinder.bindWindow(expression, bindingScope, sourceAlias(source), executionContext);
         } finally {
             executionContext.clearWindowContext();
@@ -1160,6 +1122,31 @@ final class WindowBinder implements Mutable {
         return index < 0 ? -1 : ctx.scope().window().columnIds.getQuick(index);
     }
 
+    /**
+     * Configures the window context of {@code executionContext} to bind a call of the window {@code spec} over
+     * {@code input}: the window partitions by every key of the spec, whose types {@code keyTypes} receives, and its rows
+     * arrive in the order of the designated timestamp of the input when it orders by that column alone.
+     */
+    static void configureWindowContext(
+            SqlExecutionContext executionContext,
+            WindowSpec spec,
+            OutputSchema input,
+            ArrayColumnTypes keyTypes
+    ) throws SqlException {
+        keyTypes.clear();
+        for (int i = 0, n = spec.getPartitionBy().size(); i < n; i++) {
+            keyTypes.add(spec.getPartitionBy().getQuick(i).getDataType());
+        }
+        final boolean isTimestampOrdered = spec.getOrderByColumnIds().size() == 1
+                && spec.getOrderByColumnIds().getQuick(0) == input.getTimestampColumnId();
+        final int direction = isTimestampOrdered
+                ? spec.getOrderByDirections().getQuick(0) == SortDirection.ASCENDING ? RecordCursorFactory.SCAN_DIRECTION_FORWARD : RecordCursorFactory.SCAN_DIRECTION_BACKWARD
+                : RecordCursorFactory.SCAN_DIRECTION_OTHER;
+        final int timestampIndex = input.getTimestampIndex();
+        FunctionInstantiator.configureWindowContext(executionContext, spec, null, null, keyTypes, direction, timestampIndex,
+                timestampIndex < 0 ? ColumnType.UNDEFINED : input.getColumnType(timestampIndex));
+    }
+
     static SqlException windowInAggregation(int position) {
         return SqlException.$(position, "Window function is not allowed in context of aggregation. Use sub-query.");
     }
@@ -1180,9 +1167,7 @@ final class WindowBinder implements Mutable {
         windowScope.levels.clear();
         windowScope.columnIds.clear();
         clearWindowAliases();
-        if (windowScope.occurrences.size() > 0) {
-            windowScope.occurrences.clear();
-        }
+        windowScope.occurrences.clear();
         windowScope.selectExpressions.clear();
         windowScope.selectIndexes.clear();
         windowScope.aliasIds.setAll(model.getColumns().size(), -1);
@@ -1491,13 +1476,19 @@ final class WindowBinder implements Mutable {
 
     /**
      * Resolves the frame bounds of the window to their offsets, see {@link SqlUtil#normalizeWindowFrame}; each bound
-     * must be a constant, non-negative integer, see {@link #constantBoundValue}.
+     * must be a constant, non-negative integer, see {@link #constantBoundValue}, and a ROWS frame must fit its row
+     * buffers, see {@link WindowContextImpl#validateRowsFrameWidth}. A frame end of Long.MAX_VALUE FOLLOWING fails as
+     * any other number FOLLOWING at the frame's end does, rather than read as UNBOUNDED FOLLOWING.
      */
     void normalizeWindowFrame(WindowExpression syntax, SqlExecutionContext executionContext) throws SqlException {
         final long rowsLo = frameBoundValue(syntax.getRowsLoExpr(), executionContext);
         final long rowsHi = frameBoundValue(syntax.getRowsHiExpr(), executionContext);
-        validateFrameBoundValues(syntax, rowsLo, rowsHi);
+        if (syntax.getRowsHiExpr() != null && syntax.getRowsHiKind() == WindowExpression.FOLLOWING && rowsHi == Long.MAX_VALUE) {
+            throw WindowContextImpl.unsupportedFrameEnd(syntax.getRowsHiKindPos());
+        }
         SqlUtil.normalizeWindowFrame(syntax, rowsLo, rowsHi);
+        WindowContextImpl.validateRowsFrameWidth(syntax.getFramingMode(), syntax.getRowsLo(), syntax.getRowsLoKindPos(),
+                syntax.getRowsHi(), syntax.getRowsHiKindPos());
     }
 
     /**

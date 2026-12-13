@@ -29,17 +29,20 @@ import io.questdb.ParanoiaState;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor.PushdownFilterCondition;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ParquetPushdown;
+import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -134,7 +137,7 @@ final class PushdownFilterConditionBuilder {
         }
         final int columnType = condition.getColumnType();
         final int type = function.getType();
-        if (ColumnType.isDecimal(columnType) && ColumnType.isDecimal(type) && !PushdownFilterExtractor.isSameDecimalStorage(columnType, type)) {
+        if (ColumnType.isDecimal(columnType) && ColumnType.isDecimal(type) && !PushdownFilterCondition.isSameDecimalStorage(columnType, type)) {
             if (!function.isConstant()) {
                 condition.addValueFunction(function);
                 if (ParanoiaState.PLAN_PARANOIA_MODE) {
@@ -144,7 +147,7 @@ final class PushdownFilterConditionBuilder {
             }
             final Function rescaled;
             try {
-                rescaled = PushdownFilterExtractor.rescaleDecimalForPushdown(function, columnType, executionContext);
+                rescaled = rescaleDecimalForPushdown(function, columnType, executionContext);
             } catch (Throwable th) {
                 Misc.free(function, th);
                 throw th;
@@ -157,5 +160,34 @@ final class PushdownFilterConditionBuilder {
         }
         condition.addValueFunction(function);
         return true;
+    }
+
+    /**
+     * Rebuilds the constant DECIMAL function, of another storage tag or scale than the DECIMAL column of
+     * {@code columnType}, at the column's, which {@link io.questdb.griffin.engine.table.ParquetRowGroupFilter#prepareFilterList}
+     * relies on when it dispatches {@code getDecimal<N>} based on the column tag and pushes the raw bytes against
+     * Parquet row group statistics. Returns {@code null} when the constant cannot be expressed at the column's scale
+     * (lossy scale-down) or does not fit in the column's storage size, which drops the condition. On a successful
+     * rebuild it closes the function, and the new constant takes its place.
+     */
+    private static @Nullable Function rescaleDecimalForPushdown(Function function, int columnType, SqlExecutionContext executionContext) {
+        final int columnScale = ColumnType.getDecimalScale(columnType);
+        final int columnPrecision = ColumnType.getDecimalPrecision(columnType);
+        final Decimal256 d256 = executionContext.getDecimal256();
+        DecimalUtil.load(d256, executionContext.getDecimal128(), function, null);
+        if (d256.isNull()) {
+            function.close();
+            return DecimalUtil.createNullDecimalConstant(columnPrecision, columnScale);
+        }
+        try {
+            d256.rescale(columnScale);
+        } catch (NumericException e) {
+            return null;
+        }
+        if (!d256.fitsInStorageSizePow2(Decimals.getStorageSizePow2(columnPrecision))) {
+            return null;
+        }
+        function.close();
+        return DecimalUtil.createDecimalConstant(d256, columnPrecision, columnScale);
     }
 }

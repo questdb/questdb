@@ -32,7 +32,7 @@ import org.jetbrains.annotations.TestOnly;
 import java.util.Arrays;
 
 
-public class IntHashSet extends AbstractIntHashSet implements Sinkable {
+public class IntHashSet extends AbstractIntHashSet implements Sinkable, Trimmable {
 
     private static final int MIN_INITIAL_CAPACITY = 16;
     private final IntList list;
@@ -92,21 +92,12 @@ public class IntHashSet extends AbstractIntHashSet implements Sinkable {
         }
     }
 
+    @Override
     public final void clear() {
-        free = capacity;
-        Arrays.fill(keys, noEntryKeyValue);
-        list.clear();
-    }
-
-    /**
-     * Empties the set, and gives it back its initial capacity when it has room for more than
-     * {@code maxRetainedCapacity} keys, so that a set one large use grew does not keep that memory.
-     */
-    public void clearAndTrim(int maxRetainedCapacity) {
-        if (capacity > maxRetainedCapacity) {
-            restoreInitialCapacity();
-        } else {
-            clear();
+        if (free != capacity) {
+            Arrays.fill(keys, noEntryKeyValue);
+            free = capacity;
+            list.clear();
         }
     }
 
@@ -151,6 +142,12 @@ public class IntHashSet extends AbstractIntHashSet implements Sinkable {
     }
 
     @Override
+    public void restoreInitialCapacity() {
+        restoreInitialKeys();
+        list.restoreInitialCapacity();
+    }
+
+    @Override
     public void toSink(@NotNull CharSink<?> sink) {
         list.toSink(sink, noEntryKeyValue);
     }
@@ -184,11 +181,5 @@ public class IntHashSet extends AbstractIntHashSet implements Sinkable {
     protected void move(int from, int to) {
         keys[to] = keys[from];
         erase(from);
-    }
-
-    @Override
-    protected void restoreInitialCapacity() {
-        super.restoreInitialCapacity();
-        list.restoreInitialCapacity();
     }
 }

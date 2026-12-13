@@ -122,7 +122,6 @@ import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.RenameTableModel;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
-import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.log.Log;
@@ -149,6 +148,7 @@ import io.questdb.std.ObjectPool;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.RetainedCapacity;
 import io.questdb.std.Transient;
+import io.questdb.std.Trimmable;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.TimeZoneRules;
@@ -944,6 +944,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     /**
+     * Returns the number of objects each pool of the binder of the compiler holds, by pool name.
+     */
+    @TestOnly
+    public String getBindPoolCapacities() {
+        return planner.getBindPoolCapacities();
+    }
+
+    /**
      * Returns the largest room, in values, that a list of a bind scope of the compiler keeps.
      */
     @TestOnly
@@ -973,6 +981,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     public FunctionFactoryCache getFunctionFactoryCache() {
         return functionParser.getFunctionFactoryCache();
+    }
+
+    /**
+     * Returns how many frames the function binder of the compiler keeps for the roots that bind while another does.
+     */
+    @TestOnly
+    public int getFunctionBinderFrameCount() {
+        return planner.getFunctionBinderFrameCount();
     }
 
     /**
@@ -3644,7 +3660,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         failure = Misc.clearBestEffort(failure, compiledQuery);
         failure = Misc.clearBestEffort(failure, temporaries);
         failure = Misc.clearBestEffort(failure, matViewSqlValidator);
-        expiryPolicySql.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        expiryPolicySql.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         CairoException.rethrowCleanupFailure(failure);
     }
 

@@ -68,6 +68,7 @@ import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TripAtCheckCircuitBreaker;
 import org.jetbrains.annotations.Nullable;
 import org.junit.After;
 import org.junit.Assert;
@@ -1151,7 +1152,7 @@ public class PivotTest extends AbstractSqlParserTest {
             final String query = "SELECT * FROM t PIVOT (sum(v) FOR cat IN (SELECT c FROM cats))";
             final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
             final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
-            final TripAtCheckCircuitBreaker tripping = new TripAtCheckCircuitBreaker(500);
+            final TripAtCheckCircuitBreaker tripping = new TripAtCheckCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, 500);
             try {
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
                 try (RecordCursorFactory ignore = select(query)) {
@@ -8630,22 +8631,5 @@ public class PivotTest extends AbstractSqlParserTest {
         final var functionFactories = engine.getFunctionFactoryCache().getFactories();
         Assert.assertNull(functionFactories.get("admin_varchar"));
         functionFactories.put("admin_varchar", descriptors);
-    }
-
-    private static final class TripAtCheckCircuitBreaker extends CountingSqlExecutionCircuitBreaker {
-        private final long tripAt;
-
-        private TripAtCheckCircuitBreaker(long tripAt) {
-            super(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
-            this.tripAt = tripAt;
-        }
-
-        @Override
-        public void statefulThrowExceptionIfTripped() {
-            super.statefulThrowExceptionIfTripped();
-            if (getCheckCount() >= tripAt) {
-                throw CairoException.queryTimedOut(-1, 1, 0);
-            }
-        }
     }
 }

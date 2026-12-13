@@ -232,7 +232,7 @@ final class AggregateRewrite implements OptimiserPass {
         return -1;
     }
 
-    private void liftKey(ProjectPlan project, AggregatePlan aggregate, int keyIndex, ColumnExpression column, int columnKeyIndex) {
+    private void liftKey(ProjectPlan project, AggregatePlan aggregate, int keyIndex, ColumnExpression column, int columnKeyIndex) throws SqlException {
         final OutputSchema output = aggregate.getOutput();
         mapping.clear();
         mapping.of(aggregate, aggregate.getPosition());
@@ -246,14 +246,14 @@ final class AggregateRewrite implements OptimiserPass {
             if (LogicalPlans.readsColumn(expressions.getQuick(i), keyId)) {
                 final BoundExpression value = isMoved ? context.getRewriter().copyRemappedColumns(key, mapping) : context.getRewriter().remapColumns(key, mapping);
                 isMoved = true;
-                expressions.setQuick(i, context.getRewriter().moveToColumn(expressions.getQuick(i), keyId, value));
+                expressions.setQuick(i, context.getRewriter().moveToColumnChecked(expressions.getQuick(i), keyId, value));
             }
         }
         aggregate.getGroupingExpressions().remove(keyIndex);
         output.remove(keyIndex);
     }
 
-    private boolean liftKeys(ProjectPlan project, AggregatePlan aggregate) {
+    private boolean liftKeys(ProjectPlan project, AggregatePlan aggregate) throws SqlException {
         if (aggregate.getBucketKeyIndex() >= 0 || aggregate.hasGroupingSets() || isJoinInput(aggregate)
                 || !aggregate.hasExplicitGrouping() && LogicalPlans.isPlainColumnProjection(project)
                 || !hasRepeatedKeyColumn(aggregate)) {
@@ -282,7 +282,7 @@ final class AggregateRewrite implements OptimiserPass {
         return isLifted;
     }
 
-    private LogicalPlan rewrite(LogicalPlan plan) {
+    private LogicalPlan rewrite(LogicalPlan plan) throws SqlException {
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
             final LogicalPlan input = plan.inputAt(i);
             if (input != null) {
@@ -306,7 +306,7 @@ final class AggregateRewrite implements OptimiserPass {
                 ? projectionMerge.limitBelowProjection(limit, sort, project, repeatedKeyAggregate) : limit;
     }
 
-    private LogicalPlan rewriteAggregates(LogicalPlan root) {
+    private LogicalPlan rewriteAggregates(LogicalPlan root) throws SqlException {
         repeatedKeyAggregate = null;
         liftedProject = null;
         return rewriteProjectedAggregate(rewrite(root), true);
@@ -317,7 +317,7 @@ final class AggregateRewrite implements OptimiserPass {
      * aggregate's rows. A projection that now computes a value no longer passes the sort its keys
      * unchanged, so the sort moves above it. Returns the plan that replaces {@code plan}.
      */
-    private LogicalPlan rewriteProjectedAggregate(LogicalPlan plan, boolean isKeyLiftable) {
+    private LogicalPlan rewriteProjectedAggregate(LogicalPlan plan, boolean isKeyLiftable) throws SqlException {
         if (!isKeyLiftable || !(plan instanceof ProjectPlan project)) {
             return plan;
         }

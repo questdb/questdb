@@ -37,6 +37,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
@@ -8447,8 +8448,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                 // the domain of each step reads every earlier step through a shared read of its rows, and a copy of x
                 printSql("EXPLAIN " + sql);
                 final String plan = sink.toString();
-                Assert.assertEquals(plan, n * (n - 1) / 2, countOccurrences(plan, "(Shared)"));
-                Assert.assertEquals(plan, n + 1, countOccurrences(plan, "Frame forward scan on: x"));
+                Assert.assertEquals(plan, n * (n - 1) / 2, TestUtils.countOccurrences(plan, "(Shared)"));
+                Assert.assertEquals(plan, n + 1, TestUtils.countOccurrences(plan, "Frame forward scan on: x"));
                 try (RecordCursorFactory factory = select(sql)) {
                     TestTimestampCounterFactory.COUNTER.set(0);
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -8499,9 +8500,9 @@ public class LateralJoinTest extends AbstractCairoTest {
                 // shared cursor the compensation of the step reads
                 printSql("EXPLAIN " + sql);
                 final String plan = sink.toString();
-                Assert.assertEquals(plan, 2 * n, countOccurrences(plan, "Frame forward scan on: t1"));
-                Assert.assertEquals(plan, 2 * n, countOccurrences(plan, "AsOf Join"));
-                Assert.assertEquals(plan, (n - 1) * (n - 1), countOccurrences(plan, "source: l"));
+                Assert.assertEquals(plan, 2 * n, TestUtils.countOccurrences(plan, "Frame forward scan on: t1"));
+                Assert.assertEquals(plan, 2 * n, TestUtils.countOccurrences(plan, "AsOf Join"));
+                Assert.assertEquals(plan, (n - 1) * (n - 1), TestUtils.countOccurrences(plan, "source: l"));
             }
         });
     }
@@ -8670,7 +8671,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                         lifted
                 }) {
                     printSql("EXPLAIN " + sql);
-                    Assert.assertEquals(sink.toString(), 1, countOccurrences(sink.toString(), "rnd_int("));
+                    Assert.assertEquals(sink.toString(), 1, TestUtils.countOccurrences(sink.toString(), "rnd_int("));
                 }
             } finally {
                 sqlExecutionContext.setRandom(null);
@@ -8694,13 +8695,15 @@ public class LateralJoinTest extends AbstractCairoTest {
             for (String[] c : cases) {
                 printSql("EXPLAIN " + c[0]);
                 final String plan = sink.toString();
-                Assert.assertEquals(plan, 1, countOccurrences(plan, c[1]));
-                Assert.assertTrue(plan, plan.indexOf(c[1]) > plan.indexOf("Hash\n"));
-                Assert.assertTrue(plan, plan.indexOf("__qdb_outer_ref__0.__qdb_outer_ref__0_id", plan.indexOf("Hash\n")) > 0);
+                Assert.assertEquals(plan, 1, TestUtils.countOccurrences(plan, c[1]));
+                Assert.assertTrue(plan, plan.contains("keys: [id]"));
+                Assert.assertFalse(plan, planLineOf(plan, c[1]).startsWith("filter:"));
             }
             // the stable counterpart of the first term moves above the step
             printSql("EXPLAIN SELECT t.id, lat.w FROM t LEFT JOIN LATERAL (SELECT u.k w FROM u WHERE u.k = t.k AND u.k + 3 < t.id) lat ON true");
-            Assert.assertEquals(sink.toString(), 0, countOccurrences(sink.toString(), "__qdb_outer_ref__0_id"));
+            final String plan = sink.toString();
+            Assert.assertEquals(plan, "filter: lat.w+3<t.id", planLineOf(plan, "+3<"));
+            Assert.assertFalse(plan, plan.contains("keys: [id]"));
         });
     }
 
@@ -21294,6 +21297,72 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWindowFunctionOverMappedKeyMatchesPartitionedWindow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO o VALUES
+                    (1, '2024-01-01T00:00:00.000000Z'),
+                    (2, '2024-01-01T00:01:00.000000Z'),
+                    (1, '2024-01-01T00:02:00.000000Z'),
+                    (3, '2024-01-01T00:03:00.000000Z'),
+                    (4, '2024-01-01T00:04:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, NULL, '2024-01-01T00:00:00.000000Z'),
+                    (2, 5, '2024-01-01T00:30:00.000000Z'),
+                    (1, 10, '2024-01-01T01:00:00.000000Z'),
+                    (5, 50, '2024-01-01T01:15:00.000000Z'),
+                    (1, NULL, '2024-01-01T01:30:00.000000Z'),
+                    (2, NULL, '2024-01-01T02:00:00.000000Z'),
+                    (1, 30, '2024-01-01T02:30:00.000000Z'),
+                    (3, NULL, '2024-01-01T03:00:00.000000Z'),
+                    (1, 40, '2024-01-01T04:00:00.000000Z'),
+                    (2, 7, '2024-01-01T04:30:00.000000Z'),
+                    (5, 55, '2024-01-01T05:00:00.000000Z')
+                    """);
+            final String[] frameFunctions = {
+                    "first_value(v)", "first_value(v) IGNORE NULLS", "last_value(v)", "last_value(v) IGNORE NULLS",
+                    "nth_value(v, 2)", "sum(v)", "avg(v)", "count(v)", "count(*)", "min(v)", "max(v)"
+            };
+            final String[] windows = {
+                    "",
+                    "ORDER BY ts",
+                    "ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+                    "ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+                    "ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW",
+                    "ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+                    "ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+                    "ORDER BY ts RANGE BETWEEN 1 HOUR PRECEDING AND CURRENT ROW"
+            };
+            final String[] orderedFunctions = {
+                    "row_number()", "rank()", "dense_rank()", "percent_rank()", "cume_dist()", "ntile(2)",
+                    "lag(v)", "lead(v)", "lag(v) IGNORE NULLS", "lead(v) IGNORE NULLS"
+            };
+            final ObjList<String> calls = new ObjList<>();
+            for (String function : frameFunctions) {
+                for (String window : windows) {
+                    calls.add(function + " OVER (" + window + ")");
+                }
+            }
+            for (String function : orderedFunctions) {
+                calls.add(function + " OVER (ORDER BY ts)");
+            }
+            for (int i = 0, n = calls.size(); i < n; i++) {
+                final String call = calls.getQuick(i);
+                assertSqlCursors(
+                        "SELECT o.k, o.ts, x.ts lts, x.fv FROM o JOIN (SELECT k, ts, "
+                                + call.replace("OVER (", "OVER (PARTITION BY k ") + " fv FROM t) x ON x.k = o.k ORDER BY o.k, o.ts, lts",
+                        "SELECT o.k, o.ts, l.ts lts, l.fv FROM o, LATERAL (SELECT ts, " + call
+                                + " fv FROM t WHERE t.k = o.k) l ORDER BY o.k, o.ts, lts"
+                );
+            }
+        });
+    }
+
     private static void assertRandomLateralRows(String sql, RandomLateralRowCheck check) throws Exception {
         int kept = 0;
         int rows = 0;
@@ -21310,14 +21379,6 @@ public class LateralJoinTest extends AbstractCairoTest {
         }
         Assert.assertEquals(sql, 50, rows);
         Assert.assertTrue(sql, kept > 0 && kept < rows);
-    }
-
-    private static int countOccurrences(String text, String part) {
-        int count = 0;
-        for (int i = text.indexOf(part); i > -1; i = text.indexOf(part, i + part.length())) {
-            count++;
-        }
-        return count;
     }
 
     /**
@@ -21345,6 +21406,15 @@ public class LateralJoinTest extends AbstractCairoTest {
             bindVariableService.setLong("lo", lo);
             bindVariableService.setLong("hi", hi);
         });
+    }
+
+    /**
+     * The trimmed line of the plan that holds {@code part}.
+     */
+    private static String planLineOf(String plan, String part) {
+        final int index = plan.indexOf(part);
+        Assert.assertTrue(plan, index > -1);
+        return plan.substring(plan.lastIndexOf('\n', index) + 1, plan.indexOf('\n', index)).trim();
     }
 
     private void assertLateralBodyMatchesOracle(String body, ObjList<BindVarTuple> cases) throws Exception {

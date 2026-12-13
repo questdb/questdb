@@ -110,19 +110,16 @@ import io.questdb.griffin.engine.window.WindowContextImpl;
 import io.questdb.griffin.engine.window.WindowKeyExpressionIdentity;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
-import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.NullKeyMatch;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
-import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
@@ -157,11 +154,6 @@ final class JoinFactoryGenerator implements Mutable {
     private final PageFrameReduceTaskFactory reduceTaskFactory;
     private final ArrayColumnTypes slaveTypes = new ArrayColumnTypes();
     private final IntList slaveValueIndexes;
-    private FunctionExpression foundSymbolEquality;
-    private RecordMetadata symbolEqualityMetadata;
-    private OutputSchema symbolEqualityScope;
-    private int symbolEqualitySplitIndex;
-    private final ExpressionVisitor symbolEqualityFinder = this::visitWindowJoinSymbolEquality;
 
     JoinFactoryGenerator(
             CairoConfiguration configuration,
@@ -193,46 +185,6 @@ final class JoinFactoryGenerator implements Mutable {
             argumentColumns.clear();
         }
         slaveTypes.clear();
-        foundSymbolEquality = null;
-        symbolEqualityMetadata = null;
-        symbolEqualityScope = null;
-    }
-
-    private FunctionExpression findWindowJoinSymbolEquality(BoundExpression predicate, OutputSchema scope, RecordMetadata metadata, int splitIndex) {
-        if (predicate == null) {
-            return null;
-        }
-        symbolEqualityScope = scope;
-        symbolEqualityMetadata = metadata;
-        symbolEqualitySplitIndex = splitIndex;
-        foundSymbolEquality = null;
-        try {
-            LogicalPlans.walkConjuncts(predicate, symbolEqualityFinder);
-            return foundSymbolEquality;
-        } finally {
-            symbolEqualityScope = null;
-            symbolEqualityMetadata = null;
-            foundSymbolEquality = null;
-        }
-    }
-
-    private TreeWalk visitWindowJoinSymbolEquality(BoundExpression predicate) {
-        if (!(predicate instanceof FunctionExpression call) || !call.isEquality()
-                || !(call.argumentAt(0) instanceof ColumnExpression left) || !(call.argumentAt(1) instanceof ColumnExpression right)) {
-            return TreeWalk.CONTINUE;
-        }
-        final int leftIndex = symbolEqualityScope.getColumnIndexById(left.getColumnId());
-        final int rightIndex = symbolEqualityScope.getColumnIndexById(right.getColumnId());
-        if (leftIndex >= 0 && rightIndex >= 0
-                && symbolEqualityMetadata.getColumnType(leftIndex) == ColumnType.SYMBOL
-                && symbolEqualityMetadata.getColumnType(rightIndex) == ColumnType.SYMBOL
-                && (leftIndex < symbolEqualitySplitIndex) != (rightIndex < symbolEqualitySplitIndex)
-                && symbolEqualityMetadata.isSymbolTableStatic(leftIndex)
-                && symbolEqualityMetadata.isSymbolTableStatic(rightIndex)) {
-            foundSymbolEquality = call;
-            return TreeWalk.STOP;
-        }
-        return TreeWalk.CONTINUE;
     }
 
     private static boolean hasJoinKeys(GenerationFrame frame) {
@@ -283,21 +235,17 @@ final class JoinFactoryGenerator implements Mutable {
     }
 
     /**
-     * Whether the window join step records the symbol key its factories allow, master column {@code masterIndex} and
-     * slave column {@code slaveIndex}, -1 for none: the first conjunct of its filter, when its window bounds are
-     * constant, that equates a master SYMBOL column with a slave one, both with static symbol tables in the join
-     * metadata, whose master columns precede {@code splitIndex}.
+     * Whether the factories allow the symbol key the window join step records, master column {@code masterIndex} of
+     * the join metadata and slave column {@code slaveIndex} of the slave, see
+     * {@link WindowJoinStep#getMasterSymbolKeyColumnId}: a step with constant window bounds whose two columns are
+     * SYMBOL columns with static symbol tables in the join metadata, the master one among the master columns, which
+     * precede {@code splitIndex}.
      */
-    private boolean isWindowJoinSymbolKey(WindowJoinStep step, OutputSchema scope, RecordMetadata joinMetadata, int splitIndex,
-                                          int masterIndex, int slaveIndex) {
-        final FunctionExpression equality = step.getFilter() != null && !step.isDynamic()
-                ? findWindowJoinSymbolEquality(step.getFilter(), scope, joinMetadata, splitIndex) : null;
-        if (equality == null) {
-            return masterIndex == -1;
-        }
-        final int left = scope.getColumnIndexById(((ColumnExpression) equality.argumentAt(0)).getColumnId());
-        final int right = scope.getColumnIndexById(((ColumnExpression) equality.argumentAt(1)).getColumnId());
-        return masterIndex == Math.min(left, right) && slaveIndex == Math.max(left, right) - splitIndex;
+    private static boolean isWindowJoinSymbolKey(WindowJoinStep step, RecordMetadata joinMetadata, int splitIndex, int masterIndex, int slaveIndex) {
+        final int slaveJoinIndex = slaveIndex + splitIndex;
+        return !step.isDynamic() && masterIndex >= 0 && masterIndex < splitIndex && slaveIndex >= 0 && slaveJoinIndex < joinMetadata.getColumnCount()
+                && joinMetadata.getColumnType(masterIndex) == ColumnType.SYMBOL && joinMetadata.isSymbolTableStatic(masterIndex)
+                && joinMetadata.getColumnType(slaveJoinIndex) == ColumnType.SYMBOL && joinMetadata.isSymbolTableStatic(slaveJoinIndex);
     }
 
     /**
@@ -1939,9 +1887,9 @@ final class JoinFactoryGenerator implements Mutable {
             if (step.getMasterSymbolKeyColumnId() != -1) {
                 masterSymbolIndex = scope.getColumnIndexById(step.getMasterSymbolKeyColumnId());
                 slaveSymbolIndex = scope.getColumnIndexById(step.getSlaveSymbolKeyColumnId()) - splitIndex;
-            }
-            if (ParanoiaState.PLAN_PARANOIA_MODE && !isWindowJoinSymbolKey(step, scope, joinMetadata, splitIndex, masterSymbolIndex, slaveSymbolIndex)) {
-                throw new AssertionError("window join step symbol key differs from its factories");
+                if (ParanoiaState.PLAN_PARANOIA_MODE && !isWindowJoinSymbolKey(step, joinMetadata, splitIndex, masterSymbolIndex, slaveSymbolIndex)) {
+                    throw new AssertionError("window join step symbol key differs from its factories");
+                }
             }
             final BoundExpression filter = step.getResidualFilter();
             Function joinFilter = null;

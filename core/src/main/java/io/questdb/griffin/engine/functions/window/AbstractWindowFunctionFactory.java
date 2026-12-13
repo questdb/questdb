@@ -91,7 +91,7 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
             return 0;
         }
         if (framingMode == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+            if (windowContext.isWholePartitionFrame()) {
                 return BoundExpression.MULTI_PASS;
             }
             return 0;

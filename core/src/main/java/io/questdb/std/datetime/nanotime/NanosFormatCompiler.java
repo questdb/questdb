@@ -1390,7 +1390,7 @@ public class NanosFormatCompiler {
         int parseOffsetIndex = asm.poolMethod(Dates.class, "parseOffset", "(Ljava/lang/CharSequence;II)J");
         int getYearIndex = asm.poolMethod(Nanos.class, "getYear", "(J)I");
         int getIsoYearIndex = asm.poolMethod(Nanos.class, "getIsoYear", "(J)I");
-        int isLeapYearIndex = asm.poolMethod(Nanos.class, "isLeapYear", "(I)Z");
+        int isLeapYearIndex = asm.poolMethod(CommonUtils.class, "isLeapYear", "(I)Z");
         int getMonthOfYearIndex = asm.poolMethod(Nanos.class, "getMonthOfYear", "(JIZ)I");
         int dayOfMonthIndex = asm.poolMethod(Nanos.class, "getDayOfMonth", "(JIIZ)I");
         int wallHoursIndex = asm.poolMethod(Nanos.class, "getWallHours", "(J)I");

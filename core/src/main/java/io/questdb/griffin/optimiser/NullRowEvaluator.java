@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.optimiser;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -95,6 +96,20 @@ final class NullRowEvaluator implements Mutable {
     }
 
     /**
+     * The type the parameter of the overload at {@code index} reads, or the type of the argument for a parameter of
+     * any type.
+     */
+    private static int parameterType(FunctionFactoryDescriptor overload, int index, BoundExpression argument) {
+        final int count = overload.getSigArgCount();
+        if (count == 0) {
+            return argument.getDataType();
+        }
+        final int typeWithFlags = overload.getArgTypeWithFlags(Math.min(index, count - 1));
+        final short tag = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
+        return FunctionFactoryDescriptor.isArray(typeWithFlags) || tag == ColumnType.VAR_ARG ? argument.getDataType() : tag;
+    }
+
+    /**
      * Records whether the predicate reads a column, and stops at a part that may take another value in another
      * execution, see {@link #isNullRejecting}.
      */
@@ -134,7 +149,7 @@ final class NullRowEvaluator implements Mutable {
                 final FunctionFactoryDescriptor overload = call.getOverload();
                 for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
                     final BoundExpression argument = call.argumentAt(i);
-                    values.add(NullValue.ofArgument(argument, nullValueOf(argument, depth + 1), NullValue.parameterType(overload, i, argument)));
+                    values.add(NullValue.ofArgument(argument, nullValueOf(argument, depth + 1), parameterType(overload, i, argument)));
                 }
                 yield overload.getFactory().getNullArgumentValue(call.getArguments(), values);
             }
@@ -147,8 +162,7 @@ final class NullRowEvaluator implements Mutable {
         private final RetainedRoom room = new RetainedRoom(values.capacity());
 
         private void trim() {
-            values.clearAndTrim(room.endUse(values.capacity(), values.size()));
-            room.startUse(values.capacity());
+            room.clearAndTrim(values, values.size());
         }
     }
 }

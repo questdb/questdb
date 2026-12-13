@@ -266,7 +266,7 @@ public class LastValueLongWindowFunctionFactory extends AbstractWindowFunctionFa
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new LastNotNullValueOverCurrentRowFunction(args.get(0));
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -348,7 +348,7 @@ public class LastValueLongWindowFunctionFactory extends AbstractWindowFunctionFa
                 else if (rowsLo == 0 && rowsHi == 0) {
                     return new LastNotNullValueOverCurrentRowFunction(args.get(0));
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     return new LastNotNullValueOverWholeResultSetFunction(args.get(0));
                 } // between [unbounded | x] preceding and [y preceding | current row]
                 else {
@@ -464,7 +464,7 @@ public class LastValueLongWindowFunctionFactory extends AbstractWindowFunctionFa
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 // whole partition
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -551,7 +551,7 @@ public class LastValueLongWindowFunctionFactory extends AbstractWindowFunctionFa
                     );
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new LastValueOverWholeResultSetFunction(args.get(0));
                 } else if (rowsHi == 0) {
                     return new LastValueIncludeCurrentFrameFunction(rowsLo, false, args.get(0));

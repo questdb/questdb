@@ -37,6 +37,7 @@ import io.questdb.std.str.FlyweightCharSequence;
 public final class JoinKey implements Mutable {
     public static final ObjectFactory<JoinKey> FACTORY = JoinKey::new;
     private final FlyweightCharSequence unqualifiedSlaveName = new FlyweightCharSequence();
+    private boolean isSymbolKeyTranslated;
     private int lookupKeyIndex = -1;
     private Mapping mapping = Mapping.VALUE;
     private int masterColumnId = -1;
@@ -44,7 +45,6 @@ public final class JoinKey implements Mutable {
     private int position = -1;
     private int slaveColumnId = -1;
     private CharSequence slaveName;
-    private boolean isSymbolKeyTranslated;
 
     /**
      * The number of keys the join looks up, see {@link #getLookupKeyIndex}.
@@ -179,9 +179,7 @@ public final class JoinKey implements Mutable {
     }
 
     JoinKey of(int masterColumnId, int slaveColumnId, CharSequence masterName, CharSequence slaveName, int position) {
-        this.isSymbolKeyTranslated = false;
-        this.lookupKeyIndex = -1;
-        this.mapping = Mapping.VALUE;
+        clear();
         this.masterColumnId = masterColumnId;
         this.slaveColumnId = slaveColumnId;
         this.masterName = masterName;

@@ -263,13 +263,7 @@ public final class Micros {
     }
 
     public static long floorDD(long micros, int stride, long origin) {
-        if (origin == Numbers.LONG_NULL) {
-            return floorDD(micros, stride);
-        }
-        if (micros < origin) {
-            return origin;
-        }
-        return CommonUtils.floorToGrid(micros, stride * DAY_MICROS, origin);
+        return CommonUtils.floorFromOrigin(micros, stride * DAY_MICROS, 0, origin);
     }
 
     /**
@@ -307,13 +301,7 @@ public final class Micros {
     }
 
     public static long floorHH(long micros, int stride, long origin) {
-        if (origin == Numbers.LONG_NULL) {
-            return floorHH(micros, stride);
-        }
-        if (micros < origin) {
-            return origin;
-        }
-        return CommonUtils.floorToGrid(micros, stride * HOUR_MICROS, origin);
+        return CommonUtils.floorFromOrigin(micros, stride * HOUR_MICROS, 0, origin);
     }
 
     public static long floorMC(long micros) {
@@ -332,13 +320,7 @@ public final class Micros {
     }
 
     public static long floorMC(long micros, int stride, long origin) {
-        if (origin == Numbers.LONG_NULL) {
-            return floorMC(micros, stride);
-        }
-        if (micros < origin) {
-            return origin;
-        }
-        return CommonUtils.floorToGrid(micros, stride, origin);
+        return CommonUtils.floorFromOrigin(micros, stride, 0, origin);
     }
 
     public static long floorMI(long micros) {
@@ -350,13 +332,7 @@ public final class Micros {
     }
 
     public static long floorMI(long micros, int stride, long origin) {
-        if (origin == Numbers.LONG_NULL) {
-            return floorMI(micros, stride);
-        }
-        if (micros < origin) {
-            return origin;
-        }
-        return CommonUtils.floorToGrid(micros, stride * MINUTE_MICROS, origin);
+        return CommonUtils.floorFromOrigin(micros, stride * MINUTE_MICROS, 0, origin);
     }
 
     public static long floorMM(long micros) {
@@ -442,13 +418,7 @@ public final class Micros {
     }
 
     public static long floorMS(long micros, int stride, long origin) {
-        if (origin == Numbers.LONG_NULL) {
-            return floorMS(micros, stride);
-        }
-        if (micros < origin) {
-            return origin;
-        }
-        return CommonUtils.floorToGrid(micros, stride * MILLI_MICROS, origin);
+        return CommonUtils.floorFromOrigin(micros, stride * MILLI_MICROS, 0, origin);
     }
 
     /**
@@ -508,13 +478,7 @@ public final class Micros {
     }
 
     public static long floorSS(long micros, int stride, long origin) {
-        if (origin == Numbers.LONG_NULL) {
-            return floorSS(micros, stride);
-        }
-        if (micros < origin) {
-            return origin;
-        }
-        return CommonUtils.floorToGrid(micros, stride * SECOND_MICROS, origin);
+        return CommonUtils.floorFromOrigin(micros, stride * SECOND_MICROS, 0, origin);
     }
 
     public static long floorWW(long micros) {
@@ -526,13 +490,7 @@ public final class Micros {
     }
 
     public static long floorWW(long micros, int stride, long origin) {
-        if (origin == Numbers.LONG_NULL) {
-            return floorWW(micros, stride);
-        }
-        if (micros < origin) {
-            return origin;
-        }
-        return CommonUtils.floorToGrid(micros, stride * WEEK_MICROS, origin);
+        return CommonUtils.floorFromOrigin(micros, stride * WEEK_MICROS, WEEK_ORIGIN, origin);
     }
 
     public static long floorYYYY(long micros) {
@@ -1112,13 +1070,8 @@ public final class Micros {
         );
     }
 
-    private static long getRemainderMicros(long micros, long interval) {
-        final long rem = micros % interval;
-        return rem < 0 ? interval + rem : rem;
-    }
-
     private static long getTimeMicros(long micros) {
-        return getRemainderMicros(micros, DAY_MICROS);
+        return Math.floorMod(micros, DAY_MICROS);
     }
 
     // Returns the bucket start in the given month of the year; a zero or negative monthOfYear refers to a month

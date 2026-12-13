@@ -46,6 +46,8 @@ import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
+import io.questdb.griffin.plan.logical.WindowSpec;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -190,6 +192,13 @@ final class OptimiserContext implements Mutable {
         return hasSharedSources;
     }
 
+    /**
+     * Whether the execution context lets the JIT compile a filter, of an UPDATE when {@code isUpdate}.
+     */
+    boolean isJitApplicable(boolean isUpdate) {
+        return JitUtil.isJitApplicable(executionContext, isUpdate);
+    }
+
     boolean isParquetRowGroupPruningEnabled() {
         return executionContext.isParquetRowGroupPruningEnabled();
     }
@@ -255,6 +264,13 @@ final class OptimiserContext implements Mutable {
         this.executionContext = executionContext;
         this.isParallelGroupByEnabled = executionContext.isParallelGroupByEnabled() && executionContext.getSharedQueryWorkerCount() > 0;
         this.isTimestampRequired = isTimestampRequired;
+    }
+
+    /**
+     * Binds the window call again under the window {@code spec} over {@code input}, see {@link CallBinder#rebindWindow}.
+     */
+    FunctionExpression rebindWindow(FunctionExpression call, WindowSpec spec, OutputSchema input) throws SqlException {
+        return callBinder.rebindWindow(call, spec, input, executionContext);
     }
 
     /**

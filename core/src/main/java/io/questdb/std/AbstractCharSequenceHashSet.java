@@ -93,8 +93,10 @@ public abstract class AbstractCharSequenceHashSet implements Mutable {
 
     @Override
     public void clear() {
-        Arrays.fill(keys, noEntryKey);
-        free = capacity;
+        if (free != capacity) {
+            Arrays.fill(keys, noEntryKey);
+            free = capacity;
+        }
     }
 
     /**
@@ -284,14 +286,13 @@ public abstract class AbstractCharSequenceHashSet implements Mutable {
     abstract protected void move(int from, int to);
 
     /**
-     * Empties the set and gives its keys back the capacity the set was created with. A subclass that keeps an array
-     * or a list alongside the keys gives it back too.
+     * Empties the keys and gives them back the capacity the set was created with. It leaves alone what a subclass keeps
+     * alongside the keys, which the subclass gives back itself, see {@link Trimmable#restoreInitialCapacity()}.
      */
-    protected void restoreInitialCapacity() {
-        capacity = initialCapacity;
+    protected final void restoreInitialKeys() {
+        free = capacity = initialCapacity;
         final int len = Numbers.ceilPow2((int) (capacity / loadFactor));
         keys = new CharSequence[len];
         mask = len - 1;
-        clear();
     }
 }

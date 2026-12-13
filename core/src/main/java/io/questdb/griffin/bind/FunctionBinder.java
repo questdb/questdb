@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.bind;
 
+import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
@@ -56,7 +57,9 @@ import io.questdb.griffin.TypeConstant;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastNullTypeFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
+import io.questdb.griffin.engine.functions.groupby.HashJoinGroupByAggregates;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
+import io.questdb.griffin.engine.groupby.vect.VectorAggregateConstructors;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IntervalSearch;
@@ -75,6 +78,7 @@ import io.questdb.griffin.plan.logical.RequirementFact;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.BitSet;
@@ -133,6 +137,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private final SubqueryCompiler subqueryCompiler;
     private final TemporalLiteralBinder temporalLiteralBinder;
     private final PostOrderTreeTraversalAlgo traverseAlgo;
+    private final ArrayColumnTypes windowKeyTypes = new ArrayColumnTypes();
     private BoundExpression foldedSubqueryTarget;
     // the frame of the root binding now, null between bindings
     private ExpressionFrame frame;
@@ -607,6 +612,11 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     @TestOnly
+    public int getFrameCount() {
+        return frames.size();
+    }
+
+    @TestOnly
     public FunctionInstantiator getFunctionInstantiator() {
         return ctx.functionInstantiator;
     }
@@ -669,6 +679,24 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         } catch (SqlException | ImplicitCastException | CairoException e) {
             return false;
         } finally {
+            exitFrame();
+        }
+    }
+
+    @Override
+    public FunctionExpression rebindWindow(FunctionExpression call, WindowSpec spec, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
+        final FunctionFactory factory = call.getOverload().getFactory();
+        final boolean hasArguments = call.getArgumentCount() > 0;
+        enterFrame(null, input, null, executionContext);
+        try {
+            WindowBinder.configureWindowContext(executionContext, spec, input, windowKeyTypes);
+            final WindowContext windowContext = executionContext.getWindowContext();
+            final int windowFlags = bindWindowCall(factory, call.getPosition(), hasArguments ? call.getArguments() : null,
+                    hasArguments ? call.getArgumentPositions() : null, windowContext, resolver.getConfiguration());
+            final int flags = computeWindowFlags(factory, windowFlags, windowContext, call.getArguments());
+            return flags == call.getFunctionFlags() ? call : ctx.planNodes.functions.next().ofWithFlags(call, flags);
+        } finally {
+            executionContext.clearWindowContext();
             exitFrame();
         }
     }
@@ -1142,7 +1170,10 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     private int computeGroupByFlags(FunctionFactory factory, ObjList<BoundExpression> arguments) {
-        int flags = factory.getGroupByFlags(arguments, this);
+        final String signature = factory.getSignature();
+        int flags = factory.getGroupByFlags(arguments, this)
+                | (HashJoinGroupByAggregates.isFusible(factory, arguments) ? BoundExpression.HASH_JOIN_FUSIBLE : 0)
+                | (VectorAggregateConstructors.of(signature, 0, signature.indexOf('('), arguments) != null ? BoundExpression.VECTOR_AGGREGATE : 0);
         boolean isAllConstant = true;
         boolean isAllFixed = true;
         boolean isNonDeterministic = factory.isNonDeterministic();

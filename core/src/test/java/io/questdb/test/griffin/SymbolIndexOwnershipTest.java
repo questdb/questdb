@@ -168,6 +168,35 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testScanInstantiationFailureClosesInputsOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE idx (s SYMBOL INDEX, k SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO idx VALUES
+                        ('A', 'A', 1, '2024-01-01'),
+                        ('B', 'B', 2, '2024-01-01T01'),
+                        ('A', 'A', 3, '2024-01-02'),
+                        ('B', 'B', 4, '2024-01-02T01')
+                    """);
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                assertScanSweep(fixture, compiler,
+                        "SELECT s, v FROM idx WHERE s = 'A' AND ts >= owned_long(0)::TIMESTAMP AND owned_long(v) > 1",
+                        "scan on: s", "s\tv\nA\t3\n");
+                assertScanSweep(fixture, compiler,
+                        "SELECT s, v FROM idx WHERE s IN (SELECT s FROM idx WHERE v = owned_long(1)) AND owned_long(v) > 0",
+                        "FilterOnSubQuery", "s\tv\nA\t1\nA\t3\n");
+                assertScanSweep(fixture, compiler,
+                        "SELECT s, v FROM idx WHERE s IN (SELECT s FROM idx WHERE v = owned_long(2)) LATEST ON ts PARTITION BY s",
+                        "LatestBySubQuery", "s\tv\nB\t4\n");
+                assertScanSweep(fixture, compiler,
+                        "SELECT k, v FROM idx WHERE k = 'A' AND owned_long(v) > 0 LATEST ON ts PARTITION BY k",
+                        "LatestBy", "k\tv\nA\t3\n");
+            }
+        });
+    }
+
+    @Test
     public void testSingleKeyFilteredConstructionFailureClosesInputsOnce() throws Exception {
         assertMemoryLeak(() -> {
             try (ConstructionFailureEngine failing = new ConstructionFailureEngine(temp.newFolder().getAbsolutePath())) {
@@ -233,6 +262,17 @@ public class SymbolIndexOwnershipTest extends AbstractCairoTest {
         }));
         cache.getFactories().put("lp_index_filter", descriptors);
         return filters;
+    }
+
+    private void assertScanSweep(OwnershipFixture fixture, SqlCompilerImpl compiler, String sql, String plan, String expected) throws Exception {
+        fixture.assertLongInstantiationFaultSweep(compiler, sqlExecutionContext, sql);
+        assertQuery(sql)
+                .noLeakCheck()
+                .inferRandomAccess()
+                .inferTimestamp()
+                .sizeMayVary()
+                .withPlanContaining(plan)
+                .returns(expected);
     }
 
     private void createRows() throws Exception {

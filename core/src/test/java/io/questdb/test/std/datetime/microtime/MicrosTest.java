@@ -245,7 +245,7 @@ public class MicrosTest {
         final long first = Long.MIN_VALUE + 1;
         final long firstDayEnd = first + Micros.DAY_MICROS - 1 - Math.floorMod(first, Micros.DAY_MICROS);
         int dayCount = 0;
-        for (long dayEnd = firstDayEnd; ldt(dayEnd).getYear() == -290308; dayEnd += Micros.DAY_MICROS) {
+        for (long dayEnd = firstDayEnd; ldt(dayEnd).getYear() == -290_308; dayEnd += Micros.DAY_MICROS) {
             final long dayStart = dayEnd - Micros.DAY_MICROS + 1;
             final long[] values = dayEnd == firstDayEnd
                     ? new long[]{first, first + 1, dayEnd}
@@ -255,7 +255,7 @@ public class MicrosTest {
                 final int year = expected.getYear();
                 final boolean leap = CommonUtils.isLeapYear(year);
                 final String message = expected.toString();
-                Assert.assertEquals(message, -290308, year);
+                Assert.assertEquals(message, -290_308, year);
                 Assert.assertEquals(message, year, Micros.getYear(value));
                 Assert.assertEquals(message, expected.getMonthValue(), Micros.getMonthOfYear(value));
                 Assert.assertEquals(message, expected.getMonthValue(), Micros.getMonthOfYear(value, year, leap));
@@ -282,7 +282,7 @@ public class MicrosTest {
             dayCount++;
         }
         Assert.assertEquals(11, dayCount);
-        Assert.assertEquals(first, Micros.toMicros(-290308, CommonUtils.isLeapYear(-290308), 21, 12, 19, 59, 5, 224, 193));
+        Assert.assertEquals(first, Micros.toMicros(-290_308, CommonUtils.isLeapYear(-290_308), 21, 12, 19, 59, 5, 224, 193));
         final LocalDateTime firstTime = ldt(Long.MIN_VALUE + 1);
         final boolean isFirstLeap = CommonUtils.isLeapYear(firstTime.getYear());
         final long firstPosition = (firstTime.getDayOfYear() - 1) * Micros.DAY_MICROS + firstTime.toLocalTime().toNanoOfDay() / 1000;

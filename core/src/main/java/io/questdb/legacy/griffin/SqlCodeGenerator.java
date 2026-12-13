@@ -3447,7 +3447,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             return;
         }
 
-        final ObjList<io.questdb.griffin.engine.table.PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions =
+        final ObjList<io.questdb.griffin.engine.table.PushdownFilterCondition> pushdownFilterConditions =
                 pushdownFilterExtractor.extractAndCompile(
                         sqlNodeStack,
                         sqlNodeStack2,

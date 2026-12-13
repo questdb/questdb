@@ -29,6 +29,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.ObjList;
 
 /**
@@ -97,4 +98,12 @@ public interface CallBinder {
      * bound data type after an expression rewrite (such as substituting a constant for a column).
      */
     boolean isBoundCallPreserved(FunctionExpression call, OutputSchema input, SqlExecutionContext executionContext);
+
+    /**
+     * Binds the window call {@code call} again under the window {@code spec} over {@code input}, as a call of that
+     * window binds: returns the call itself when its flags are the ones its factory declares for the window, see
+     * {@link FunctionFactory#bindWindow}, and otherwise a copy of the call with those flags. A rewrite that changes the
+     * window of a call, as decorrelation partitions it by the columns of the outer row, binds the call again.
+     */
+    FunctionExpression rebindWindow(FunctionExpression call, WindowSpec spec, OutputSchema input, SqlExecutionContext executionContext) throws SqlException;
 }

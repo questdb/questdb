@@ -115,6 +115,39 @@ public class WindowContextImpl implements WindowContext, Mutable {
         return driver.from(bound, unit);
     }
 
+    /**
+     * The error of a frame end that is a number FOLLOWING: a window frame ends at the current row or before it, or at
+     * UNBOUNDED FOLLOWING.
+     */
+    public static SqlException unsupportedFrameEnd(int rowsHiKindPos) {
+        return SqlException.$(rowsHiKindPos, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+    }
+
+    /**
+     * Rejects a ROWS frame bound that reaches more than Integer.MAX_VALUE rows before the current row: a ROWS frame
+     * sizes its row buffers in int. The bounds are normalised, see
+     * {@link io.questdb.griffin.SqlUtil#normalizeWindowFrame}: a PRECEDING bound is negative, and a start of
+     * Long.MIN_VALUE is UNBOUNDED PRECEDING, which reaches past every row without a buffer. A RANGE frame takes any
+     * width.
+     */
+    public static void validateRowsFrameWidth(
+            int framingMode,
+            long rowsLo,
+            int rowsLoKindPos,
+            long rowsHi,
+            int rowsHiKindPos
+    ) throws SqlException {
+        if (framingMode != WindowExpression.FRAMING_ROWS) {
+            return;
+        }
+        if (rowsLo < -Integer.MAX_VALUE && rowsLo != Long.MIN_VALUE) {
+            throw SqlException.$(rowsLoKindPos, "frame start exceeds maximum supported size");
+        }
+        if (rowsHi < -Integer.MAX_VALUE) {
+            throw SqlException.$(rowsHiKindPos, "frame end exceeds maximum supported size");
+        }
+    }
+
     @Override
     public void clear() {
         this.empty = true;
@@ -359,7 +392,7 @@ public class WindowContextImpl implements WindowContext, Mutable {
             }
             if (rowsHi > 0) {
                 if (rowsHi != Long.MAX_VALUE) {
-                    throw SqlException.$(getRowsHiKindPos(), "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                    throw unsupportedFrameEnd(getRowsHiKindPos());
                 } else if (rowsLo != Long.MIN_VALUE) {
                     throw SqlException.$(getRowsHiKindPos(), "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
                 }

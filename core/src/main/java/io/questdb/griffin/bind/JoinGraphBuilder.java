@@ -42,6 +42,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Collects the equalities, ordering constraints, lateral dependencies and late inputs of a join of more than two
@@ -85,8 +86,16 @@ public final class JoinGraphBuilder implements Mutable {
 
     @Override
     public void clear() {
-        children.clear();
+        reset();
         childrenPool.clear();
+    }
+
+    /**
+     * Clears the builder for another binding of the statement, without ending the statement's use of its pool.
+     */
+    public void reset() {
+        children.clear();
+        childrenPool.rewind(0);
         constrainedInputs.clear();
         impliedKeys.clear();
         joinTypes.clear();
@@ -178,7 +187,7 @@ public final class JoinGraphBuilder implements Mutable {
         if (join.getOrderedInputs().size() != 0 || graph.getDependencies().size() != 0) {
             throw new IllegalStateException("join order has already been selected");
         }
-        clear();
+        reset();
         this.join = join;
         this.graph = graph;
         this.dependencies = graph.getDependencies();
@@ -189,6 +198,11 @@ public final class JoinGraphBuilder implements Mutable {
             dependencies.add(null);
         }
         isCollecting = true;
+    }
+
+    @TestOnly
+    int getChildrenPoolCapacity() {
+        return childrenPool.getCapacity();
     }
 
     /**

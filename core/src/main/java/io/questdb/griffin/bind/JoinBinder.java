@@ -57,6 +57,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.CommonUtils;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.bind.BindContext.*;
 
@@ -124,8 +125,17 @@ final class JoinBinder implements Mutable {
 
     @Override
     public void clear() {
-        inputModels.clear();
+        reset();
         joinGraphBuilder.clear();
+    }
+
+    /**
+     * Clears the binder for another binding of the statement, without ending the statement's use of the pools of its
+     * join graph builder.
+     */
+    public void reset() {
+        inputModels.clear();
+        joinGraphBuilder.reset();
         latestConjuncts.clear();
         lateralDependencyInputs.clear();
         lateralDependencyParents.clear();
@@ -507,7 +517,7 @@ final class JoinBinder implements Mutable {
         try {
             final ExpressionNode whereConstants = collectJoinGraph(join, graph, source, where, dependencyBase, modelBase, hasBarriers);
             joinScope.derivedEqualities.addAll(joinGraphBuilder.getSourceFilters());
-            joinGraphBuilder.clear();
+            joinGraphBuilder.reset();
             JoinKeyRules.demoteUnkeyableJoinKeys(ctx, join, graph, onKeyEqualities, onKeyEqualityInputs, executionContext);
             if (hasTemporalStep) {
                 validateProvidedTimestamp(inputs.getQuick(0).getInput());
@@ -559,7 +569,7 @@ final class JoinBinder implements Mutable {
             }
             join.setGraph(graph);
         } finally {
-            joinGraphBuilder.clear();
+            joinGraphBuilder.reset();
             onKeyEqualities.setPos(onKeyBase);
             onKeyEqualityInputs.setPos(onKeyBase);
             joinScope.derivedEqualities.clear();
@@ -1665,6 +1675,11 @@ final class JoinBinder implements Mutable {
         }
         collectHintAliases(model.getNestedModel(), join);
         collectHintAliases(model.getUnionModel(), join);
+    }
+
+    @TestOnly
+    int getChildrenPoolCapacity() {
+        return joinGraphBuilder.getChildrenPoolCapacity();
     }
 
     CharSequence inputAlias(QueryModel occurrence) {

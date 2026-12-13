@@ -39,7 +39,7 @@ public class CountLong256GroupByFunctionFactory implements CountAggregate {
 
     @Override
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
-        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.LONG256);
+        return BoundExpression.SCALAR_STATE | BoundExpression.SELF_CONTAINED_STATE;
     }
 
     @Override

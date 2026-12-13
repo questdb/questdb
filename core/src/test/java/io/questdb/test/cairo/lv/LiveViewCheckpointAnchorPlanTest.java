@@ -306,7 +306,7 @@ public class LiveViewCheckpointAnchorPlanTest extends AbstractLiveViewTest {
     public void testEveryFixedStrideBoundIsAWallOfTheRuntimeFloor() {
         // The property the two bounds exist to carry, swept for the zone-less anchor: each
         // bound the plan reports finite is a wall of the floor the runtime anchor calls -
-        // TimestampFloorOffsetFunction holds this same getTimestampFloorWithOffsetMethod - so
+        // TimestampFloorOffsetFunction holds this same getTimestampFloorWithOriginMethod - so
         // the instant one below a start and the end itself carry another anchor value than
         // the probe. Each bound is held to that on its own, because callers read them apart.
         //
@@ -319,7 +319,7 @@ public class LiveViewCheckpointAnchorPlanTest extends AbstractLiveViewTest {
         for (int precision = 0; precision < 2; precision++) {
             final int timestampType = precision == 0 ? ColumnType.TIMESTAMP_MICRO : ColumnType.TIMESTAMP_NANO;
             final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-            final TimestampDriver.TimestampFloorWithOffsetMethod floor = driver.getTimestampFloorWithOffsetMethod('d');
+            final TimestampDriver.TimestampFloorWithOriginMethod floor = driver.getTimestampFloorWithOriginMethod('d');
             for (int stride = 1; stride <= 2; stride++) {
                 for (int originMinutes = 0; originMinutes < 24 * 60; originMinutes += 15) {
                     final long segmentOffset = driver.fromMinutes(originMinutes);

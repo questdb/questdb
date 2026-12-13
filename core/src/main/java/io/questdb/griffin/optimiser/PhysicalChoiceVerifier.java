@@ -24,14 +24,16 @@
 
 package io.questdb.griffin.optimiser;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.HashJoinAggregation;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
@@ -110,17 +112,32 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether the keys of a join step record the symbol key translations {@code keyTranslations} derives from the
-     * master output {@code master} and the slave output {@code slave}, or, before operator planning plans them,
-     * {@code isPlanned}, none.
+     * Whether the keys of a join step translate only symbol keys the generator can translate, see
+     * {@link SymbolKeyTranslationPlanning}: each key it translates is one the join looks up, whose columns share no
+     * symbol table, and pairs a SYMBOL column with a static symbol table in the master output {@code master} with one
+     * in the slave output {@code slave}, and every other key the join looks up that shares one of its columns is
+     * translated over the same two columns, since the sinks write each column one way.
      */
-    private static boolean areSymbolKeyTranslationsPlanned(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, boolean isPlanned,
-                                                           SymbolKeyTranslationPlanning keyTranslations) {
-        boolean isTranslated = false;
+    private static boolean areSymbolKeyTranslationsSound(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave) {
         for (int k = 0, n = keys.size(); k < n; k++) {
-            isTranslated |= keys.getQuick(k).isSymbolKeyTranslated();
+            final JoinKey key = keys.getQuick(k);
+            if (!key.isSymbolKeyTranslated()) {
+                continue;
+            }
+            if (key.getLookupKeyIndex() != -1 || key.getMapping() == JoinKey.Mapping.SHARED_SYMBOL_TABLE
+                    || !isStaticSymbol(master, key.getMasterColumnId()) || !isStaticSymbol(slave, key.getSlaveColumnId())) {
+                return false;
+            }
+            for (int j = 0; j < n; j++) {
+                final JoinKey other = keys.getQuick(j);
+                final boolean isMasterShared = other.getMasterColumnId() == key.getMasterColumnId();
+                if (other.getLookupKeyIndex() == -1 && (isMasterShared || other.getSlaveColumnId() == key.getSlaveColumnId())
+                        && (!other.isSymbolKeyTranslated() || isMasterShared != (other.getSlaveColumnId() == key.getSlaveColumnId()))) {
+                    return false;
+                }
+            }
         }
-        return !isPlanned && !isTranslated || keyTranslations.isPlanned(keys, master, slave);
+        return true;
     }
 
     private static boolean areTemporalTimestampsDesignated(JoinPlan join) {
@@ -282,19 +299,72 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether the pushdown records the conditions of the predicate over a node with output {@code input}, whose source
-     * holds its columns at {@code sourceIndexes}, if given, see {@link ParquetPushdownPlanning}, or none when it pushes
-     * nothing. Whether the execution context enables row-group pruning is no fact of the plan: the generator checks
-     * that the pushdown pushes exactly when the context enables it and the node reads its rows under a predicate.
+     * Whether the condition of the pushdown at {@code condition} is one the pruner reads over a column of
+     * {@code columnType}: IS [NOT] NULL without values where {@link ParquetPushdownPlanning#isNullOpPushable} allows
+     * it, a BETWEEN over a timestamp range of a TIMESTAMP or DATE column, and otherwise, over a column other than a
+     * LONG256, whose values the pruner cannot encode, an equality over values, a BETWEEN over two and a range
+     * comparison over one.
+     */
+    private static boolean isPushable(ParquetPushdown pushdown, int condition, int columnType) {
+        final int operation = pushdown.getOperation(condition);
+        final int valueCount = pushdown.getValueCount(condition);
+        if (operation == PushdownFilterCondition.OP_IS_NULL || operation == PushdownFilterCondition.OP_IS_NOT_NULL) {
+            return valueCount == 0 && ParquetPushdownPlanning.isNullOpPushable(columnType, operation);
+        }
+        if (valueCount == ParquetPushdown.RANGE) {
+            return operation == PushdownFilterCondition.OP_BETWEEN && (ColumnType.isTimestamp(columnType) || columnType == ColumnType.DATE);
+        }
+        return columnType != ColumnType.LONG256 && switch (operation) {
+            case PushdownFilterCondition.OP_EQ -> valueCount > 0;
+            case PushdownFilterCondition.OP_BETWEEN -> valueCount == 2;
+            case PushdownFilterCondition.OP_LT, PushdownFilterCondition.OP_LE, PushdownFilterCondition.OP_GT, PushdownFilterCondition.OP_GE ->
+                    valueCount == 1;
+            default -> false;
+        };
+    }
+
+    /**
+     * Whether the condition of the pushdown at {@code condition} comes from the conjunct, see
+     * {@link ParquetPushdownPlanning}: the conjunct reads the column of the condition and holds its values, in order.
+     */
+    private static boolean isPushdownConjunct(BoundExpression conjunct, ParquetPushdown pushdown, int condition) {
+        int valueLo = 0;
+        for (int i = 0; i < condition; i++) {
+            valueLo += Math.max(pushdown.getValueCount(i), 0);
+        }
+        final int valueHi = valueLo + Math.max(pushdown.getValueCount(condition), 0);
+        return LogicalPlans.readsColumn(conjunct, pushdown.getColumnId(condition)) && matchPushdownValues(conjunct, pushdown, valueLo, valueHi) == valueHi;
+    }
+
+    /**
+     * Whether the pushdown of a node with output {@code input}, whose source holds its columns at
+     * {@code sourceIndexes}, if given, records conditions the pruner reads and that come from the predicate the node
+     * reads its rows under, see {@link ParquetPushdownPlanning}, or none when it pushes nothing. The conditions may be
+     * fewer than the predicate allows, which prunes less. Whether the execution context enables row-group pruning is no
+     * fact of the plan: the generator checks that the pushdown pushes exactly when the context enables it and the node
+     * reads its rows under a predicate.
      */
     private static boolean isPushdownPlanned(ParquetPushdown pushdown, @Nullable BoundExpression predicate, OutputSchema input,
                                              @Nullable IntList sourceIndexes) {
-        if (!pushdown.isPushed()) {
-            return pushdown.getConditionCount() == 0;
+        final int conditionCount = pushdown.getConditionCount();
+        if (!pushdown.isPushed() || predicate == null) {
+            return !pushdown.isPushed() && conditionCount == 0 && pushdown.valueMark() == 0 && pushdown.getRangeCount() == 0;
         }
-        final ParquetPushdown expected = new ParquetPushdown();
-        ParquetPushdownPlanning.plan(predicate, input, sourceIndexes, true, expected);
-        return expected.isSame(pushdown);
+        int valueCount = 0;
+        int rangeCount = 0;
+        for (int i = 0; i < conditionCount; i++) {
+            final int index = input.getColumnIndexById(pushdown.getColumnId(i));
+            if (index < 0 || sourceIndexes != null && sourceIndexes.getQuick(index) < 0 || !isPushable(pushdown, i, input.getColumnType(index))) {
+                return false;
+            }
+            if (pushdown.getValueCount(i) == ParquetPushdown.RANGE) {
+                rangeCount++;
+            } else {
+                valueCount += pushdown.getValueCount(i);
+            }
+        }
+        return valueCount == pushdown.valueMark() && rangeCount == pushdown.getRangeCount()
+                && matchPushdownConjuncts(predicate, pushdown, 0) == conditionCount;
     }
 
     /**
@@ -308,6 +378,11 @@ final class PhysicalChoiceVerifier {
         return (isReadOnceMore ? PhysicalProperties.rewindRecomputesUncopied(input) : PhysicalProperties.rewindRecomputes(input))
                 == PhysicalProperties.Capability.YES
                 && PlanToFactoryRules.copyRejectedColumn(input) < 0;
+    }
+
+    private static boolean isStaticSymbol(OutputSchema output, int columnId) {
+        final int index = output.getColumnIndexById(columnId);
+        return index >= 0 && output.getColumnType(index) == ColumnType.SYMBOL && output.isSymbolTableStatic(index);
     }
 
     /**
@@ -375,11 +450,50 @@ final class PhysicalChoiceVerifier {
         return true;
     }
 
-    private static String joinSteps(JoinPlan join, boolean isPlanned, SymbolKeyTranslationPlanning keyTranslations) {
+    /**
+     * Matches the conditions of the pushdown from {@code condition} on, in order, each with a later conjunct of the
+     * predicate than the one before, see {@link #isPushdownConjunct}, and returns the first condition no conjunct
+     * matched, the condition count when every one matched.
+     */
+    private static int matchPushdownConjuncts(BoundExpression predicate, ParquetPushdown pushdown, int condition) {
+        if (condition == pushdown.getConditionCount()) {
+            return condition;
+        }
+        if (predicate instanceof FunctionExpression call && call.isAnd()) {
+            int next = condition;
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                next = matchPushdownConjuncts(call.argumentAt(i), pushdown, next);
+            }
+            return next;
+        }
+        return isPushdownConjunct(predicate, pushdown, condition) ? condition + 1 : condition;
+    }
+
+    /**
+     * Matches the values of the pushdown from {@code value} on, up to {@code valueHi}, with nodes of the expression,
+     * depth first, and returns the first value no node matched.
+     */
+    private static int matchPushdownValues(@Nullable BoundExpression expression, ParquetPushdown pushdown, int value, int valueHi) {
+        if (value == valueHi || expression == null) {
+            return value;
+        }
+        if (expression == pushdown.getValue(value)) {
+            return value + 1;
+        }
+        int next = value;
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                next = matchPushdownValues(call.argumentAt(i), pushdown, next, valueHi);
+            }
+        }
+        return next;
+    }
+
+    private static String joinSteps(JoinPlan join, boolean isPlanned) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final ObjList<JoinInput> steps = ordered.size() > 0 ? ordered : join.getInputs();
         for (int i = 0, n = steps.size(); i < n; i++) {
-            final String violation = joinStep(join, ordered.size() > 0 ? i : -1, steps.getQuick(i), isPlanned, keyTranslations);
+            final String violation = joinStep(join, ordered.size() > 0 ? i : -1, steps.getQuick(i), isPlanned);
             if (violation != null) {
                 return violation;
             }
@@ -498,7 +612,7 @@ final class PhysicalChoiceVerifier {
      * The invariant that a physical choice operator planning records on the node breaks, or null: the choices of the node
      * and of the parts it owns, and the timestamps and the order they read from its inputs.
      */
-    static String check(LogicalPlan plan, boolean isPlanned, SymbolKeyTranslationPlanning keyTranslations) {
+    static String check(LogicalPlan plan, boolean isPlanned) {
         final String copy = outputCopy(plan);
         if (copy != null) {
             return copy;
@@ -509,8 +623,8 @@ final class PhysicalChoiceVerifier {
             case DomainReadPlan read -> domainRead(read, isPlanned);
             case FillPlan fill -> fill(fill, isPlanned);
             case FilterPlan filter -> filter(filter, isPlanned);
-            case HorizonJoinPlan horizon -> horizon(horizon, isPlanned, keyTranslations);
-            case JoinPlan join -> joinSteps(join, isPlanned, keyTranslations);
+            case HorizonJoinPlan horizon -> horizon(horizon, isPlanned);
+            case JoinPlan join -> joinSteps(join, isPlanned);
             case LatestByPlan latest -> latestBy(latest, isPlanned);
             case LimitPlan limit -> limit(limit, isPlanned);
             case SampleByPlan sample -> sampleBy(sample, isPlanned);
@@ -639,14 +753,13 @@ final class PhysicalChoiceVerifier {
      * reads its master: a fused aggregate records no choice on the join, a projection records the one the master
      * serves, see {@link OperatorPlanning}.
      */
-    static String horizon(HorizonJoinPlan horizon, boolean isPlanned, SymbolKeyTranslationPlanning keyTranslations) {
+    static String horizon(HorizonJoinPlan horizon, boolean isPlanned) {
         for (int i = 0, n = horizon.getSlaves().size(); i < n; i++) {
             final HorizonJoinSlave slave = horizon.getSlaves().getQuick(i);
             if (!areKeyLookupsPlanned(slave.getKeys(), horizon.getMaster().getOutput(), isPlanned, slave.getKeyCheck())) {
                 return PlanVerifier.JOIN_KEY_LOOKUP;
             }
-            if (!areSymbolKeyTranslationsPlanned(slave.getKeys(), horizon.getMaster().getOutput(), slave.getInput().getOutput(), isPlanned,
-                    keyTranslations)) {
+            if (!areSymbolKeyTranslationsSound(slave.getKeys(), horizon.getMaster().getOutput(), slave.getInput().getOutput())) {
                 return PlanVerifier.JOIN_KEY_TRANSLATION;
             }
         }
@@ -677,7 +790,7 @@ final class PhysicalChoiceVerifier {
     /**
      * Checks the join step at ordered position {@code position}, -1 for a step of a join without an order.
      */
-    static String joinStep(JoinPlan join, int position, JoinInput step, boolean isPlanned, SymbolKeyTranslationPlanning keyTranslations) {
+    static String joinStep(JoinPlan join, int position, JoinInput step, boolean isPlanned) {
         if (isPlanned && position > 0 && !step.isAlgorithmDecided()) {
             return PlanVerifier.CHOICE_UNPLANNED;
         }
@@ -708,8 +821,8 @@ final class PhysicalChoiceVerifier {
                 joinType == JoinKind.ASOF || joinType == JoinKind.LT, step.getKeyCheck())) {
             return PlanVerifier.JOIN_KEY_LOOKUP;
         }
-        if (position > 0 && step.getKeys().size() > 0 && !areSymbolKeyTranslationsPlanned(step.getKeys(), join.getOrderedInputs().getQuick(position - 1).getOutput(),
-                step.getInput().getOutput(), isPlanned, keyTranslations)) {
+        if (position > 0 && step.getKeys().size() > 0 && !areSymbolKeyTranslationsSound(step.getKeys(), join.getOrderedInputs().getQuick(position - 1).getOutput(),
+                step.getInput().getOutput())) {
             return PlanVerifier.JOIN_KEY_TRANSLATION;
         }
         if ((step.getNullKeyCheck() != null) != PlanToFactoryRules.isMasterNullKeyChecked(step)

@@ -68,6 +68,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.bind.BindContext.sourceAlias;
 import static io.questdb.griffin.bind.TemporalJoinBinder.joinIndex;
@@ -115,11 +116,20 @@ final class PivotBinder implements Mutable {
 
     @Override
     public void clear() {
+        reset();
         forColumnsPool.clear();
+        windowJoinPivotAggregatePool.clear();
+    }
+
+    /**
+     * Clears the binder for another binding of the statement, without ending the statement's use of its pools.
+     */
+    public void reset() {
+        forColumnsPool.rewind(0);
         inKeys.clear();
         pivotValues.clear();
         pivotValueSink.clear();
-        windowJoinPivotAggregatePool.clear();
+        windowJoinPivotAggregatePool.rewind(0);
     }
 
     /**
@@ -1196,6 +1206,16 @@ final class PivotBinder implements Mutable {
         return hasFiller ? projectPivotFillers(pivoted, columns, groupBy.size(), measures.size(), executionContext) : pivoted;
     }
 
+    @TestOnly
+    int getForColumnsPoolCapacity() {
+        return forColumnsPool.getCapacity();
+    }
+
+    @TestOnly
+    int getWindowJoinAggregatePoolCapacity() {
+        return windowJoinPivotAggregatePool.getCapacity();
+    }
+
     /**
      * The FOR columns of one PIVOT, with the IN values of each, bound once, and the aliases that name them in the
      * columns of the PIVOT, and the state the PIVOT binds its cells in, which a PIVOT nested in it keeps apart. The
@@ -1233,24 +1253,11 @@ final class PivotBinder implements Mutable {
 
         @Override
         public void clear() {
-            if (values.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
-                aliases.restoreInitialCapacity();
-                values.restoreInitialCapacity();
-            } else {
-                aliases.clear();
-                values.clear();
-            }
+            aliases.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+            values.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
             bases.clear();
-            if (cellFillers.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
-                cellFillers.restoreInitialCapacity();
-            } else {
-                cellFillers.clear();
-            }
-            if (cellPresences.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
-                cellPresences.restoreInitialCapacity();
-            } else {
-                cellPresences.clear();
-            }
+            cellFillers.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+            cellPresences.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
             fillerNodes.clear();
             fillerValues.clear();
             keyTypes.clear();

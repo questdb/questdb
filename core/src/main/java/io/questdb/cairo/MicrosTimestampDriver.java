@@ -770,7 +770,7 @@ public class MicrosTimestampDriver implements TimestampDriver {
     }
 
     @Override
-    public TimestampFloorWithOffsetMethod getTimestampFloorWithOffsetMethod(char unit) {
+    public TimestampFloorWithOriginMethod getTimestampFloorWithOriginMethod(char unit) {
         return switch (unit) {
             case 'M' -> Micros::floorMM;
             case 'y' -> Micros::floorYYYY;

@@ -153,6 +153,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import io.questdb.std.Trimmable;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -580,10 +581,10 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         equalityArgs.clear();
         equalityPositions.clear();
         equalityResolution.clear();
-        argTypes.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
-        argTraits.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
-        argDistancesA.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
-        argDistancesB.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+        argTypes.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
+        argTraits.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
+        argDistancesA.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
+        argDistancesB.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         functionArguments.clear();
         if (equalityResolver != null) {
             equalityResolver.clear();

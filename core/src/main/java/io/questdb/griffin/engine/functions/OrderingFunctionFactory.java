@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.engine.functions;
 
-import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
@@ -36,19 +35,17 @@ import io.questdb.std.Transient;
  * {@link NullValue#ordering}: the call is false when either argument is NULL. Its negation, such as {@code >=}, holds
  * NULL equal to NULL and to no other value, see {@link NullValue#negatedOrdering}: it is true when both arguments are
  * NULL and false when exactly one is. A factory that reads both arguments as another type names it, see
- * {@link #getComparedType()} and {@link NullValue#orderingAs}.
+ * {@link #getComparedType()}.
  */
 public interface OrderingFunctionFactory extends ComparisonFunctionFactory {
 
     @Override
     default int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        final short type = getComparedType();
-        return type == ColumnType.UNDEFINED ? NullValue.negatedOrdering(argValues) : NullValue.negatedOrderingAs(args, argValues, type);
+        return NullValue.negatedOrdering(args, argValues, getComparedType());
     }
 
     @Override
     default int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        final short type = getComparedType();
-        return type == ColumnType.UNDEFINED ? NullValue.ordering(argValues) : NullValue.orderingAs(args, argValues, type);
+        return NullValue.ordering(args, argValues, getComparedType());
     }
 }

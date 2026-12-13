@@ -32,7 +32,7 @@ import org.jetbrains.annotations.TestOnly;
 import java.util.Arrays;
 import java.util.Comparator;
 
-public class ObjList<T> implements Mutable, Sinkable, ReadOnlyObjList<T> {
+public class ObjList<T> implements Sinkable, ReadOnlyObjList<T>, Trimmable {
     private static final int DEFAULT_ARRAY_SIZE = 16;
     private static final Object[] EMPTY_ARRAY = new Object[0];
     private final int initialCapacity;
@@ -99,6 +99,7 @@ public class ObjList<T> implements Mutable, Sinkable, ReadOnlyObjList<T> {
         }
     }
 
+    @Override
     public int capacity() {
         return buffer.length;
     }
@@ -122,18 +123,6 @@ public class ObjList<T> implements Mutable, Sinkable, ReadOnlyObjList<T> {
         }
         pos = 0;
         staleLimit = 0;
-    }
-
-    /**
-     * Empties the list, and gives it back its initial capacity when it has room for more than
-     * {@code maxRetainedCapacity} values, so that a list one large use grew does not keep that memory.
-     */
-    public void clearAndTrim(int maxRetainedCapacity) {
-        if (buffer.length > maxRetainedCapacity) {
-            restoreInitialCapacity();
-        } else {
-            clear();
-        }
     }
 
     public boolean contains(T value) {
@@ -337,10 +326,7 @@ public class ObjList<T> implements Mutable, Sinkable, ReadOnlyObjList<T> {
         return -1;
     }
 
-    /**
-     * Empties the list and gives it back the capacity it was created with, so that a list one large use grew does not
-     * keep that memory.
-     */
+    @Override
     @SuppressWarnings("unchecked")
     public void restoreInitialCapacity() {
         buffer = (T[]) (initialCapacity == 0 ? EMPTY_ARRAY : new Object[initialCapacity]);

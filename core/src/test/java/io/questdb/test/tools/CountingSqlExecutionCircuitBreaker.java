@@ -175,4 +175,8 @@ public class CountingSqlExecutionCircuitBreaker implements SqlExecutionCircuitBr
     public void unsetTimer() {
         delegate.unsetTimer();
     }
+
+    protected void resetCheckCount() {
+        checkCount.set(0);
+    }
 }

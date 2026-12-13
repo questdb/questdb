@@ -199,12 +199,13 @@ public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
     abstract protected void move(int from, int to);
 
     /**
-     * Empties the set and gives its keys back the capacity the set was created with. A subclass that keeps an array
-     * or a list alongside the keys gives it back too.
+     * Empties the keys and gives them back the capacity the set was created with. It leaves alone what a subclass keeps
+     * alongside the keys, which the subclass gives back itself, see {@link Trimmable#restoreInitialCapacity()}.
      */
-    protected void restoreInitialCapacity() {
+    protected final void restoreInitialKeys() {
         free = capacity = initialCapacity;
-        keys = new CharSequence[Numbers.ceilPow2((int) (capacity / loadFactor))];
-        mask = keys.length - 1;
+        final int len = Numbers.ceilPow2((int) (capacity / loadFactor));
+        keys = new CharSequence[len];
+        mask = len - 1;
     }
 }

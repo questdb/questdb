@@ -28,7 +28,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
@@ -85,7 +85,7 @@ public interface PartitionFrameCursorFactory extends Sinkable, Closeable, Planna
     int getOrder();
 
     @Nullable
-    ObjList<PushdownFilterExtractor.PushdownFilterCondition> getPushdownFilterConditions();
+    ObjList<PushdownFilterCondition> getPushdownFilterConditions();
 
     /**
      * Fail-safe determinism contract mirroring {@code RecordCursorFactory#isNonDeterministic()}:
@@ -129,7 +129,7 @@ public interface PartitionFrameCursorFactory extends Sinkable, Closeable, Planna
 
     void setPushdownFilterCondition(
             long partitionTableVersion,
-            @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions
+            @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions
     );
 
     /**

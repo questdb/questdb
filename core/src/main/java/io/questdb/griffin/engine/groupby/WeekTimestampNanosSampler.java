@@ -98,7 +98,7 @@ public class WeekTimestampNanosSampler implements TimestampSampler {
      */
     @Override
     public void setOffset(long timestamp) {
-        this.origin = timestamp != 0 ? timestamp : Numbers.LONG_NULL;
+        this.origin = CommonUtils.originFromOffset(timestamp);
     }
 
     @Override

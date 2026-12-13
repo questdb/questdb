@@ -300,7 +300,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new BivarStatOverCurrentRowFunction(argY, argX, isCorrelation, isSample, name);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -389,7 +389,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                 else if (rowsLo == 0 && rowsHi == 0) {
                     return new BivarStatOverCurrentRowFunction(argY, argX, isCorrelation, isSample, name);
                 } // whole result set
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     return new BivarStatOverWholeResultSetFunction(argY, argX, isCorrelation, isSample, name);
                 } // between [unbounded | x] preceding and [x preceding | current row]
                 else {

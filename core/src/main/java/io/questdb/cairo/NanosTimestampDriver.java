@@ -821,7 +821,7 @@ public class NanosTimestampDriver implements TimestampDriver {
     }
 
     @Override
-    public TimestampFloorWithOffsetMethod getTimestampFloorWithOffsetMethod(char unit) {
+    public TimestampFloorWithOriginMethod getTimestampFloorWithOriginMethod(char unit) {
         return switch (unit) {
             case 'M' -> Nanos::floorMM;
             case 'y' -> Nanos::floorYYYY;

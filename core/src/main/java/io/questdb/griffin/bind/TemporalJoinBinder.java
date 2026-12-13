@@ -64,6 +64,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.datetime.CommonUtils;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.bind.BindContext.*;
 
@@ -95,8 +96,16 @@ final class TemporalJoinBinder implements Mutable {
 
     @Override
     public void clear() {
-        horizonSlavePredicates.clear();
+        reset();
         windowJoinConjuncts.clear();
+    }
+
+    /**
+     * Clears the binder for another binding of the statement, without ending the statement's use of its pool.
+     */
+    public void reset() {
+        horizonSlavePredicates.clear();
+        windowJoinConjuncts.rewind(0);
     }
 
     private static void bindHorizonOffsets(HorizonJoinPlan plan, HorizonJoinContext horizon, int timestampType, int maxOffsets) throws SqlException {
@@ -1141,6 +1150,11 @@ final class TemporalJoinBinder implements Mutable {
         for (int i = 0, n = node.operandCount(); i < n; i++) {
             collectWindowJoinAggregateOccurrences(node.operandAt(i), plan, sources, targets);
         }
+    }
+
+    @TestOnly
+    int getWindowJoinConjunctPoolCapacity() {
+        return windowJoinConjuncts.getCapacity();
     }
 
     /**

@@ -109,52 +109,30 @@ public final class CompilerTemporaries implements Mutable {
      */
     @Override
     public void clear() {
-        arguments.clearAndTrim(argumentsRoom.endUse(arguments.capacity(), arguments.size()));
-        argumentsRoom.startUse(arguments.capacity());
-        expressions.clearAndTrim(expressionsRoom.endUse(expressions.capacity(), expressions.size()));
-        expressionsRoom.startUse(expressions.capacity());
-        functions.clearAndTrim(functionsRoom.endUse(functions.capacity(), functions.size()));
-        functionsRoom.startUse(functions.capacity());
-        final int retainedIdMapCapacity = idMapRoom.endUse(idMap.capacity(), idMap.size());
-        if (idMap.size() > 0 || idMap.capacity() > retainedIdMapCapacity) {
-            idMap.clearAndTrim(retainedIdMapCapacity);
-        }
-        idMapRoom.startUse(idMap.capacity());
-        final int retainedIdsCapacity = idsRoom.endUse(ids.capacity(), ids.size());
-        if (ids.size() > 0 || ids.capacity() > retainedIdsCapacity) {
-            ids.clearAndTrim(retainedIdsCapacity);
-        }
-        idsRoom.startUse(ids.capacity());
+        argumentsRoom.clearAndTrim(arguments, arguments.size());
+        expressionsRoom.clearAndTrim(expressions, expressions.size());
+        functionsRoom.clearAndTrim(functions, functions.size());
+        idMapRoom.clearAndTrim(idMap, idMap.size());
+        idsRoom.clearAndTrim(ids, ids.size());
         joinChildren.clear();
         joinChildrenPool.clear();
         joinDependencies.clear();
         joinTypes.clear();
-        names.clearAndTrim(namesRoom.endUse(names.capacity(), names.size()));
-        namesRoom.startUse(names.capacity());
-        nodes.clearAndTrim(nodesRoom.endUse(nodes.capacity(), nodes.size()));
-        nodesRoom.startUse(nodes.capacity());
+        namesRoom.clearAndTrim(names, names.size());
+        nodesRoom.clearAndTrim(nodes, nodes.size());
         readyInputs.clear();
         scope.clearAndTrim();
-        sink.clearAndTrim(sinkRoom.endUse(sink.capacity(), sink.length()));
-        sinkRoom.startUse(sink.capacity());
+        sinkRoom.clearAndTrim(sink, sink.length());
         stack.clear();
-        final int retainedTokensCapacity = tokensRoom.endUse(tokens.capacity(), tokens.size());
-        if (tokens.size() > 0 || tokens.capacity() > retainedTokensCapacity) {
-            tokens.clearAndTrim(retainedTokensCapacity);
-        }
-        tokensRoom.startUse(tokens.capacity());
+        tokensRoom.clearAndTrim(tokens, tokens.size());
         uniqueNames.clear();
         for (int i = 0, n = intLists.size(); i < n; i++) {
             final IntList list = intLists.getQuick(i);
-            final RetainedRoom room = intListRooms.getQuick(i);
-            list.clearAndTrim(room.endUse(list.capacity(), list.size()));
-            room.startUse(list.capacity());
+            intListRooms.getQuick(i).clearAndTrim(list, list.size());
         }
         for (int i = 0, n = longLists.size(); i < n; i++) {
             final LongList list = longLists.getQuick(i);
-            final RetainedRoom room = longListRooms.getQuick(i);
-            list.clearAndTrim(room.endUse(list.capacity(), list.size()));
-            room.startUse(list.capacity());
+            longListRooms.getQuick(i).clearAndTrim(list, list.size());
         }
     }
 

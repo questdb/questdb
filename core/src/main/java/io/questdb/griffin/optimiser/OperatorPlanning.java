@@ -74,7 +74,6 @@ import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
-import io.questdb.jit.JitUtil;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -976,8 +975,7 @@ final class OperatorPlanning implements Mutable {
         if (!PlanToFactoryRules.isFusedFilter(filter)) {
             final FilterPlan.Algorithm algorithm = filterAlgorithm(filter, isKnownYes(PhysicalProperties.supportsPageFrameCursor(filter.getChild())));
             filter.setAlgorithm(algorithm);
-            filter.setJitEligible(algorithm == FilterPlan.Algorithm.PARALLEL
-                    && JitUtil.isJitApplicable(context.getExecutionContext(), LogicalPlans.hasUpdateScan(filter.getChild())));
+            filter.setJitEligible(algorithm == FilterPlan.Algorithm.PARALLEL && context.isJitApplicable(LogicalPlans.hasUpdateScan(filter.getChild())));
             if (filter.getChild() instanceof FunctionSourcePlan source) {
                 ParquetPushdownPlanning.plan(source, filter.getPredicate(), context.isParquetRowGroupPruningEnabled());
             }
@@ -986,13 +984,12 @@ final class OperatorPlanning implements Mutable {
         final ScanPlan scan = (ScanPlan) filter.getChild();
         if (!hasResidualFilterChoice(scan)) {
             scan.setResidualAlgorithm(null);
-            scan.setResidualJitEligible(false);
-            return;
+        } else {
+            final FilterPlan.Algorithm folded = scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES ? foldedAlgorithm(scan.getResidual(), true) : null;
+            scan.setResidualAlgorithm(folded != null ? folded
+                    : isParallelEnabled && isParallelResidual(scan) ? FilterPlan.Algorithm.PARALLEL : FilterPlan.Algorithm.SERIAL);
         }
-        final FilterPlan.Algorithm folded = scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES ? foldedAlgorithm(scan.getResidual(), true) : null;
-        scan.setResidualAlgorithm(folded != null ? folded
-                : isParallelEnabled && isParallelResidual(scan) ? FilterPlan.Algorithm.PARALLEL : FilterPlan.Algorithm.SERIAL);
-        scan.setResidualJitEligible(isJitResidualShape(scan) && JitUtil.isJitApplicable(context.getExecutionContext(), scan.isUpdate()));
+        planResidualJit(scan);
     }
 
     /**
@@ -1004,8 +1001,7 @@ final class OperatorPlanning implements Mutable {
     private void planLatestBy(LatestByPlan latest) {
         final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
         if (scan != null) {
-            scan.setResidualJitEligible(isJitLatestByResidualShape(scan) && configuration.isSqlLatestByJitEnabled()
-                    && JitUtil.isJitApplicable(context.getExecutionContext(), scan.isUpdate()));
+            planResidualJit(scan);
             return;
         }
         final LogicalPlan base = PlanToFactoryRules.latestByBase(latest);
@@ -1089,6 +1085,18 @@ final class OperatorPlanning implements Mutable {
         } else {
             sort.setAlgorithm(parallelTopK(sort));
         }
+    }
+
+    /**
+     * Records whether the generator compiles the residual of the scan with the JIT, see
+     * {@link ScanPlan#isResidualJitEligible}: the residual of a scan that runs it in parallel, see
+     * {@link #isJitResidualShape}, or, where the configuration enables the JIT for LATEST BY, of a LATEST BY scan, see
+     * {@link #isJitLatestByResidualShape}, when the execution context lets the JIT compile it. The one rule serves the
+     * filter fused into the scan and the LATEST BY over the scan, so neither overrides what the other records.
+     */
+    private void planResidualJit(ScanPlan scan) {
+        scan.setResidualJitEligible((isJitResidualShape(scan) || configuration.isSqlLatestByJitEnabled() && isJitLatestByResidualShape(scan))
+                && context.isJitApplicable(scan.isUpdate()));
     }
 
     private void planSampleBy(SampleByPlan sample) throws SqlException {

@@ -69,8 +69,7 @@ import io.questdb.griffin.engine.table.LatestBySubQueryRecordCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRowCursorFactory;
 import io.questdb.griffin.engine.table.PostingIndexDistinctRecordCursorFactory;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
-import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.SortedSymbolIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.SymbolPatternIndexRecordCursorFactory;
 import io.questdb.griffin.model.RuntimeIntervalModel;
@@ -260,7 +259,7 @@ final class ScanFactoryGenerator {
             frames.setPushdownFilterCondition(partitionTableVersion, null);
             return;
         }
-        final ObjList<PushdownFilterExtractor.PushdownFilterCondition> conditions = PushdownFilterConditionBuilder.build(pushdown,
+        final ObjList<PushdownFilterCondition> conditions = PushdownFilterConditionBuilder.build(pushdown,
                 scan.getOutput(), metadata, null, metadata, functionInstantiator, executionContext);
         if (conditions != null) {
             frames.setPushdownFilterCondition(partitionTableVersion, conditions);
@@ -300,14 +299,37 @@ final class ScanFactoryGenerator {
             Misc.free(base, th);
             throw th;
         }
-        final boolean isParallel = scan.getResidualAlgorithm() != null && scan.getResidualAlgorithm().isParallel();
         if (stolenFilter != null) {
-            stolenFilter.of(residual, scan.getOutput(), filter,
-                    FilterFactoryGenerator.verifyJitEligibility(scan.isResidualJitEligible(), isParallel, scan.isUpdate(), executionContext));
+            stolenFilter.of(residual, scan.getOutput(), filter, scan.isResidualJitEligible());
             return base;
         }
         return filterGenerator.generate(frame, residual, scan.getOutput(), base, filter, placementLo, executionContext,
-                scan.isUpdate(), scan.getResidualAlgorithm(), scan.isResidualJitEligible(), scan.getFilterLimit(), scan.isResidualPreTouched());
+                scan.getResidualAlgorithm(), scan.isResidualJitEligible(), scan.getFilterLimit(), scan.isResidualPreTouched());
+    }
+
+    /**
+     * Builds the scan through {@code builder} over the intervals the generator extracts for it from {@code predicate}
+     * into the frame's extractor, when it extracts any, see {@link #isIntervalExtractionRequired}, and ends the
+     * extraction once the builder returns or fails, see {@link #endExtraction}: no other code clears the extractor
+     * the build uses.
+     */
+    private RecordCursorFactory generateExtracted(GenerationFrame frame, ScanPlan scan, @Nullable BoundExpression predicate,
+                                                  SqlExecutionContext executionContext, ExtractedScanBuilder builder) throws SqlException {
+        final RecordCursorFactory factory;
+        try {
+            IntervalExtractor scanIntervals = null;
+            if (predicate != null && scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId()) >= 0
+                    && isIntervalExtractionRequired(scan)) {
+                frame.intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getOutput(), intervalBounds,
+                        expressionRewriter, scan.getDepth(), executionContext);
+                scanIntervals = frame.intervals;
+            }
+            factory = builder.build(scanIntervals);
+        } catch (Throwable th) {
+            endExtraction(frame, scan, th);
+            throw th;
+        }
+        return endExtraction(frame, scan, factory);
     }
 
     private RecordCursorFactory generateIndexedScan(
@@ -319,66 +341,58 @@ final class ScanFactoryGenerator {
         final boolean isExcluded = scan.getAccessPath() == ScanPlan.AccessPath.EXCLUDED_SYMBOL_INDEX;
         final ObjList<BoundExpression> values = isExcluded ? scan.getExcludedKeys() : scan.getIndexKeys();
         final int keyCount = values.size();
-        final ObjList<Function> keys = new ObjList<>(keyCount);
-        RuntimeIntrinsicIntervalModel intervalModel = buildIntervals(scan, scanIntervals, table);
-        Function filter = null;
-        PartitionFrameCursorFactory frames = null;
         final int indexDirection = indexDirection(scan);
         final boolean isCovering = scan.getIndexRead() == ScanPlan.IndexRead.COVERING;
-        int[] coveringMapping = null;
-        boolean isIntervalModelTransferred = false;
+        final int mark = frame.markResources();
         try {
-            filter = residual == null ? null : functionInstantiator.instantiate(residual, scan.getOutput(), metadata, executionContext);
+            final RuntimeIntrinsicIntervalModel intervalModel = frame.own(buildIntervals(scan, scanIntervals, table));
+            final Function filter = residual == null ? null
+                    : frame.own(functionInstantiator.instantiate(residual, scan.getOutput(), metadata, executionContext));
             if (ParanoiaState.PLAN_PARANOIA_MODE && filter != null && filter.isConstant()) {
                 throw new AssertionError("index access path residual folds to a constant");
             }
+            final ObjList<Function> keys = frame.ownList(new ObjList<>(keyCount));
             instantiateKeys(values, keys, scan, metadata, executionContext);
-            if (!isExcluded && isCovering) {
-                coveringMapping = buildCoveringMapping(table, indexes.getQuick(keyIndex), indexes);
-            }
-            isIntervalModelTransferred = true;
-            frames = newFrames(scan, intervalModel, table, frameOrder(scan));
+            final int[] coveringMapping = !isExcluded && isCovering ? buildCoveringMapping(table, indexes.getQuick(keyIndex), indexes) : null;
+            frame.untrack(mark, intervalModel);
+            final PartitionFrameCursorFactory frames = frame.own(newFrames(scan, intervalModel, table, frameOrder(scan)));
             configurePushdown(frames, scan, metadata, table, executionContext);
-        } catch (Throwable th) {
-            Misc.free(frames, th);
-            Misc.freeObjList(keys, th);
-            Misc.free(filter, th);
-            if (!isIntervalModelTransferred) {
-                Misc.free(intervalModel, th);
+            if (isExcluded) {
+                frame.commitResources(mark);
+                return new FilterOnExcludedValuesRecordCursorFactory(configuration, metadata, frames, keys,
+                        keyIndex, filter, scan.getIndexOrder(), requestedDirection(scan),
+                        indexDirection, indexes, shifts, configuration.getMaxSymbolNotEqualsCount());
             }
+            if (coveringMapping == null) {
+                frame.commitResources(mark);
+                return keyCount == 1
+                        ? generateSingleSymbolIndexScan(metadata, frames, keyIndex, keys.getQuick(0), filter, indexDirection,
+                        scan.isRequestedOrderDelivered(), indexes, shifts, null, scan)
+                        : generateSymbolValuesIndexScan(metadata, frames, keys, keyIndex, filter, scan.getIndexOrder(),
+                        requestedDirection(scan), indexDirection, indexes, shifts, null, scan);
+            }
+            frame.untrack(mark, frames);
+            frame.untrack(mark, keys);
+            final RecordCursorFactory factory = keyCount == 1
+                    ? generateSingleSymbolIndexScan(metadata, frames, keyIndex, keys.getQuick(0), null, indexDirection,
+                    scan.isRequestedOrderDelivered(), indexes, shifts, coveringMapping, scan)
+                    : generateSymbolValuesIndexScan(metadata, frames, keys, keyIndex, null, scan.getIndexOrder(),
+                    requestedDirection(scan), indexDirection, indexes, shifts, coveringMapping, scan);
+            frame.commitResources(mark);
+            if (filter == null) {
+                return factory;
+            }
+            if (stolenFilter != null) {
+                stolenFilter.of(residual, scan.getOutput(), filter, false);
+                return factory;
+            }
+            return filterGenerator.generateCovering(frame, residual, scan.getOutput(), (CoveringIndexRecordCursorFactory) factory, filter,
+                    executionContext, scan.getResidualAlgorithm() != null && scan.getResidualAlgorithm().isParallel(),
+                    scan.getCoveredFilterLimit(), scan.isResidualPreTouched());
+        } catch (Throwable th) {
+            frame.releaseResources(mark, th);
             throw th;
         }
-        if (isExcluded) {
-            return new FilterOnExcludedValuesRecordCursorFactory(configuration, metadata, frames, keys,
-                    keyIndex, filter, scan.getIndexOrder(), requestedDirection(scan),
-                    indexDirection, indexes, shifts, configuration.getMaxSymbolNotEqualsCount());
-        }
-        final Function coveredFilter = coveringMapping == null ? null : filter;
-        final RecordCursorFactory factory;
-        try {
-            if (keyCount == 1) {
-                factory = generateSingleSymbolIndexScan(metadata, frames, keyIndex, keys.getQuick(0),
-                        coveringMapping == null ? filter : null, indexDirection, scan.isRequestedOrderDelivered(),
-                        indexes, shifts, coveringMapping, scan);
-            } else {
-                factory = generateSymbolValuesIndexScan(metadata, frames, keys, keyIndex,
-                        coveringMapping == null ? filter : null, scan.getIndexOrder(), requestedDirection(scan), indexDirection,
-                        indexes, shifts, coveringMapping, scan);
-            }
-        } catch (Throwable th) {
-            Misc.free(coveredFilter, th);
-            throw th;
-        }
-        if (coveredFilter == null) {
-            return factory;
-        }
-        if (stolenFilter != null) {
-            stolenFilter.of(residual, scan.getOutput(), coveredFilter, false);
-            return factory;
-        }
-        return filterGenerator.generateCovering(frame, residual, scan.getOutput(), (CoveringIndexRecordCursorFactory) factory, coveredFilter,
-                executionContext, scan.getResidualAlgorithm() != null && scan.getResidualAlgorithm().isParallel(),
-                scan.getCoveredFilterLimit(), scan.isResidualPreTouched());
     }
 
     private RecordCursorFactory generateLatestByScan(GenerationFrame frame, ScanPlan scan, SqlExecutionContext executionContext,
@@ -387,41 +401,34 @@ final class ScanFactoryGenerator {
                                                      IntList shifts) throws SqlException {
         final BoundExpression residual = scan.getResidual();
         final CursorExpression keySubquery = scan.getKeySubquery();
-        final ObjList<Function> keys = new ObjList<>();
-        final ObjList<Function> excludedKeys = new ObjList<>();
-        Function filter = null;
-        PartitionFrameCursorFactory frames = null;
-        RecordCursorFactory subquery = null;
-        Record.CharSequenceFunction keyGetter = null;
+        final int mark = frame.markResources();
         try {
-            filter = residual == null ? null : functionInstantiator.instantiate(residual, scan.getOutput(), metadata, executionContext);
+            Function filter = residual == null ? null
+                    : frame.own(functionInstantiator.instantiate(residual, scan.getOutput(), metadata, executionContext));
             if (filter != null && scan.getIndexRead() == ScanPlan.IndexRead.NONE) {
-                filter = filterGenerator.compileLatestBy(frame, filter, residual, scan.getOutput(), metadata, scan.isResidualJitEligible(),
-                        scan.isUpdate(), executionContext);
+                filter = frame.adopt(mark, filter, filterGenerator.compileLatestBy(frame, filter, residual, scan.getOutput(), metadata,
+                        scan.isResidualJitEligible(), executionContext));
             }
+            final ObjList<Function> keys = frame.ownList(new ObjList<>());
             instantiateKeys(scan.getIndexKeys(), keys, scan, metadata, executionContext);
+            final ObjList<Function> excludedKeys = frame.ownList(new ObjList<>());
             instantiateKeys(scan.getExcludedKeys(), excludedKeys, scan, metadata, executionContext);
-            frames = newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan));
+            final PartitionFrameCursorFactory frames = frame.own(newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan)));
             configurePushdown(frames, scan, metadata, table, executionContext);
-            if (keySubquery != null) {
-                subquery = functionInstantiator.generateSubquery(keySubquery, executionContext);
-                keyGetter = subqueryKeyGetter(subquery.getMetadata().getColumnType(0));
+            if (keySubquery == null) {
+                return latestByGenerator.generateLatestByScan(frame, mark, scan, frames, metadata, table, indexes, shifts,
+                        latest.getKeyColumnIds(), filter, keys, excludedKeys, executionContext);
             }
-        } catch (Throwable th) {
-            Misc.free(subquery, th);
-            Misc.free(frames, th);
-            Misc.freeObjList(excludedKeys, th);
-            Misc.freeObjList(keys, th);
-            Misc.free(filter, th);
-            throw th;
-        }
-        if (keySubquery != null) {
+            final RecordCursorFactory subquery = frame.own(functionInstantiator.generateSubquery(keySubquery, executionContext));
+            final Record.CharSequenceFunction keyGetter = subqueryKeyGetter(subquery.getMetadata().getColumnType(0));
+            frame.commitResources(mark);
             return new LatestBySubQueryRecordCursorFactory(configuration, metadata, frames,
                     scan.getOutput().getColumnIndexById(latest.getKeyColumnIds().getQuick(0)), subquery, filter,
                     scan.getIndexRead() != ScanPlan.IndexRead.NONE, keyGetter, indexes, shifts);
+        } catch (Throwable th) {
+            frame.releaseResources(mark, th);
+            throw th;
         }
-        return latestByGenerator.generateLatestByScan(frame, scan, frames, metadata, table, indexes, shifts, latest.getKeyColumnIds(),
-                filter, keys, excludedKeys, executionContext);
     }
 
     private RecordCursorFactory generatePageFrameScan(GenerationFrame frame, ScanPlan scan, SqlExecutionContext executionContext,
@@ -497,7 +504,7 @@ final class ScanFactoryGenerator {
                     generateIndexedScan(frame, scan, executionContext, scanIntervals, metadata,
                             table, indexes, shifts, stolenFilter);
             case SYMBOL_SUBQUERY ->
-                    generateSubqueryScan(scan, executionContext, scanIntervals, metadata, table, indexes, shifts);
+                    generateSubqueryScan(frame, scan, executionContext, scanIntervals, metadata, table, indexes, shifts);
             case SYMBOL_PATTERN -> generateSymbolPatternIndex(frame, scan, executionContext, scanIntervals, metadata,
                     table, indexes, shifts, stolenFilter);
             case LATEST_BY_SUBQUERY, LATEST_BY_VALUE, LATEST_BY_VALUES, LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL,
@@ -519,28 +526,25 @@ final class ScanFactoryGenerator {
         return new LiveViewRecordCursorFactory(executionContext.getCairoEngine(), scan.getTableToken(), factory);
     }
 
-    private RecordCursorFactory generateSubqueryScan(ScanPlan scan, SqlExecutionContext executionContext, IntervalExtractor scanIntervals,
-                                                     GenericRecordMetadata metadata, PlanTable table, IntList indexes,
-                                                     IntList shifts) throws SqlException {
+    private RecordCursorFactory generateSubqueryScan(GenerationFrame frame, ScanPlan scan, SqlExecutionContext executionContext,
+                                                     IntervalExtractor scanIntervals, GenericRecordMetadata metadata, PlanTable table,
+                                                     IntList indexes, IntList shifts) throws SqlException {
         final BoundExpression residual = scan.getResidual();
-        PartitionFrameCursorFactory frames = null;
-        Function filter = null;
-        RecordCursorFactory subquery = null;
-        final Record.CharSequenceFunction keyGetter;
+        final int mark = frame.markResources();
         try {
-            frames = newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan));
+            final PartitionFrameCursorFactory frames = frame.own(newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan)));
             configurePushdown(frames, scan, metadata, table, executionContext);
-            filter = residual == null ? null : functionInstantiator.instantiate(residual, scan.getOutput(), metadata, executionContext);
-            subquery = functionInstantiator.generateSubquery(scan.getKeySubquery(), executionContext);
-            keyGetter = subqueryKeyGetter(subquery.getMetadata().getColumnType(0));
+            final Function filter = residual == null ? null
+                    : frame.own(functionInstantiator.instantiate(residual, scan.getOutput(), metadata, executionContext));
+            final RecordCursorFactory subquery = frame.own(functionInstantiator.generateSubquery(scan.getKeySubquery(), executionContext));
+            final Record.CharSequenceFunction keyGetter = subqueryKeyGetter(subquery.getMetadata().getColumnType(0));
+            frame.commitResources(mark);
+            return new FilterOnSubQueryRecordCursorFactory(configuration, metadata, frames, subquery,
+                    scan.getOutput().getColumnIndexById(scan.getIndexColumnId()), filter, keyGetter, indexes, shifts);
         } catch (Throwable th) {
-            Misc.free(subquery, th);
-            Misc.free(filter, th);
-            Misc.free(frames, th);
+            frame.releaseResources(mark, th);
             throw th;
         }
-        return new FilterOnSubQueryRecordCursorFactory(configuration, metadata, frames, subquery,
-                scan.getOutput().getColumnIndexById(scan.getIndexColumnId()), filter, keyGetter, indexes, shifts);
     }
 
     private RecordCursorFactory generateSymbolPatternIndex(
@@ -585,8 +589,14 @@ final class ScanFactoryGenerator {
         }
     }
 
-    private RecordCursorFactory generateTableScan(GenerationFrame frame, ScanPlan scan, SqlExecutionContext executionContext, IntervalExtractor scanIntervals,
-                                                  LatestByPlan latest, @Nullable PreparedFilter stolenFilter) throws SqlException {
+    /**
+     * Builds the scan over {@code scanIntervals}, the intervals the generator extracted for it, narrowed to the range
+     * the execution context imposes on the table and to the window join step of the scan. Without extracted intervals
+     * it narrows the frame's extractor, which the end of the extraction clears, see {@link #generateExtracted}.
+     */
+    private RecordCursorFactory generateTableScan(GenerationFrame frame, ScanPlan scan, SqlExecutionContext executionContext,
+                                                  @Nullable IntervalExtractor scanIntervals, LatestByPlan latest,
+                                                  @Nullable PreparedFilter stolenFilter) throws SqlException {
         if (scan.getAccessPath() == ScanPlan.AccessPath.UPDATE_STUB) {
             return generateUpdateStub(scan, executionContext);
         }
@@ -596,26 +606,22 @@ final class ScanFactoryGenerator {
             return generateReaderScan(frame, scan, executionContext, scanIntervals, latest, planTables.of(scan), stolenFilter);
         }
         final int timestampType = scan.getNativeTimestampType();
-        final IntervalExtractor rangeIntervals = frame.intervals;
-        final RecordCursorFactory factory;
-        try {
-            if (scanIntervals == null) {
-                rangeIntervals.of(timestampType);
-            }
-            if (isOverridden) {
-                rangeIntervals.override(scan.getTableToken(), executionContext);
-            }
-            if (step != null) {
-                final long hi = step.getIntervalHi(timestampType);
-                final long lo = step.getIntervalLo(timestampType);
-                rangeIntervals.merge(scan.getJoinIntervals(), lo, hi);
-            }
-            factory = generateReaderScan(frame, scan, executionContext, rangeIntervals, latest, planTables.of(scan), stolenFilter);
-        } catch (Throwable th) {
-            Misc.clear(rangeIntervals, th);
-            throw th;
+        final IntervalExtractor rangeIntervals;
+        if (scanIntervals != null) {
+            rangeIntervals = scanIntervals;
+        } else {
+            rangeIntervals = frame.intervals;
+            rangeIntervals.of(timestampType);
         }
-        return SqlCodeGenerator.clearAfter(rangeIntervals, factory);
+        if (isOverridden) {
+            rangeIntervals.override(scan.getTableToken(), executionContext);
+        }
+        if (step != null) {
+            final long hi = step.getIntervalHi(timestampType);
+            final long lo = step.getIntervalLo(timestampType);
+            rangeIntervals.merge(scan.getJoinIntervals(), lo, hi);
+        }
+        return generateReaderScan(frame, scan, executionContext, rangeIntervals, latest, planTables.of(scan), stolenFilter);
     }
 
     /**
@@ -742,26 +748,14 @@ final class ScanFactoryGenerator {
      */
     RecordCursorFactory generateFiltered(GenerationFrame frame, ScanPlan scan, BoundExpression predicate, @Nullable PreparedFilter stolenFilter,
                                          SqlExecutionContext executionContext) throws SqlException {
-        final int timestampIndex = scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId());
-        final RecordCursorFactory factory;
-        try {
-            IntervalExtractor scanIntervals = null;
-            if (timestampIndex >= 0 && isIntervalExtractionRequired(scan)) {
-                frame.intervals.extract(predicate, scan.getOutput().getColumnId(timestampIndex), scan.getOutput(), intervalBounds,
-                        expressionRewriter, scan.getDepth(), executionContext);
-                scanIntervals = frame.intervals;
-            }
+        return generateExtracted(frame, scan, predicate, executionContext, scanIntervals -> {
             final int placementLo = frame.placementMark();
-            final RecordCursorFactory scanFactory = generateScan(frame, scan, executionContext, scanIntervals, null, stolenFilter);
+            final RecordCursorFactory factory = generateScan(frame, scan, executionContext, scanIntervals, null, stolenFilter);
             final BoundExpression residual = scan.getResidual();
             // Rows the live view serves from memory bypass the wrapped scan, so only intervals go below it.
-            factory = scan.getTableToken().isLiveView() && residual != null
-                    ? filterScan(frame, scanFactory, scan, residual, stolenFilter, placementLo, executionContext) : scanFactory;
-        } catch (Throwable th) {
-            endExtraction(frame, scan, th);
-            throw th;
-        }
-        return endExtraction(frame, scan, factory);
+            return scan.getTableToken().isLiveView() && residual != null
+                    ? filterScan(frame, factory, scan, residual, stolenFilter, placementLo, executionContext) : factory;
+        });
     }
 
     RecordCursorFactory generateFunctionSource(FunctionSourcePlan plan, SqlExecutionContext executionContext) throws SqlException {
@@ -797,23 +791,9 @@ final class ScanFactoryGenerator {
     }
 
     RecordCursorFactory generateLatestBy(GenerationFrame frame, LatestByPlan latest, ScanPlan scan, SqlExecutionContext executionContext) throws SqlException {
-        if (!(latest.getChild() instanceof FilterPlan filter)) {
-            return generateScan(frame, scan, executionContext, null, latest, null);
-        }
-        final RecordCursorFactory factory;
-        try {
-            IntervalExtractor scanIntervals = null;
-            if (scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId()) >= 0 && isIntervalExtractionRequired(scan)) {
-                frame.intervals.extract(filter.getPredicate(), scan.getNativeTimestampColumnId(), scan.getOutput(), intervalBounds,
-                        expressionRewriter, scan.getDepth(), executionContext);
-                scanIntervals = frame.intervals;
-            }
-            factory = generateScan(frame, scan, executionContext, scanIntervals, latest, null);
-        } catch (Throwable th) {
-            endExtraction(frame, scan, th);
-            throw th;
-        }
-        return endExtraction(frame, scan, factory);
+        final BoundExpression predicate = latest.getChild() instanceof FilterPlan filter ? filter.getPredicate() : null;
+        return generateExtracted(frame, scan, predicate, executionContext,
+                scanIntervals -> generateScan(frame, scan, executionContext, scanIntervals, latest, null));
     }
 
     /**
@@ -823,27 +803,16 @@ final class ScanFactoryGenerator {
     RecordCursorFactory generatePostingDistinct(GenerationFrame frame, AggregatePlan aggregate, ScanPlan scan, SqlExecutionContext executionContext)
             throws SqlException {
         final BoundExpression predicate = aggregate.getChild() instanceof FilterPlan filter ? filter.getPredicate() : null;
-        final RecordCursorFactory factory;
-        try {
-            IntervalExtractor scanIntervals = null;
-            if (predicate != null && scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId()) >= 0 && isIntervalExtractionRequired(scan)) {
-                frame.intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getOutput(), intervalBounds,
-                        expressionRewriter, scan.getDepth(), executionContext);
-                scanIntervals = frame.intervals;
-            }
+        return generateExtracted(frame, scan, predicate, executionContext, scanIntervals -> {
             final PlanTable table = planTables.of(scan);
             frame.placeScan(scan, table);
-            //noinspection resource
-            factory = generatePostingDistinctScan(aggregate, scan, scanIntervals, table);
-        } catch (Throwable th) {
-            endExtraction(frame, scan, th);
-            throw th;
-        }
-        return endExtraction(frame, scan, factory);
+            return generatePostingDistinctScan(aggregate, scan, scanIntervals, table);
+        });
     }
 
     RecordCursorFactory generateScan(GenerationFrame frame, ScanPlan scan, SqlExecutionContext executionContext) throws SqlException {
-        return generateScan(frame, scan, executionContext, null, null, null);
+        return generateExtracted(frame, scan, null, executionContext,
+                scanIntervals -> generateScan(frame, scan, executionContext, scanIntervals, null, null));
     }
 
     /**
@@ -1065,5 +1034,10 @@ final class ScanFactoryGenerator {
                 : null;
         return new CoveringIndexRecordCursorFactory(metadata, frames, readerKeyIndex,
                 null, columnIndexes, coveringMapping, keys, false, null, null, backup, scan.isCoveringBackupSuppressed());
+    }
+
+    @FunctionalInterface
+    private interface ExtractedScanBuilder {
+        RecordCursorFactory build(@Nullable IntervalExtractor scanIntervals) throws SqlException;
     }
 }

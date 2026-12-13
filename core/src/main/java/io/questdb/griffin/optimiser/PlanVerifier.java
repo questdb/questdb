@@ -212,7 +212,6 @@ public final class PlanVerifier {
     private final DecorrelationVerifier decorrelation;
     private final IntHashSet expressionIdentities = new IntHashSet();
     private final OutputSchema joinScope;
-    private final SymbolKeyTranslationPlanning keyTranslations = new SymbolKeyTranslationPlanning();
     private final OccurrenceCounter occurrences = new OccurrenceCounter();
     private final ObjList<JoinInput> outerInputs;
     private final IntList readIds = new IntList();
@@ -1174,7 +1173,7 @@ public final class PlanVerifier {
             case LimitPlan limit -> limit(limit);
         }
         if (stage.isRewritten()) {
-            failIfViolated(PhysicalChoiceVerifier.check(plan, isPlanned(), keyTranslations));
+            failIfViolated(PhysicalChoiceVerifier.check(plan, isPlanned()));
         }
         site = null;
         reads(plan);

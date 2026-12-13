@@ -1476,12 +1476,6 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
         Assert.assertNotNull(projection, range.rangePlan);
     }
 
-    /**
-     * Asserts that {@code sql} compiles to a window function carrying no checkpoint
-     * descriptor at all. That is a stronger refusal than an ineligible kind: with no
-     * dependency to read, {@code isDependencyComplete} declines the repair however many
-     * plans the factory holds.
-     */
     private static void assertNoRowsPlan(String sql) throws Exception {
         Assert.assertNull(sql, compileMetadata(sql, 0).rowsPlan);
     }

@@ -58,7 +58,7 @@ import org.jetbrains.annotations.Nullable;
 public final class LiveViewCheckpointAnchorPlan {
     private final char addUnit;
     private final TimestampDriver driver;
-    private final TimestampDriver.TimestampFloorWithOffsetMethod floor;
+    private final TimestampDriver.TimestampFloorWithOriginMethod floor;
     // the origin the floor reads: LONG_NULL, the calendar grid, for a zero segment offset
     private final long origin;
     private final int stride;
@@ -79,7 +79,7 @@ public final class LiveViewCheckpointAnchorPlan {
             long origin,
             int timestampType,
             TimestampDriver driver,
-            TimestampDriver.TimestampFloorWithOffsetMethod floor,
+            TimestampDriver.TimestampFloorWithOriginMethod floor,
             @Nullable TimeZoneRules tzRules
     ) {
         this.unit = unit;
@@ -253,7 +253,7 @@ public final class LiveViewCheckpointAnchorPlan {
             return null;
         }
         final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-        final TimestampDriver.TimestampFloorWithOffsetMethod floor = driver.getTimestampFloorWithOffsetMethod(unit);
+        final TimestampDriver.TimestampFloorWithOriginMethod floor = driver.getTimestampFloorWithOriginMethod(unit);
         if (floor == null) {
             return null;
         }
@@ -262,7 +262,7 @@ public final class LiveViewCheckpointAnchorPlan {
         if (driver.add(0, addUnit, stride) == Numbers.LONG_NULL) {
             return null;
         }
-        final long origin = segmentOffset != 0 ? segmentOffset : Numbers.LONG_NULL;
+        final long origin = CommonUtils.originFromOffset(segmentOffset);
         return new LiveViewCheckpointAnchorPlan(unit, addUnit, stride, origin, timestampType, driver, floor, tzRules);
     }
 

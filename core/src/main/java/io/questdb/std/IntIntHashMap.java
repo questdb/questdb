@@ -27,7 +27,7 @@ package io.questdb.std;
 import java.util.Arrays;
 
 
-public class IntIntHashMap extends AbstractIntHashSet {
+public class IntIntHashMap extends AbstractIntHashSet implements Trimmable {
     // Sentinel returned by get() / valueAt() for absent keys. Hardcoded to -1
     // unlike the configurable noEntryKeyValue. Callers that may legitimately
     // store -1 as a value cannot distinguish "present with value -1" from
@@ -53,18 +53,6 @@ public class IntIntHashMap extends AbstractIntHashSet {
         super(initialCapacity, loadFactor, noKeyValue);
         values = new int[keys.length];
         clear();
-    }
-
-    /**
-     * Empties the map, and gives it back its initial capacity when it has room for more than
-     * {@code maxRetainedCapacity} keys, so that a map one large use grew does not keep that memory.
-     */
-    public void clearAndTrim(int maxRetainedCapacity) {
-        if (capacity > maxRetainedCapacity) {
-            restoreInitialCapacity();
-        } else {
-            clear();
-        }
     }
 
     public int get(int key) {
@@ -97,13 +85,9 @@ public class IntIntHashMap extends AbstractIntHashSet {
         }
     }
 
-    /**
-     * Empties the map and gives it back the capacity it was created with, so that a map one large use grew does not
-     * keep that memory.
-     */
     @Override
     public void restoreInitialCapacity() {
-        super.restoreInitialCapacity();
+        restoreInitialKeys();
         values = new int[keys.length];
     }
 

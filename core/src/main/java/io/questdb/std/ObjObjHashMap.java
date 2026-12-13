@@ -30,7 +30,7 @@ import java.util.Arrays;
 import java.util.Iterator;
 
 
-public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>, Mutable {
+public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>, Trimmable {
     private static final int MIN_INITIAL_CAPACITY = 16;
     private final int initialCapacity;
     private final EntryIterator iterator = new EntryIterator();
@@ -61,29 +61,18 @@ public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>,
         free = capacity;
     }
 
-    /**
-     * Returns how many entries the map holds before it grows.
-     */
+    @Override
     public int capacity() {
         return capacity;
     }
 
+    @Override
     public final void clear() {
-        free = capacity;
-        Arrays.fill(keys, null);
-        // like remove(), let go of the values, which a map that lives on would otherwise keep reachable
-        Arrays.fill(values, null);
-    }
-
-    /**
-     * Empties the map, and gives it back its initial capacity when it has room for more than
-     * {@code maxRetainedCapacity} entries, so that a map one large use grew does not keep that memory.
-     */
-    public void clearAndTrim(int maxRetainedCapacity) {
-        if (capacity > maxRetainedCapacity) {
-            restoreInitialCapacity();
-        } else {
-            clear();
+        if (free != capacity) {
+            Arrays.fill(keys, null);
+            // like remove(), let go of the values, which a map that lives on would otherwise keep reachable
+            Arrays.fill(values, null);
+            free = capacity;
         }
     }
 
@@ -147,10 +136,7 @@ public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>,
         return -1;
     }
 
-    /**
-     * Empties the map and gives it back the capacity it was created with, so that a map one large use grew does not
-     * keep that memory.
-     */
+    @Override
     @SuppressWarnings("unchecked")
     public void restoreInitialCapacity() {
         capacity = initialCapacity;

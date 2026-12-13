@@ -323,7 +323,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal128SumOverCurrentRowFunction(arg, outputType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL128_TYPES);
                     try {
                         return new Decimal128SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -367,7 +367,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal128SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal128SumOverCurrentRowFunction(arg, outputType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal128SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -453,7 +453,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal16SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL16_TYPES);
                     try {
                         return new Decimal16SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType);
@@ -497,7 +497,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal16SumOverUnboundedRowsFrameFunction(arg, outputType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal16SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal16SumOverWholeResultSetFunction(arg, outputType);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -584,7 +584,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal256SumOverCurrentRowFunction(arg, outputType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL128_TYPES);
                     try {
                         return new Decimal256SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -628,7 +628,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal256SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal256SumOverCurrentRowFunction(arg, outputType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal256SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -715,7 +715,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal32SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL64_TYPES);
                     try {
                         return new Decimal32SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -759,7 +759,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal32SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal32SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal32SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -846,7 +846,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal64SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL64_TYPES);
                     try {
                         return new Decimal64SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType, argPos);
@@ -890,7 +890,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal64SumOverUnboundedRowsFrameFunction(arg, outputType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal64SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal64SumOverWholeResultSetFunction(arg, outputType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -976,7 +976,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal8SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, SUM_DECIMAL8_TYPES);
                     try {
                         return new Decimal8SumOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, outputType);
@@ -1020,7 +1020,7 @@ public class SumDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     return new Decimal8SumOverUnboundedRowsFrameFunction(arg, outputType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal8SumOverCurrentRowFunction(arg, outputType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal8SumOverWholeResultSetFunction(arg, outputType);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),

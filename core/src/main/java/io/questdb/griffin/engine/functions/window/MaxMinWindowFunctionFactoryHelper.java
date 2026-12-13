@@ -293,7 +293,7 @@ public class MaxMinWindowFunctionFactoryHelper {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return currentRowConstructor.newFunction(args.get(0), name);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = null;
                     try {
                         map = MapFactory.createUnorderedMap(
@@ -423,7 +423,7 @@ public class MaxMinWindowFunctionFactoryHelper {
                 else if (rowsLo == 0 && rowsHi == 0) {
                     return currentRowConstructor.newFunction(args.get(0), name);
                 } // whole result set
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     return overWholeResultSetConstructor.newFunction(args.get(0), comparator, name);
                 } // between {unbounded | x} preceding and {x preceding | current row}
                 else {

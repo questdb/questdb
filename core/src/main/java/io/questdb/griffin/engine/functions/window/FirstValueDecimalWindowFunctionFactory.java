@@ -135,7 +135,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return 0;
                 }
                 if (framingMode == WindowExpression.FRAMING_ROWS) {
-                    if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                    if (windowContext.isWholePartitionFrame()) {
                         return BoundExpression.MULTI_PASS;
                     }
                     return 0;
@@ -152,7 +152,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return 0;
                 }
                 if (framingMode == WindowExpression.FRAMING_ROWS) {
-                    if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                    if (windowContext.isWholePartitionFrame()) {
                         return BoundExpression.MULTI_PASS;
                     }
                     return 0;
@@ -303,7 +303,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal128FirstValueOverCurrentRowFunction(args.get(0), true, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, FIRST_VALUE_DECIMAL128_TYPES);
                     try {
                         return new Decimal128FirstNotNullOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), argType);
@@ -345,7 +345,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal128FirstNotNullOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal128FirstNotNullOverWholeResultSetFunction(args.get(0), argType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal128FirstValueOverCurrentRowFunction(args.get(0), true, argType);
@@ -439,7 +439,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal128FirstValueOverCurrentRowFunction(args.get(0), false, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, FIRST_VALUE_DECIMAL128_TYPES);
                     try {
                         return new Decimal128FirstValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), argType);
@@ -483,7 +483,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal128FirstValueOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && (rowsHi == 0 || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame() || rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal128FirstValueOverWholeResultSetFunction(args.get(0), argType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal128FirstValueOverCurrentRowFunction(args.get(0), false, argType);
@@ -577,7 +577,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal16FirstValueOverCurrentRowFunction(args.get(0), true, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, FIRST_VALUE_DECIMAL16_TYPES);
                     try {
                         return new Decimal16FirstNotNullOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), argType);
@@ -619,7 +619,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal16FirstNotNullOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal16FirstNotNullOverWholeResultSetFunction(args.get(0), argType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal16FirstValueOverCurrentRowFunction(args.get(0), true, argType);
@@ -714,7 +714,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal16FirstValueOverCurrentRowFunction(args.get(0), false, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, FIRST_VALUE_DECIMAL16_TYPES);
                     try {
                         return new Decimal16FirstValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), argType);
@@ -758,7 +758,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal16FirstValueOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && (rowsHi == 0 || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame() || rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal16FirstValueOverWholeResultSetFunction(args.get(0), argType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal16FirstValueOverCurrentRowFunction(args.get(0), false, argType);
@@ -853,7 +853,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal256FirstValueOverCurrentRowFunction(args.get(0), true, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, FIRST_VALUE_DECIMAL256_TYPES);
                     try {
                         return new Decimal256FirstNotNullOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), argType);
@@ -895,7 +895,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal256FirstNotNullOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal256FirstNotNullOverWholeResultSetFunction(args.get(0), argType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal256FirstValueOverCurrentRowFunction(args.get(0), true, argType);
@@ -989,7 +989,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal256FirstValueOverCurrentRowFunction(args.get(0), false, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, FIRST_VALUE_DECIMAL256_TYPES);
                     try {
                         return new Decimal256FirstValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), argType);
@@ -1033,7 +1033,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal256FirstValueOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && (rowsHi == 0 || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame() || rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal256FirstValueOverWholeResultSetFunction(args.get(0), argType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal256FirstValueOverCurrentRowFunction(args.get(0), false, argType);
@@ -1127,7 +1127,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal32FirstValueOverCurrentRowFunction(args.get(0), true, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, FIRST_VALUE_DECIMAL32_TYPES);
                     try {
                         return new Decimal32FirstNotNullOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), argType);
@@ -1169,7 +1169,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal32FirstNotNullOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal32FirstNotNullOverWholeResultSetFunction(args.get(0), argType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal32FirstValueOverCurrentRowFunction(args.get(0), true, argType);
@@ -1264,7 +1264,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal32FirstValueOverCurrentRowFunction(args.get(0), false, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, FIRST_VALUE_DECIMAL32_TYPES);
                     try {
                         return new Decimal32FirstValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), argType);
@@ -1308,7 +1308,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal32FirstValueOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && (rowsHi == 0 || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame() || rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal32FirstValueOverWholeResultSetFunction(args.get(0), argType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal32FirstValueOverCurrentRowFunction(args.get(0), false, argType);
@@ -1403,7 +1403,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal64FirstValueOverCurrentRowFunction(args.get(0), true, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, FIRST_VALUE_DECIMAL64_TYPES);
                     try {
                         return new Decimal64FirstNotNullOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), argType);
@@ -1445,7 +1445,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal64FirstNotNullOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal64FirstNotNullOverWholeResultSetFunction(args.get(0), argType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal64FirstValueOverCurrentRowFunction(args.get(0), true, argType);
@@ -1540,7 +1540,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal64FirstValueOverCurrentRowFunction(args.get(0), false, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, FIRST_VALUE_DECIMAL64_TYPES);
                     try {
                         return new Decimal64FirstValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), argType);
@@ -1584,7 +1584,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal64FirstValueOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && (rowsHi == 0 || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame() || rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal64FirstValueOverWholeResultSetFunction(args.get(0), argType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal64FirstValueOverCurrentRowFunction(args.get(0), false, argType);
@@ -1679,7 +1679,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal8FirstValueOverCurrentRowFunction(args.get(0), true, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, FIRST_VALUE_DECIMAL8_TYPES);
                     try {
                         return new Decimal8FirstNotNullOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), argType);
@@ -1721,7 +1721,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal8FirstNotNullOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new Decimal8FirstNotNullOverWholeResultSetFunction(args.get(0), argType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal8FirstValueOverCurrentRowFunction(args.get(0), true, argType);
@@ -1816,7 +1816,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal8FirstValueOverCurrentRowFunction(args.get(0), false, argType);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, FIRST_VALUE_DECIMAL8_TYPES);
                     try {
                         return new Decimal8FirstValueOverPartitionFunction(map, partitionByRecord, partitionBySink, args.get(0), argType);
@@ -1860,7 +1860,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal8FirstValueOverRangeFrameFunction(rowsLo, rowsHi, args.get(0), configuration, timestampIndex, argType);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && (rowsHi == 0 || rowsHi == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame() || rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     return new Decimal8FirstValueOverWholeResultSetFunction(args.get(0), argType);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal8FirstValueOverCurrentRowFunction(args.get(0), false, argType);

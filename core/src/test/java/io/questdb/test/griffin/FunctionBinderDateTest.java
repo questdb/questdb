@@ -305,7 +305,7 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                     if (isPolicy) {
                         shift.markPolicyPredicate();
                     }
-                    final FunctionExpression substituted = (FunctionExpression) rewriter.substituteColumn(shift, 75,
+                    final FunctionExpression substituted = (FunctionExpression) rewriter.substituteColumnChecked(shift, 75,
                             binder.bind(parameter(":s", 7), input, null, sqlExecutionContext));
                     final FunctionExpression conversion = (FunctionExpression) substituted.argumentAt(2);
                     Assert.assertTrue(conversion.isConversion());
@@ -488,22 +488,22 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 arguments.add(literal("ts"));
                 final FunctionExpression dateadd = (FunctionExpression) binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
                 assertOrderFacts(dateadd, -1, -1, false);
-                assertOrderFacts(rewriter.substituteColumn(dateadd, 71, binder.bind(constant("1"), input, null, sqlExecutionContext)), 2, 2, false);
-                assertOrderFacts(rewriter.substituteColumn(dateadd, 71, binder.bind(constant("-1"), input, null, sqlExecutionContext)), 2, 2, false);
+                assertOrderFacts(rewriter.substituteColumnChecked(dateadd, 71, binder.bind(constant("1"), input, null, sqlExecutionContext)), 2, 2, false);
+                assertOrderFacts(rewriter.substituteColumnChecked(dateadd, 71, binder.bind(constant("-1"), input, null, sqlExecutionContext)), 2, 2, false);
                 // Construction rejects a NULL stride; the declaration records no facts rather than raise that error.
-                assertOrderFacts(rewriter.substituteColumn(dateadd, 71, binder.bind(constant("null"), input, null, sqlExecutionContext)), -1, -1, false);
+                assertOrderFacts(rewriter.substituteColumnChecked(dateadd, 71, binder.bind(constant("null"), input, null, sqlExecutionContext)), -1, -1, false);
                 arguments.setQuick(1, literal("c"));
                 final FunctionExpression charStride = (FunctionExpression) binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
                 assertOrderFacts(charStride, -1, -1, false);
-                assertOrderFacts(rewriter.substituteColumn(charStride, 73, binder.bind(constant("'5'"), input, null, sqlExecutionContext)), 2, 2, false);
+                assertOrderFacts(rewriter.substituteColumnChecked(charStride, 73, binder.bind(constant("'5'"), input, null, sqlExecutionContext)), 2, 2, false);
                 // A CHAR that spells no number fails to read as an INT: the declaration records no facts.
-                assertOrderFacts(rewriter.substituteColumn(charStride, 73, binder.bind(constant("'a'"), input, null, sqlExecutionContext)), -1, -1, false);
+                assertOrderFacts(rewriter.substituteColumnChecked(charStride, 73, binder.bind(constant("'a'"), input, null, sqlExecutionContext)), -1, -1, false);
                 final FunctionExpression shift = (FunctionExpression) binder.bind(binary("+", literal("ts"), literal("i")), input, null, sqlExecutionContext);
                 assertOrderFacts(shift, 0, -1, false);
-                assertOrderFacts(rewriter.substituteColumn(shift, 71, binder.bind(constant("3_600_000_000"), input, null, sqlExecutionContext)), 0, 0, false);
+                assertOrderFacts(rewriter.substituteColumnChecked(shift, 71, binder.bind(constant("3_600_000_000"), input, null, sqlExecutionContext)), 0, 0, false);
                 // A shift past the largest designated timestamp may overflow, so the call keeps no order.
-                assertOrderFacts(rewriter.substituteColumn(shift, 71, binder.bind(constant("9_223_372_036_854_775_807"), input, null, sqlExecutionContext)), 0, -1, false);
-                assertOrderFacts(rewriter.substituteColumn(shift, 72, binder.bind(cast(constant("0"), "timestamp"), input, null, sqlExecutionContext)), 0, -1, false);
+                assertOrderFacts(rewriter.substituteColumnChecked(shift, 71, binder.bind(constant("9_223_372_036_854_775_807"), input, null, sqlExecutionContext)), 0, -1, false);
+                assertOrderFacts(rewriter.substituteColumnChecked(shift, 72, binder.bind(cast(constant("0"), "timestamp"), input, null, sqlExecutionContext)), 0, -1, false);
             }
         });
     }
@@ -600,14 +600,14 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 Assert.assertEquals(9, columnText.getPosition());
                 // a substitution lands inside that conversion, which reads the bind variable once per cursor
                 final BoundExpressionRewriter rewriter = binder.getRewriter();
-                final FunctionExpression substituted = (FunctionExpression) rewriter.substituteColumn(column, 75,
+                final FunctionExpression substituted = (FunctionExpression) rewriter.substituteColumnChecked(column, 75,
                         binder.bind(parameter(":s", 7), input, null, sqlExecutionContext));
                 assertConversion(substituted.argumentAt(1), TemporalReading.CEIL, ColumnType.STRING, ColumnType.TIMESTAMP_MICRO, 9);
                 final FunctionExpression copied = (FunctionExpression) rewriter.copy(substituted);
                 assertConversion(copied.argumentAt(1), TemporalReading.CEIL, ColumnType.STRING, ColumnType.TIMESTAMP_MICRO, 9);
                 // and the constant once, where it is built, as the literal reads: '2024-01' is its first instant
                 final BoundExpression month = binder.bind(constant("'2024-01'"), input, null, sqlExecutionContext);
-                final FunctionExpression constantText = (FunctionExpression) rewriter.substituteColumn(column, 75, month);
+                final FunctionExpression constantText = (FunctionExpression) rewriter.substituteColumnChecked(column, 75, month);
                 final FunctionExpression textConversion = (FunctionExpression) constantText.argumentAt(1);
                 Assert.assertTrue(textConversion.isConversion());
                 Assert.assertSame(columnText.getOverload(), textConversion.getOverload());
@@ -626,7 +626,7 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                 arguments.add(constant("1"));
                 arguments.add(literal("s"));
                 final FunctionExpression shift = (FunctionExpression) binder.bind(call("dateadd", arguments), input, null, sqlExecutionContext);
-                final FunctionExpression shiftedText = (FunctionExpression) rewriter.substituteColumn(shift, 75,
+                final FunctionExpression shiftedText = (FunctionExpression) rewriter.substituteColumnChecked(shift, 75,
                         binder.bind(constant("'2024-01'"), input, null, sqlExecutionContext));
                 Assert.assertTrue(shiftedText.argumentAt(2) instanceof ConstantExpression);
                 final FunctionExpression copiedText = (FunctionExpression) rewriter.copy(constantText);

@@ -568,10 +568,10 @@ public interface TimestampDriver {
     TimestampFloorMethod getTimestampFloorMethod(String unit);
 
     /**
-     * The floor of {@code unit} on the grid of an origin, see {@link TimestampFloorWithOffsetMethod#floor}; null for
+     * The floor of {@code unit} on the grid of an origin, see {@link TimestampFloorWithOriginMethod#floor}; null for
      * an unknown unit.
      */
-    TimestampFloorWithOffsetMethod getTimestampFloorWithOffsetMethod(char unit);
+    TimestampFloorWithOriginMethod getTimestampFloorWithOriginMethod(char unit);
 
     TimestampFloorWithStrideMethod getTimestampFloorWithStrideMethod(String unit);
 
@@ -751,10 +751,26 @@ public interface TimestampDriver {
 
     /**
      * Raises the error {@link #getTimestampSampler} raises for {@code interval} units of {@code timeUnit} at
-     * {@code position}. It builds the sampler and drops it, which the binder can afford: it validates once per query.
+     * {@code position}, without building the sampler: the bucket of a unit of a fixed size must fit a LONG, see
+     * {@link #samplerBucket}, and the week, month and year samplers count the interval in INT, see
+     * {@link #intSamplerInterval}.
      */
     default void validateTimestampSampler(long interval, char timeUnit, int position) throws SqlException {
-        getTimestampSampler(interval, timeUnit, position);
+        switch (timeUnit) {
+            case 'n', 'U', 'T', 's', 'm', 'h', 'd' -> {
+                // a nanosecond has no size on a microsecond timestamp, whose sampler divides the interval instead
+                final long unitSize = from(1, timeUnit);
+                if (unitSize > 0) {
+                    samplerBucket(interval, unitSize, position);
+                }
+            }
+            case 'w' -> {
+                samplerBucket(interval, from(1, timeUnit), position);
+                intSamplerInterval(interval, position);
+            }
+            case 'M', 'y' -> intSamplerInterval(interval, position);
+            default -> throw SqlException.$(position, "unsupported interval qualifier");
+        }
     }
 
     @FunctionalInterface
@@ -784,7 +800,7 @@ public interface TimestampDriver {
     }
 
     @FunctionalInterface
-    interface TimestampFloorWithOffsetMethod {
+    interface TimestampFloorWithOriginMethod {
         /**
          * Floors the timestamp to a bucket of {@code stride} units on the grid of {@code origin}.
          * {@link Numbers#LONG_NULL} floors on the calendar grid. Any other value, the epoch included, is an origin: a

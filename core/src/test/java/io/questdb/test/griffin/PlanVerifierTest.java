@@ -28,11 +28,11 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.optimiser.PlanVerifier;
-import io.questdb.griffin.optimiser.DecorrelationCarriers;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.TemporalReading;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
+import io.questdb.griffin.optimiser.DecorrelationCarriers;
+import io.questdb.griffin.optimiser.PlanVerifier;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
@@ -67,8 +67,8 @@ import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ReadPlan;
-import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.RequirementFact;
+import io.questdb.griffin.plan.logical.RowCopy;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationKind;
@@ -541,14 +541,14 @@ public class PlanVerifierTest extends AbstractCairoTest {
         final FunctionSourcePlan copy = source();
         final PlanFactRecorder sourceFacts = new PlanFactRecorder();
         final PlanFactRecorder copiedFacts = new PlanFactRecorder();
-        original.getPushdown().addCondition(1, PushdownFilterExtractor.OP_GE, TemporalReading.CEIL, false, 0);
-        copy.getPushdown().addCondition(1, PushdownFilterExtractor.OP_GE, TemporalReading.CEIL, true, 0);
+        original.getPushdown().addCondition(1, PushdownFilterCondition.OP_GE, TemporalReading.CEIL, false, 0);
+        copy.getPushdown().addCondition(1, PushdownFilterCondition.OP_GE, TemporalReading.CEIL, true, 0);
         assertCopyFails(original, copy, sourceFacts, copiedFacts, "isPushdownNullMatching", "FunctionSourcePlan");
         copy.getPushdown().clear();
-        copy.getPushdown().addCondition(1, PushdownFilterExtractor.OP_GE, TemporalReading.FLOOR, false, 0);
+        copy.getPushdown().addCondition(1, PushdownFilterCondition.OP_GE, TemporalReading.FLOOR, false, 0);
         assertCopyFails(original, copy, sourceFacts, copiedFacts, "pushdownReadings", "FunctionSourcePlan");
         copy.getPushdown().clear();
-        copy.getPushdown().addCondition(1, PushdownFilterExtractor.OP_GE, TemporalReading.CEIL, false, 0);
+        copy.getPushdown().addCondition(1, PushdownFilterCondition.OP_GE, TemporalReading.CEIL, false, 0);
         PlanVerifier.verifyCopy(original, copy, sourceFacts, copiedFacts);
     }
 
@@ -1306,29 +1306,65 @@ public class PlanVerifierTest extends AbstractCairoTest {
     @Test
     public void testJoinKeyTranslationContradictsKeys() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE kt_a (ts TIMESTAMP, s SYMBOL, str STRING) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE kt_b (ts TIMESTAMP, s SYMBOL, str STRING) TIMESTAMP(ts) PARTITION BY DAY");
-            assertPlannedChoiceContradicts("SELECT * FROM kt_a a JOIN kt_b b ON a.s = b.s", JoinPlan.class, join -> {
-                final JoinKey key = join.getOrderedInputs().getQuick(1).getKeys().getQuick(0);
-                Assert.assertTrue(key.isSymbolKeyTranslated());
-                key.setSymbolKeyTranslated(false);
-            }, PlanVerifier.JOIN_KEY_TRANSLATION);
-            assertPlannedChoiceContradicts("SELECT * FROM kt_a a JOIN kt_b b ON a.s = b.str", JoinPlan.class, join -> {
+            execute("CREATE TABLE kt_a (ts TIMESTAMP, s SYMBOL, s2 SYMBOL, str STRING) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE kt_b (ts TIMESTAMP, s SYMBOL, s2 SYMBOL, str STRING) TIMESTAMP(ts) PARTITION BY DAY");
+            assertAlgorithmContradicts("SELECT * FROM kt_a a JOIN kt_b b ON a.s = b.str", JoinPlan.class, join -> {
                 final JoinKey key = join.getOrderedInputs().getQuick(1).getKeys().getQuick(0);
                 Assert.assertFalse(key.isSymbolKeyTranslated());
                 key.setSymbolKeyTranslated(true);
-            }, PlanVerifier.JOIN_KEY_TRANSLATION);
+            }, PlanVerifier.JOIN_KEY_TRANSLATION, this::assertAccessPathsFail);
+            assertAlgorithmContradicts("SELECT * FROM kt_a a JOIN kt_b b ON a.s = b.s", JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                final JoinKey key = step.getKeys().getQuick(0);
+                Assert.assertTrue(key.isSymbolKeyTranslated());
+                final OutputSchema slave = step.getInput().getOutput();
+                step.addKey(key.getMasterColumnId(), slave.getColumnId(slave.getColumnIndexQuiet("s2")), null, null, 0);
+            }, PlanVerifier.JOIN_KEY_TRANSLATION, this::assertAccessPathsFail);
+            assertAlgorithmContradicts("SELECT * FROM kt_a a JOIN kt_b b ON a.s = b.s", JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                final JoinKey key = step.getKeys().getQuick(0);
+                final OutputSchema slave = step.getInput().getOutput();
+                step.addKey(key.getMasterColumnId(), slave.getColumnId(slave.getColumnIndexQuiet("s2")), null, null, 0);
+                step.getKeys().getQuick(1).setSymbolKeyTranslated(true);
+            }, PlanVerifier.JOIN_KEY_TRANSLATION, this::assertAccessPathsFail);
             try (
                     SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
-                    RecordCursorFactory ignored = compiler.compile("SELECT count() FROM kt_a a HORIZON JOIN kt_b b ON (a.s = b.s) LIST (0s) AS h",
+                    RecordCursorFactory ignored = compiler.compile("SELECT count() FROM kt_a a HORIZON JOIN kt_b b ON (a.s = b.s AND a.s2 = b.s) LIST (0s) AS h",
                             sqlExecutionContext).getRecordCursorFactory()
             ) {
                 final LogicalPlan plan = compiler.getPlanForTesting();
-                final JoinKey key = find(plan, HorizonJoinPlan.class).getSlaves().getQuick(0).getKeys().getQuick(0);
-                Assert.assertTrue(key.isSymbolKeyTranslated());
+                final ObjList<JoinKey> keys = find(plan, HorizonJoinPlan.class).getSlaves().getQuick(0).getKeys();
+                Assert.assertTrue(keys.getQuick(0).isSymbolKeyTranslated());
+                Assert.assertEquals(0, keys.getQuick(1).getLookupKeyIndex());
+                Assert.assertFalse(keys.getQuick(1).isSymbolKeyTranslated());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
-                key.setSymbolKeyTranslated(false);
+                keys.getQuick(1).setSymbolKeyTranslated(true);
                 assertAccessPathsFail(plan, PlanVerifier.JOIN_KEY_TRANSLATION, "HorizonJoinPlan");
+            }
+        });
+    }
+
+    @Test
+    public void testJoinKeyTranslationDeclined() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE kt_a (ts TIMESTAMP, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE kt_b (ts TIMESTAMP, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            for (String sql : new String[]{
+                    "SELECT * FROM kt_a a JOIN kt_b b ON a.s = b.s",
+                    "SELECT count() FROM kt_a a HORIZON JOIN kt_b b ON (a.s = b.s) LIST (0s) AS h"
+            }) {
+                try (
+                        SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                        RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+                ) {
+                    final LogicalPlan plan = compiler.getPlanForTesting();
+                    final JoinPlan join = find(plan, JoinPlan.class);
+                    final JoinKey key = join != null ? join.getOrderedInputs().getQuick(1).getKeys().getQuick(0)
+                            : find(plan, HorizonJoinPlan.class).getSlaves().getQuick(0).getKeys().getQuick(0);
+                    Assert.assertTrue(sql, key.isSymbolKeyTranslated());
+                    key.setSymbolKeyTranslated(false);
+                    verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                }
             }
         });
     }
@@ -1842,16 +1878,44 @@ public class PlanVerifierTest extends AbstractCairoTest {
     @Test
     public void testParquetPushdownContradictsPredicate() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE pp (ts TIMESTAMP, x LONG, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE pp (ts TIMESTAMP, t2 TIMESTAMP, x LONG, d DOUBLE, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
             assertAlgorithmContradicts("SELECT * FROM pp WHERE x > 1", ScanPlan.class, scan -> {
-                Assert.assertTrue(scan.getPushdown().isPushed());
-                scan.getPushdown().clear();
-                scan.getPushdown().setPushed(true);
+                final ParquetPushdown pushdown = scan.getPushdown();
+                Assert.assertEquals(1, pushdown.getConditionCount());
+                pushdown.addCondition(1_000, PushdownFilterCondition.OP_IS_NOT_NULL, TemporalReading.EXACT, false, pushdown.valueMark());
+            }, PlanVerifier.PARQUET_PUSHDOWN);
+            assertAlgorithmContradicts("SELECT * FROM pp WHERE d > 1", ScanPlan.class, scan -> {
+                final ParquetPushdown pushdown = scan.getPushdown();
+                Assert.assertEquals(1, pushdown.getConditionCount());
+                final int columnId = pushdown.getColumnId(0);
+                pushdown.clear();
+                pushdown.setPushed(true);
+                pushdown.addCondition(columnId, PushdownFilterCondition.OP_IS_NULL, TemporalReading.EXACT, false, pushdown.valueMark());
+            }, PlanVerifier.PARQUET_PUSHDOWN);
+            assertAlgorithmContradicts("SELECT * FROM pp WHERE x > 1", ScanPlan.class, scan -> {
+                final ParquetPushdown pushdown = scan.getPushdown();
+                pushdown.addValue(pushdown.getValue(0));
+            }, PlanVerifier.PARQUET_PUSHDOWN);
+            assertAlgorithmContradicts("SELECT * FROM pp WHERE t2 IN '2024-01-01'", ScanPlan.class, scan -> {
+                final ParquetPushdown pushdown = scan.getPushdown();
+                Assert.assertEquals(ParquetPushdown.RANGE, pushdown.getValueCount(0));
+                final int columnId = pushdown.getColumnId(0);
+                pushdown.clear();
+                pushdown.setPushed(true);
+                pushdown.addCondition(columnId, PushdownFilterCondition.OP_BETWEEN, TemporalReading.SYMMETRIC, false, pushdown.valueMark() + 1);
+            }, PlanVerifier.PARQUET_PUSHDOWN);
+            assertAlgorithmContradicts("SELECT * FROM pp WHERE x > 1", ScanPlan.class, scan -> {
+                final ParquetPushdown pushdown = scan.getPushdown();
+                final int columnId = pushdown.getColumnId(0);
+                pushdown.clear();
+                pushdown.setPushed(true);
+                pushdown.addValue(column(columnId, ColumnType.LONG));
+                pushdown.addCondition(columnId, PushdownFilterCondition.OP_GT, TemporalReading.EXACT, false, 0);
             }, PlanVerifier.PARQUET_PUSHDOWN);
             assertAlgorithmContradicts("SELECT * FROM pp WHERE x > 1 AND s = 'a'", ScanPlan.class, scan -> {
                 final ParquetPushdown pushdown = scan.getPushdown();
                 Assert.assertEquals(2, pushdown.getConditionCount());
-                pushdown.addCondition(pushdown.getColumnId(0), PushdownFilterExtractor.OP_IS_NULL, TemporalReading.EXACT, false, pushdown.valueMark());
+                pushdown.addCondition(pushdown.getColumnId(0), PushdownFilterCondition.OP_IS_NULL, TemporalReading.EXACT, false, pushdown.valueMark());
             }, PlanVerifier.PARQUET_PUSHDOWN);
             assertAlgorithmContradicts("SELECT * FROM pp", ScanPlan.class, scan -> {
                 Assert.assertFalse(scan.getPushdown().isPushed());
@@ -1860,13 +1924,18 @@ public class PlanVerifierTest extends AbstractCairoTest {
             assertAlgorithmContradicts("SELECT x FROM long_sequence(5) WHERE x > 3", FilterPlan.class, filter -> {
                 final ParquetPushdown pushdown = ((FunctionSourcePlan) filter.getChild()).getPushdown();
                 Assert.assertEquals(1, pushdown.getConditionCount());
+                final int columnId = pushdown.getColumnId(0);
                 pushdown.clear();
                 pushdown.setPushed(true);
+                pushdown.addValue(column(columnId, ColumnType.LONG));
+                pushdown.addCondition(columnId, PushdownFilterCondition.OP_GT, TemporalReading.EXACT, false, 0);
             }, PlanVerifier.PARQUET_PUSHDOWN);
             sqlExecutionContext.setParquetRowGroupPruningEnabled(false);
             assertAlgorithmContradicts("SELECT * FROM pp WHERE x > 1", ScanPlan.class, scan -> {
-                Assert.assertFalse(scan.getPushdown().isPushed());
-                scan.getPushdown().setPushed(true);
+                final ParquetPushdown pushdown = scan.getPushdown();
+                Assert.assertFalse(pushdown.isPushed());
+                final OutputSchema output = scan.getOutput();
+                pushdown.addCondition(output.getColumnId(output.getColumnIndexQuiet("x")), PushdownFilterCondition.OP_IS_NOT_NULL, TemporalReading.EXACT, false, 0);
             }, PlanVerifier.PARQUET_PUSHDOWN);
         });
     }
@@ -1888,6 +1957,33 @@ public class PlanVerifierTest extends AbstractCairoTest {
             assertQuery(sql).returns("id\n2\n");
             execute("ALTER TABLE pp CONVERT PARTITION TO PARQUET WHERE ts >= 0");
             assertQuery(sql).returns("id\n2\n");
+        });
+    }
+
+    @Test
+    public void testParquetPushdownMayPushFewerConditions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pp (ts TIMESTAMP, x LONG, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile("SELECT * FROM pp WHERE x > 1 AND s = 'a'", sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final ParquetPushdown pushdown = find(plan, ScanPlan.class).getPushdown();
+                Assert.assertEquals(2, pushdown.getConditionCount());
+                final int columnId = pushdown.getColumnId(1);
+                final int operation = pushdown.getOperation(1);
+                final TemporalReading reading = pushdown.getReading(1);
+                final BoundExpression value = pushdown.getValue(1);
+                pushdown.clear();
+                pushdown.setPushed(true);
+                pushdown.addValue(value);
+                pushdown.addCondition(columnId, operation, reading, false, 0);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                pushdown.clear();
+                pushdown.setPushed(true);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+            }
         });
     }
 
@@ -2977,21 +3073,16 @@ public class PlanVerifierTest extends AbstractCairoTest {
         }
     }
 
-    private <T extends LogicalPlan> void assertPlannedChoiceContradicts(String sql, Class<T> type, PlanChange<T> change, String invariant) throws Exception {
-        try (
-                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
-                RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
-        ) {
-            final LogicalPlan plan = compiler.getPlanForTesting();
-            final T node = find(plan, type);
-            Assert.assertNotNull(node);
-            verifier.verify(plan, PlanStage.PHYSICAL, PASS);
-            change.apply(node);
-            assertAccessPathsFail(plan, invariant, type.getSimpleName());
-        }
+    private <T extends LogicalPlan> void assertAlgorithmContradicts(String sql, Class<T> type, PlanChange<T> change, String invariant) throws Exception {
+        assertAlgorithmContradicts(sql, type, change, invariant, this::assertFails);
     }
 
-    private <T extends LogicalPlan> void assertAlgorithmContradicts(String sql, Class<T> type, PlanChange<T> change, String invariant) throws Exception {
+    /**
+     * Compiles the statement, checks that its plan verifies, changes the first node of the type in it and checks that
+     * {@code failure} reports the invariant at that node.
+     */
+    private <T extends LogicalPlan> void assertAlgorithmContradicts(String sql, Class<T> type, PlanChange<T> change, String invariant,
+                                                                    PlanFailure failure) throws Exception {
         try (
                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                 RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
@@ -3001,7 +3092,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
             Assert.assertNotNull(node);
             verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             change.apply(node);
-            assertFails(plan, invariant, type.getSimpleName());
+            failure.assertFails(plan, invariant, type.getSimpleName());
         }
     }
 
@@ -3043,14 +3134,14 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 }
                 sink.append(scan.getOutput().getColumnName(scan.getOutput().getColumnIndexById(pushdown.getColumnId(i)))).append(' ');
                 sink.append(switch (pushdown.getOperation(i)) {
-                    case PushdownFilterExtractor.OP_EQ -> "=";
-                    case PushdownFilterExtractor.OP_LT -> "<";
-                    case PushdownFilterExtractor.OP_LE -> "<=";
-                    case PushdownFilterExtractor.OP_GT -> ">";
-                    case PushdownFilterExtractor.OP_GE -> ">=";
-                    case PushdownFilterExtractor.OP_IS_NULL -> "IS NULL";
-                    case PushdownFilterExtractor.OP_IS_NOT_NULL -> "IS NOT NULL";
-                    case PushdownFilterExtractor.OP_BETWEEN -> "BETWEEN";
+                    case PushdownFilterCondition.OP_EQ -> "=";
+                    case PushdownFilterCondition.OP_LT -> "<";
+                    case PushdownFilterCondition.OP_LE -> "<=";
+                    case PushdownFilterCondition.OP_GT -> ">";
+                    case PushdownFilterCondition.OP_GE -> ">=";
+                    case PushdownFilterCondition.OP_IS_NULL -> "IS NULL";
+                    case PushdownFilterCondition.OP_IS_NOT_NULL -> "IS NOT NULL";
+                    case PushdownFilterCondition.OP_BETWEEN -> "BETWEEN";
                     default -> "?";
                 }).append(' ');
                 if (pushdown.getValueCount(i) == ParquetPushdown.RANGE) {
@@ -3191,5 +3282,10 @@ public class PlanVerifierTest extends AbstractCairoTest {
     @FunctionalInterface
     private interface PlanChange<T> {
         void apply(T plan);
+    }
+
+    @FunctionalInterface
+    private interface PlanFailure {
+        void assertFails(LogicalPlan plan, String invariant, String nodeName);
     }
 }

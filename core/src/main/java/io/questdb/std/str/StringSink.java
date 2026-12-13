@@ -25,10 +25,11 @@
 package io.questdb.std.str;
 
 import io.questdb.std.Chars;
+import io.questdb.std.Trimmable;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMutable, Utf16Sink {
+public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMutable, Utf16Sink, Trimmable {
     private final int initialCapacity;
     private char[] buffer;
     private int pos;
@@ -44,6 +45,7 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
         this.pos = 0;
     }
 
+    @Override
     public int capacity() {
         return buffer.length;
     }
@@ -60,18 +62,6 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
     @Override
     public void clear() {
         clear(0);
-    }
-
-    /**
-     * Empties the sink, and gives it back its initial capacity when it has room for more than
-     * {@code maxRetainedCapacity} chars, so that a sink one large use grew does not keep that memory.
-     */
-    public void clearAndTrim(int maxRetainedCapacity) {
-        if (buffer.length > maxRetainedCapacity) {
-            restoreInitialCapacity();
-        } else {
-            clear();
-        }
     }
 
     @Override
@@ -186,10 +176,7 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
         }
     }
 
-    /**
-     * Empties the sink and gives it back the capacity it was created with, so that a sink one large use grew does not
-     * keep that memory.
-     */
+    @Override
     public void restoreInitialCapacity() {
         buffer = new char[initialCapacity];
         pos = 0;

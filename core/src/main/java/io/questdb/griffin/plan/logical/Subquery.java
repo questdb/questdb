@@ -45,7 +45,7 @@ public final class Subquery implements Mutable {
         depth = 0;
         isStable = false;
         root = null;
-        boundOutput.clear();
+        boundOutput.clearAndTrim();
     }
 
     /**

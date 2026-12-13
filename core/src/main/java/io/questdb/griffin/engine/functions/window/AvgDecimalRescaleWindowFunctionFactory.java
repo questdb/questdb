@@ -285,7 +285,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal128Rescale256AvgOverCurrentRowFunction(arg, argType, targetType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, AVG_RESCALE_DECIMAL64_TYPES);
                     try {
                         return new Decimal128Rescale256AvgOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, argType, targetType, argPos);
@@ -327,7 +327,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal128Rescale256AvgOverUnboundedRowsFrameFunction(arg, argType, targetType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal128Rescale256AvgOverCurrentRowFunction(arg, argType, targetType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal128Rescale256AvgOverWholeResultSetFunction(arg, argType, targetType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -408,7 +408,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal16Rescale256AvgOverCurrentRowFunction(arg, argType, targetType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, AVG_RESCALE_DECIMAL64_TYPES);
                     try {
                         return new Decimal16Rescale256AvgOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, argType, targetType, argPos);
@@ -450,7 +450,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal16Rescale256AvgOverUnboundedRowsFrameFunction(arg, argType, targetType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal16Rescale256AvgOverCurrentRowFunction(arg, argType, targetType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal16Rescale256AvgOverWholeResultSetFunction(arg, argType, targetType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -531,7 +531,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal256Rescale256AvgOverCurrentRowFunction(arg, argType, targetType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, AVG_RESCALE_DECIMAL64_TYPES);
                     try {
                         return new Decimal256Rescale256AvgOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, argType, targetType, argPos);
@@ -573,7 +573,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal256Rescale256AvgOverUnboundedRowsFrameFunction(arg, argType, targetType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal256Rescale256AvgOverCurrentRowFunction(arg, argType, targetType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal256Rescale256AvgOverWholeResultSetFunction(arg, argType, targetType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -654,7 +654,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal32Rescale256AvgOverCurrentRowFunction(arg, argType, targetType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, AVG_RESCALE_DECIMAL64_TYPES);
                     try {
                         return new Decimal32Rescale256AvgOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, argType, targetType, argPos);
@@ -696,7 +696,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal32Rescale256AvgOverUnboundedRowsFrameFunction(arg, argType, targetType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal32Rescale256AvgOverCurrentRowFunction(arg, argType, targetType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal32Rescale256AvgOverWholeResultSetFunction(arg, argType, targetType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -777,7 +777,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal64Rescale256AvgOverCurrentRowFunction(arg, argType, targetType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, AVG_RESCALE_DECIMAL64_TYPES);
                     try {
                         return new Decimal64Rescale256AvgOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, argType, targetType, argPos);
@@ -819,7 +819,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal64Rescale256AvgOverUnboundedRowsFrameFunction(arg, argType, targetType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal64Rescale256AvgOverCurrentRowFunction(arg, argType, targetType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal64Rescale256AvgOverWholeResultSetFunction(arg, argType, targetType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
@@ -900,7 +900,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new Decimal8Rescale256AvgOverCurrentRowFunction(arg, argType, targetType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(configuration, partitionByKeyTypes, AVG_RESCALE_DECIMAL64_TYPES);
                     try {
                         return new Decimal8Rescale256AvgOverPartitionFunction(map, partitionByRecord, partitionBySink, arg, argType, targetType, argPos);
@@ -942,7 +942,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     return new Decimal8Rescale256AvgOverUnboundedRowsFrameFunction(arg, argType, targetType, argPos);
                 } else if (rowsLo == 0 && rowsHi == 0) {
                     return new Decimal8Rescale256AvgOverCurrentRowFunction(arg, argType, targetType, argPos);
-                } else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                } else if (windowContext.isWholePartitionFrame()) {
                     return new Decimal8Rescale256AvgOverWholeResultSetFunction(arg, argType, targetType, argPos);
                 } else {
                     MemoryARW mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),

@@ -85,12 +85,12 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
     private long tzSegmentLo = Long.MAX_VALUE;
     private long tzSegmentOffset;
 
-    TimestampFloorUtcBucketCachingFunction(int timestampType, char unit, int stride, long effectiveOffset, boolean isBucketCached) {
+    TimestampFloorUtcBucketCachingFunction(int timestampType, char unit, int stride, long origin, boolean isBucketCached) {
         super(timestampType);
         long width = 0;
         if (isBucketCached) {
-            final TimestampDriver.TimestampFloorWithOffsetMethod floor = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
-            width = computeFixedBucketWidth(timestampDriver, floor, unit, stride, effectiveOffset);
+            final TimestampDriver.TimestampFloorWithOriginMethod floor = timestampDriver.getTimestampFloorWithOriginMethod(unit);
+            width = computeFixedBucketWidth(timestampDriver, floor, unit, stride, origin);
         }
         this.nearMissDistance = width / 8;
         // The near-miss distance of a bucket narrower than 8 units is zero, so no two misses
@@ -115,13 +115,13 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
      * Floors the timestamp the way timestamp_floor_utc() does for a named time zone and caches
      * the bucket. The caller must check that {@link #isCacheable(long)} holds.
      */
-    protected final long floorUtcAndCache(long timestamp, TimeZoneRules tzRules, long effectiveOffset, char unit) {
+    protected final long floorUtcAndCache(long timestamp, TimeZoneRules tzRules, long origin, char unit) {
         final boolean isNearLastMiss = isNearLastMiss(timestamp);
         if (CommonUtils.isSubDayUnit(unit)) {
             // Sub-day buckets convert with the standard offset, which never changes, so the
             // bucket is the local bucket [floored, floored + bucketWidth) shifted back to UTC.
             final long tzOff = tzRules.getStandardOffset();
-            final long lo = floorFixedWidth(timestamp + tzOff, effectiveOffset) - tzOff;
+            final long lo = floorFixedWidth(timestamp + tzOff, origin) - tzOff;
             cacheBucket(isNearLastMiss, timestamp, lo, lo + bucketWidth, lo);
             return lo;
         }
@@ -134,13 +134,13 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
                 // A segment looked up for sparse or unordered timestamps is unlikely to serve
                 // the next row, so floor the timestamp without touching the caches.
                 clearBucket();
-                return CommonUtils.floorLocalToUtc(tzRules, floorFixedWidth(local, effectiveOffset), unit);
+                return CommonUtils.floorLocalToUtc(tzRules, floorFixedWidth(local, origin), unit);
             }
             final long tzOff = tzRules.getOffset(timestamp);
             if (local != timestamp + tzOff) {
                 // A fall-back repeats the wall clock until it reads past local again, and the
                 // whole repeat floors to the bucket the reading before the transition is in.
-                final long result = CommonUtils.floorLocalToUtc(tzRules, floorFixedWidth(local, effectiveOffset), unit);
+                final long result = CommonUtils.floorLocalToUtc(tzRules, floorFixedWidth(local, origin), unit);
                 cacheBucket(isNearLastMiss, timestamp, timestamp, local + 1 - tzOff, result);
                 return result;
             }
@@ -149,7 +149,7 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
             tzSegmentHi = tzRules.getNextDST(timestamp);
         }
         final long tzOff = tzSegmentOffset;
-        final long floored = floorFixedWidth(timestamp + tzOff, effectiveOffset);
+        final long floored = floorFixedWidth(timestamp + tzOff, origin);
         final long lo = floored - tzOff;
         final long result;
         if (lo >= tzSegmentLo && lo < tzSegmentHi) {
@@ -176,17 +176,17 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
      */
     private static long computeFixedBucketWidth(
             TimestampDriver timestampDriver,
-            TimestampDriver.TimestampFloorWithOffsetMethod floor,
+            TimestampDriver.TimestampFloorWithOriginMethod floor,
             char unit,
             int stride,
-            long offset
+            long origin
     ) {
         // the micro driver floors nanosecond strides in a nanosecond domain, so its buckets
         // repeat at a fixed micro width only for some strides
         if (unit == 'n' && !ColumnType.isTimestampNano(timestampDriver.getTimestampType())) {
             return 0;
         }
-        return AbstractTimestampFloorFromOffsetFunctionFactory.computeFloorBucketWidth(timestampDriver, floor, unit, stride, offset);
+        return TimestampFloorFunctions.computeFloorBucketWidth(timestampDriver, floor, unit, stride, origin);
     }
 
     private void cacheBucket(boolean isNearLastMiss, long timestamp, long lo, long hi, long result) {
@@ -211,15 +211,8 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
     // Floors the timestamp to a bucket of the fixed bucketWidth, the way the driver's floor
     // methods do for the fixed-width units. Unlike them, it involves neither a per-unit call
     // nor a multiplication.
-    private long floorFixedWidth(long timestamp, long effectiveOffset) {
-        if (effectiveOffset == Numbers.LONG_NULL) {
-            return timestamp - Math.floorMod(timestamp, bucketWidth);
-        }
-        if (timestamp < effectiveOffset) {
-            // the floor clamps timestamps below the origin to the origin
-            return effectiveOffset;
-        }
-        return timestamp - CommonUtils.gridRemainder(timestamp, bucketWidth, effectiveOffset);
+    private long floorFixedWidth(long timestamp, long origin) {
+        return CommonUtils.floorFromOrigin(timestamp, bucketWidth, 0, origin);
     }
 
     /**

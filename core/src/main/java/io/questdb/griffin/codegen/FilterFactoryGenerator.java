@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.codegen;
 
-import io.questdb.ParanoiaState;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SqlJitMode;
@@ -61,7 +60,6 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.jit.CompiledCountOnlyFilter;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.jit.CompiledFilterIRSerializer;
-import io.questdb.jit.JitUtil;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.IntHashSet;
@@ -193,7 +191,6 @@ final class FilterFactoryGenerator implements Mutable {
             RecordCursorFactory base,
             Function filter,
             SqlExecutionContext executionContext,
-            boolean isUpdate,
             boolean isJitEligible,
             BoundExpression limitCount,
             boolean isPreTouched
@@ -201,7 +198,6 @@ final class FilterFactoryGenerator implements Mutable {
         final IntHashSet columns = new IntHashSet();
         try {
             collectColumnIndexes(predicate, input, columns);
-            verifyJitEligibility(isJitEligible, true, isUpdate, executionContext);
         } catch (Throwable th) {
             Misc.free(filter, th);
             Misc.free(base, th);
@@ -302,18 +298,6 @@ final class FilterFactoryGenerator implements Mutable {
     }
 
     /**
-     * Returns the JIT eligibility operator planning recorded for a filter, see {@link FilterPlan#isJitEligible}, which
-     * the generator runs in parallel exactly when {@code isParallel}; under {@link ParanoiaState#PLAN_PARANOIA_MODE}
-     * fails when the execution context decides otherwise.
-     */
-    static boolean verifyJitEligibility(boolean isJitEligible, boolean isParallel, boolean isUpdate, SqlExecutionContext executionContext) {
-        if (ParanoiaState.PLAN_PARANOIA_MODE && isJitEligible != (isParallel && JitUtil.isJitApplicable(executionContext, isUpdate))) {
-            throw new AssertionError("planned JIT eligibility of the filter differs from its execution context");
-        }
-        return isJitEligible;
-    }
-
-    /**
      * Wraps the filter of a LATEST BY scan in a {@link LatestByCompiledFilter}, which adopts it, when operator planning
      * records the predicate as eligible for the JIT, see {@link io.questdb.griffin.plan.logical.ScanPlan#isResidualJitEligible},
      * and the JIT compiles it over the columns of the scan; otherwise returns the filter.
@@ -325,13 +309,8 @@ final class FilterFactoryGenerator implements Mutable {
             OutputSchema input,
             RecordMetadata metadata,
             boolean isJitEligible,
-            boolean isUpdate,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        if (ParanoiaState.PLAN_PARANOIA_MODE && isJitEligible != (configuration.isSqlLatestByJitEnabled() && JitUtil.isJitApplicable(executionContext, isUpdate)
-                && !filter.isConstant() && !filter.isRuntimeConstant() && filter.isStableWithinExecution())) {
-            throw new AssertionError("planned JIT eligibility of the LATEST BY filter differs from its function");
-        }
         if (!isJitEligible) {
             return filter;
         }
@@ -373,7 +352,6 @@ final class FilterFactoryGenerator implements Mutable {
             Function filter,
             int placementLo,
             SqlExecutionContext executionContext,
-            boolean isUpdate,
             FilterPlan.Algorithm algorithm,
             boolean isJitEligible,
             BoundExpression limitCount,
@@ -386,14 +364,14 @@ final class FilterFactoryGenerator implements Mutable {
             case FOLDED_FALSE -> generateFolded(frame, placementLo, base, filter, false);
             case GATE -> new RuntimeConstGateRecordCursorFactory(base, filter);
             case PARALLEL ->
-                    generateParallel(frame, predicate, input, base, filter, executionContext, isUpdate, isJitEligible, limitCount, isPreTouched);
+                    generateParallel(frame, predicate, input, base, filter, executionContext, isJitEligible, limitCount, isPreTouched);
             case SERIAL, WINDOW_KEEP_FLAG -> new FilteredRecordCursorFactory(base, filter);
         };
     }
 
     /**
      * Filters the factory as {@code algorithm} says, see
-     * {@link #generate(GenerationFrame, BoundExpression, OutputSchema, RecordCursorFactory, Function, int, SqlExecutionContext, boolean, FilterPlan.Algorithm, boolean, BoundExpression, boolean)},
+     * {@link #generate(GenerationFrame, BoundExpression, OutputSchema, RecordCursorFactory, Function, int, SqlExecutionContext, FilterPlan.Algorithm, boolean, BoundExpression, boolean)},
      * with a filter the JIT does not compile, that stops at no LIMIT count and does not pre-touch the columns it reads.
      */
     RecordCursorFactory generate(
@@ -404,12 +382,11 @@ final class FilterFactoryGenerator implements Mutable {
             Function filter,
             int placementLo,
             SqlExecutionContext executionContext,
-            boolean isUpdate,
             FilterPlan.Algorithm algorithm
     ) throws SqlException {
         final boolean isJitEligible = false;
         final boolean isPreTouched = false;
-        return generate(frame, predicate, input, base, filter, placementLo, executionContext, isUpdate, algorithm, isJitEligible, null, isPreTouched);
+        return generate(frame, predicate, input, base, filter, placementLo, executionContext, algorithm, isJitEligible, null, isPreTouched);
     }
 
     /**
@@ -519,8 +496,7 @@ final class FilterFactoryGenerator implements Mutable {
             int placementLo,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final boolean isUpdate = false;
-        return generate(frame, predicate, step.getOutput(), base, filter, placementLo, executionContext, isUpdate, step.getFilterAlgorithm());
+        return generate(frame, predicate, step.getOutput(), base, filter, placementLo, executionContext, step.getFilterAlgorithm());
     }
 
     /**

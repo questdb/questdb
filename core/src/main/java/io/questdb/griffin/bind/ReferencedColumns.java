@@ -80,13 +80,8 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
     @Override
     public void clear() {
         reset();
-        final int retained = retainedCapacity.endUse(peakSize);
+        positions.clearAndTrim(retainedCapacity.endUseMaxCapacity(peakSize));
         peakSize = 0;
-        final int maxCapacity = retained > OutputSchema.MAX_RETAINED_CAPACITY
-                ? retained * 2 : OutputSchema.MAX_RETAINED_CAPACITY;
-        if (positions.capacity() > maxCapacity) {
-            positions.restoreInitialCapacity();
-        }
     }
 
     @TestOnly
@@ -95,11 +90,8 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
     }
 
     void reset() {
-        final int used = positions.size();
-        peakSize = Math.max(peakSize, used);
-        if (used > 0) {
-            positions.clear();
-        }
+        peakSize = Math.max(peakSize, positions.size());
+        positions.clear();
         passedPosition = 0;
     }
 

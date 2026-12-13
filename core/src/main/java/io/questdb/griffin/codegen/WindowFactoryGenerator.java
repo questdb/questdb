@@ -480,10 +480,8 @@ final class WindowFactoryGenerator {
         final boolean isMonotone = LiveViewCheckpointFunctionCompiler.isAnchorMonotone(spec.getAnchor(), input);
         final Function function = frame.own(functionInstantiator.instantiate(spec.getAnchor(), input, inputMetadata, executionContext));
         assert GenerationFault.WINDOW_ANCHOR.isClear();
-        final LiveViewAnchor anchor = new LiveViewAnchor(Chars.toString(spec.getWindowName()), function, partitionColumnIndexes,
-                isMonotone, checkpointPlan);
-        frame.untrack(mark, function);
-        return frame.own(anchor);
+        return frame.adopt(mark, function, new LiveViewAnchor(Chars.toString(spec.getWindowName()), function, partitionColumnIndexes,
+                isMonotone, checkpointPlan));
     }
 
     /**
@@ -739,7 +737,7 @@ final class WindowFactoryGenerator {
                         : CodegenSupport.wholeRowSink(configuration, asm, entityColumnFilter, keyTypes, symbolsAsStrings);
                 final WindowMapSpec mapSpec;
                 try {
-                    FunctionInstantiator.configureWindowContext(executionContext, spec, partitionRecord != null, partitionRecord, partitionSink, keyTypes,
+                    FunctionInstantiator.configureWindowContext(executionContext, spec, partitionRecord, partitionSink, keyTypes,
                             isOrderDismissed ? PhysicalProperties.scanDirection(plan.getChild()).factoryDirection()
                                     : RecordCursorFactory.SCAN_DIRECTION_OTHER,
                             bindMetadata.getTimestampIndex(), inputMetadata.getTimestampType());

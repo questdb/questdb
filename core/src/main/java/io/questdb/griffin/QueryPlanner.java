@@ -383,6 +383,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @TestOnly
+    String getBindPoolCapacities() {
+        return binder.getPoolCapacities();
+    }
+
+    @TestOnly
     int getBindScopeCapacity() {
         return scopes.getScopeCapacity();
     }
@@ -394,6 +399,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
 
     ExpiryPolicyBinder getExpiryPolicyBinder() {
         return binder.getExpiryPolicyBinder();
+    }
+
+    @TestOnly
+    int getFunctionBinderFrameCount() {
+        return binder.getFunctionBinderFrameCount();
     }
 
     @TestOnly
@@ -764,7 +774,6 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private Throwable clearBinding(Throwable failure) {
         if (binder != null) {
             failure = Misc.clearBestEffort(failure, functionInstantiator);
-            binder.clearExpressions();
             expressionRewriter.clear();
         }
         return Misc.clearBestEffort(failure, binder);

@@ -50,8 +50,8 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
-import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TripAtCheckCircuitBreaker;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -4130,7 +4130,7 @@ public class LimitTest extends AbstractCairoTest {
         TestUtils.printSql(engine, sqlExecutionContext, query, expected);
 
         final SqlExecutionCircuitBreaker prev = sqlExecutionContext.getCircuitBreaker();
-        final TripOnCheckCircuitBreaker breaker = new TripOnCheckCircuitBreaker();
+        final TripAtCheckCircuitBreaker breaker = new TripAtCheckCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, Long.MAX_VALUE);
         try {
             ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
 
@@ -4236,64 +4236,5 @@ public class LimitTest extends AbstractCairoTest {
     @FunctionalInterface
     private interface LimitPathAssertion {
         void run(String queryPrefix, String planFragment, String firstThreeRows) throws Exception;
-    }
-
-    private static final class TripOnCheckCircuitBreaker extends CountingSqlExecutionCircuitBreaker {
-        private long checks;
-        private long tripAt;
-
-        private TripOnCheckCircuitBreaker() {
-            super(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
-        }
-
-        @Override
-        public boolean checkIfTripped() {
-            return shouldTrip();
-        }
-
-        @Override
-        public boolean checkIfTrippedNoThrottle() {
-            return shouldTrip();
-        }
-
-        @Override
-        public int getState() {
-            return shouldTrip() ? STATE_TIMEOUT : STATE_OK;
-        }
-
-        @Override
-        public int getState(long millis, long fd) {
-            return shouldTrip() ? STATE_TIMEOUT : STATE_OK;
-        }
-
-        @Override
-        public void statefulThrowExceptionIfTripped() {
-            if (shouldTrip()) {
-                throw CairoException.queryTimedOut(-1, 1, 0);
-            }
-        }
-
-        @Override
-        public void statefulThrowExceptionIfTrippedNoThrottle() {
-            if (shouldTrip()) {
-                throw CairoException.queryTimedOut(-1, 1, 0);
-            }
-        }
-
-        @Override
-        public void statefulThrowExceptionIfTrippedTimeThrottled() {
-            if (shouldTrip()) {
-                throw CairoException.queryTimedOut(-1, 1, 0);
-            }
-        }
-
-        private void arm(long tripAt) {
-            this.checks = 0;
-            this.tripAt = tripAt;
-        }
-
-        private boolean shouldTrip() {
-            return ++checks >= tripAt;
-        }
     }
 }

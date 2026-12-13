@@ -29,7 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.ParquetMetaFileWriter;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
@@ -1543,7 +1543,7 @@ public class ParquetMetaFileReaderTest extends AbstractCairoTest {
                             // NOT (col <= bound) is a null-matching "col > bound" that every non-NULL row fails, so
                             // only a row group that holds no SQL NULL can be pruned.
                             filters.clear();
-                            filters.add(1L << 32 | (long) (PushdownFilterExtractor.OP_GT | ParquetRowGroupFilter.NULL_MATCHING_OP_FLAG) << 56);
+                            filters.add(1L << 32 | (long) (PushdownFilterCondition.OP_GT | ParquetRowGroupFilter.NULL_MATCHING_OP_FLAG) << 56);
                             filters.add(bound);
                             filters.add(columnType);
                             Assert.assertEquals(Arrays.toString(values), values[6] != 0, reader.canSkipRowGroup(0, filters, bound + boundSize));

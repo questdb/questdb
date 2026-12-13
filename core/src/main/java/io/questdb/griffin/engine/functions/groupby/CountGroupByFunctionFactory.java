@@ -41,9 +41,7 @@ public class CountGroupByFunctionFactory implements CountAggregate {
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
         return BoundExpression.SCALAR_STATE
                 | BoundExpression.SELF_CONTAINED_STATE
-                | BoundExpression.BATCH_COMPUTATION
-                | BoundExpression.HASH_JOIN_FUSIBLE
-                | VectorAggregateFlags.of(this, args);
+                | BoundExpression.BATCH_COMPUTATION;
     }
 
     @Override

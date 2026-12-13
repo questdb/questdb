@@ -31,7 +31,7 @@ import org.jetbrains.annotations.NotNull;
 
 import java.util.Arrays;
 
-public class IntList implements Mutable, Sinkable {
+public class IntList implements Sinkable, Trimmable {
     public static final int NO_ENTRY_VALUE = -1;
     private static final int DEFAULT_ARRAY_SIZE = 16;
     private static final int[] EMPTY_ARRAY = new int[0];
@@ -100,6 +100,7 @@ public class IntList implements Mutable, Sinkable {
         return scanSearch(v, low, high + 1);
     }
 
+    @Override
     public int capacity() {
         return data.length;
     }
@@ -126,18 +127,6 @@ public class IntList implements Mutable, Sinkable {
         checkCapacity(capacity);
         pos = 0;
         Arrays.fill(data, NO_ENTRY_VALUE);
-    }
-
-    /**
-     * Empties the list, and gives it back its initial capacity when it has room for more than
-     * {@code maxRetainedCapacity} values, so that a list one large use grew does not keep that memory.
-     */
-    public void clearAndTrim(int maxRetainedCapacity) {
-        if (data.length > maxRetainedCapacity) {
-            restoreInitialCapacity();
-        } else {
-            pos = 0;
-        }
     }
 
     public boolean contains(int value) {
@@ -263,6 +252,7 @@ public class IntList implements Mutable, Sinkable {
         data[index1] = NO_ENTRY_VALUE;
     }
 
+    @Override
     public void restoreInitialCapacity() {
         data = new int[initialCapacity];
         pos = 0;

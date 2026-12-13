@@ -283,15 +283,15 @@ final class GenerationFrame implements Closeable, Mutable {
     }
 
     void trimRetainedCapacity() {
-        schema.clearAndTrim(retainedCapacityLimit(retainedSchemaColumns, peakSchemaColumns));
-        columnReferenceCounts.clearAndTrim(retainedCapacityLimit(retainedColumnRefCounts, peakColumnRefCounts));
-        final int projectionPlansLimit = retainedCapacityLimit(retainedProjectionPlans, peakProjectionPlans);
+        schema.clearAndTrim(retainedSchemaColumns.endUseMaxCapacity(peakSchemaColumns));
+        columnReferenceCounts.clearAndTrim(retainedColumnRefCounts.endUseMaxCapacity(peakColumnRefCounts));
+        final int projectionPlansLimit = retainedProjectionPlans.endUseMaxCapacity(peakProjectionPlans);
         if (projectionReferencePlans.capacity() > projectionPlansLimit) {
             projectionReferencePlans.restoreInitialCapacity();
         }
         projectionReferenceOffsets.clearAndTrim(projectionPlansLimit);
-        projectionReferenceCounts.clearAndTrim(retainedCapacityLimit(retainedProjectionRefCounts, peakProjectionRefCounts));
-        if (projectionSlotColumns.capacity() > retainedCapacityLimit(retainedSlotColumns, peakSlotColumns)) {
+        projectionReferenceCounts.clearAndTrim(retainedProjectionRefCounts.endUseMaxCapacity(peakProjectionRefCounts));
+        if (projectionSlotColumns.capacity() > retainedSlotColumns.endUseMaxCapacity(peakSlotColumns)) {
             projectionSlotColumns.restoreInitialCapacity();
         }
         peakSchemaColumns = 0;
@@ -299,11 +299,6 @@ final class GenerationFrame implements Closeable, Mutable {
         peakProjectionPlans = 0;
         peakProjectionRefCounts = 0;
         peakSlotColumns = 0;
-    }
-
-    private static int retainedCapacityLimit(RetainedCapacity retainedCapacity, int used) {
-        final int retained = retainedCapacity.endUse(used);
-        return retained > OutputSchema.MAX_RETAINED_CAPACITY ? retained * 2 : OutputSchema.MAX_RETAINED_CAPACITY;
     }
 
     /**
@@ -631,6 +626,24 @@ final class GenerationFrame implements Closeable, Mutable {
         }
     }
 
+    /**
+     * Hands {@code adopted}, which the frame owns from {@code mark} on, to {@code owner}, and owns the owner in its
+     * place. The caller builds the owner while the frame still owns what the owner adopts, so that a failure to build
+     * it leaves them to the frame.
+     */
+    <T extends Closeable> T adopt(int mark, @Nullable Object adopted, T owner) {
+        untrack(mark, adopted);
+        return own(owner);
+    }
+
+    /**
+     * Hands both resources to {@code owner}, see {@link #adopt(int, Object, Closeable)}.
+     */
+    <T extends Closeable> T adopt(int mark, @Nullable Object adoptedA, @Nullable Object adoptedB, T owner) {
+        untrack(mark, adoptedA);
+        return adopt(mark, adoptedB, owner);
+    }
+
     int markResources() {
         return ownedResources.size();
     }
@@ -688,6 +701,7 @@ final class GenerationFrame implements Closeable, Mutable {
                 return;
             }
         }
+        assert false : "the frame hands over a resource it does not own";
     }
 
     @SuppressWarnings("unchecked")

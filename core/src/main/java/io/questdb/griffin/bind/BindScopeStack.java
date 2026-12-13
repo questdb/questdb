@@ -29,6 +29,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.RetainedCapacity;
 import io.questdb.std.RetainedRoom;
+import io.questdb.std.Trimmable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -43,9 +44,7 @@ import org.jetbrains.annotations.TestOnly;
 public final class BindScopeStack implements Mutable {
     static final int MIN_RETAINED_DEPTH = 32;
     private final RetainedCapacity retainedScopeCapacity = new RetainedCapacity(MIN_RETAINED_DEPTH);
-    // the room each scope needed in the recent uses of its depth, see BindScope.capacity()
-    private final ObjList<RetainedRoom> scopeRooms = new ObjList<>();
-    private final ObjList<BindScope> scopes = new ObjList<>();
+    private final ObjList<DepthScope> scopes = new ObjList<>();
     private BindScope current;
     private int depth;
     private int peakScopeCount;
@@ -57,22 +56,18 @@ public final class BindScopeStack implements Mutable {
 
     @Override
     public void clear() {
-        reset();
-        final int retainedScopeCount = retainedScopeCapacity.endUse(peakScopeCount);
+        depth = 0;
+        final int retainedScopeCount = retainedScopeCapacity.endUse(Math.max(peakScopeCount, usedScopeCount));
         peakScopeCount = 0;
+        usedScopeCount = 1;
         if (scopes.size() > retainedScopeCount) {
             scopes.remove(retainedScopeCount, scopes.size() - 1);
-            scopeRooms.remove(retainedScopeCount, scopeRooms.size() - 1);
         }
         for (int i = 0, n = scopes.size(); i < n; i++) {
-            final RetainedRoom room = scopeRooms.getQuick(i);
-            final int capacity = scopes.getQuick(i).capacity();
-            if (capacity > room.endUse(capacity)) {
-                scopes.setQuick(i, new BindScope());
-            }
-            room.startUse(scopes.getQuick(i).capacity());
+            final DepthScope scope = scopes.getQuick(i);
+            scope.room.clearAndTrim(scope);
         }
-        current = scopes.getQuick(0);
+        current = scopes.getQuick(0).scope;
     }
 
     /**
@@ -81,10 +76,10 @@ public final class BindScopeStack implements Mutable {
     public void reset() {
         depth = 0;
         for (int i = 0, n = usedScopeCount; i < n; i++) {
-            scopes.getQuick(i).clear();
+            scopes.getQuick(i).scope.clear();
         }
         peakScopeCount = Math.max(peakScopeCount, usedScopeCount);
-        current = scopes.getQuick(0);
+        current = scopes.getQuick(0).scope;
         usedScopeCount = 1;
     }
 
@@ -111,82 +106,82 @@ public final class BindScopeStack implements Mutable {
 
     @TestOnly
     public Mutable aggregateScopeForTesting(int depth) {
-        return scopes.getQuick(depth).aggregateOrNull();
+        return scopes.getQuick(depth).scope.aggregateOrNull();
     }
 
     @TestOnly
     public Mutable cursorScopeForTesting(int depth) {
-        return scopes.getQuick(depth).cursorOrNull();
+        return scopes.getQuick(depth).scope.cursorOrNull();
     }
 
     @TestOnly
     public boolean hasAggregateScope(int depth) {
-        return scopes.getQuick(depth).hasAggregateScope();
+        return scopes.getQuick(depth).scope.hasAggregateScope();
     }
 
     @TestOnly
     public boolean hasCursorScope(int depth) {
-        return scopes.getQuick(depth).hasCursorScope();
+        return scopes.getQuick(depth).scope.hasCursorScope();
     }
 
     @TestOnly
     public boolean hasJoinScope(int depth) {
-        return scopes.getQuick(depth).hasJoinScope();
+        return scopes.getQuick(depth).scope.hasJoinScope();
     }
 
     @TestOnly
     public boolean hasNonTimestampReferenceIds(int depth) {
-        return scopes.getQuick(depth).hasNonTimestampReferenceIds();
+        return scopes.getQuick(depth).scope.hasNonTimestampReferenceIds();
     }
 
     @TestOnly
     public boolean hasOrderOutputIndexes(int depth) {
-        return scopes.getQuick(depth).hasOrderOutputIndexes();
+        return scopes.getQuick(depth).scope.hasOrderOutputIndexes();
     }
 
     @TestOnly
     public boolean hasOuterScope(int depth) {
-        return scopes.getQuick(depth).hasOuterScope();
+        return scopes.getQuick(depth).scope.hasOuterScope();
     }
 
     @TestOnly
     public boolean hasPivotScope(int depth) {
-        return scopes.getQuick(depth).hasPivotScope();
+        return scopes.getQuick(depth).scope.hasPivotScope();
     }
 
     @TestOnly
     public boolean hasReferenceScope(int depth) {
-        return scopes.getQuick(depth).hasReferenceScope();
+        return scopes.getQuick(depth).scope.hasReferenceScope();
     }
 
     @TestOnly
     public boolean hasSampleByScope(int depth) {
-        return scopes.getQuick(depth).hasSampleByScope();
+        return scopes.getQuick(depth).scope.hasSampleByScope();
     }
 
     @TestOnly
     public boolean hasSelectAliasIndexes(int depth) {
-        return scopes.getQuick(depth).hasSelectAliasIndexes();
+        return scopes.getQuick(depth).scope.hasSelectAliasIndexes();
     }
 
     @TestOnly
     public boolean hasSubstitutionScope(int depth) {
-        return scopes.getQuick(depth).hasSubstitutionScope();
+        return scopes.getQuick(depth).scope.hasSubstitutionScope();
     }
 
     @TestOnly
     public boolean hasTranslatingAliases(int depth) {
-        return scopes.getQuick(depth).hasTranslatingAliases();
+        return scopes.getQuick(depth).scope.hasTranslatingAliases();
     }
 
     @TestOnly
     public boolean hasTranslatingCopyIds(int depth) {
-        return scopes.getQuick(depth).hasTranslatingCopyIds();
+        return scopes.getQuick(depth).scope.hasTranslatingCopyIds();
     }
 
     @TestOnly
     public boolean hasWindowScope(int depth) {
-        return scopes.getQuick(depth).hasWindowScope();
+        return scopes.getQuick(depth).scope.hasWindowScope();
     }
 
     /**
@@ -203,22 +198,22 @@ public final class BindScopeStack implements Mutable {
 
     @TestOnly
     public Mutable joinScopeForTesting(int depth) {
-        return scopes.getQuick(depth).joinOrNull();
+        return scopes.getQuick(depth).scope.joinOrNull();
     }
 
     @TestOnly
     public Mutable outerScopeForTesting(int depth) {
-        return scopes.getQuick(depth).outerOrNull();
+        return scopes.getQuick(depth).scope.outerOrNull();
     }
 
     @TestOnly
     public Mutable pivotScopeForTesting(int depth) {
-        return scopes.getQuick(depth).pivotOrNull();
+        return scopes.getQuick(depth).scope.pivotOrNull();
     }
 
     @TestOnly
     public Mutable sampleByScopeForTesting(int depth) {
-        return scopes.getQuick(depth).sampleByOrNull();
+        return scopes.getQuick(depth).scope.sampleByOrNull();
     }
 
     @TestOnly
@@ -228,22 +223,20 @@ public final class BindScopeStack implements Mutable {
 
     @TestOnly
     public Mutable substitutionScopeForTesting(int depth) {
-        return scopes.getQuick(depth).substitutionOrNull();
+        return scopes.getQuick(depth).scope.substitutionOrNull();
     }
 
     @TestOnly
     public Mutable windowScopeForTesting(int depth) {
-        return scopes.getQuick(depth).windowOrNull();
+        return scopes.getQuick(depth).scope.windowOrNull();
     }
 
     private BindScope scopeAt(int depth) {
         while (scopes.size() <= depth) {
-            final BindScope scope = new BindScope();
-            scopes.add(scope);
-            scopeRooms.add(new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY, scope.capacity()));
+            scopes.add(new DepthScope());
         }
         usedScopeCount = Math.max(usedScopeCount, depth + 1);
-        return scopes.getQuick(depth);
+        return scopes.getQuick(depth).scope;
     }
 
     /**
@@ -251,5 +244,33 @@ public final class BindScopeStack implements Mutable {
      */
     BindScope current() {
         return current;
+    }
+
+    /**
+     * The scope of one depth with the room it needed in the recent uses of the depth, see {@link BindScope#capacity()}.
+     * Trimming it replaces the scope with an empty one.
+     */
+    private static final class DepthScope implements Trimmable {
+        private final RetainedRoom room;
+        private BindScope scope = new BindScope();
+
+        private DepthScope() {
+            room = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY, scope.capacity());
+        }
+
+        @Override
+        public int capacity() {
+            return scope.capacity();
+        }
+
+        @Override
+        public void clear() {
+            scope.clear();
+        }
+
+        @Override
+        public void restoreInitialCapacity() {
+            scope = new BindScope();
+        }
     }
 }

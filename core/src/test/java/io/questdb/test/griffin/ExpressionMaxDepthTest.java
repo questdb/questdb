@@ -499,6 +499,19 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByZonedRangePastLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 2);
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, 0);
+            // the range compares the timestamp with to_utc(dateadd('h', 0, $1), 'Europe/Berlin'), three levels deep
+            final String sql = "SELECT ts, count() FROM t SAMPLE BY 1d FROM dateadd('h', 0, $1) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("dateadd"), "expression is too deeply nested [max=2]");
+        });
+    }
+
+    @Test
     public void testWindowCallsPastLimit() throws Exception {
         assertMemoryLeak(() -> {
             createTable();

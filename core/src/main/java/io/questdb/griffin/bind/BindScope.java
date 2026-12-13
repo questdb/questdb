@@ -119,7 +119,7 @@ final class BindScope implements Mutable {
         if (sampleBy != null) {
             sampleBy.clear();
         }
-        if (selectAliasIndexes != null && selectAliasIndexes.size() > 0) {
+        if (selectAliasIndexes != null) {
             selectAliasIndexes.clear();
         }
         if (substitution != null) {
@@ -149,12 +149,33 @@ final class BindScope implements Mutable {
         nonTimestampReferenceIds.add(columnId);
     }
 
+    void addTranslatingCopyId(int columnId) {
+        if (translatingCopyIds == null) {
+            translatingCopyIds = new IntHashSet();
+        }
+        translatingCopyIds.add(columnId);
+    }
+
+    AggregateScope aggregate() {
+        if (aggregate == null) {
+            aggregate = new AggregateScope();
+        }
+        return aggregate;
+    }
+
+    AggregateScope aggregateOrNull() {
+        return aggregate;
+    }
+
     /**
-     * The largest room, in values, that a list or set of the scope or of one of its nested scopes has, which
-     * {@link BindScopeStack#clear()} trims the scope by.
+     * The largest room, in values, that a list, set or map of the scope or of one of its nested scopes has, which
+     * {@link BindScopeStack#clear()} trims the scope by. The schemas trim themselves, see
+     * {@link OutputSchema#clearAndTrim()}.
      */
     int capacity() {
-        int capacity = Math.max(intrinsicTimestampColumnIds.capacity(), joinNativeTimestampIds.capacity());
+        int capacity = Math.max(aliasSequences.capacity(), aliases.capacity());
+        capacity = Math.max(capacity, intrinsicTimestampColumnIds.capacity());
+        capacity = Math.max(capacity, joinNativeTimestampIds.capacity());
         capacity = Math.max(capacity, projectionAliasIndexes.capacity());
         capacity = Math.max(capacity, sourceProjectionIndexes.capacity());
         if (aggregate != null) {
@@ -181,6 +202,9 @@ final class BindScope implements Mutable {
         if (sampleBy != null) {
             capacity = Math.max(capacity, sampleBy.capacity());
         }
+        if (selectAliasIndexes != null) {
+            capacity = Math.max(capacity, selectAliasIndexes.capacity());
+        }
         if (substitution != null) {
             capacity = Math.max(capacity, substitution.capacity());
         }
@@ -196,24 +220,6 @@ final class BindScope implements Mutable {
         return capacity;
     }
 
-    void addTranslatingCopyId(int columnId) {
-        if (translatingCopyIds == null) {
-            translatingCopyIds = new IntHashSet();
-        }
-        translatingCopyIds.add(columnId);
-    }
-
-    AggregateScope aggregate() {
-        if (aggregate == null) {
-            aggregate = new AggregateScope();
-        }
-        return aggregate;
-    }
-
-    AggregateScope aggregateOrNull() {
-        return aggregate;
-    }
-
     void clearCursor() {
         if (cursor != null) {
             cursor.clear();
@@ -227,7 +233,7 @@ final class BindScope implements Mutable {
     }
 
     void clearSelectAliasIndexes() {
-        if (selectAliasIndexes != null && selectAliasIndexes.size() > 0) {
+        if (selectAliasIndexes != null) {
             selectAliasIndexes.clear();
         }
     }
@@ -471,10 +477,11 @@ final class BindScope implements Mutable {
         }
 
         int capacity() {
-            int capacity = groupingKeyIndexes.capacity();
+            int capacity = Math.max(columnMappings.capacity(), groupingKeyIndexes.capacity());
             capacity = Math.max(capacity, groupingNodes.capacity());
             capacity = Math.max(capacity, nodes.capacity());
             capacity = Math.max(capacity, orderExpressions.capacity());
+            capacity = Math.max(capacity, projectionExpressions.capacity());
             capacity = Math.max(capacity, projectionIndexes.capacity());
             capacity = Math.max(capacity, selectExpressions.capacity());
             capacity = Math.max(capacity, substitutions.capacity());
@@ -658,8 +665,7 @@ final class BindScope implements Mutable {
         }
 
         int capacity() {
-            int capacity = fillBindings.capacity();
-            return capacity;
+            return fillBindings.capacity();
         }
     }
 
@@ -698,9 +704,9 @@ final class BindScope implements Mutable {
         }
 
         int capacity() {
-            int capacity = columnIds.capacity();
-            capacity = Math.max(capacity, inputColumnIds.capacity());
-            return capacity;
+            int capacity = Math.max(columnIds.capacity(), inputColumnIds.capacity());
+            capacity = Math.max(capacity, names.capacity());
+            return Math.max(capacity, sequences.capacity());
         }
 
         CharSequence add(int columnId, CharSequence name, CharacterStore store) {
@@ -776,9 +782,7 @@ final class BindScope implements Mutable {
             names.clear();
             nodeIndexes.clear();
             nodes.clear();
-            if (occurrences.size() > 0) {
-                occurrences.clear();
-            }
+            occurrences.clear();
             orderExpressions.clear();
             selectExpressions.clear();
             selectIndexes.clear();
@@ -797,9 +801,12 @@ final class BindScope implements Mutable {
             capacity = Math.max(capacity, levelSpecs.capacity());
             capacity = Math.max(capacity, levels.capacity());
             capacity = Math.max(capacity, names.capacity());
+            capacity = Math.max(capacity, nodeIndexes.capacity());
             capacity = Math.max(capacity, nodes.capacity());
+            capacity = Math.max(capacity, occurrences.capacity());
             capacity = Math.max(capacity, orderExpressions.capacity());
             capacity = Math.max(capacity, selectExpressions.capacity());
+            capacity = Math.max(capacity, selectIndexes.capacity());
             return capacity;
         }
     }

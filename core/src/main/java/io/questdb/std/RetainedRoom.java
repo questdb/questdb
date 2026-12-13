@@ -25,8 +25,8 @@
 package io.questdb.std;
 
 /**
- * Decides, by the {@link RetainedCapacity} policy, how much room a reusable collection keeps each time it clears,
- * from the room each use needed: a use that grew the collection needed the room it grew it to; one that did not
+ * Trims a reusable collection, each time it clears, to the room its recent uses needed, by the
+ * {@link RetainedCapacity} policy: a use that grew the collection needed the room it grew it to; one that did not
  * needed no more than the room the collection had when the use began, and at least the values it holds at the end,
  * none when the use emptied it.
  */
@@ -50,26 +50,19 @@ public final class RetainedRoom {
     }
 
     /**
-     * Ends a use that emptied the collection, which has room for {@code capacity} values at the end, and returns the
-     * room the collection keeps.
+     * Ends a use that emptied {@code collection}, trims the collection to the room it keeps, and starts its next use.
      */
-    public int endUse(int capacity) {
-        return endUse(capacity, 0);
+    public void clearAndTrim(Trimmable collection) {
+        clearAndTrim(collection, 0);
     }
 
     /**
-     * Ends a use of the collection, which has room for {@code capacity} values and holds {@code size} of them at the
-     * end, and returns the room the collection keeps.
+     * Ends a use of {@code collection}, which holds {@code size} values at the end, empties the collection and trims it
+     * to the room it keeps, and starts its next use.
      */
-    public int endUse(int capacity, int size) {
-        return retainedCapacity.endUse(capacity > startCapacity ? capacity : size);
-    }
-
-    /**
-     * Starts the next use of the collection, which has room for {@code capacity} values once the previous use trimmed
-     * it.
-     */
-    public void startUse(int capacity) {
-        startCapacity = capacity;
+    public void clearAndTrim(Trimmable collection, int size) {
+        final int capacity = collection.capacity();
+        collection.clearAndTrim(retainedCapacity.endUse(capacity > startCapacity ? capacity : size));
+        startCapacity = collection.capacity();
     }
 }

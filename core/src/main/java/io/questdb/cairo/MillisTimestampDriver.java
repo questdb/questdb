@@ -589,7 +589,7 @@ public class MillisTimestampDriver implements TimestampDriver {
     }
 
     @Override
-    public TimestampFloorWithOffsetMethod getTimestampFloorWithOffsetMethod(char unit) {
+    public TimestampFloorWithOriginMethod getTimestampFloorWithOriginMethod(char unit) {
         throw new UnsupportedOperationException();
     }
 
@@ -1063,6 +1063,11 @@ public class MillisTimestampDriver implements TimestampDriver {
 
     @Override
     public void validateBounds(long timestamp) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void validateTimestampSampler(long interval, char timeUnit, int position) {
         throw new UnsupportedOperationException();
     }
 

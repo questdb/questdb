@@ -41,6 +41,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Collections;
 import java.util.function.ToIntFunction;
 
 /**
@@ -49,8 +50,67 @@ import java.util.function.ToIntFunction;
  * two windows of uses pass without it. Ordinary statements leave the pools untouched.
  */
 public class SqlCompilerRetentionTest extends AbstractCairoTest {
+    private static final int MIN_RETAINED_BINDING_FRAMES = 4;
     private static final int MIN_RETAINED_DEPTH = 32;
     private static final int MIN_RETAINED_SELECT_OVERRIDES = 8;
+
+    @Test
+    public void testBindPoolsKeepCapacityForWindowOfStatements() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_COLUMN_POOL_CAPACITY, "1");
+            setProperty(PropertyKey.CAIRO_EXPRESSION_POOL_CAPACITY, "1");
+            setProperty(PropertyKey.CAIRO_MODEL_POOL_CAPACITY, "1");
+            setProperty(PropertyKey.CAIRO_SQL_JOIN_CONTEXT_POOL_CAPACITY, "1");
+            execute("CREATE TABLE t (s SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE q (sym SYMBOL, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE u (k SYMBOL, w LONG)");
+            final String latestWindowJoinPivot = """
+                    SELECT * FROM t JOIN u ON t.s = u.k
+                    WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW
+                    LATEST ON ts PARTITION BY s PIVOT (sum(px) FOR s IN ('a', 'b'))""";
+            final String[][] pools = {
+                    {"hintScopes", "SELECT /*+ h */ x FROM (".repeat(6) + "SELECT x FROM long_sequence(1)" + ")".repeat(6)},
+                    {"joinChildren", """
+                            SELECT * FROM long_sequence(1) a
+                            JOIN long_sequence(1) b ON a.x = b.x
+                            JOIN long_sequence(1) c ON b.x = c.x
+                            JOIN long_sequence(1) d ON c.x = d.x
+                            JOIN long_sequence(1) e ON d.x = e.x
+                            JOIN long_sequence(1) f ON e.x = f.x"""},
+                    {"lateralScopes", """
+                            SELECT a.x, l1.y, l2.y, l3.y FROM long_sequence(2) a
+                            CROSS JOIN LATERAL (SELECT b.x y FROM long_sequence(2) b WHERE b.x = a.x) l1
+                            CROSS JOIN LATERAL (SELECT b.x y FROM long_sequence(2) b WHERE b.x = a.x) l2
+                            CROSS JOIN LATERAL (SELECT b.x y FROM long_sequence(2) b WHERE b.x = a.x) l3"""},
+                    {"pivotForColumns", String.join(" UNION ALL ", Collections.nCopies(5, "SELECT * FROM t PIVOT (sum(v) FOR s IN ('a'))"))},
+                    {"pivotWindowJoinAggregates", """
+                            SELECT * FROM t
+                            WINDOW JOIN q ON (t.s = q.sym) RANGE BETWEEN 1 SECOND PRECEDING AND CURRENT ROW EXCLUDE PREVAILING
+                            PIVOT (sum(px) a, min(px) b, max(px) c, first(px) d, last(px) e FOR s IN ('a', 'b'))"""},
+                    {"syntheticNodes", "SELECT x" + " + x".repeat(40) + " y FROM long_sequence(1)"},
+                    {"windowJoinConjuncts", String.join(" UNION ALL ", Collections.nCopies(3, latestWindowJoinPivot))},
+                    {"windowSyntax", """
+                            SELECT row_number() OVER (ORDER BY x), rank() OVER (ORDER BY x), dense_rank() OVER (ORDER BY x),
+                            sum(x) OVER (ORDER BY x), count() OVER (ORDER BY x), min(x) OVER (ORDER BY x)
+                            FROM long_sequence(3)"""}
+            };
+            for (String[] pool : pools) {
+                final String name = pool[0];
+                try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                    compileSelectOne(compiler, 1);
+                    final int floor = poolCapacity(compiler, name);
+                    compileAndClose(compiler, pool[1]);
+                    compiler.clear();
+                    final String retained = compiler.getBindPoolCapacities();
+                    Assert.assertTrue(name, poolCapacity(compiler, name) > floor);
+                    compileSelectOne(compiler, RetainedCapacity.WINDOW_USES - 2);
+                    Assert.assertEquals(name, retained, compiler.getBindPoolCapacities());
+                    compileSelectOne(compiler, RetainedCapacity.USES_TO_FLOOR);
+                    Assert.assertEquals(name, floor, poolCapacity(compiler, name));
+                }
+            }
+        });
+    }
 
     @Test
     public void testCteChainReturnsPoolsAfterSmallStatements() throws Exception {
@@ -412,6 +472,38 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                                 2\t2\t1
                                 3\t3\t2
                                 """);
+            }
+        });
+    }
+
+    @Test
+    public void testNestedRootsKeepBindingFramesForWindowOfStatements() throws Exception {
+        assertMemoryLeak(() -> {
+            String sql = "SELECT x FROM long_sequence(1)";
+            for (int i = 0; i < MIN_RETAINED_BINDING_FRAMES + 4; i++) {
+                sql = "SELECT x FROM long_sequence(1) WHERE x = (" + sql + ")";
+            }
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                compileAndClose(compiler, sql);
+                final int peak = compiler.getFunctionBinderFrameCount();
+                Assert.assertTrue(peak > MIN_RETAINED_BINDING_FRAMES);
+                for (int i = 0; i < RetainedCapacity.WINDOW_USES - 1; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(peak, compiler.getFunctionBinderFrameCount());
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(MIN_RETAINED_BINDING_FRAMES, compiler.getFunctionBinderFrameCount());
+
+                assertQuery(sql)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .returns("""
+                                x
+                                1
+                                """);
+                Assert.assertEquals(peak, compiler.getFunctionBinderFrameCount());
             }
         });
     }
@@ -1123,11 +1215,14 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
         return "bindScopes=" + compiler.getBindScopeCount()
                 + ", characters=" + compiler.getCharacterStoreCapacity()
                 + ", characterSequences=" + compiler.getCharacterStorePoolCapacity()
+                + ", functionBinderFrames=" + compiler.getFunctionBinderFrameCount()
                 + ", generationFrames=" + compiler.getGenerationFrameCount()
                 + ", joinEqualities=" + compiler.getJoinEqualityCapacity()
                 + ", planColumns=" + compiler.getPlanColumnPoolCapacity()
                 + ", planFunctions=" + compiler.getPlanFunctionPoolCapacity()
+                + ", planTables=" + compiler.getPlanTableCapacity()
                 + ", queryModels=" + compiler.getQueryModelPoolCapacity()
+                + ", selectOverrides=" + compiler.getSelectOverridePoolSize()
                 + ", sqlNodes=" + compiler.getSqlNodePoolCapacity()
                 + ", subqueries=" + compiler.getSubqueryPoolCapacity()
                 + ", viewLexers=" + compiler.getViewLexerCapacity()
@@ -1148,6 +1243,13 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
         }
     }
 
+    private static void compileSelectOne(SqlCompilerImpl compiler, int count) throws SqlException {
+        for (int i = 0; i < count; i++) {
+            compileAndClose(compiler, "SELECT 1");
+        }
+        compiler.clear();
+    }
+
     private static StringSink cteChain(int levels) {
         final StringSink sql = new StringSink();
         sql.put("WITH c0 AS (SELECT x l FROM long_sequence(3))");
@@ -1156,6 +1258,13 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
         }
         sql.put(" SELECT count() FROM c").put(levels);
         return sql;
+    }
+
+    private static int poolCapacity(SqlCompilerImpl compiler, String pool) {
+        final String capacities = compiler.getBindPoolCapacities();
+        final int start = capacities.indexOf(pool + '=') + pool.length() + 1;
+        final int end = capacities.indexOf(',', start);
+        return Integer.parseInt(capacities, start, end < 0 ? capacities.length() : end, 10);
     }
 
     private static StringSink wideSelect(int columnCount, boolean isAliased) {

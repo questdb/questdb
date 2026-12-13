@@ -41,9 +41,7 @@ public class AvgShortGroupByFunctionFactory implements AvgAggregate {
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
         return BoundExpression.SCALAR_STATE
                 | BoundExpression.SELF_CONTAINED_STATE
-                | BoundExpression.BATCH_COMPUTATION
-                | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.SHORT)
-                | VectorAggregateFlags.of(this, args);
+                | BoundExpression.BATCH_COMPUTATION;
     }
 
     @Override

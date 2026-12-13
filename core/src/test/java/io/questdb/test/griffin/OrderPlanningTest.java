@@ -494,7 +494,7 @@ public class OrderPlanningTest extends AbstractCairoTest {
                     -9223372036854775806
                     9223372036854775800
                     """;
-            assertQuery("SELECT x::LONG v FROM (SELECT (ts + 4611686018427387900L) + 4611686018427387900L AS x FROM t ORDER BY x)")
+            assertQuery("SELECT x::LONG v FROM (SELECT (ts + 4_611_686_018_427_387_900L) + 4_611_686_018_427_387_900L AS x FROM t ORDER BY x)")
                     .noLeakCheck()
                     .expectSize()
                     .withPlan("""
@@ -509,7 +509,7 @@ public class OrderPlanningTest extends AbstractCairoTest {
                                             Frame forward scan on: t
                             """)
                     .returns(expected);
-            assertQuery("SELECT y::LONG v FROM (SELECT x + 4611686018427387900L AS y FROM (SELECT ts + 4611686018427387900L AS x FROM t) ORDER BY y)")
+            assertQuery("SELECT y::LONG v FROM (SELECT x + 4_611_686_018_427_387_900L AS y FROM (SELECT ts + 4_611_686_018_427_387_900L AS x FROM t) ORDER BY y)")
                     .noLeakCheck()
                     .expectSize()
                     .withPlan("""

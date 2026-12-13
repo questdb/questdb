@@ -348,7 +348,7 @@ public class TimestampFloorUtcBucketCachingFunctionTest extends AbstractCairoTes
     private static LongList newBoundaryRuns(
             TimestampDriver driver,
             LongList centers,
-            TimestampDriver.TimestampFloorWithOffsetMethod floor,
+            TimestampDriver.TimestampFloorWithOriginMethod floor,
             int stride,
             char unit,
             long effectiveOffset,
@@ -470,7 +470,7 @@ public class TimestampFloorUtcBucketCachingFunctionTest extends AbstractCairoTes
 
     // the uncached arithmetic of the floor functions
     private static long uncachedFloor(
-            TimestampDriver.TimestampFloorWithOffsetMethod floor,
+            TimestampDriver.TimestampFloorWithOriginMethod floor,
             long timestamp,
             int stride,
             char unit,
@@ -517,7 +517,7 @@ public class TimestampFloorUtcBucketCachingFunctionTest extends AbstractCairoTes
             for (String stride : STRIDES) {
                 final int strideMultiple = CommonUtils.getStrideMultiple(stride, 0);
                 final char unit = CommonUtils.getStrideUnit(stride, 0);
-                final TimestampDriver.TimestampFloorWithOffsetMethod floor = driver.getTimestampFloorWithOffsetMethod(unit);
+                final TimestampDriver.TimestampFloorWithOriginMethod floor = driver.getTimestampFloorWithOriginMethod(unit);
                 for (Object[] origin : ORIGINS) {
                     final long fromMicros = (long) origin[2];
                     final long offset = driver.fromMinutes((int) origin[1]);

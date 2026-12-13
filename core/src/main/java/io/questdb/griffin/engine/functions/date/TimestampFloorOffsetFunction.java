@@ -37,23 +37,23 @@ import io.questdb.std.Numbers;
 public final class TimestampFloorOffsetFunction extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
     private final char addUnit;
     private final Function arg;
-    private final TimestampDriver.TimestampFloorWithOffsetMethod floor;
+    private final TimestampDriver.TimestampFloorWithOriginMethod floor;
     private final boolean isExactlyInvertible;
     private final String name;
-    private final long offset;
+    private final long origin;
     private final int stride;
     private final char unit;
 
-    public TimestampFloorOffsetFunction(String name, Function arg, char unit, int stride, long offset, int timestampType) {
+    public TimestampFloorOffsetFunction(String name, Function arg, char unit, int stride, long origin, int timestampType) {
         super(timestampType);
         this.arg = arg;
         this.name = name;
         this.stride = stride;
-        this.offset = offset;
+        this.origin = origin;
         this.unit = unit;
         this.addUnit = TimestampDriver.addUnit(unit);
-        floor = this.timestampDriver.getTimestampFloorWithOffsetMethod(unit);
-        this.isExactlyInvertible = AbstractTimestampFloorFromOffsetFunctionFactory.isFloorExactlyInvertible(timestampDriver, floor, unit, stride, offset);
+        floor = this.timestampDriver.getTimestampFloorWithOriginMethod(unit);
+        this.isExactlyInvertible = TimestampFloorFunctions.isFloorExactlyInvertible(timestampDriver, floor, unit, stride, origin);
     }
 
     @Override
@@ -64,7 +64,7 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
     @Override
     public long getTimestamp(Record rec) {
         final long ts = arg.getTimestamp(rec);
-        return ts == Numbers.LONG_NULL ? Numbers.LONG_NULL : floor.floor(ts, stride, offset);
+        return ts == Numbers.LONG_NULL ? Numbers.LONG_NULL : floor.floor(ts, stride, origin);
     }
 
     @Override
@@ -74,12 +74,12 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
 
     @Override
     public boolean preservesTimestampOrder() {
-        return preservesOrder(arg.getType(), getType(), unit, stride, offset);
+        return preservesOrder(arg.getType(), getType(), unit, stride, origin);
     }
 
     @Override
     public int invertTimestampInterval(Interval io) {
-        return invert(io, timestampDriver, floor, addUnit, stride, offset, isExactlyInvertible);
+        return invert(io, timestampDriver, floor, addUnit, stride, origin, isExactlyInvertible);
     }
 
     @Override
@@ -88,8 +88,8 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
         sink.val(stride);
         sink.val(unit).val("',");
         sink.val(getArg());
-        if (offset != Numbers.LONG_NULL) {
-            sink.val(",'").val(timestampDriver.toMSecString(offset)).val('\'');
+        if (origin != Numbers.LONG_NULL) {
+            sink.val(",'").val(timestampDriver.toMSecString(origin)).val('\'');
         }
         sink.val(')');
     }
@@ -97,10 +97,10 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
     private static int invert(
             Interval io,
             TimestampDriver timestampDriver,
-            TimestampDriver.TimestampFloorWithOffsetMethod floor,
+            TimestampDriver.TimestampFloorWithOriginMethod floor,
             char addUnit,
             int stride,
-            long offset,
+            long origin,
             boolean isExactlyInvertible
     ) {
         if (!isExactlyInvertible) {
@@ -109,17 +109,17 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
         long lo = io.getLo();
         long hi = io.getHi();
         // below the origin every timestamp floors to the origin
-        if (offset != Numbers.LONG_NULL) {
-            if (hi != Long.MAX_VALUE && hi < offset) {
+        if (origin != Numbers.LONG_NULL) {
+            if (hi != Long.MAX_VALUE && hi < origin) {
                 io.of(Long.MAX_VALUE, Numbers.LONG_NULL);
                 return EXACT;
             }
-            if (lo != Numbers.LONG_NULL && lo <= offset) {
+            if (lo != Numbers.LONG_NULL && lo <= origin) {
                 lo = Numbers.LONG_NULL;
             }
         }
         if (lo != Numbers.LONG_NULL) {
-            final long b = floor.floor(lo, stride, offset);
+            final long b = floor.floor(lo, stride, origin);
             if (b != lo) {
                 final long c = timestampDriver.add(b, addUnit, stride);
                 if (c < lo) {
@@ -129,7 +129,7 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
             }
         }
         if (hi != Long.MAX_VALUE) {
-            final long c = timestampDriver.add(floor.floor(hi, stride, offset), addUnit, stride);
+            final long c = timestampDriver.add(floor.floor(hi, stride, origin), addUnit, stride);
             if (c <= hi) {
                 return NONE;
             }
@@ -151,16 +151,16 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
                 && ((unit == 'w' && stride > 0) || TimestampFloorFunctions.preservesOrder(unit, stride, type));
     }
 
-    static int invert(Interval io, TimestampDriver timestampDriver, char unit, int stride, long offset) {
-        final TimestampDriver.TimestampFloorWithOffsetMethod floor = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
+    static int invert(Interval io, TimestampDriver timestampDriver, char unit, int stride, long origin) {
+        final TimestampDriver.TimestampFloorWithOriginMethod floor = timestampDriver.getTimestampFloorWithOriginMethod(unit);
         return invert(
                 io,
                 timestampDriver,
                 floor,
                 TimestampDriver.addUnit(unit),
                 stride,
-                offset,
-                AbstractTimestampFloorFromOffsetFunctionFactory.isFloorExactlyInvertible(timestampDriver, floor, unit, stride, offset)
+                origin,
+                TimestampFloorFunctions.isFloorExactlyInvertible(timestampDriver, floor, unit, stride, origin)
         );
     }
 }

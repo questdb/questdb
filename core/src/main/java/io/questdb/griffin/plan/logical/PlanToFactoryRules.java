@@ -995,8 +995,8 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * Whether a vector GROUP BY computes the aggregate call: its factory declares a vector implementation for the type
-     * of its argument, see {@link BoundExpression#VECTOR_AGGREGATE}, and the call reads no argument, as
+     * Whether a vector GROUP BY computes the aggregate call: a vector implementation exists for the type of its
+     * argument, see {@link BoundExpression#VECTOR_AGGREGATE}, and the call reads no argument, as
      * {@code count()}, or a column directly.
      */
     public static boolean isVectorAggregate(FunctionExpression call) {

@@ -107,11 +107,11 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                 final BoundExpression text = bindViaApi(binder, compiler.parseExpression("'2024-01-02T00:00:00.000001Z'"), input);
                 final BoundExpression shift = bindViaApi(binder, compiler.parseExpression("dateadd('s', 0, s)"), input);
                 Assert.assertEquals(0, shift.getFunctionFlags() & CONSTNESS);
-                assertConstness(binder, rewriter.substituteColumn(shift, 20, text), input, BoundExpression.CONSTANT);
-                assertConstness(binder, rewriter.substituteColumn(shift, 20, bindViaApi(binder, compiler.parseExpression(":b"), input)), input,
+                assertConstness(binder, rewriter.substituteColumnChecked(shift, 20, text), input, BoundExpression.CONSTANT);
+                assertConstness(binder, rewriter.substituteColumnChecked(shift, 20, bindViaApi(binder, compiler.parseExpression(":b"), input)), input,
                         BoundExpression.RUNTIME_CONSTANT);
                 final BoundExpression sum = bindViaApi(binder, compiler.parseExpression("i + length(s)"), input);
-                assertConstness(binder, rewriter.substituteColumn(sum, 20, text), input, 0);
+                assertConstness(binder, rewriter.substituteColumnChecked(sum, 20, text), input, 0);
 
                 FunctionFactoryDescriptor random = null;
                 final ObjList<FunctionFactoryDescriptor> overloads = engine.getFunctionFactoryCache().getOverloadList("rnd_int");
@@ -131,18 +131,18 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                 positions.add(0);
                 final int randomFlags = BoundExpression.RANDOM | BoundExpression.NON_DETERMINISTIC;
                 final FunctionExpression call = new FunctionExpression().of(random, arguments, positions, ColumnType.INT, randomFlags, 0);
-                final BoundExpression substituted = rewriter.substituteColumn(call, 21, bindViaApi(binder, compiler.parseExpression("1"), input));
+                final BoundExpression substituted = rewriter.substituteColumnChecked(call, 21, bindViaApi(binder, compiler.parseExpression("1"), input));
                 Assert.assertEquals(randomFlags, substituted.getFunctionFlags() & (CONSTNESS | randomFlags));
                 // the factory declares a random call neither constant nor runtime constant over constants, whatever flags
                 // the call holds
                 Assert.assertEquals(FunctionFactory.Constness.ROW, random.getFactory().getConstness());
                 final FunctionExpression unflagged = new FunctionExpression().of(random, arguments, positions, ColumnType.INT, 0, 0);
-                Assert.assertEquals(0, rewriter.substituteColumn(unflagged, 21, bindViaApi(binder, compiler.parseExpression("1"), input))
+                Assert.assertEquals(0, rewriter.substituteColumnChecked(unflagged, 21, bindViaApi(binder, compiler.parseExpression("1"), input))
                         .getFunctionFlags() & CONSTNESS);
                 // today(tz) is runtime constant over a constant zone, as its factory declares
                 final BoundExpression today = bindViaApi(binder, compiler.parseExpression("today(s)"), input);
                 Assert.assertEquals(0, today.getFunctionFlags() & CONSTNESS);
-                assertConstness(binder, rewriter.substituteColumn(today, 20, bindViaApi(binder, compiler.parseExpression("'UTC'"), input)), input,
+                assertConstness(binder, rewriter.substituteColumnChecked(today, 20, bindViaApi(binder, compiler.parseExpression("'UTC'"), input)), input,
                         BoundExpression.RUNTIME_CONSTANT);
             }
         });
@@ -555,17 +555,17 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                 final BoundExpressionRewriter rewriter = binder.getRewriter();
                 final BoundExpression unreachableElse = binder.bind(compiler.parseExpression("CASE bo WHEN true THEN 1 WHEN false THEN 2 ELSE i END"),
                         input, null, sqlExecutionContext);
-                assertFlags(binder, "random ELSE", rewriter.substituteColumn(unreachableElse, 21,
+                assertFlags(binder, "random ELSE", rewriter.substituteColumnChecked(unreachableElse, 21,
                         binder.bind(compiler.parseExpression("rnd_int()"), input, null, sqlExecutionContext)), input, 0);
-                assertFlags(binder, "constant key", rewriter.substituteColumn(unreachableElse, 20,
+                assertFlags(binder, "constant key", rewriter.substituteColumnChecked(unreachableElse, 20,
                         binder.bind(compiler.parseExpression("true"), input, null, sqlExecutionContext)), input, BoundExpression.CONSTANT);
-                assertFlags(binder, "parameter key", rewriter.substituteColumn(unreachableElse, 20,
+                assertFlags(binder, "parameter key", rewriter.substituteColumnChecked(unreachableElse, 20,
                         binder.bind(compiler.parseExpression(":p"), input, null, sqlExecutionContext)), input, parameter);
                 final BoundExpression unmatchable = binder.bind(compiler.parseExpression("CASE b WHEN 1000 THEN i ELSE 1 END"),
                         input, null, sqlExecutionContext);
-                assertFlags(binder, "random unmatchable branch", rewriter.substituteColumn(unmatchable, 21,
+                assertFlags(binder, "random unmatchable branch", rewriter.substituteColumnChecked(unmatchable, 21,
                         binder.bind(compiler.parseExpression("rnd_int()"), input, null, sqlExecutionContext)), input, 0);
-                assertFlags(binder, "constant key over an unmatchable branch", rewriter.substituteColumn(unmatchable, 22,
+                assertFlags(binder, "constant key over an unmatchable branch", rewriter.substituteColumnChecked(unmatchable, 22,
                         binder.bind(compiler.parseExpression("3::BYTE"), input, null, sqlExecutionContext)), input, BoundExpression.CONSTANT);
             }
         });

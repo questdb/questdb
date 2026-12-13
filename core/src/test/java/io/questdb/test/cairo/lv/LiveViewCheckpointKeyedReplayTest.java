@@ -2874,12 +2874,13 @@ public class LiveViewCheckpointKeyedReplayTest extends AbstractLiveViewTest {
     }
 
     /**
-     * A set with no key table, so its {@code clear()} - final on {@link IntHashSet} - fails on
-     * the table it sweeps. Planted in a replay, it is the one way to make the replay's own
-     * {@code clear()} throw.
+     * A set that holds a key but has no key table, so its {@code clear()} - final on
+     * {@link IntHashSet} - fails on the table it sweeps. Planted in a replay, it is the one way
+     * to make the replay's own {@code clear()} throw.
      */
     private static final class TablelessIntHashSet extends IntHashSet {
         private TablelessIntHashSet() {
+            add(0);
             keys = null;
         }
     }

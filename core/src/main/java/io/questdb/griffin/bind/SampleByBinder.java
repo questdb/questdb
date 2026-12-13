@@ -311,7 +311,7 @@ final class SampleByBinder {
         final char unit = period.token.charAt(unitIndex);
         final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
         if (stride > 0 && driver.getMaxUnitValue(unit) > 0) {
-            TimestampSamplerFactory.getSampleByInstance(driver, stride, unit, period.position + unitIndex);
+            TimestampSamplerFactory.validateSampleByInstance(driver, stride, unit, period.position + unitIndex);
         }
     }
 
@@ -449,7 +449,7 @@ final class SampleByBinder {
         try {
             final BoundExpression comparison = ctx.functionBinder.bindCall(operator, 0, sampleByTimestampColumn(output, 0),
                     ctx.planNodes.columns.next().of(placeholderId, value.getDataType(), bound.position), ctx.tmpScope, executionContext);
-            return ctx.expressionRewriter.moveToColumn(comparison, placeholderId, value);
+            return ctx.expressionRewriter.moveToColumnChecked(comparison, placeholderId, value);
         } finally {
             ctx.tmpScope.clear();
         }

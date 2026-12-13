@@ -91,7 +91,7 @@ public class PushdownFilterExtractor implements Mutable {
         orValues.clear();
     }
 
-    public ObjList<io.questdb.griffin.engine.table.PushdownFilterExtractor.PushdownFilterCondition> extractAndCompile(
+    public ObjList<io.questdb.griffin.engine.table.PushdownFilterCondition> extractAndCompile(
             ArrayDeque<ExpressionNode> stack,
             ArrayDeque<ExpressionNode> stack2,
             ExpressionNode filterExpr,
@@ -104,7 +104,7 @@ public class PushdownFilterExtractor implements Mutable {
             traverse(stack, stack2, filterExpr, metadata);
         }
 
-        ObjList<io.questdb.griffin.engine.table.PushdownFilterExtractor.PushdownFilterCondition> result = null;
+        ObjList<io.questdb.griffin.engine.table.PushdownFilterCondition> result = null;
         PushdownFilterCondition condition = null;
         try {
             for (int i = 0, n = conditions.size(); i < n; i++) {
@@ -592,7 +592,7 @@ public class PushdownFilterExtractor implements Mutable {
      * The condition the partition frame cursor applies, with the expressions of its values, which
      * {@link #extractAndCompile} compiles into its value functions.
      */
-    public static class PushdownFilterCondition extends io.questdb.griffin.engine.table.PushdownFilterExtractor.PushdownFilterCondition {
+    public static class PushdownFilterCondition extends io.questdb.griffin.engine.table.PushdownFilterCondition {
         private final ObjList<ExpressionNode> values = new ObjList<>();
 
         public PushdownFilterCondition(CharSequence columnName, int columnWriterIndex, int columnType) {

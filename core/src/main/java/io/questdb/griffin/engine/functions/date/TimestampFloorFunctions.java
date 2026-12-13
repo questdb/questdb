@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
+import io.questdb.std.datetime.CommonUtils;
 
 /**
  * Functions used by both data_trunc() and timestamp_floor() as these functions have overlapping behaviour.
@@ -58,6 +59,27 @@ final class TimestampFloorFunctions {
         }
     }
 
+    // Returns the width of the floor's buckets when add() steps from one bucket boundary to the
+    // next one, zero otherwise. Calendar units yield zero. The bucket cache narrows the result
+    // further, see TimestampFloorUtcBucketCachingFunction.
+    static long computeFloorBucketWidth(
+            TimestampDriver timestampDriver,
+            TimestampDriver.TimestampFloorWithOriginMethod floorFunc,
+            char unit,
+            int stride,
+            long origin
+    ) {
+        if (!CommonUtils.isFixedAlignedUnit(unit)) {
+            return 0;
+        }
+        final long b0 = floorFunc.floor(origin != Numbers.LONG_NULL ? origin : 0, stride, origin);
+        final long next = timestampDriver.add(b0, TimestampDriver.addUnit(unit), stride);
+        if (next > b0 && floorFunc.floor(next, stride, origin) == next && floorFunc.floor(next - 1, stride, origin) == b0) {
+            return next - b0;
+        }
+        return 0;
+    }
+
     static int invertFloor(Interval io, TimestampDriver timestampDriver, String unit) {
         return TimestampFloorFunction.invert(io, timestampDriver.getTimestampFloorMethod(unit), TimestampFloorFunction.ceilMethod(timestampDriver, unit));
     }
@@ -67,6 +89,18 @@ final class TimestampFloorFunctions {
         final char addUnit = TimestampFloorWithStrideFunction.fixedStrideUnitChar(unit);
         return TimestampFloorWithStrideFunction.invert(io, timestampDriver, floor, addUnit, stride,
                 TimestampFloorWithStrideFunction.isExactlyInvertible(timestampDriver, floor, addUnit, stride));
+    }
+
+    static boolean isFloorExactlyInvertible(
+            TimestampDriver timestampDriver,
+            TimestampDriver.TimestampFloorWithOriginMethod floorFunc,
+            char unit,
+            int stride,
+            long origin
+    ) {
+        // computeFloorBucketWidth() returns next - b0 only when next > b0, so a non-zero width
+        // holds exactly when add() reproduces the floor's bucket boundaries.
+        return computeFloorBucketWidth(timestampDriver, floorFunc, unit, stride, origin) != 0;
     }
 
     /**

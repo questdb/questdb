@@ -1535,6 +1535,17 @@ public final class TestUtils {
         }
     }
 
+    /**
+     * The number of times {@code part} occurs in {@code text}, without overlaps.
+     */
+    public static int countOccurrences(String text, String part) {
+        int count = 0;
+        for (int i = text.indexOf(part); i > -1; i = text.indexOf(part, i + part.length())) {
+            count++;
+        }
+        return count;
+    }
+
     public static void createPopulateTable(
             SqlCompiler compiler, SqlExecutionContext sqlExecutionContext, TableModel tableModel,
             int totalRows, String startDate, int partitionCount

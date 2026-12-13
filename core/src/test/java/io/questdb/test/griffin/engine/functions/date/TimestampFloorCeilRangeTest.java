@@ -24,11 +24,10 @@
 
 package io.questdb.test.griffin.engine.functions.date;
 
-import io.questdb.cairo.sql.Record;
-import io.questdb.cairo.sql.RecordCursor;
-import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.BindVarTuple;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -43,6 +42,7 @@ import java.time.format.TextStyle;
 import java.time.temporal.IsoFields;
 import java.time.zone.ZoneRules;
 import java.util.Locale;
+import java.util.function.LongUnaryOperator;
 
 /**
  * Checks every floor and ceiling function over the whole long range against an oracle built from
@@ -50,6 +50,8 @@ import java.util.Locale;
  * ceiling beyond the largest value saturates at it, and the results never decrease as the input grows.
  */
 public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
+    // stands for the timestamp argument in an expression under test
+    private static final String ARG = "#ARG";
     private static final BigInteger BIG_MAX = BigInteger.valueOf(Long.MAX_VALUE);
     private static final BigInteger BIG_MIN = BigInteger.valueOf(Long.MIN_VALUE + 1);
     private static final long MAX = Long.MAX_VALUE;
@@ -103,8 +105,8 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             for (boolean isNano : new boolean[]{false, true}) {
                 prepareProbes(isNano);
-                for (char unit : new char[]{'n', 'U', 'T', 's', 'm', 'h', 'd', 'w', 'M', 'y'}) {
-                    assertFunction("timestamp_ceil('" + unit + "', x)", isNano, x -> ceil(x, unit, isNano));
+                for (char unit : UNITS) {
+                    assertFunction("timestamp_ceil('" + unit + "', " + ARG + ")", isNano, x -> ceil(x, unit, isNano));
                 }
             }
         });
@@ -116,7 +118,7 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
             for (boolean isNano : new boolean[]{false, true}) {
                 prepareProbes(isNano);
                 for (String unit : TRUNC_UNITS) {
-                    assertFunction("date_trunc('" + unit + "', x)", isNano, x -> trunc(x, unit, isNano));
+                    assertFunction("date_trunc('" + unit + "', " + ARG + ")", isNano, x -> trunc(x, unit, isNano));
                 }
             }
         });
@@ -135,8 +137,7 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
                 prepareProbes(isNano);
                 for (char unit : UNITS) {
                     for (int stride : new int[]{1, stride(unit)}) {
-                        final String spelling = stride == 1 ? String.valueOf(unit) : stride + String.valueOf(unit);
-                        assertFunction("timestamp_floor('" + spelling + "', x)", isNano, x -> floorFrom(x, unit, stride, isNano, 0, false));
+                        assertFunction("timestamp_floor('" + spelling(unit, stride) + "', " + ARG + ")", isNano, x -> floorFrom(x, unit, stride, isNano, 0, false));
                     }
                 }
             }
@@ -151,16 +152,16 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
                 final long hour = 3_600 * perSecond(isNano);
                 for (char unit : UNITS) {
                     for (int stride : new int[]{1, stride(unit)}) {
-                        final String spelling = stride == 1 ? String.valueOf(unit) : stride + String.valueOf(unit);
+                        final String spelling = spelling(unit, stride);
                         for (String zone : new String[]{"+01:00", "-01:00"}) {
                             final long offset = zone.charAt(0) == '+' ? hour : -hour;
                             assertFunction(
-                                    "timestamp_floor('" + spelling + "', x, null, '00:00', '" + zone + "')",
+                                    "timestamp_floor('" + spelling + "', " + ARG + ", null, '00:00', '" + zone + "')",
                                     isNano,
                                     x -> floorAtOffset(x, offset, unit, stride, isNano, false)
                             );
                             assertFunction(
-                                    "timestamp_floor_utc('" + spelling + "', x, null, '00:00', '" + zone + "')",
+                                    "timestamp_floor_utc('" + spelling + "', " + ARG + ", null, '00:00', '" + zone + "')",
                                     isNano,
                                     x -> floorAtOffset(x, offset, unit, stride, isNano, true)
                             );
@@ -179,15 +180,15 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
                 final long origin = ORIGIN_2020_SECONDS * perSecond(isNano);
                 for (char unit : UNITS) {
                     for (int stride : new int[]{1, stride(unit)}) {
-                        final String spelling = stride == 1 ? String.valueOf(unit) : stride + String.valueOf(unit);
+                        final String spelling = spelling(unit, stride);
                         assertFunction(
-                                "timestamp_floor('" + spelling + "', x, '2020-01-01T00:00:00.000000Z')",
+                                "timestamp_floor('" + spelling + "', " + ARG + ", '2020-01-01T00:00:00.000000Z')",
                                 isNano,
                                 x -> floorFrom(x, unit, stride, isNano, origin, true)
                         );
                         // an offset moves the origin of the grid, which then clamps the values below it
                         assertFunction(
-                                "timestamp_floor('" + spelling + "', x, '2020-01-01T00:00:00.000000Z', '00:00', null)",
+                                "timestamp_floor('" + spelling + "', " + ARG + ", '2020-01-01T00:00:00.000000Z', '00:00', null)",
                                 isNano,
                                 x -> floorFrom(x, unit, stride, isNano, origin, true)
                         );
@@ -206,10 +207,9 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
                 final long perSecond = perSecond(isNano);
                 for (char unit : new char[]{'n', 'U', 'T', 's', 'm', 'h'}) {
                     for (int stride : new int[]{1, stride(unit)}) {
-                        final String spelling = stride == 1 ? String.valueOf(unit) : stride + String.valueOf(unit);
                         // no probe lies near a transition, so the local floor shifts by the offset at the value
                         assertFunction(
-                                "timestamp_floor('" + spelling + "', x, null, '00:00', 'Europe/Berlin')",
+                                "timestamp_floor('" + spelling(unit, stride) + "', " + ARG + ", null, '00:00', 'Europe/Berlin')",
                                 isNano,
                                 x -> floorAtOffset(x, zoneOffset(berlin, x, perSecond), unit, stride, isNano, false)
                         );
@@ -217,9 +217,9 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
                 }
                 for (char unit : UNITS) {
                     for (int stride : new int[]{1, stride(unit)}) {
-                        final String spelling = stride == 1 ? String.valueOf(unit) : stride + String.valueOf(unit);
-                        assertMonotonic("timestamp_floor('" + spelling + "', x, null, '00:00', 'Europe/Berlin')", isNano);
-                        assertMonotonic("timestamp_floor_utc('" + spelling + "', x, null, '00:00', 'Europe/Berlin')", isNano);
+                        final String spelling = spelling(unit, stride);
+                        assertMonotonic("timestamp_floor('" + spelling + "', x, null, '00:00', 'Europe/Berlin')");
+                        assertMonotonic("timestamp_floor_utc('" + spelling + "', x, null, '00:00', 'Europe/Berlin')");
                     }
                 }
             }
@@ -442,6 +442,10 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
         return value.min(BIG_MAX).longValueExact();
     }
 
+    private static String spelling(char unit, int stride) {
+        return stride == 1 ? String.valueOf(unit) : stride + String.valueOf(unit);
+    }
+
     private static int stride(char unit) {
         return unit == 'w' ? 3 : 5;
     }
@@ -463,12 +467,7 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
         final LocalDateTime t = toDateTime(x, perSecond);
         final int year = t.getYear();
         final LocalDate start = switch (unit) {
-            case "nanosecond" -> null;
-            case "microsecond" -> null;
-            case "millisecond" -> null;
-            case "second" -> null;
-            case "minute" -> null;
-            case "hour" -> null;
+            case "nanosecond", "microsecond", "millisecond", "second", "minute", "hour" -> null;
             case "day" -> t.toLocalDate();
             case "week" -> t.toLocalDate().with(DayOfWeek.MONDAY);
             case "month" -> LocalDate.of(year, t.getMonthValue(), 1);
@@ -542,45 +541,46 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
                 .returns(expected);
     }
 
-    private void assertFunction(String expression, boolean isNano, Oracle oracle) throws Exception {
-        final long[] expected = new long[PROBES.length];
+    private void assertFunction(String expression, boolean isNano, LongUnaryOperator oracle) throws Exception {
+        final StringBuilder column = new StringBuilder("v\n");
+        final ObjList<BindVarTuple> binds = new ObjList<>();
+        long previous = NULL;
         for (int i = 0; i < PROBES.length; i++) {
-            expected[i] = oracle.apply(PROBES[i]);
-            if (i > 0 && expected[i] != NULL && expected[i] < expected[i - 1]) {
-                Assert.fail("the oracle of " + expression + " decreases at " + PROBES[i]);
+            final long probe = PROBES[i];
+            final long value = oracle.applyAsLong(probe);
+            if (i > 0 && value != NULL && value < previous) {
+                Assert.fail("the oracle of " + expression + " decreases at " + probe);
             }
+            previous = value;
+            final String row = (value == NULL ? "null" : String.valueOf(value)) + '\n';
+            column.append(row);
+            assertQuery("SELECT (" + expression.replace(ARG, toLiteral(probe, isNano)) + ")::LONG v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\n" + row);
+            binds.add(BindVarTuple.ok("bound to " + probe, "v\n" + row, service -> {
+                if (isNano) {
+                    service.setTimestampNano(0, probe);
+                } else {
+                    service.setTimestamp(0, probe);
+                }
+            }));
         }
-        // column
-        final long[] actual = readColumn("SELECT " + expression + " FROM probes");
-        for (int i = 0; i < PROBES.length; i++) {
-            Assert.assertEquals(expression + " of column value " + PROBES[i] + ", nano: " + isNano, expected[i], actual[i]);
-        }
-        // constant
-        for (int i = 0; i < PROBES.length; i++) {
-            final String sql = "SELECT " + expression.replace("x", toLiteral(PROBES[i], isNano));
-            Assert.assertEquals(sql, expected[i], readColumn(sql)[0]);
-        }
-        // bind variable
-        final String sql = "SELECT " + expression.replace("x", "$1");
-        for (int i = 0; i < PROBES.length; i++) {
-            bindVariableService.clear();
-            if (isNano) {
-                bindVariableService.setTimestampNano(0, PROBES[i]);
-            } else {
-                bindVariableService.setTimestamp(0, PROBES[i]);
-            }
-            Assert.assertEquals(sql + " bound to " + PROBES[i], expected[i], readColumn(sql)[0]);
-        }
+        assertQuery("SELECT (" + expression.replace(ARG, "x") + ")::LONG v FROM probes")
+                .noLeakCheck()
+                .expectSize()
+                .returns(column);
+        assertQuery("SELECT (" + expression.replace(ARG, "$1") + ")::LONG v")
+                .noLeakCheck()
+                .expectSize()
+                .assertBinds(binds);
         bindVariableService.clear();
     }
 
-    private void assertMonotonic(String expression, boolean isNano) throws Exception {
-        final long[] actual = readColumn("SELECT " + expression + " FROM probes");
-        for (int i = 1; i < actual.length; i++) {
-            if (actual[i] < actual[i - 1]) {
-                Assert.fail(expression + ", nano: " + isNano + " decreases from " + actual[i - 1] + " to " + actual[i] + " at " + PROBES[i]);
-            }
-        }
+    // the values the expression takes over the probes, in their ascending order, never decrease
+    private void assertMonotonic(String expression) throws Exception {
+        final String values = "SELECT (" + expression + ")::LONG v FROM probes";
+        assertSqlCursors(values + " ORDER BY v", values);
     }
 
     private void assertSampleBy(String type, long[] values, String sampleBy, String[] filledRows) throws Exception {
@@ -615,22 +615,5 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
             insert.append(i > 0 ? ", (" : "(").append(toLiteral(PROBES[i], isNano)).append(')');
         }
         execute(insert);
-    }
-
-    private long[] readColumn(String sql) throws Exception {
-        try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            final long[] values = new long[PROBES.length];
-            final Record record = cursor.getRecord();
-            int i = 0;
-            while (cursor.hasNext()) {
-                values[i++] = record.getTimestamp(0);
-            }
-            return values;
-        }
-    }
-
-    @FunctionalInterface
-    private interface Oracle {
-        long apply(long x);
     }
 }

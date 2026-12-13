@@ -34,7 +34,7 @@ import org.jetbrains.annotations.Nullable;
 import static io.questdb.cairo.ColumnType.*;
 
 /**
- * The vector implementations of the aggregate functions, by name and argument type. A group by factory declares
+ * The vector implementations of the aggregate functions, by name and argument type. The binder records
  * {@link BoundExpression#VECTOR_AGGREGATE} for the calls this holds an implementation of, and a vector GROUP BY builds
  * each call's implementation from it.
  */

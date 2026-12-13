@@ -100,6 +100,7 @@ import io.questdb.test.cairo.sql.async.SlotGatedWorkStealingStrategy;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TripAtCheckCircuitBreaker;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -797,15 +798,15 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                         // Opening the cursor checks once, and the first read checks at the build
                         // cursor's frames, build phases and per MiB of growth, not per build row.
                         // Cancel at each of those checks in turn.
-                        BuildCheckBreaker counting = new BuildCheckBreaker(previousBreaker, Long.MAX_VALUE);
+                        TripAtCheckCircuitBreaker counting = new TripAtCheckCircuitBreaker(previousBreaker, Long.MAX_VALUE);
                         // The owner reaches the probe's frames once the build is frozen, so the
                         // checks counted there are the ones up to the end of the build.
                         AtomicLong buildChecks = new AtomicLong(-1);
-                        hook.onProbeFrames = () -> buildChecks.set(counting.checks);
+                        hook.onProbeFrames = () -> buildChecks.set(counting.getCheckCount());
                         ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
                         sqlExecutionContext.setMemoryTracker(tracker);
                         try (RecordCursor cursor = f.getRawCursor()) {
-                            final long openChecks = counting.checks;
+                            final long openChecks = counting.getCheckCount();
                             Assert.assertTrue(cursor.hasNext());
                             Assert.assertTrue("the build must check the breaker: " + buildChecks.get(), buildChecks.get() > openChecks);
                         } finally {
@@ -817,7 +818,7 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                         Assert.assertTrue("build checks must not scale with 1,012 build rows: " + buildChecks.get(),
                                 buildChecks.get() < 1_012);
                         for (long failAt = 1; failAt <= buildChecks.get(); failAt++) {
-                            BuildCheckBreaker breaker = new BuildCheckBreaker(previousBreaker, failAt);
+                            TripAtCheckCircuitBreaker breaker = new TripAtCheckCircuitBreaker(previousBreaker, failAt);
                             ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
                             sqlExecutionContext.setMemoryTracker(tracker);
                             final int probeWalks = hook.probeWalks.get();
@@ -866,11 +867,11 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                     LimitedMemoryTracker tracker = new LimitedMemoryTracker(0);
                     Fixture f = new Fixture(sql, "r", ints(0, 1, 2, 3), "p", ints(0, 1, 2), null, hook)
             ) {
-                BuildCheckBreaker counting = new BuildCheckBreaker(previousBreaker, Long.MAX_VALUE);
+                TripAtCheckCircuitBreaker counting = new TripAtCheckCircuitBreaker(previousBreaker, Long.MAX_VALUE);
                 // The owner reaches the probe's frames once the build is frozen and the cache is
                 // cleared, so the checks counted there are the ones up to the end of the build.
                 AtomicLong buildChecks = new AtomicLong(-1);
-                hook.onProbeFrames = () -> buildChecks.set(counting.checks);
+                hook.onProbeFrames = () -> buildChecks.set(counting.getCheckCount());
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
                 sqlExecutionContext.setMemoryTracker(tracker);
                 try (RecordCursor cursor = f.getRawCursor()) {
@@ -891,7 +892,7 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                 int cacheCancellations = 0;
                 int buildCancellations = 0;
                 for (long failAt = 1; failAt <= buildChecks.get(); failAt++) {
-                    BuildCheckBreaker breaker = new BuildCheckBreaker(previousBreaker, failAt);
+                    TripAtCheckCircuitBreaker breaker = new TripAtCheckCircuitBreaker(previousBreaker, failAt);
                     ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
                     sqlExecutionContext.setMemoryTracker(tracker);
                     final int probeWalks = hook.probeWalks.get();
@@ -2497,43 +2498,6 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
         public void close() {
             closeCount++;
             super.close();
-        }
-    }
-
-    /**
-     * Counts stateful breaker checks and cancels at the given one.
-     */
-    private static class BuildCheckBreaker extends CountingSqlExecutionCircuitBreaker {
-        private final long failAt;
-        private long checks;
-
-        BuildCheckBreaker(SqlExecutionCircuitBreaker delegate, long failAt) {
-            super(delegate);
-            this.failAt = failAt;
-        }
-
-        @Override
-        public void statefulThrowExceptionIfTripped() {
-            super.statefulThrowExceptionIfTripped();
-            onCheck();
-        }
-
-        @Override
-        public void statefulThrowExceptionIfTrippedNoThrottle() {
-            super.statefulThrowExceptionIfTrippedNoThrottle();
-            onCheck();
-        }
-
-        @Override
-        public void statefulThrowExceptionIfTrippedTimeThrottled() {
-            super.statefulThrowExceptionIfTrippedTimeThrottled();
-            onCheck();
-        }
-
-        private void onCheck() {
-            if (++checks == failAt) {
-                throw CairoException.queryCancelled(1);
-            }
         }
     }
 

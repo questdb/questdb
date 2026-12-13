@@ -32,7 +32,7 @@ import org.jetbrains.annotations.TestOnly;
 
 import java.util.Arrays;
 
-public class LongList implements Mutable, LongVec, Sinkable {
+public class LongList implements LongVec, Sinkable, Trimmable {
     private static final int DEFAULT_ARRAY_SIZE = 16;
     private static final long DEFAULT_NO_ENTRY_VALUE = -1L;
     private final int initialCapacity;
@@ -205,6 +205,7 @@ public class LongList implements Mutable, LongVec, Sinkable {
                 : scanDownBlock(shl, value, low, high + 1);
     }
 
+    @Override
     public int capacity() {
         return data.length;
     }
@@ -233,18 +234,6 @@ public class LongList implements Mutable, LongVec, Sinkable {
      */
     public void clear() {
         pos = 0;
-    }
-
-    /**
-     * Empties the list, and gives it back its initial capacity when it has room for more than
-     * {@code maxRetainedCapacity} values, so that a list one large use grew does not keep that memory.
-     */
-    public void clearAndTrim(int maxRetainedCapacity) {
-        if (data.length > maxRetainedCapacity) {
-            restoreInitialCapacity();
-        } else {
-            pos = 0;
-        }
     }
 
     /**
@@ -397,6 +386,7 @@ public class LongList implements Mutable, LongVec, Sinkable {
         Arrays.fill(data, pos, pos + slotSize, noEntryValue);
     }
 
+    @Override
     public void restoreInitialCapacity() {
         data = new long[initialCapacity];
         pos = 0;

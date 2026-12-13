@@ -34,6 +34,7 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Binds a LATERAL body. A name the body does not define resolves against the preceding inputs of the
@@ -60,6 +61,13 @@ final class LateralBinder implements Mutable {
     }
 
     /**
+     * Clears the binder for another binding of the statement, without ending the statement's use of its scopes.
+     */
+    public void reset() {
+        scopes.rewind(0);
+    }
+
+    /**
      * Binds the body of the dependent join step at {@code index}, whose outer scope is the output of
      * the inputs before it.
      */
@@ -79,5 +87,10 @@ final class LateralBinder implements Mutable {
         } finally {
             outerScopes.remove(outerScopes.size() - 1);
         }
+    }
+
+    @TestOnly
+    int getScopePoolCapacity() {
+        return scopes.getCapacity();
     }
 }

@@ -32,9 +32,9 @@ import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 
 /**
- * Reads the {@link BoundExpression} flags off a built {@link Function}. The binder records the flags a factory declares
- * for a call without building it; the layers that build functions read the flags of what they built, to fold a constant
- * call and to check, under plan paranoia, that a built function agrees with the call it was built for.
+ * Reads the {@link BoundExpression} flags off a built {@link Function}. The binder records the flags of a call without
+ * building it; the layers that build functions read the flags of what they built, to fold a constant call and to check,
+ * under plan paranoia, that a built function agrees with the call it was built for.
  */
 public final class FunctionFlags {
 

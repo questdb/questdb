@@ -32,7 +32,7 @@ import io.questdb.cairo.view.ViewRead;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -54,7 +54,7 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     private final @Nullable ViewRead viewRead;
     private long maxRowCount = Long.MAX_VALUE;
     private long minRowCount;
-    private @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions;
+    private @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
     private long pushdownPartitionTableVersion = -1;
     private @Nullable TableRowCountProbe rowCountProbe;
 
@@ -83,7 +83,7 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     }
 
     @Override
-    public @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> getPushdownFilterConditions() {
+    public @Nullable ObjList<PushdownFilterCondition> getPushdownFilterConditions() {
         return pushdownFilterConditions;
     }
 
@@ -110,7 +110,7 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     @Override
     public void setPushdownFilterCondition(
             long partitionTableVersion,
-            @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions
+            @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions
     ) {
         this.pushdownPartitionTableVersion = partitionTableVersion;
         this.pushdownFilterConditions = pushdownFilterConditions;

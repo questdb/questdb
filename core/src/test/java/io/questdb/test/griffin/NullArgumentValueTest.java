@@ -104,8 +104,6 @@ public class NullArgumentValueTest extends AbstractCairoTest {
     @Test
     public void testEveryScalarOverloadDeclaresTheValueItReturns() throws Exception {
         assertMemoryLeak(() -> {
-            final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories = engine.getFunctionFactoryCache().getFactories();
-            final ObjList<CharSequence> names = factories.keys();
             final StringBuilder failures = new StringBuilder();
             final TreeSet<String> declaring = new TreeSet<>();
             final TreeSet<String> booleanOverloads = new TreeSet<>();
@@ -113,102 +111,79 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             final TreeSet<String> builtSignatures = new TreeSet<>();
             final ObjList<BoundExpression> args = new ObjList<>();
             final IntList values = new IntList();
-            final IntList parameterTypes = new IntList();
             final ObjList<Function> functions = new ObjList<>();
             final IntList positions = new IntList();
             final TreeSet<String> familyOverloads = new TreeSet<>();
             final TreeSet<String> declaringOverloads = new TreeSet<>();
+            final ObjList<FunctionFactoryDescriptor> overloads = overloads();
+            for (int i = 0, n = overloads.size(); i < n; i++) {
+                final FunctionFactoryDescriptor overload = overloads.getQuick(i);
+                final FunctionFactory factory = overload.getFactory();
+                if (isFamilyOverload(overload)) {
+                    familyOverloads.add(factory.getSignature());
+                }
+                if (isScalar(overload) && factory.isBoolean()) {
+                    booleanOverloads.add(factory.getSignature());
+                }
+            }
             int checked = 0;
-            for (int i = 0, n = names.size(); i < n; i++) {
-                final ObjList<FunctionFactoryDescriptor> overloads = factories.get(names.getQuick(i));
-                for (int k = 0, m = overloads.size(); k < m; k++) {
-                    final FunctionFactoryDescriptor overload = overloads.getQuick(k);
-                    final FunctionFactory factory = overload.getFactory();
-                    final int sigCount = overload.getSigArgCount();
-                    if (isFamilyOverload(overload)) {
-                        familyOverloads.add(factory.getSignature());
+            final ObjList<Shape> shapes = shapes(overloads);
+            for (int i = 0, n = shapes.size(); i < n; i++) {
+                final Shape shape = shapes.getQuick(i);
+                final FunctionFactory factory = shape.overload().getFactory();
+                final IntList parameterTypes = shape.parameterTypes();
+                final int count = parameterTypes.size();
+                int combinations = TEXTS.length;
+                for (int a = 0; a < count; a++) {
+                    combinations *= STATES;
+                }
+                for (int sample = 0; sample < combinations; sample++) {
+                    final String text = TEXTS[sample % TEXTS.length];
+                    args.clear();
+                    values.clear();
+                    for (int a = 0, state = sample / TEXTS.length; a < count; a++, state /= STATES) {
+                        final int parameterType = parameterTypes.getQuick(a);
+                        final ConstantExpression constant = sample(parameterType, state % STATES, text);
+                        if (constant == null) {
+                            break;
+                        }
+                        args.add(constant);
+                        values.add(valueAsParameter(constant, parameterType, a >= shape.firstElement()));
                     }
-                    if (factory.isGroupBy() || factory.isWindow() || factory.isCursor() || sigCount == 0 || sigCount > 3) {
+                    if (args.size() < count) {
                         continue;
                     }
-                    if (factory.isBoolean()) {
-                        booleanOverloads.add(factory.getSignature());
-                    }
-                    // the parameter types of each shape of the call: a variadic tail takes one or two elements of the
-                    // type of the first parameter, a SYMBOL's as text
-                    final boolean isVariadic = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(sigCount - 1)) == ColumnType.VAR_ARG;
-                    if (isVariadic && sigCount == 1) {
-                        // a list without a first argument: no NULL value is declared for one
+                    final int declared = factory.getNullArgumentValue(args, values);
+                    if (declared == NullValue.UNKNOWN) {
                         continue;
                     }
-                    for (int shape = 0, shapes = isVariadic ? 2 : 1; shape < shapes; shape++) {
-                        parameterTypes.clear();
-                        for (int a = 0, fixed = isVariadic ? sigCount - 1 : sigCount; a < fixed; a++) {
-                            parameterTypes.add(overload.getArgTypeWithFlags(a));
-                        }
-                        if (isVariadic) {
-                            final int first = parameterTypes.getQuick(0);
-                            final int element = FunctionFactoryDescriptor.toTypeTag(first) == ColumnType.SYMBOL ? ColumnType.STRING : first;
-                            for (int e = 0; e <= shape; e++) {
-                                parameterTypes.add(element);
-                            }
-                        }
-                        final int count = parameterTypes.size();
-                        int combinations = TEXTS.length;
-                        for (int a = 0; a < count; a++) {
-                            combinations *= STATES;
-                        }
-                        for (int sample = 0; sample < combinations; sample++) {
-                            final String text = TEXTS[sample % TEXTS.length];
-                            args.clear();
-                            values.clear();
-                            for (int a = 0, state = sample / TEXTS.length; a < count; a++, state /= STATES) {
-                                final int parameterType = parameterTypes.getQuick(a);
-                                final ConstantExpression constant = sample(parameterType, state % STATES, text);
-                                if (constant == null) {
-                                    break;
-                                }
-                                args.add(constant);
-                                final short tag = FunctionFactoryDescriptor.toTypeTag(parameterType);
-                                values.add(NullValue.asParameter(NullValue.of(constant), constant.getDataType(),
-                                        isVariadic && a >= sigCount - 1 ? constant.getDataType() : tag));
-                            }
-                            if (args.size() < count) {
-                                continue;
-                            }
-                            final int declared = factory.getNullArgumentValue(args, values);
-                            if (declared == NullValue.UNKNOWN) {
-                                continue;
-                            }
-                            declaring.add(overload.getName());
-                            declaringOverloads.add(factory.getSignature());
-                            declaredSignatures.add(factory.getSignature() + values);
-                            positions.clear();
-                            for (int a = 0; a < count; a++) {
-                                functions.add(FunctionInstantiator.constantFunction((ConstantExpression) args.getQuick(a)));
-                                positions.add(0);
-                            }
-                            final int built;
-                            Function function = null;
-                            try {
-                                function = factory.newInstance(0, functions, positions, configuration, sqlExecutionContext);
-                                function.init(null, sqlExecutionContext);
-                                built = valueOf(function, factory.isBoolean());
-                            } catch (SqlException | ImplicitCastException | CairoException e) {
-                                // the text does not convert to the type of another parameter, a call no binding accepts
-                                continue;
-                            } finally {
-                                Misc.free(function);
-                                Misc.freeObjList(functions);
-                                functions.clear();
-                            }
-                            checked++;
-                            builtSignatures.add(factory.getSignature() + values);
-                            if (built != declared) {
-                                failures.append(factory.getSignature()).append(' ').append(values).append(": declares ")
-                                        .append(declared).append(", returns ").append(built).append('\n');
-                            }
-                        }
+                    declaring.add(shape.overload().getName());
+                    declaringOverloads.add(factory.getSignature());
+                    declaredSignatures.add(factory.getSignature() + values);
+                    positions.clear();
+                    for (int a = 0; a < count; a++) {
+                        functions.add(FunctionInstantiator.constantFunction((ConstantExpression) args.getQuick(a)));
+                        positions.add(0);
+                    }
+                    final int built;
+                    Function function = null;
+                    try {
+                        function = factory.newInstance(0, functions, positions, configuration, sqlExecutionContext);
+                        function.init(null, sqlExecutionContext);
+                        built = valueOf(function, factory.isBoolean());
+                    } catch (SqlException | ImplicitCastException | CairoException e) {
+                        // the text does not convert to the type of another parameter, a call no binding accepts
+                        continue;
+                    } finally {
+                        Misc.free(function);
+                        Misc.freeObjList(functions);
+                        functions.clear();
+                    }
+                    checked++;
+                    builtSignatures.add(factory.getSignature() + values);
+                    if (built != declared) {
+                        failures.append(factory.getSignature()).append(' ').append(values).append(": declares ")
+                                .append(declared).append(", returns ").append(built).append('\n');
                     }
                 }
             }
@@ -227,10 +202,12 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             // the overloads of the families that declare no value over NULL arguments:
             // - a BYTE or SHORT has no NULL, and the character zero a CHAR holds in place of NULL reads as unknown, see
             //   NullValue.of(): =(AA), =(BB), =(EE), <(AA), in(Av), cast(At), cast(Bt), cast(Et)
-            // - a sub-query, whose value the optimiser does not probe, see OptimiserContext.isNullRejecting(): the
+            // - a sub-query, whose value the optimiser does not probe, see NullRowEvaluator#isNullRejecting: the
             //   overloads over C
-            // - an array, whose elements decide the value: =(D[]D[]), the in() over a VARCHAR[] bind variable, and
-            //   <>all(), which is true over an empty array and false over another when the first argument is NULL
+            // - an array, whose elements decide the value: the in() over a VARCHAR[] bind variable, and <>all(), which
+            //   is true over an empty array and false over another when the first argument is NULL
+            // - =(D[]D[]), which declares a value that no constant reaches, as no constant holds an array; the
+            //   NULL-extended row audit checks it over NULL array columns
             // - =(GS): text may parse to the NULL geohash, the empty text for one
             // - no predicate: the table function glob(s) and the bitwise complement ~()
             familyOverloads.removeAll(declaringOverloads);
@@ -247,131 +224,101 @@ public class NullArgumentValueTest extends AbstractCairoTest {
     @Test
     public void testNullExtendedRowsRejectedAsTheFunctionRejectsThem() throws Exception {
         assertMemoryLeak(() -> {
-            final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories = engine.getFunctionFactoryCache().getFactories();
-            final ObjList<CharSequence> names = factories.keys();
             final StringBuilder unsound = new StringBuilder();
             final TreeSet<String> kept = new TreeSet<>();
             final TreeSet<String> booleanOverloads = new TreeSet<>();
             final ObjList<BoundExpression> args = new ObjList<>();
             final IntList values = new IntList();
-            final IntList parameterTypes = new IntList();
             final ObjList<Function> functions = new ObjList<>();
             final ObjList<Function> nulls = new ObjList<>();
             final IntList positions = new IntList();
             final StringBuilder shapeText = new StringBuilder();
             int rejected = 0;
-            for (int i = 0, n = names.size(); i < n; i++) {
-                final ObjList<FunctionFactoryDescriptor> overloads = factories.get(names.getQuick(i));
-                for (int k = 0, m = overloads.size(); k < m; k++) {
-                    final FunctionFactoryDescriptor overload = overloads.getQuick(k);
-                    final FunctionFactory factory = overload.getFactory();
-                    final int sigCount = overload.getSigArgCount();
-                    if (factory.isGroupBy() || factory.isWindow() || factory.isCursor() || sigCount == 0 || sigCount > 3) {
-                        continue;
-                    }
-                    final boolean isVariadic = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(sigCount - 1)) == ColumnType.VAR_ARG;
-                    if (isVariadic && sigCount == 1) {
-                        continue;
-                    }
-                    for (int shape = 0, shapes = isVariadic ? 2 : 1; shape < shapes; shape++) {
-                        parameterTypes.clear();
-                        for (int a = 0, fixed = isVariadic ? sigCount - 1 : sigCount; a < fixed; a++) {
-                            parameterTypes.add(overload.getArgTypeWithFlags(a));
-                        }
-                        if (isVariadic) {
-                            final int first = parameterTypes.getQuick(0);
-                            final int element = FunctionFactoryDescriptor.toTypeTag(first) == ColumnType.SYMBOL ? ColumnType.STRING : first;
-                            for (int e = 0; e <= shape; e++) {
-                                parameterTypes.add(element);
+            final ObjList<Shape> shapes = shapes(overloads());
+            for (int i = 0, n = shapes.size(); i < n; i++) {
+                final Shape shape = shapes.getQuick(i);
+                final FunctionFactory factory = shape.overload().getFactory();
+                final IntList parameterTypes = shape.parameterTypes();
+                final int count = parameterTypes.size();
+                int combinations = 1;
+                for (int a = 0; a < count; a++) {
+                    combinations *= ARGUMENT_KINDS;
+                }
+                for (int text = 0; text < ROW_TEXTS.length; text++) {
+                    for (int sample = 0; sample < combinations; sample++) {
+                        args.clear();
+                        values.clear();
+                        nulls.clear();
+                        shapeText.setLength(0);
+                        boolean hasColumn = false;
+                        for (int a = 0, kind = sample; a < count; a++, kind /= ARGUMENT_KINDS) {
+                            final int parameterType = parameterTypes.getQuick(a);
+                            final BoundExpression argument;
+                            if (kind % ARGUMENT_KINDS == 0) {
+                                final int columnType = columnType(parameterType);
+                                if (columnType == ColumnType.UNDEFINED || FunctionFactoryDescriptor.isConstant(parameterType) || a >= shape.firstElement()) {
+                                    break;
+                                }
+                                argument = new ColumnExpression().of(nulls.size(), columnType, 0);
+                                nulls.add(Constants.getNullConstant(columnType));
+                                hasColumn = true;
+                                shapeText.append("col ");
+                            } else if (kind % ARGUMENT_KINDS == ARGUMENT_KINDS - 1) {
+                                if (!isTextConverted(parameterType)) {
+                                    break;
+                                }
+                                argument = new ConstantExpression().ofString(ROW_TEXTS[text], 0);
+                                shapeText.append('\'').append(ROW_TEXTS[text]).append("' ");
+                            } else {
+                                final ConstantExpression constant = sample(parameterType, kind % ARGUMENT_KINDS - 1, ROW_TEXTS[text]);
+                                if (constant == null) {
+                                    break;
+                                }
+                                argument = constant;
+                                shapeText.append(STATE_NAMES[kind % ARGUMENT_KINDS - 1]).append(' ');
                             }
+                            args.add(argument);
+                            values.add(valueAsParameter(argument, parameterType, a >= shape.firstElement()));
                         }
-                        final int count = parameterTypes.size();
-                        int combinations = 1;
-                        for (int a = 0; a < count; a++) {
-                            combinations *= ARGUMENT_KINDS;
+                        if (args.size() < count || !hasColumn) {
+                            continue;
                         }
-                        for (int text = 0; text < ROW_TEXTS.length; text++) {
-                            for (int sample = 0; sample < combinations; sample++) {
-                                args.clear();
-                                values.clear();
-                                nulls.clear();
-                                shapeText.setLength(0);
-                                boolean hasColumn = false;
-                                for (int a = 0, kind = sample; a < count; a++, kind /= ARGUMENT_KINDS) {
-                                    final int parameterType = parameterTypes.getQuick(a);
-                                    final BoundExpression argument;
-                                    if (kind % ARGUMENT_KINDS == 0) {
-                                        final int columnType = columnType(parameterType);
-                                        if (columnType == ColumnType.UNDEFINED || FunctionFactoryDescriptor.isConstant(parameterType) || (isVariadic && a >= sigCount - 1)) {
-                                            break;
-                                        }
-                                        argument = new ColumnExpression().of(nulls.size(), columnType, 0);
-                                        nulls.add(Constants.getNullConstant(columnType));
-                                        hasColumn = true;
-                                        shapeText.append("col ");
-                                    } else if (kind % ARGUMENT_KINDS == ARGUMENT_KINDS - 1) {
-                                        if (!isTextConverted(parameterType)) {
-                                            break;
-                                        }
-                                        argument = new ConstantExpression().ofString(ROW_TEXTS[text], 0);
-                                        shapeText.append('\'').append(ROW_TEXTS[text]).append("' ");
-                                    } else {
-                                        final ConstantExpression constant = sample(parameterType, kind % ARGUMENT_KINDS - 1, ROW_TEXTS[text]);
-                                        if (constant == null) {
-                                            break;
-                                        }
-                                        argument = constant;
-                                        shapeText.append(STATE_NAMES[kind % ARGUMENT_KINDS - 1]).append(' ');
-                                    }
-                                    args.add(argument);
-                                    final int value = switch (argument) {
-                                        case ColumnExpression column -> NullValue.ofNullColumn(column.getDataType());
-                                        case ConstantExpression constant -> NullValue.of(constant);
-                                        default -> throw new AssertionError();
-                                    };
-                                    values.add(NullValue.ofArgument(argument, value, NullValue.parameterType(overload, a, argument)));
-                                }
-                                if (args.size() < count || !hasColumn) {
-                                    continue;
-                                }
-                                final int declared = factory.getNullArgumentValue(args, values);
-                                positions.clear();
-                                final boolean isTrue;
-                                Function function = null;
-                                try (VirtualRecord row = new VirtualRecord(nulls)) {
-                                    for (int a = 0; a < count; a++) {
-                                        final BoundExpression argument = args.getQuick(a);
-                                        functions.add(argument instanceof ColumnExpression column
-                                                ? FunctionInstantiator.createColumnFunction(0, column.getColumnId(), column.getDataType(), true)
-                                                : FunctionInstantiator.constantFunction((ConstantExpression) argument));
-                                        positions.add(0);
-                                    }
-                                    function = factory.newInstance(0, functions, positions, configuration, sqlExecutionContext);
-                                    if (!ColumnType.isBoolean(function.getType())) {
-                                        continue;
-                                    }
-                                    function.init(EMPTY_SYMBOL_TABLES, sqlExecutionContext);
-                                    isTrue = function.getBool(row);
-                                } catch (SqlException | ImplicitCastException | CairoException |
-                                         UnsupportedOperationException e) {
-                                    // no binding accepts the call
-                                    continue;
-                                } finally {
-                                    Misc.free(function);
-                                    Misc.freeObjList(functions);
-                                    functions.clear();
-                                }
-                                booleanOverloads.add(factory.getSignature());
-                                final String call = factory.getSignature() + ' ' + shapeText.toString().trim();
-                                if ((declared == NullValue.FALSE && isTrue) || (declared == NullValue.TRUE && !isTrue)) {
-                                    unsound.append(call).append(": declares ").append(declared).append(", returns ").append(isTrue).append('\n');
-                                }
-                                if (!isTrue) {
-                                    rejected++;
-                                    if (declared != NullValue.FALSE) {
-                                        kept.add(factory.getSignature());
-                                    }
-                                }
+                        final int declared = factory.getNullArgumentValue(args, values);
+                        positions.clear();
+                        final boolean isTrue;
+                        Function function = null;
+                        try (VirtualRecord row = new VirtualRecord(nulls)) {
+                            for (int a = 0; a < count; a++) {
+                                final BoundExpression argument = args.getQuick(a);
+                                functions.add(argument instanceof ColumnExpression column
+                                        ? FunctionInstantiator.createColumnFunction(0, column.getColumnId(), column.getDataType(), true)
+                                        : FunctionInstantiator.constantFunction((ConstantExpression) argument));
+                                positions.add(0);
+                            }
+                            function = factory.newInstance(0, functions, positions, configuration, sqlExecutionContext);
+                            if (!ColumnType.isBoolean(function.getType())) {
+                                continue;
+                            }
+                            function.init(EMPTY_SYMBOL_TABLES, sqlExecutionContext);
+                            isTrue = function.getBool(row);
+                        } catch (SqlException | ImplicitCastException | CairoException |
+                                 UnsupportedOperationException e) {
+                            // no binding accepts the call
+                            continue;
+                        } finally {
+                            Misc.free(function);
+                            Misc.freeObjList(functions);
+                            functions.clear();
+                        }
+                        booleanOverloads.add(factory.getSignature());
+                        final String call = factory.getSignature() + ' ' + shapeText.toString().trim();
+                        if ((declared == NullValue.FALSE && isTrue) || (declared == NullValue.TRUE && !isTrue)) {
+                            unsound.append(call).append(": declares ").append(declared).append(", returns ").append(isTrue).append('\n');
+                        }
+                        if (!isTrue) {
+                            rejected++;
+                            if (declared != NullValue.FALSE) {
+                                kept.add(factory.getSignature());
                             }
                         }
                     }
@@ -402,19 +349,12 @@ public class NullArgumentValueTest extends AbstractCairoTest {
     }
 
     /**
-     * A constant of the parameter type: a value that is not NULL, the text for a text type, in state 0, the NULL of the
-     * type in state 1, and the NULL literal in state 2; null for a parameter no constant of a fixed type fills.
+     * The type of a NULL-extended column that fills the parameter: the type of its samples, see {@link #sampleType},
+     * as no column holds an INTERVAL.
      */
-    private static boolean isTextConverted(int typeWithFlags) {
-        if (FunctionFactoryDescriptor.isArray(typeWithFlags)) {
-            return false;
-        }
-        return switch (FunctionFactoryDescriptor.toTypeTag(typeWithFlags)) {
-            case ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DATE,
-                 ColumnType.IPv4, ColumnType.UUID, ColumnType.LONG256,
-                 ColumnType.BYTE, ColumnType.SHORT, ColumnType.BOOLEAN -> true;
-            default -> false;
-        };
+    private static int columnType(int typeWithFlags) {
+        final int type = sampleType(typeWithFlags);
+        return ColumnType.isInterval(type) ? ColumnType.UNDEFINED : type;
     }
 
     /**
@@ -429,35 +369,51 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                 && (!"cast".equals(name) || factory.getSignature().endsWith("t)"));
     }
 
-    private static int columnType(int typeWithFlags) {
+    /**
+     * Whether the overload builds a scalar function of one to three parameters, the functions the audits build.
+     */
+    private static boolean isScalar(FunctionFactoryDescriptor overload) {
+        final FunctionFactory factory = overload.getFactory();
+        final int sigCount = overload.getSigArgCount();
+        return !factory.isGroupBy() && !factory.isWindow() && !factory.isCursor() && sigCount > 0 && sigCount <= 3;
+    }
+
+    /**
+     * Whether text fills the parameter, which converts it to its type.
+     */
+    private static boolean isTextConverted(int typeWithFlags) {
         if (FunctionFactoryDescriptor.isArray(typeWithFlags)) {
-            return ColumnType.UNDEFINED;
+            return false;
         }
-        final short tag = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
-        return switch (tag) {
-            case ColumnType.TIMESTAMP -> ColumnType.TIMESTAMP_MICRO;
-            case ColumnType.GEOHASH -> ColumnType.getGeoHashTypeWithBits(20);
-            case ColumnType.DECIMAL -> ColumnType.getDecimalType(10, 2);
-            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.STRING,
-                 ColumnType.VARCHAR, ColumnType.SYMBOL, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT,
-                 ColumnType.DOUBLE, ColumnType.DATE, ColumnType.IPv4, ColumnType.UUID, ColumnType.LONG128,
-                 ColumnType.LONG256, ColumnType.BINARY -> tag;
-            default -> ColumnType.UNDEFINED;
+        return switch (FunctionFactoryDescriptor.toTypeTag(typeWithFlags)) {
+            case ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DATE,
+                 ColumnType.IPv4, ColumnType.UUID, ColumnType.LONG256,
+                 ColumnType.BYTE, ColumnType.SHORT, ColumnType.BOOLEAN -> true;
+            default -> false;
         };
     }
 
+    private static ObjList<FunctionFactoryDescriptor> overloads() {
+        final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories = engine.getFunctionFactoryCache().getFactories();
+        final ObjList<CharSequence> names = factories.keys();
+        final ObjList<FunctionFactoryDescriptor> overloads = new ObjList<>();
+        for (int i = 0, n = names.size(); i < n; i++) {
+            overloads.addAll(factories.get(names.getQuick(i)));
+        }
+        return overloads;
+    }
+
+    /**
+     * A constant of the parameter type: a value that is not NULL, the text for a text type, in state 0, the NULL of the
+     * type in state 1, and the NULL literal in state 2; null for a parameter no constant of a fixed type fills, and for
+     * an array, which no constant holds.
+     */
     private static ConstantExpression sample(int typeWithFlags, int state, String text) {
-        if (FunctionFactoryDescriptor.isArray(typeWithFlags)) {
+        final int type = sampleType(typeWithFlags);
+        if (type == ColumnType.UNDEFINED || ColumnType.isArray(type)) {
             return null;
         }
         final short tag = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
-        final int type = switch (tag) {
-            case ColumnType.TIMESTAMP -> ColumnType.TIMESTAMP_MICRO;
-            case ColumnType.GEOHASH -> ColumnType.getGeoHashTypeWithBits(20);
-            case ColumnType.DECIMAL -> ColumnType.getDecimalType(10, 2);
-            case ColumnType.INTERVAL -> ColumnType.INTERVAL_TIMESTAMP_MICRO;
-            default -> tag;
-        };
         final ConstantExpression constant = new ConstantExpression();
         if (state == 2) {
             // the NULL literal reads as false or zero through a type without a NULL; any other type reads it as
@@ -465,14 +421,7 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             return ColumnType.isNoNullSentinelFixedType(tag) ? constant.ofNull(0) : null;
         }
         if (state == 1) {
-            return switch (tag) {
-                case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.STRING,
-                     ColumnType.VARCHAR, ColumnType.SYMBOL, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT,
-                     ColumnType.DOUBLE, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.IPv4, ColumnType.UUID,
-                     ColumnType.LONG128, ColumnType.LONG256, ColumnType.GEOHASH, ColumnType.DECIMAL, ColumnType.BINARY,
-                     ColumnType.INTERVAL -> constant.ofNullOfType(type, 0);
-                default -> null;
-            };
+            return constant.ofNullOfType(type, 0);
         }
         return switch (tag) {
             case ColumnType.BOOLEAN -> constant.ofBoolean(true, 0);
@@ -504,12 +453,86 @@ public class NullArgumentValueTest extends AbstractCairoTest {
     }
 
     /**
+     * The type of the samples of the parameter: a one-dimensional array of its element type for an array, the
+     * TIMESTAMP and the INTERVAL of microseconds, a GEOHASH of 20 bits and a DECIMAL(10, 2); UNDEFINED for a parameter
+     * no sample fills, an array of an element type no column holds for one.
+     */
+    private static int sampleType(int typeWithFlags) {
+        final short tag = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
+        if (FunctionFactoryDescriptor.isArray(typeWithFlags)) {
+            return ColumnType.isSupportedArrayElementType(tag) ? ColumnType.encodeArrayType(tag, 1) : ColumnType.UNDEFINED;
+        }
+        return switch (tag) {
+            case ColumnType.TIMESTAMP -> ColumnType.TIMESTAMP_MICRO;
+            case ColumnType.GEOHASH -> ColumnType.getGeoHashTypeWithBits(20);
+            case ColumnType.DECIMAL -> ColumnType.getDecimalType(10, 2);
+            case ColumnType.INTERVAL -> ColumnType.INTERVAL_TIMESTAMP_MICRO;
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.STRING,
+                 ColumnType.VARCHAR, ColumnType.SYMBOL, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT,
+                 ColumnType.DOUBLE, ColumnType.DATE, ColumnType.IPv4, ColumnType.UUID, ColumnType.LONG128,
+                 ColumnType.LONG256, ColumnType.BINARY -> tag;
+            default -> ColumnType.UNDEFINED;
+        };
+    }
+
+    /**
+     * The shapes of the calls of the scalar overloads, see {@link #isScalar}: a variadic list takes one or two elements
+     * of the type of the first parameter, a SYMBOL's as text.
+     */
+    private static ObjList<Shape> shapes(ObjList<FunctionFactoryDescriptor> overloads) {
+        final ObjList<Shape> shapes = new ObjList<>();
+        for (int i = 0, n = overloads.size(); i < n; i++) {
+            final FunctionFactoryDescriptor overload = overloads.getQuick(i);
+            if (!isScalar(overload)) {
+                continue;
+            }
+            final int sigCount = overload.getSigArgCount();
+            final boolean isVariadic = FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(sigCount - 1)) == ColumnType.VAR_ARG;
+            if (isVariadic && sigCount == 1) {
+                // a list without a first argument: no NULL value is declared for one
+                continue;
+            }
+            final int fixed = isVariadic ? sigCount - 1 : sigCount;
+            for (int shape = 0, count = isVariadic ? 2 : 1; shape < count; shape++) {
+                final IntList parameterTypes = new IntList();
+                for (int a = 0; a < fixed; a++) {
+                    parameterTypes.add(overload.getArgTypeWithFlags(a));
+                }
+                if (isVariadic) {
+                    final int first = parameterTypes.getQuick(0);
+                    final int element = FunctionFactoryDescriptor.toTypeTag(first) == ColumnType.SYMBOL ? ColumnType.STRING : first;
+                    for (int e = 0; e <= shape; e++) {
+                        parameterTypes.add(element);
+                    }
+                }
+                shapes.add(new Shape(overload, parameterTypes, fixed));
+            }
+        }
+        return shapes;
+    }
+
+    /**
      * The signatures, with argument values, that declare a value but build over no sample text.
      */
     private static String unbuilt(TreeSet<String> declared, TreeSet<String> built) {
         final TreeSet<String> unbuilt = new TreeSet<>(declared);
         unbuilt.removeAll(built);
         return unbuilt.isEmpty() ? "" : unbuilt.toString();
+    }
+
+    /**
+     * The value of an argument of a call over a NULL-extended row as the parameter of {@code typeWithFlags} reads it,
+     * see {@link NullValue#ofArgument}: an element of a variadic list and an array read as their own type, as the
+     * optimiser reads them.
+     */
+    private static int valueAsParameter(BoundExpression argument, int typeWithFlags, boolean isElement) {
+        final int value = argument instanceof ColumnExpression column
+                ? NullValue.ofNullColumn(column.getDataType())
+                : NullValue.of((ConstantExpression) argument);
+        final int parameterType = isElement || FunctionFactoryDescriptor.isArray(typeWithFlags)
+                ? argument.getDataType()
+                : FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
+        return NullValue.ofArgument(argument, value, parameterType);
     }
 
     private static int valueOf(Function function, boolean isBoolean) {
@@ -547,5 +570,12 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             default -> throw new AssertionError("no NULL check for " + ColumnType.nameOf(function.getType()));
         };
         return isNull ? NullValue.NULL : NullValue.NOT_NULL;
+    }
+
+    /**
+     * A shape of a call of the overload: the types of its parameters, of which those from {@code firstElement} on are
+     * the elements of a variadic list.
+     */
+    private record Shape(FunctionFactoryDescriptor overload, IntList parameterTypes, int firstElement) {
     }
 }

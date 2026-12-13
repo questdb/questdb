@@ -48,10 +48,11 @@ public enum TimestampPrecisionUse {
     PRESERVING;
 
     /**
-     * The use of a call that ceils its TIMESTAMP argument to the constant time unit {@code unit}: {@link #DEPENDENT}
-     * for a microsecond, which a microsecond timestamp keeps as it is while a nanosecond timestamp moves to the next
-     * microsecond, and {@link #PRESERVING} for any other unit, as the ceiling of a nanosecond keeps the timestamp at
-     * every precision and the ceiling of a longer unit is the instant one unit past the floor at every precision.
+     * The use of a call that ceils its TIMESTAMP argument to the constant time unit {@code unit}: {@link #PRESERVING}
+     * for any unit but a microsecond, as the ceiling of a nanosecond keeps the timestamp at every precision and the
+     * ceiling of a longer unit is the instant one unit past the floor at every precision. A microsecond is
+     * conservatively {@link #DEPENDENT}: its ceiling moves a nanosecond timestamp to the next microsecond, although a
+     * timestamp widened exactly from a coarser precision has no nanoseconds for it to move.
      */
     public static TimestampPrecisionUse ofCeil(char unit) {
         return unit != 'U' ? PRESERVING : DEPENDENT;
