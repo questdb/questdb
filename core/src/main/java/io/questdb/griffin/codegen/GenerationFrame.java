@@ -37,7 +37,6 @@ import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.IntervalExtractor;
-import io.questdb.griffin.ParquetPushdownExtractor;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.join.DomainKeepingEmptyRecordCursorFactory;
@@ -98,7 +97,6 @@ final class GenerationFrame implements Closeable, Mutable {
     final IntList masterSymbolColumns = new IntList();
     final CodegenSupport.ProjectedSelection projectedSelection = new CodegenSupport.ProjectedSelection();
     final GenericRecordMetadata projectionScopeMetadata = new GenericRecordMetadata();
-    final ParquetPushdownExtractor pushdown = new ParquetPushdownExtractor();
     final IntList sampleByFirstLastIndexes = new IntList();
     final IntList sampleByFirstLastKinds = new IntList();
     final IntList sampleByFirstLastPositions = new IntList();
@@ -106,7 +104,6 @@ final class GenerationFrame implements Closeable, Mutable {
     final OutputSchema schema = new OutputSchema();
     final IntList slaveSymbolColumns = new IntList();
     final BitSet symbolAsString = new BitSet();
-    final IntList symbolKeyFlags = new IntList();
     final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
     final IntList windowFunctionPositions = new IntList();
     final ObjObjHashMap<IntList, WindowFactoryGenerator.SortGroup> windowGroups = new ObjObjHashMap<>();
@@ -188,7 +185,7 @@ final class GenerationFrame implements Closeable, Mutable {
         this.intervals = new IntervalExtractor(configuration);
         // Frame owns its own symbol-key scratch lists so nested generations never alias CompilerTemporaries.
         this.joinKeys = new JoinKeyLayout(listColumnFilterA, listColumnFilterB, keyTypes, intListA, intListB, symbolAsString,
-                symbolKeyFlags, masterSymbolColumns, slaveSymbolColumns);
+                masterSymbolColumns, slaveSymbolColumns);
     }
 
     @Override
@@ -204,7 +201,6 @@ final class GenerationFrame implements Closeable, Mutable {
         sampleByFirstLastPositions.clear();
         sampleByGroupByPositions.clear();
         slaveSymbolColumns.clear();
-        symbolKeyFlags.clear();
         windowFunctionPositions.clear();
         keyTypes.clear();
         valueTypes.clear();

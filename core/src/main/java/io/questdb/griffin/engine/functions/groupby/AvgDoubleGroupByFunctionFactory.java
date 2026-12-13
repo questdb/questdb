@@ -43,7 +43,7 @@ public class AvgDoubleGroupByFunctionFactory implements AvgAggregate {
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
                 | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.DOUBLE)
-                | VectorAggregateFlags.over(args, ColumnType.DOUBLE);
+                | VectorAggregateFlags.of(this, args);
     }
 
     @Override

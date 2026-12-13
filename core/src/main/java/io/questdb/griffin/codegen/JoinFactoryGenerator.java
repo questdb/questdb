@@ -716,7 +716,7 @@ final class JoinFactoryGenerator implements Mutable {
                 layout.masterIndexes.add(masterIndex);
                 layout.slaveIndexes.add(slaveIndex);
                 layout.mappings.add(key.getMapping());
-                layout.translations.add(key.isSymbolKeyTranslated());
+                layout.isSymbolKeyTranslated.add(key.isSymbolKeyTranslated());
             }
         }
     }

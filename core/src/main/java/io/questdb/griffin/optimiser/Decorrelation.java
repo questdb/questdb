@@ -112,7 +112,7 @@ final class Decorrelation implements OptimiserPass {
             && (ColumnType.isArray(outer.getDataType()) || ColumnType.isGeoHash(outer.getDataType()) || ColumnType.isCursor(outer.getDataType()))
             ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final ExpressionVisitor UNLIFTABLE_NODES = expression -> expression instanceof FunctionExpression call && (call.isWindow() || call.isAggregate())
-            || expression instanceof CursorExpression || !LogicalPlans.isStableWithinExecution(expression) ? TreeWalk.STOP : TreeWalk.CONTINUE;
+            || expression instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final PlanVisitor bodyOuterReads = this::findBodyOuterColumn;
     private final OuterJoinCarriers carriers;
     private final ObjList<LogicalPlan> chain;
@@ -262,11 +262,11 @@ final class Decorrelation implements OptimiserPass {
 
     /**
      * True when the step can compute the expression above the join: it calls no window, aggregate or sub-query, and
-     * each evaluation within an execution yields the same value, see {@link LogicalPlans#isStableWithinExecution}, as
+     * each evaluation within an execution yields the same value, see {@link LogicalPlans#isUnstableWithinExecution}, as
      * the ON conditions and the projection over the join each evaluate a lifted term.
      */
     private static boolean isLiftable(BoundExpression expression) {
-        return expression.walk(UNLIFTABLE_NODES);
+        return expression.walk(UNLIFTABLE_NODES) && !LogicalPlans.isUnstableWithinExecution(expression);
     }
 
     private static boolean isLiftableChainNode(LogicalPlan node) {
@@ -896,9 +896,7 @@ final class Decorrelation implements OptimiserPass {
                 final JoinInput input = join.getInputs().getQuick(s);
                 final BoundExpression residual = input.getOnResidual();
                 if (residual != null) {
-                    final BoundExpression substituted = context.getRewriter().substituteColumn(residual, columnId, input == step ? value : lifted);
-                    context.getRewriter().checkDepth(residual, substituted);
-                    input.setOnResidual(substituted);
+                    input.setOnResidual(context.getRewriter().substituteColumnChecked(residual, columnId, input == step ? value : lifted));
                 }
             }
             compensation.addCompensation(columnId, output.getColumnName(index), lifted);

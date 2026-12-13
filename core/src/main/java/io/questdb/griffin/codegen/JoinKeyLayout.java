@@ -57,6 +57,11 @@ import static io.questdb.cairo.ColumnType.*;
  * the per-column conversions the key sinks apply so that both sides write every key with its map key type.
  */
 final class JoinKeyLayout implements Mutable {
+    /**
+     * Whether the join compares each key by translated symbol key, see {@link JoinKey#isSymbolKeyTranslated}, at the
+     * position of its columns in {@link #masterIndexes} and {@link #slaveIndexes}.
+     */
+    final BoolList isSymbolKeyTranslated = new BoolList();
     final ArrayColumnTypes keyTypes;
     /**
      * The recorded mapping of each key, see {@link JoinKey#getMapping}, at the position of its columns in
@@ -67,11 +72,6 @@ final class JoinKeyLayout implements Mutable {
     final IntList masterIndexes;
     final ListColumnFilter slaveColumns;
     final IntList slaveIndexes;
-    /**
-     * Whether the join compares each key by translated symbol key, see {@link JoinKey#isSymbolKeyTranslated}, at the
-     * position of its columns in {@link #masterIndexes} and {@link #slaveIndexes}.
-     */
-    final BoolList translations = new BoolList();
     private final BitSet masterStringAsVarchar = new BitSet();
     private final BitSet masterSymbolAsString;
     private final IntList masterSymbolColumns;
@@ -80,7 +80,6 @@ final class JoinKeyLayout implements Mutable {
     private final BitSet slaveSymbolAsString = new BitSet();
     private final IntList slaveSymbolColumns;
     private final BitSet slaveTimestampAsNanos = new BitSet();
-    private final IntList symbolKeyFlags;
     RecordSink masterSink;
     int[] masterSymbolKeys;
     RecordSink slaveSink;
@@ -91,9 +90,9 @@ final class JoinKeyLayout implements Mutable {
      */
     SymbolJoinKeyMapping symbolKeyMapping;
 
-    JoinKeyLayout(IntList symbolKeyFlags, IntList masterSymbolColumns, IntList slaveSymbolColumns) {
+    JoinKeyLayout(IntList masterSymbolColumns, IntList slaveSymbolColumns) {
         this(new ListColumnFilter(), new ListColumnFilter(), new ArrayColumnTypes(), new IntList(), new IntList(), new BitSet(),
-                symbolKeyFlags, masterSymbolColumns, slaveSymbolColumns);
+                masterSymbolColumns, slaveSymbolColumns);
     }
 
     JoinKeyLayout(
@@ -103,7 +102,6 @@ final class JoinKeyLayout implements Mutable {
             IntList masterIndexes,
             IntList slaveIndexes,
             BitSet masterSymbolAsString,
-            IntList symbolKeyFlags,
             IntList masterSymbolColumns,
             IntList slaveSymbolColumns
     ) {
@@ -113,7 +111,6 @@ final class JoinKeyLayout implements Mutable {
         this.masterIndexes = masterIndexes;
         this.slaveIndexes = slaveIndexes;
         this.masterSymbolAsString = masterSymbolAsString;
-        this.symbolKeyFlags = symbolKeyFlags;
         this.masterSymbolColumns = masterSymbolColumns;
         this.slaveSymbolColumns = slaveSymbolColumns;
     }
@@ -132,7 +129,6 @@ final class JoinKeyLayout implements Mutable {
         slaveSymbolAsString.clear();
         slaveSymbolColumns.clear();
         slaveTimestampAsNanos.clear();
-        symbolKeyFlags.clear();
         clearSinks();
     }
 
@@ -233,63 +229,20 @@ final class JoinKeyLayout implements Mutable {
     }
 
     /**
-     * Derives into {@link #symbolKeyFlags} which key pairs compare as INT symbol keys from the factories, the rule
-     * {@link JoinKey#planSymbolKeyTranslations} applies to the plan.
+     * Whether the key at {@code index} of the layout pairs two SYMBOL columns with static symbol tables that the key
+     * sinks write as strings, as each key the join compares by translated symbol key must, see
+     * {@link JoinKey#isSymbolKeyTranslated}.
      */
-    private void deriveSymbolKeyFlags(RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
-        final int keyCount = slaveColumns.getColumnCount();
-        symbolKeyFlags.setAll(keyCount, 0);
-        for (int k = 0; k < keyCount; k++) {
-            final int slaveColIndex = slaveColumns.getColumnIndexFactored(k);
-            final int masterColIndex = masterColumns.getColumnIndexFactored(k);
-            if (keyTypes.getColumnType(k) == STRING
-                    && masterMetadata.getColumnType(masterColIndex) == ColumnType.SYMBOL
-                    && slaveMetadata.getColumnType(slaveColIndex) == ColumnType.SYMBOL
-                    && masterMetadata.isSymbolTableStatic(masterColIndex)
-                    && slaveMetadata.isSymbolTableStatic(slaveColIndex)
-                    && masterSymbolAsString.get(masterColIndex)
-                    && slaveSymbolAsString.get(slaveColIndex)) {
-                symbolKeyFlags.setQuick(k, 1);
-            }
-        }
-        // SymbolTranslatingRecord keeps one translation per column of the translated side,
-        // which is the master or, after a hash join swap, the slave. A column paired with two
-        // different partner columns needs two translations, so its pairs keep string comparison.
-        for (int k = 0; k < keyCount; k++) {
-            if (symbolKeyFlags.getQuick(k) == 1) {
-                final int slaveColIndex = slaveColumns.getColumnIndexFactored(k);
-                final int masterColIndex = masterColumns.getColumnIndexFactored(k);
-                for (int j = k + 1; j < keyCount; j++) {
-                    if (symbolKeyFlags.getQuick(j) == 1) {
-                        final boolean isSameSlave = slaveColumns.getColumnIndexFactored(j) == slaveColIndex;
-                        final boolean isSameMaster = masterColumns.getColumnIndexFactored(j) == masterColIndex;
-                        if (isSameSlave != isSameMaster) {
-                            symbolKeyFlags.setQuick(k, 0);
-                            symbolKeyFlags.setQuick(j, 0);
-                        }
-                    }
-                }
-            }
-        }
-        // Record sinks convert per column, so a column shared with a key pair that keeps
-        // string comparison must keep it in every pair.
-        boolean isChanged = true;
-        while (isChanged) {
-            isChanged = false;
-            for (int k = 0; k < keyCount; k++) {
-                if (symbolKeyFlags.getQuick(k) == 1) {
-                    for (int j = 0; j < keyCount; j++) {
-                        if (symbolKeyFlags.getQuick(j) == 0
-                                && (slaveColumns.getColumnIndexFactored(j) == slaveColumns.getColumnIndexFactored(k)
-                                || masterColumns.getColumnIndexFactored(j) == masterColumns.getColumnIndexFactored(k))) {
-                            symbolKeyFlags.setQuick(k, 0);
-                            isChanged = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+    private boolean isTranslatable(int index, RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
+        final int masterIndex = masterColumns.getColumnIndexFactored(index);
+        final int slaveIndex = slaveColumns.getColumnIndexFactored(index);
+        return keyTypes.getColumnType(index) == STRING
+                && masterMetadata.getColumnType(masterIndex) == ColumnType.SYMBOL
+                && slaveMetadata.getColumnType(slaveIndex) == ColumnType.SYMBOL
+                && masterMetadata.isSymbolTableStatic(masterIndex)
+                && slaveMetadata.isSymbolTableStatic(slaveIndex)
+                && masterSymbolAsString.get(masterIndex)
+                && slaveSymbolAsString.get(slaveIndex);
     }
 
     /**
@@ -339,14 +292,14 @@ final class JoinKeyLayout implements Mutable {
         masterIndexes.clear();
         slaveIndexes.clear();
         mappings.clear();
-        translations.clear();
+        isSymbolKeyTranslated.clear();
     }
 
     /**
      * Converts SYMBOL-SYMBOL join key pairs from string-based comparison to integer-based
      * comparison using SymbolTranslatingRecord. For each pair the plan records as translated,
      * see {@link JoinKey#isSymbolKeyTranslated}, which under {@link ParanoiaState#PLAN_PARANOIA_MODE}
-     * must agree with the factories, see {@link #deriveSymbolKeyFlags}, this method:
+     * must meet the facts of the factories, see {@link #isTranslatable}, this method:
      * <ul>
      *   <li>Unsets the symbol-as-string conversion of the master and the slave column</li>
      *   <li>Changes the keyTypes entry from STRING to INT</li>
@@ -356,26 +309,13 @@ final class JoinKeyLayout implements Mutable {
      * Must be called before the key sinks are created.
      */
     void convertSymbolKeysToInt(RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
-        final int keyCount = slaveColumns.getColumnCount();
-        if (ParanoiaState.PLAN_PARANOIA_MODE) {
-            deriveSymbolKeyFlags(masterMetadata, slaveMetadata);
-            for (int k = 0; k < keyCount; k++) {
-                if ((symbolKeyFlags.getQuick(k) == 1) != translations.get(k)) {
-                    throw new AssertionError("planned symbol key translation differs from the factories");
-                }
-            }
-        } else {
-            symbolKeyFlags.setAll(keyCount, 0);
-            for (int k = 0; k < keyCount; k++) {
-                if (translations.get(k)) {
-                    symbolKeyFlags.setQuick(k, 1);
-                }
-            }
-        }
         masterSymbolColumns.clear();
         slaveSymbolColumns.clear();
-        for (int k = 0; k < keyCount; k++) {
-            if (symbolKeyFlags.getQuick(k) == 1) {
+        for (int k = 0, n = slaveColumns.getColumnCount(); k < n; k++) {
+            if (isSymbolKeyTranslated.get(k)) {
+                if (ParanoiaState.PLAN_PARANOIA_MODE && !isTranslatable(k, masterMetadata, slaveMetadata)) {
+                    throw new AssertionError("planned symbol key translation differs from the factories");
+                }
                 keyTypes.set(k, ColumnType.INT);
                 masterSymbolColumns.add(masterColumns.getColumnIndexFactored(k));
                 slaveSymbolColumns.add(slaveColumns.getColumnIndexFactored(k));

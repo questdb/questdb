@@ -78,11 +78,11 @@ public class NotMatchStrFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * A NULL pattern matches nothing, and a NULL value matches no pattern, so it does not match it.
+     * The negation of a pattern match, see {@link NullValue#negatedMatch}.
      */
     @Override
     public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return argValues.getQuick(1) == NullValue.NULL ? NullValue.FALSE : argValues.getQuick(0) == NullValue.NULL ? NullValue.TRUE : NullValue.UNKNOWN;
+        return NullValue.negatedMatch(argValues.getQuick(0), argValues.getQuick(1));
     }
 
     @Override

@@ -24,14 +24,16 @@
 
 package io.questdb.griffin.engine.functions.groupby;
 
+import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.engine.groupby.vect.VectorAggregateConstructors;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
 /**
  * Declares the vector implementations of the group by functions of this package, see
- * {@link BoundExpression#VECTOR_AGGREGATE}: a factory whose function a vector implementation computes over a column of
- * some type ORs {@link #over} for that type into its group by flags.
+ * {@link BoundExpression#VECTOR_AGGREGATE}: a factory whose function a vector implementation may compute ORs {@link #of}
+ * into its group by flags.
  */
 final class VectorAggregateFlags {
 
@@ -39,10 +41,13 @@ final class VectorAggregateFlags {
     }
 
     /**
-     * {@link BoundExpression#VECTOR_AGGREGATE} when the first argument of the call has exactly the given type, the type
-     * of a column a vector implementation of the function reads, 0 otherwise.
+     * {@link BoundExpression#VECTOR_AGGREGATE} when {@link VectorAggregateConstructors} holds a vector implementation
+     * of a call of the factory's function over the arguments, 0 otherwise.
      */
-    static int over(@Transient ObjList<BoundExpression> args, int type) {
-        return args.getQuick(0).getDataType() == type ? BoundExpression.VECTOR_AGGREGATE : 0;
+    static int of(FunctionFactory factory, @Transient ObjList<BoundExpression> args) {
+        final String signature = factory.getSignature();
+        return VectorAggregateConstructors.of(signature, 0, signature.indexOf('('), args) != null
+                ? BoundExpression.VECTOR_AGGREGATE
+                : 0;
     }
 }

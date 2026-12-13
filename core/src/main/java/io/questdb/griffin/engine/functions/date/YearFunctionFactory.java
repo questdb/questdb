@@ -78,8 +78,7 @@ public class YearFunctionFactory implements FunctionFactory, MonotonicTimestampF
 
     @Override
     public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
-        range.of(Numbers.LONG_NULL + 1, Long.MAX_VALUE);
-        return true;
+        return YearFunction.mapRange(range);
     }
 
     @Override
@@ -172,6 +171,15 @@ public class YearFunctionFactory implements FunctionFactory, MonotonicTimestampF
             }
             io.of(lo, hi);
             return EXACT;
+        }
+
+        /**
+         * The {@code mapTimestampRange()} of a call that returns the year of its timestamp argument: the year keeps
+         * the order of every timestamp, and its values other than NULL span the whole range.
+         */
+        static boolean mapRange(Interval range) {
+            range.of(Numbers.LONG_NULL + 1, Long.MAX_VALUE);
+            return true;
         }
     }
 }

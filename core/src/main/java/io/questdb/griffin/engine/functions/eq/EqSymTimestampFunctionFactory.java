@@ -35,11 +35,11 @@ import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
-import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.BitSet;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
@@ -61,7 +61,7 @@ import org.jetbrains.annotations.Nullable;
  * to a symbol, its epoch number in its own unit, equals it again, and equals the operand value it spells exactly: an
  * instant between two values of the operand's precision equals none of them.
  */
-public class EqSymTimestampFunctionFactory implements FunctionFactory {
+public class EqSymTimestampFunctionFactory implements EqualityFunctionFactory {
 
     public static final int BITSET_OPTIMISATION_THRESHOLD = 1048576;
     private static final FiberLocal<ComparedInstant> TL_INSTANT = new FiberLocal<>(ComparedInstant::new);
@@ -99,6 +99,11 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
         return null;
     }
 
+    @Override
+    public short getComparedType() {
+        return ColumnType.TIMESTAMP;
+    }
+
     /**
      * The factory whose functions read a symbol that spells no timestamp as NULL, which an EXPIRE ROWS policy binds,
      * see {@link FunctionFactory#getPolicyVariant}. It reads any other symbol as this factory's functions do.
@@ -106,14 +111,6 @@ public class EqSymTimestampFunctionFactory implements FunctionFactory {
     @Override
     public FunctionFactory getPolicyVariant() {
         return isLenient ? this : new EqSymTimestampFunctionFactory(true);
-    }
-
-    /**
-     * Both arguments read as TIMESTAMP, text that parses to NULL included: NULL equals NULL and no other value.
-     */
-    @Override
-    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.equalityAs(args, argValues, ColumnType.TIMESTAMP);
     }
 
     @Override

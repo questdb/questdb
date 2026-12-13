@@ -30,11 +30,11 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -50,7 +50,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class EqLong256StrFunctionFactory implements FunctionFactory {
+public class EqLong256StrFunctionFactory implements EqualityFunctionFactory {
     private static final FiberLocal<Long256ConstDecoder> DECODER = new FiberLocal<>(Long256ConstDecoder::new);
 
     @Override
@@ -75,6 +75,11 @@ public class EqLong256StrFunctionFactory implements FunctionFactory {
             return null;
         }
         throw SqlException.$(argPositions.getQuick(1), "STRING constant expected");
+    }
+
+    @Override
+    public short getComparedType() {
+        return ColumnType.LONG256;
     }
 
     @Override

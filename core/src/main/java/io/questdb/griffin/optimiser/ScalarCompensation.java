@@ -78,7 +78,6 @@ import static io.questdb.griffin.optimiser.DecorrelationContext.pairIndex;
 final class ScalarCompensation implements Mutable {
     private static final String CARRIER_PREFIX = "__qdb_count_carrier__";
     private static final String NEGATIVE_LIMIT_OVER_NON_CONSTANT = "negative LIMIT with a non-constant upper bound is not supported in a correlated lateral sub-query";
-    private static final ExpressionVisitor UNSTABLE_NODES = expression -> LogicalPlans.isStableWithinExecution(expression) ? TreeWalk.CONTINUE : TreeWalk.STOP;
     private final IntList compensatedIds = new IntList();
     private final ObjList<CharSequence> compensatedNames = new ObjList<>();
     private final ObjList<ProjectPlan> compensatedScalars = new ObjList<>();
@@ -237,13 +236,13 @@ final class ScalarCompensation implements Mutable {
 
     /**
      * True when an expression of the projection, a hidden one included, may yield another value at each evaluation,
-     * see {@link #isUnstable}. Its callers restore none of the projection's values over the join when one does,
-     * which is correct for any projection, so they need not tell the visible columns apart.
+     * see {@link LogicalPlans#isUnstableWithinExecution}. Its callers restore none of the projection's values over the
+     * join when one does, which is correct for any projection, so they need not tell the visible columns apart.
      */
     private static boolean hasUnstableExpression(ProjectPlan project) {
         final ObjList<BoundExpression> expressions = project.getExpressions();
         for (int i = 0, n = expressions.size(); i < n; i++) {
-            if (isUnstable(expressions.getQuick(i))) {
+            if (LogicalPlans.isUnstableWithinExecution(expressions.getQuick(i))) {
                 return true;
             }
         }
@@ -281,15 +280,6 @@ final class ScalarCompensation implements Mutable {
      */
     private static boolean isOrderedAtExecution(BoundExpression lo, BoundExpression hi) {
         return !(lo instanceof ConstantExpression first) || !(hi instanceof ConstantExpression) && LogicalPlans.limitValue(first) > 0;
-    }
-
-    /**
-     * True when two evaluations of the expression within one execution may yield two values: a call under it is random
-     * or non-deterministic and not a runtime constant, as its factory declares, see
-     * {@link io.questdb.griffin.FunctionFactory#isStableWithinExecution}.
-     */
-    private static boolean isUnstable(BoundExpression expression) {
-        return expression != null && !expression.walk(UNSTABLE_NODES);
     }
 
     private static boolean keepsEveryCountConjunct(BoundExpression predicate, ProjectPlan scalar) {
@@ -440,9 +430,7 @@ final class ScalarCompensation implements Mutable {
                 }
             }
             if (replacement != null) {
-                final BoundExpression substituted = context.getRewriter().substituteColumn(value, columnId, replacement);
-                context.getRewriter().checkDepth(value, substituted);
-                value = substituted;
+                value = context.getRewriter().substituteColumnChecked(value, columnId, replacement);
             }
         }
         tmpColumnIds.setPos(columnBase);
@@ -953,10 +941,7 @@ final class ScalarCompensation implements Mutable {
         }
         final ObjList<BoundExpression> expressions = project.getExpressions();
         for (int i = 0, n = expressions.size(); i < n; i++) {
-            final BoundExpression expression = expressions.getQuick(i);
-            final BoundExpression substituted = context.getRewriter().substituteColumns(expression, compensatedIds, compensations);
-            context.getRewriter().checkDepth(expression, substituted);
-            expressions.setQuick(i, substituted);
+            expressions.setQuick(i, context.getRewriter().substituteColumnsChecked(expressions.getQuick(i), compensatedIds, compensations));
         }
         return endCompensation(project, substitution);
     }
@@ -989,10 +974,7 @@ final class ScalarCompensation implements Mutable {
                 if (empty != null) {
                     final ObjList<BoundExpression> expressions = consumer.getExpressions();
                     for (int k = 0, e = expressions.size(); k < e; k++) {
-                        final BoundExpression expression = expressions.getQuick(k);
-                        final BoundExpression substituted = context.getRewriter().substituteColumn(expression, output.getColumnId(i), empty);
-                        context.getRewriter().checkDepth(expression, substituted);
-                        expressions.setQuick(k, substituted);
+                        expressions.setQuick(k, context.getRewriter().substituteColumnChecked(expressions.getQuick(k), output.getColumnId(i), empty));
                     }
                 }
             }
@@ -1028,9 +1010,7 @@ final class ScalarCompensation implements Mutable {
         if (on != null) {
             BoundExpression condition = on;
             for (int i = start, n = compensatedIds.size(); i < n; i++) {
-                final BoundExpression substituted = context.getRewriter().substituteColumn(condition, compensatedIds.getQuick(i), compensations.getQuick(i));
-                context.getRewriter().checkDepth(condition, substituted);
-                condition = substituted;
+                condition = context.getRewriter().substituteColumnChecked(condition, compensatedIds.getQuick(i), compensations.getQuick(i));
             }
             for (int i = start, n = compensations.size(); i < n; i++) {
                 compensations.setQuick(i, guarded(condition, compensations.getQuick(i), input, step.getPosition()));
@@ -1208,17 +1188,19 @@ final class ScalarCompensation implements Mutable {
 
     /**
      * True when restoring the values of the step's scalar body over the join, see {@link #compensateStep}, would
-     * evaluate an expression that may yield another value at each evaluation, see {@link #isUnstable}, more than once
-     * per row: the projection over the join recomputes each visible column of the body's top projection, which this
-     * checks with its hidden columns, see {@link #hasUnstableExpression}, and a LEFT step
-     * guards each restored value with its ON condition and the bounds of the body's LIMIT. The body then restores its
-     * own values, see {@link #compensateBlock}, which the step and its consumers read as columns.
+     * evaluate an expression that may yield another value at each evaluation, see
+     * {@link LogicalPlans#isUnstableWithinExecution}, more than once per row: the projection over the join recomputes
+     * each visible column of the body's top projection, which this checks with its hidden columns, see
+     * {@link #hasUnstableExpression}, and a LEFT step guards each restored value with its ON condition and the bounds
+     * of the body's LIMIT. The body then restores its own values, see {@link #compensateBlock}, which the step and its
+     * consumers read as columns.
      */
     boolean isRestoredUnstably(JoinInput step) {
         final LogicalPlan body = step.getInput();
         final LimitPlan limit = body instanceof LimitPlan l ? l : null;
-        if (step.getJoinType() == JoinKind.LEFT_OUTER && (isUnstable(step.getOnResidual())
-                || limit != null && (isUnstable(limit.getLo()) || isUnstable(limit.getHi())))) {
+        if (step.getJoinType() == JoinKind.LEFT_OUTER && (LogicalPlans.isUnstableWithinExecution(step.getOnResidual())
+                || limit != null && (LogicalPlans.isUnstableWithinExecution(limit.getLo())
+                || LogicalPlans.isUnstableWithinExecution(limit.getHi())))) {
             return true;
         }
         final ProjectPlan project = topProjection(limit != null ? limit.getChild() : body);

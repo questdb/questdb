@@ -53,11 +53,10 @@ public final class Nanos {
     public static final long SECOND_NANOS = 1_000_000_000L;
     public static final long WEEK_NANOS = 7 * DAY_NANOS;
     public static final long YEAR_NANOS_NONLEAP = 365 * DAY_NANOS;
-    private static final int DAYS_0000_TO_1970 = 719527;
     private static final long YEAR_NANOS_LEAP = 366 * DAY_NANOS;
     public static final int EPOCH_YEAR_0 = getYear(0);
-    // the year of the smallest non-NULL value, whose start lies below the long range
     private static final int MAX_YEAR = getYear(Long.MAX_VALUE);
+    // the year of the smallest non-NULL value, whose start lies below the long range
     private static final int MIN_YEAR = getYear(Long.MIN_VALUE + 1);
     private static final long MIN_YEAR_END = yearNanos(MIN_YEAR + 1, CommonUtils.isLeapYear(MIN_YEAR + 1));
     // the Monday before the epoch, where the week grid starts
@@ -205,7 +204,7 @@ public final class Nanos {
         final int y = getYear(nanos);
         final boolean l = CommonUtils.isLeapYear(y);
         final long position = yearPosition(nanos, y, l);
-        final int m = monthOfYearPosition(position, l);
+        final int m = CommonUtils.monthOfYearPosition(position / MILLI_NANOS, l);
         return CommonUtils.ceilWithStep(nanos, (m < 12 ? monthOfYearNanos(m + 1, l) : yearLength(l)) - position);
     }
 
@@ -256,14 +255,14 @@ public final class Nanos {
         return CommonUtils.floorToGrid(nanos, stride * DAY_NANOS);
     }
 
-    public static long floorDD(long nanos, int stride, long offset) {
-        if (offset == 0) {
+    public static long floorDD(long nanos, int stride, long origin) {
+        if (origin == Numbers.LONG_NULL) {
             return floorDD(nanos, stride);
         }
-        if (nanos < offset) {
-            return offset;
+        if (nanos < origin) {
+            return origin;
         }
-        return CommonUtils.floorToGrid(nanos, stride * DAY_NANOS, offset);
+        return CommonUtils.floorToGrid(nanos, stride * DAY_NANOS, origin);
     }
 
     /**
@@ -300,14 +299,14 @@ public final class Nanos {
         return CommonUtils.floorToGrid(nanos, stride * HOUR_NANOS);
     }
 
-    public static long floorHH(long nanos, int stride, long offset) {
-        if (offset == 0) {
+    public static long floorHH(long nanos, int stride, long origin) {
+        if (origin == Numbers.LONG_NULL) {
             return floorHH(nanos, stride);
         }
-        if (nanos < offset) {
-            return offset;
+        if (nanos < origin) {
+            return origin;
         }
-        return CommonUtils.floorToGrid(nanos, stride * HOUR_NANOS, offset);
+        return CommonUtils.floorToGrid(nanos, stride * HOUR_NANOS, origin);
     }
 
     public static long floorMC(long nanos) {
@@ -325,14 +324,14 @@ public final class Nanos {
         return CommonUtils.floorToGrid(nanos, stride * MICRO_NANOS);
     }
 
-    public static long floorMC(long nanos, int stride, long offset) {
-        if (offset == 0) {
+    public static long floorMC(long nanos, int stride, long origin) {
+        if (origin == Numbers.LONG_NULL) {
             return floorMC(nanos, stride);
         }
-        if (nanos < offset) {
-            return offset;
+        if (nanos < origin) {
+            return origin;
         }
-        return CommonUtils.floorToGrid(nanos, stride * MICRO_NANOS, offset);
+        return CommonUtils.floorToGrid(nanos, stride * MICRO_NANOS, origin);
     }
 
     public static long floorMI(long nanos) {
@@ -343,82 +342,82 @@ public final class Nanos {
         return CommonUtils.floorToGrid(nanos, stride * MINUTE_NANOS);
     }
 
-    public static long floorMI(long nanos, int stride, long offset) {
-        if (offset == 0) {
+    public static long floorMI(long nanos, int stride, long origin) {
+        if (origin == Numbers.LONG_NULL) {
             return floorMI(nanos, stride);
         }
-        if (nanos < offset) {
-            return offset;
+        if (nanos < origin) {
+            return origin;
         }
-        return CommonUtils.floorToGrid(nanos, stride * MINUTE_NANOS, offset);
+        return CommonUtils.floorToGrid(nanos, stride * MINUTE_NANOS, origin);
     }
 
     public static long floorMM(long nanos) {
         final int y = getYear(nanos);
         final boolean l = CommonUtils.isLeapYear(y);
         final long position = yearPosition(nanos, y, l);
-        return CommonUtils.floorWithRemainder(nanos, position - monthOfYearNanos(monthOfYearPosition(position, l), l));
+        return CommonUtils.floorWithRemainder(nanos, position - monthOfYearNanos(CommonUtils.monthOfYearPosition(position / MILLI_NANOS, l), l));
     }
 
     @SuppressWarnings("unused")
-    public static long floorMM(long nanos, long offset) {
-        return floorMM(nanos, 1, offset);
+    public static long floorMM(long nanos, long origin) {
+        return floorMM(nanos, 1, origin);
     }
 
-    public static long floorMM(long nanos, int stride, long offset) {
-        if (offset == 0) {
+    public static long floorMM(long nanos, int stride, long origin) {
+        if (origin == Numbers.LONG_NULL) {
             return floorMM(nanos, stride);
         }
-        if (nanos < offset) {
-            return offset;
+        if (nanos < origin) {
+            return origin;
         }
-        // Splits the offset into calendar fields once and counts calendar months from the offset to the value.
+        // Splits the origin into calendar fields once and counts calendar months from the origin to the value.
         // The candidate bucket in the value's month starts after the value when the value lies earlier in its
         // month, and the value then belongs to the previous bucket. Like addMonths(), this method and
-        // monthBucketStart() clamp the offset's day to the last day of shorter months. getMonthsBetween() lacks
-        // that clamping, so it can't be used here: for the offset 1969-12-31T23:00, it puts 2024-04-30T23:45
+        // monthBucketStart() clamp the origin's day to the last day of shorter months. getMonthsBetween() lacks
+        // that clamping, so it can't be used here: for the origin 1969-12-31T23:00, it puts 2024-04-30T23:45
         // before the bucket starting at 2024-04-30T23:00 (#7798). For the value's own month, the check compares
         // positions within the month, so it never builds a bucket start after the value, which could overflow.
-        final int offsetYear = getYear(offset);
-        final boolean isOffsetLeap = CommonUtils.isLeapYear(offsetYear);
-        final long offsetPosition = yearPosition(offset, offsetYear, isOffsetLeap);
-        final int offsetMonth = monthOfYearPosition(offsetPosition, isOffsetLeap);
+        final int originYear = getYear(origin);
+        final boolean isOriginLeap = CommonUtils.isLeapYear(originYear);
+        final long originPosition = yearPosition(origin, originYear, isOriginLeap);
+        final int originMonth = CommonUtils.monthOfYearPosition(originPosition / MILLI_NANOS, isOriginLeap);
         // inlined getDayOfMonth(): the call measured slower in the TIMESTAMP_NS month floor benchmark
-        final int offsetDay = (int) ((offsetPosition - monthOfYearNanos(offsetMonth, isOffsetLeap)) / DAY_NANOS) + 1;
-        final long offsetTime = getTimeNanos(offset);
+        final int originDay = (int) ((originPosition - monthOfYearNanos(originMonth, isOriginLeap)) / DAY_NANOS) + 1;
+        final long originTime = getTimeNanos(origin);
         final int year = getYear(nanos);
         final boolean isLeap = CommonUtils.isLeapYear(year);
         final long position = yearPosition(nanos, year, isLeap);
-        final int month = monthOfYearPosition(position, isLeap);
-        final long months = 12L * (year - offsetYear) + month - offsetMonth;
+        final int month = CommonUtils.monthOfYearPosition(position / MILLI_NANOS, isLeap);
+        final long months = 12L * (year - originYear) + month - originMonth;
         final long monthsPastBucket = months % stride;
         final long monthsToAdd = months - monthsPastBucket;
         if (monthsToAdd == 0) {
-            return offset;
+            return origin;
         }
         if (monthsPastBucket == 0) {
             final long monthPosition = position - monthOfYearNanos(month, isLeap);
-            final long bucketInMonth = (Math.min(offsetDay, CommonUtils.getDaysPerMonth(month, isLeap)) - 1)
-                    * DAY_NANOS + offsetTime;
+            final long bucketInMonth = (Math.min(originDay, CommonUtils.getDaysPerMonth(month, isLeap)) - 1)
+                    * DAY_NANOS + originTime;
             if (bucketInMonth <= monthPosition) {
                 return nanos - (monthPosition - bucketInMonth);
             }
         } else {
-            final long bucketStart = monthBucketStart(year, month - monthsPastBucket, offsetDay, offsetTime);
+            final long bucketStart = monthBucketStart(year, month - monthsPastBucket, originDay, originTime);
             if (bucketStart <= nanos) {
                 return bucketStart;
             }
         }
         if (monthsToAdd == stride) {
-            return offset;
+            return origin;
         }
-        return monthBucketStart(year, month - monthsPastBucket - stride, offsetDay, offsetTime);
+        return monthBucketStart(year, month - monthsPastBucket - stride, originDay, originTime);
     }
 
     public static long floorMM(long nanos, int stride) {
         final int y0 = getYear(nanos);
         final boolean l0 = CommonUtils.isLeapYear(y0);
-        final int m0 = monthOfYearPosition(yearPosition(nanos, y0, l0), l0);
+        final int m0 = CommonUtils.monthOfYearPosition(yearPosition(nanos, y0, l0) / MILLI_NANOS, l0);
         final long mdiff = 12L * (y0 - EPOCH_YEAR_0) + (m0 - 1);
 
         final long m = Math.floorDiv(mdiff, stride) * stride;
@@ -434,14 +433,14 @@ public final class Nanos {
         return CommonUtils.floorToGrid(nanos, stride * MILLI_NANOS);
     }
 
-    public static long floorMS(long nanos, int stride, long offset) {
-        if (offset == 0) {
+    public static long floorMS(long nanos, int stride, long origin) {
+        if (origin == Numbers.LONG_NULL) {
             return floorMS(nanos, stride);
         }
-        if (nanos < offset) {
-            return offset;
+        if (nanos < origin) {
+            return origin;
         }
-        return CommonUtils.floorToGrid(nanos, stride * MILLI_NANOS, offset);
+        return CommonUtils.floorToGrid(nanos, stride * MILLI_NANOS, origin);
     }
 
     /**
@@ -465,14 +464,14 @@ public final class Nanos {
         return CommonUtils.floorToGrid(nanos, stride);
     }
 
-    public static long floorNS(long nanos, int stride, long offset) {
-        if (offset == 0) {
+    public static long floorNS(long nanos, int stride, long origin) {
+        if (origin == Numbers.LONG_NULL) {
             return floorNS(nanos, stride);
         }
-        if (nanos < offset) {
-            return offset;
+        if (nanos < origin) {
+            return origin;
         }
-        return CommonUtils.floorToGrid(nanos, stride, offset);
+        return CommonUtils.floorToGrid(nanos, stride, origin);
     }
 
     /**
@@ -488,7 +487,7 @@ public final class Nanos {
         final int y = getYear(nanos);
         final boolean l = CommonUtils.isLeapYear(y);
         final long position = yearPosition(nanos, y, l);
-        final int quarterMonth = 3 * ((monthOfYearPosition(position, l) - 1) / 3) + 1;
+        final int quarterMonth = 3 * ((CommonUtils.monthOfYearPosition(position / MILLI_NANOS, l) - 1) / 3) + 1;
         return CommonUtils.floorWithRemainder(nanos, position - monthOfYearNanos(quarterMonth, l));
     }
 
@@ -500,14 +499,14 @@ public final class Nanos {
         return CommonUtils.floorToGrid(nanos, stride * SECOND_NANOS);
     }
 
-    public static long floorSS(long nanos, int stride, long offset) {
-        if (offset == 0) {
+    public static long floorSS(long nanos, int stride, long origin) {
+        if (origin == Numbers.LONG_NULL) {
             return floorSS(nanos, stride);
         }
-        if (nanos < offset) {
-            return offset;
+        if (nanos < origin) {
+            return origin;
         }
-        return CommonUtils.floorToGrid(nanos, stride * SECOND_NANOS, offset);
+        return CommonUtils.floorToGrid(nanos, stride * SECOND_NANOS, origin);
     }
 
     public static long floorWW(long nanos) {
@@ -518,14 +517,14 @@ public final class Nanos {
         return CommonUtils.floorToGrid(nanos, stride * WEEK_NANOS, WEEK_ORIGIN);
     }
 
-    public static long floorWW(long nanos, int stride, long offset) {
-        if (offset == 0) {
+    public static long floorWW(long nanos, int stride, long origin) {
+        if (origin == Numbers.LONG_NULL) {
             return floorWW(nanos, stride);
         }
-        if (nanos < offset) {
-            return offset;
+        if (nanos < origin) {
+            return origin;
         }
-        return CommonUtils.floorToGrid(nanos, stride * WEEK_NANOS, offset);
+        return CommonUtils.floorToGrid(nanos, stride * WEEK_NANOS, origin);
     }
 
     public static long floorYYYY(long nanos) {
@@ -538,56 +537,56 @@ public final class Nanos {
     }
 
     @SuppressWarnings("unused")
-    public static long floorYYYY(long nanos, long offset) {
-        return floorYYYY(nanos, 1, offset);
+    public static long floorYYYY(long nanos, long origin) {
+        return floorYYYY(nanos, 1, origin);
     }
 
-    public static long floorYYYY(long nanos, int stride, long offset) {
-        if (offset == 0) {
+    public static long floorYYYY(long nanos, int stride, long origin) {
+        if (origin == Numbers.LONG_NULL) {
             return floorYYYY(nanos, stride);
         }
-        if (nanos < offset) {
-            return offset;
+        if (nanos < origin) {
+            return origin;
         }
         // Counts calendar years, as floorMM() counts months. Like addYears(), this method and yearBucketStart()
-        // clamp a Feb 29 offset to Feb 28 in non-leap years. getYearsBetween() lacks that clamping, so it can't be
+        // clamp a Feb 29 origin to Feb 28 in non-leap years. getYearsBetween() lacks that clamping, so it can't be
         // used here: it puts a value on Feb 28 after the clamped bucket start into the previous bucket. For the
         // value's own year, the check compares positions within the year, so it never builds a bucket start after
         // the value.
-        final int offsetYear = getYear(offset);
-        final boolean isOffsetLeap = CommonUtils.isLeapYear(offsetYear);
-        final long offsetPosition = yearPosition(offset, offsetYear, isOffsetLeap);
-        final int offsetMonth = monthOfYearPosition(offsetPosition, isOffsetLeap);
+        final int originYear = getYear(origin);
+        final boolean isOriginLeap = CommonUtils.isLeapYear(originYear);
+        final long originPosition = yearPosition(origin, originYear, isOriginLeap);
+        final int originMonth = CommonUtils.monthOfYearPosition(originPosition / MILLI_NANOS, isOriginLeap);
         // inlined getDayOfMonth(), as in floorMM(long, int, long), where the call measured slower in the
         // TIMESTAMP_NS month floor benchmark
-        final int offsetDay = (int) ((offsetPosition - monthOfYearNanos(offsetMonth, isOffsetLeap)) / DAY_NANOS) + 1;
-        final long offsetTime = getTimeNanos(offset);
+        final int originDay = (int) ((originPosition - monthOfYearNanos(originMonth, isOriginLeap)) / DAY_NANOS) + 1;
+        final long originTime = getTimeNanos(origin);
         final int year = getYear(nanos);
-        final int years = year - offsetYear;
+        final int years = year - originYear;
         final int yearsPastBucket = years % stride;
         final int yearsToAdd = years - yearsPastBucket;
         if (yearsToAdd == 0) {
-            return offset;
+            return origin;
         }
         if (yearsPastBucket == 0) {
             final boolean isLeap = CommonUtils.isLeapYear(year);
             final long position = yearPosition(nanos, year, isLeap);
-            final long bucketInYear = monthOfYearNanos(offsetMonth, isLeap)
-                    + (Math.min(offsetDay, CommonUtils.getDaysPerMonth(offsetMonth, isLeap)) - 1) * DAY_NANOS
-                    + offsetTime;
+            final long bucketInYear = monthOfYearNanos(originMonth, isLeap)
+                    + (Math.min(originDay, CommonUtils.getDaysPerMonth(originMonth, isLeap)) - 1) * DAY_NANOS
+                    + originTime;
             if (bucketInYear <= position) {
                 return nanos - (position - bucketInYear);
             }
         } else {
-            final long bucketStart = yearBucketStart(year - yearsPastBucket, offsetMonth, offsetDay, offsetTime);
+            final long bucketStart = yearBucketStart(year - yearsPastBucket, originMonth, originDay, originTime);
             if (bucketStart <= nanos) {
                 return bucketStart;
             }
         }
         if (yearsToAdd == stride) {
-            return offset;
+            return origin;
         }
-        return yearBucketStart(year - yearsPastBucket - stride, offsetMonth, offsetDay, offsetTime);
+        return yearBucketStart(year - yearsPastBucket - stride, originMonth, originDay, originTime);
     }
 
     public static int getCentury(long nanos) {
@@ -714,7 +713,7 @@ public final class Nanos {
      */
     // TODO: reuse complex code
     public static int getMonthOfYear(long nanos, int year, boolean leap) {
-        return monthOfYearPosition(yearPosition(nanos, year, leap), leap);
+        return CommonUtils.monthOfYearPosition(yearPosition(nanos, year, leap) / MILLI_NANOS, leap);
     }
 
     public static long getMonthsBetween(long nanosA, long nanosB) {
@@ -1139,12 +1138,27 @@ public final class Nanos {
     }
 
     public static long yearNanos(int year, boolean leap) {
-        final long days = yearDays(year, leap);
+        final long days = CommonUtils.yearDays(year, leap);
         final long nanos = days * DAY_NANOS;
         if (days < 0 & nanos > 0) {
             return Long.MIN_VALUE;
         }
         return nanos;
+    }
+
+    /**
+     * Returns the position of the value from the start of {@code year}, which must be its year or a neighbouring one.
+     * The start of the first year of the range lies below the long range, so there the position counts back from
+     * the end of the year.
+     */
+    public static long yearPosition(long nanos, int year, boolean leap) {
+        return year != MIN_YEAR ? nanos - yearNanos(year, leap) : nanos - MIN_YEAR_END + yearLength(leap);
+    }
+
+    // Returns the start of the year for the toNanos() family. The start of the first year of the range lies below the
+    // long range, so it wraps, and the sum with an offset that lands in the range wraps back to the exact value.
+    private static long calendarYearStart(int year, boolean leap) {
+        return year != MIN_YEAR ? yearNanos(year, leap) : wrappedYearStart(year, leap);
     }
 
     private static long getRemainderNanos(long nanos, long interval) {
@@ -1167,25 +1181,6 @@ public final class Nanos {
         return yearBucketStart(bucketYear, (int) Math.floorMod(monthIndex, 12) + 1, day, time);
     }
 
-    private static int monthOfYearPosition(long position, boolean leap) {
-        final int i = (int) ((position / MILLI_NANOS) >> 10);
-        return leap
-                ? ((i < 182 * 84375)
-                   ? ((i < 91 * 84375)
-                      ? ((i < 31 * 84375) ? 1 : (i < 60 * 84375) ? 2 : 3)
-                      : ((i < 121 * 84375) ? 4 : (i < 152 * 84375) ? 5 : 6))
-                   : ((i < 274 * 84375)
-                      ? ((i < 213 * 84375) ? 7 : (i < 244 * 84375) ? 8 : 9)
-                      : ((i < 305 * 84375) ? 10 : (i < 335 * 84375) ? 11 : 12)))
-                : ((i < 181 * 84375)
-                   ? ((i < 90 * 84375)
-                      ? ((i < 31 * 84375) ? 1 : (i < 59 * 84375) ? 2 : 3)
-                      : ((i < 120 * 84375) ? 4 : (i < 151 * 84375) ? 5 : 6))
-                   : ((i < 273 * 84375)
-                      ? ((i < 212 * 84375) ? 7 : (i < 243 * 84375) ? 8 : 9)
-                      : ((i < 304 * 84375) ? 10 : (i < 334 * 84375) ? 11 : 12)));
-    }
-
     // Returns the start of the month, or NULL when it lies below the smallest non-NULL value.
     private static long monthStart(int year, boolean leap, int month) {
         if (year > MIN_YEAR) {
@@ -1195,6 +1190,11 @@ public final class Nanos {
             return Numbers.LONG_NULL;
         }
         return CommonUtils.floorWithRemainder(MIN_YEAR_END, yearLength(leap) - monthOfYearNanos(month, leap));
+    }
+
+    // Returns the start of the year, wrapped when it lies outside the long range.
+    private static long wrappedYearStart(int year, boolean leap) {
+        return CommonUtils.yearDays(year, leap) * DAY_NANOS;
     }
 
     // Returns the start of the bucket in the given year, with the day clamped to the length of the month. The
@@ -1211,42 +1211,7 @@ public final class Nanos {
         return leap ? YEAR_NANOS_LEAP : YEAR_NANOS_NONLEAP;
     }
 
-    /**
-     * Returns the position of the value from the start of {@code year}, which must be its year or a neighbouring one.
-     * The start of the first year of the range lies below the long range, so there the position counts back from
-     * the end of the year.
-     */
-    public static long yearPosition(long nanos, int year, boolean leap) {
-        return year != MIN_YEAR ? nanos - yearNanos(year, leap) : nanos - MIN_YEAR_END + yearLength(leap);
-    }
-
     private static long yearStart(int year) {
         return monthStart(year, CommonUtils.isLeapYear(year), 1);
-    }
-
-    // Returns the start of the year for the toNanos() family. The start of the first year of the range lies below the
-    // long range, so it wraps, and the sum with an offset that lands in the range wraps back to the exact value.
-    private static long calendarYearStart(int year, boolean leap) {
-        return year != MIN_YEAR ? yearNanos(year, leap) : wrappedYearStart(year, leap);
-    }
-
-    // Returns the start of the year, wrapped when it lies outside the long range.
-    private static long wrappedYearStart(int year, boolean leap) {
-        return yearDays(year, leap) * DAY_NANOS;
-    }
-
-    // Returns the count of days from 1970-01-01 to the start of the year.
-    private static long yearDays(int year, boolean leap) {
-        int leapYears = year / 100;
-        if (year < 0) {
-            leapYears = ((year + 3) >> 2) - leapYears + ((leapYears + 3) >> 2) - 1;
-        } else {
-            leapYears = (year >> 2) - leapYears + (leapYears >> 2);
-            if (leap) {
-                leapYears--;
-            }
-        }
-
-        return year * 365L + (leapYears - DAYS_0000_TO_1970);
     }
 }

@@ -23,12 +23,15 @@
  ******************************************************************************/
 
 
-package io.questdb.griffin;
+package io.questdb.griffin.codegen;
 
 import io.questdb.ParanoiaState;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.FunctionInstantiator;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.table.PushdownFilterExtractor.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.PushdownFilterExtractor;
@@ -44,7 +47,9 @@ import org.jetbrains.annotations.Nullable;
  * Builds the Parquet row-group pushdown conditions operator planning records in a {@link ParquetPushdown}: instantiates
  * their values and names their columns in the source the conditions prune.
  */
-public final class ParquetPushdownExtractor {
+final class PushdownFilterConditionBuilder {
+    private PushdownFilterConditionBuilder() {
+    }
 
     /**
      * Returns the conditions the caller owns, or null when none survives instantiation: a DECIMAL constant that does not
@@ -52,7 +57,7 @@ public final class ParquetPushdownExtractor {
      *
      * @param sourceIndexes maps input positions to {@code source} positions; null when they coincide
      */
-    public @Nullable ObjList<PushdownFilterCondition> build(
+    static @Nullable ObjList<PushdownFilterCondition> build(
             ParquetPushdown pushdown,
             OutputSchema input,
             RecordMetadata metadata,
@@ -128,22 +133,21 @@ public final class ParquetPushdownExtractor {
             return false;
         }
         final int columnType = condition.getColumnType();
-        if (ColumnType.isDecimal(columnType) && ColumnType.isDecimal(function.getType())) {
-            final int type = function.getType();
-            final boolean isSameStorage = ColumnType.tagOf(columnType) == ColumnType.tagOf(type)
-                    && ColumnType.getDecimalScale(columnType) == ColumnType.getDecimalScale(type);
-            final Function rescaled;
-            if (isSameStorage) {
-                rescaled = function;
-            } else if (function.isConstant()) {
-                try {
-                    rescaled = PushdownFilterExtractor.rescaleDecimalForPushdown(function, columnType, executionContext);
-                } catch (Throwable th) {
-                    Misc.free(function, th);
-                    throw th;
+        final int type = function.getType();
+        if (ColumnType.isDecimal(columnType) && ColumnType.isDecimal(type) && !PushdownFilterExtractor.isSameDecimalStorage(columnType, type)) {
+            if (!function.isConstant()) {
+                condition.addValueFunction(function);
+                if (ParanoiaState.PLAN_PARANOIA_MODE) {
+                    throw new AssertionError("planned pushdown DECIMAL value of another storage is not a constant");
                 }
-            } else {
-                rescaled = null;
+                return false;
+            }
+            final Function rescaled;
+            try {
+                rescaled = PushdownFilterExtractor.rescaleDecimalForPushdown(function, columnType, executionContext);
+            } catch (Throwable th) {
+                Misc.free(function, th);
+                throw th;
             }
             if (rescaled == null) {
                 condition.addValueFunction(function);

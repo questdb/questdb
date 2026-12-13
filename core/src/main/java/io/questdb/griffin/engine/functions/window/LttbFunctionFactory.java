@@ -159,7 +159,7 @@ public class LttbFunctionFactory extends AbstractWindowFunctionFactory {
             throw SqlException.$(position, "lttb() does not support framing; remove ROWS/RANGE clause");
         }
 
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             throw SqlException.$(position, "lttb() does not support PARTITION BY");
         }
 

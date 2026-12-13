@@ -24,9 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
-import io.questdb.cairo.ColumnType;
 import io.questdb.std.Chars;
-import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
@@ -49,20 +47,6 @@ public final class JoinKey implements Mutable {
     private boolean isSymbolKeyTranslated;
 
     /**
-     * Whether each key records the translation {@link #symbolKeyTranslations} derives, see
-     * {@link #isSymbolKeyTranslated}; {@code translations} is a scratch list.
-     */
-    public static boolean areSymbolKeyTranslationsPlanned(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, IntList translations) {
-        symbolKeyTranslations(keys, master, slave, translations);
-        for (int k = 0, n = keys.size(); k < n; k++) {
-            if (keys.getQuick(k).isSymbolKeyTranslated != (translations.getQuick(k) == 1)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
      * The number of keys the join looks up, see {@link #getLookupKeyIndex}.
      */
     public static int lookupKeyCount(ObjList<JoinKey> keys) {
@@ -73,79 +57,6 @@ public final class JoinKey implements Mutable {
             }
         }
         return count;
-    }
-
-    /**
-     * Records on each key whether the join compares it by translated symbol key, see {@link #isSymbolKeyTranslated};
-     * {@code translations} is a scratch list.
-     */
-    public static void planSymbolKeyTranslations(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, IntList translations) {
-        symbolKeyTranslations(keys, master, slave, translations);
-        for (int k = 0, n = keys.size(); k < n; k++) {
-            keys.getQuick(k).isSymbolKeyTranslated = translations.getQuick(k) == 1;
-        }
-    }
-
-    /**
-     * Derives into {@code translations}, 1 at the position of each key the join compares by translated symbol key and
-     * 0 elsewhere, which keys the key sinks write as INT symbol keys, as the generator lays the keys out: of the keys the
-     * join looks up, see {@link #getLookupKeyIndex}, each that pairs two SYMBOL columns with static symbol tables in
-     * {@code master} and {@code slave}, compared by value, see {@link Mapping#VALUE}, translates, unless a column pairs
-     * with two different partners, since a translation maps one column onto one partner, or the key shares a column
-     * with a key that does not translate, since the sinks write each column one way. The generator writes a key that
-     * shares a column with a VARCHAR key as VARCHAR and a key whose columns share a symbol table as text when it shares
-     * a column with a key written as text: either key shares a column with a key that does not translate, so the rule
-     * needs no such alignment.
-     */
-    private static void symbolKeyTranslations(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, IntList translations) {
-        final int n = keys.size();
-        translations.setAll(n, 0);
-        for (int k = 0; k < n; k++) {
-            final JoinKey key = keys.getQuick(k);
-            if (key.lookupKeyIndex == -1 && key.mapping != Mapping.SHARED_SYMBOL_TABLE) {
-                final int masterIndex = master.getColumnIndexById(key.masterColumnId);
-                final int slaveIndex = slave.getColumnIndexById(key.slaveColumnId);
-                if (master.getColumnType(masterIndex) == ColumnType.SYMBOL && slave.getColumnType(slaveIndex) == ColumnType.SYMBOL
-                        && master.isSymbolTableStatic(masterIndex) && slave.isSymbolTableStatic(slaveIndex)) {
-                    translations.setQuick(k, 1);
-                }
-            }
-        }
-        for (int k = 0; k < n; k++) {
-            if (translations.getQuick(k) == 1) {
-                final JoinKey key = keys.getQuick(k);
-                for (int j = k + 1; j < n; j++) {
-                    if (translations.getQuick(j) == 1) {
-                        final JoinKey other = keys.getQuick(j);
-                        if (other.slaveColumnId == key.slaveColumnId != (other.masterColumnId == key.masterColumnId)) {
-                            translations.setQuick(k, 0);
-                            translations.setQuick(j, 0);
-                        }
-                    }
-                }
-            }
-        }
-        boolean isChanged = true;
-        while (isChanged) {
-            isChanged = false;
-            for (int k = 0; k < n; k++) {
-                if (translations.getQuick(k) == 1) {
-                    for (int j = 0; j < n; j++) {
-                        if (translations.getQuick(j) == 0 && keys.getQuick(j).lookupKeyIndex == -1 && sharesColumn(keys, j, k)) {
-                            translations.setQuick(k, 0);
-                            isChanged = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private static boolean sharesColumn(ObjList<JoinKey> keys, int j, int k) {
-        final JoinKey a = keys.getQuick(j);
-        final JoinKey b = keys.getQuick(k);
-        return a.masterColumnId == b.masterColumnId || a.slaveColumnId == b.slaveColumnId;
     }
 
     @Override
@@ -201,7 +112,7 @@ public final class JoinKey implements Mutable {
     /**
      * Whether the join compares the key as the INT symbol keys of its two SYMBOL columns, translating the symbol keys
      * of one side into those of the other, which operator planning records for a key of a relational, ASOF, LT, SPLICE
-     * or HORIZON JOIN step, see {@link #planSymbolKeyTranslations}; the generator translates them where its factories
+     * or HORIZON JOIN step, see {@code SymbolKeyTranslationPlanning}; the generator translates them where its factories
      * write the keys by sinks.
      */
     public boolean isSymbolKeyTranslated() {

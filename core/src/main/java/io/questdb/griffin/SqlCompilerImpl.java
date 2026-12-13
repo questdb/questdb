@@ -1081,6 +1081,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return planner.getBoundFunctionCount();
     }
 
+    /**
+     * Returns the room, in values, that the optimiser keeps to evaluate predicates on the rows a join NULL-extends.
+     */
+    @TestOnly
+    public int getNullRowEvaluatorCapacity() {
+        return planner.getNullRowEvaluatorCapacity();
+    }
+
     @TestOnly
     public int getPlanColumnPoolCapacity() {
         return planner.getPlanColumnPoolCapacity();

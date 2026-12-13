@@ -121,7 +121,8 @@ public class TimestampFloorFunctionFactory implements FunctionFactory, Monotonic
         final TimestampDriver driver = ColumnType.getTimestampDriver(call.getDataType());
         final long lo = stride > 1 ? driver.getTimestampFloorWithStrideMethod(unit).floor(range.getLo(), stride)
                 : driver.getTimestampFloorMethod(unit).floor(range.getLo());
-        return MonotonicTimestampFunctionFactory.mapFloorRange(range, lo);
+        MonotonicTimestampFunctionFactory.mapFloorRange(range, lo);
+        return true;
     }
 
     @Override

@@ -42,7 +42,8 @@ import io.questdb.std.QuietCloseable;
 
 /**
  * Operation codes and condition holders for Parquet row group pruning via bloom filters,
- * min/max statistics, and null counts. {@code ParquetPushdownExtractor} extracts the conditions.
+ * min/max statistics, and null counts. {@code ParquetPushdownPlanning} derives the conditions and
+ * {@code PushdownFilterConditionBuilder} builds them.
  */
 public final class PushdownFilterExtractor {
 
@@ -61,6 +62,15 @@ public final class PushdownFilterExtractor {
     public static final int OP_LT = 1;
     // Not an op the native side knows about: it marks a condition that cannot be pushed down.
     public static final int OP_UNSUPPORTED = -1;
+
+    /**
+     * Whether a DECIMAL value of {@code valueType} has the storage tag and scale of a DECIMAL column of
+     * {@code columnType}, so the pruner reads it against the column's statistics as it is.
+     */
+    public static boolean isSameDecimalStorage(int columnType, int valueType) {
+        return ColumnType.tagOf(columnType) == ColumnType.tagOf(valueType)
+                && ColumnType.getDecimalScale(columnType) == ColumnType.getDecimalScale(valueType);
+    }
 
     /**
      * Reports whether a null predicate over this column type may drive row group pruning.
@@ -136,14 +146,11 @@ public final class PushdownFilterExtractor {
             int colType,
             SqlExecutionContext executionContext
     ) {
-        final int colTag = ColumnType.tagOf(colType);
-        final int litTag = ColumnType.tagOf(f.getType());
-        final int colScale = ColumnType.getDecimalScale(colType);
-        final int litScale = ColumnType.getDecimalScale(f.getType());
-        if (colTag == litTag && colScale == litScale) {
+        if (isSameDecimalStorage(colType, f.getType())) {
             return f;
         }
 
+        final int colScale = ColumnType.getDecimalScale(colType);
         final int colPrecision = ColumnType.getDecimalPrecision(colType);
         final Decimal256 d256 = executionContext.getDecimal256();
         final Decimal128 d128 = executionContext.getDecimal128();

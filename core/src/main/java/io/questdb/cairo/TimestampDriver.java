@@ -52,6 +52,14 @@ import java.time.temporal.ChronoUnit;
 import static io.questdb.cairo.PartitionBy.*;
 
 public interface TimestampDriver {
+    /**
+     * The unit {@link #add} takes for the floor unit {@code unit}: add() and dateadd spell microseconds {@code 'u'}
+     * where ceil and floor spell them {@code 'U'}, and share every other unit.
+     */
+    static char addUnit(char unit) {
+        return unit == 'U' ? 'u' : unit;
+    }
+
     static CairoException expectedPartitionDirNameFormatCairoException(CharSequence partitionName, int lo, int hi, int partitionBy) {
         final CairoException ee = CairoException.critical(0).put('\'');
         switch (partitionBy) {
@@ -557,31 +565,12 @@ public interface TimestampDriver {
 
     TimestampDiffMethod getTimestampDiffMethod(char type);
 
-    /**
-     * The floor of {@code unit} on the grid of an origin, where {@link Numbers#LONG_NULL} stands for no origin and
-     * floors on the calendar grid. Unlike {@link #getTimestampFloorWithOffsetMethod(char)}, it reads the epoch as an
-     * origin as well: a timestamp below an origin floors to the origin, and weeks start on the origin's weekday.
-     */
-    default TimestampFloorWithOffsetMethod getTimestampFloorFromOriginMethod(char unit) {
-        final TimestampFloorWithOffsetMethod floor = getTimestampFloorWithOffsetMethod(unit);
-        if (floor == null) {
-            return null;
-        }
-        final long weekWidth = unit == 'w' ? fromWeeks(1) : 0;
-        return (timestamp, stride, origin) -> {
-            if (origin != 0) {
-                return floor.floor(timestamp, stride, origin == Numbers.LONG_NULL ? 0 : origin);
-            }
-            if (timestamp < 0) {
-                return 0;
-            }
-            // every other unit floors the calendar grid from the epoch
-            return weekWidth == 0 ? floor.floor(timestamp, stride, 0) : timestamp - timestamp % (stride * weekWidth);
-        };
-    }
-
     TimestampFloorMethod getTimestampFloorMethod(String unit);
 
+    /**
+     * The floor of {@code unit} on the grid of an origin, see {@link TimestampFloorWithOffsetMethod#floor}; null for
+     * an unknown unit.
+     */
     TimestampFloorWithOffsetMethod getTimestampFloorWithOffsetMethod(char unit);
 
     TimestampFloorWithStrideMethod getTimestampFloorWithStrideMethod(String unit);
@@ -594,12 +583,6 @@ public interface TimestampDriver {
      * @return a timestamp sampler instance
      */
     TimestampSampler getTimestampSampler(long interval, char timeUnit, int position) throws SqlException;
-
-    /**
-     * Raises the error {@link #getTimestampSampler} raises for {@code interval} units of {@code timeUnit} at
-     * {@code position}, without building the sampler.
-     */
-    void validateTimestampSampler(long interval, char timeUnit, int position) throws SqlException;
 
     /**
      * Gets the timestamp column type identifier for this driver.
@@ -766,6 +749,14 @@ public interface TimestampDriver {
 
     void validateBounds(long timestamp);
 
+    /**
+     * Raises the error {@link #getTimestampSampler} raises for {@code interval} units of {@code timeUnit} at
+     * {@code position}. It builds the sampler and drops it, which the binder can afford: it validates once per query.
+     */
+    default void validateTimestampSampler(long interval, char timeUnit, int position) throws SqlException {
+        getTimestampSampler(interval, timeUnit, position);
+    }
+
     @FunctionalInterface
     interface PartitionAddMethod {
         long calculate(long timestamp, int increment);
@@ -794,7 +785,12 @@ public interface TimestampDriver {
 
     @FunctionalInterface
     interface TimestampFloorWithOffsetMethod {
-        long floor(long micros, int stride, long offset);
+        /**
+         * Floors the timestamp to a bucket of {@code stride} units on the grid of {@code origin}.
+         * {@link Numbers#LONG_NULL} floors on the calendar grid. Any other value, the epoch included, is an origin: a
+         * timestamp below it floors to it, and weeks start on its weekday.
+         */
+        long floor(long timestamp, int stride, long origin);
     }
 
     @FunctionalInterface

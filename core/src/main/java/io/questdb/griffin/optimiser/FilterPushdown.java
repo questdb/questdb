@@ -94,6 +94,7 @@ final class FilterPushdown implements OptimiserPass {
     private final ObjList<BoundExpression> nullRejectingCopied = new ObjList<>();
     private final ObjList<BoundExpression> nullRejectingCopies = new ObjList<>();
     private final IntList nullRejectingCopySources = new IntList();
+    private final NullRowEvaluator nullRowEvaluator = new NullRowEvaluator();
     private final ObjList<BoundExpression> tmpExpressions;
     private final IntList transitiveFactNullRejections;
     private final IntList transitiveFactOrigins;
@@ -224,6 +225,19 @@ final class FilterPushdown implements OptimiserPass {
     @Override
     public String getName() {
         return "filter placement";
+    }
+
+    /**
+     * Ends the statement: trims the room of the evaluation of predicates on NULL-extended rows, see
+     * {@link NullRowEvaluator#clear()}. The optimiser clears the pass itself at each query level, see {@link #clear()}.
+     */
+    void endStatement() {
+        nullRowEvaluator.clear();
+    }
+
+    @TestOnly
+    int getNullRowEvaluatorCapacity() {
+        return nullRowEvaluator.getCapacity();
     }
 
     @TestOnly
@@ -597,13 +611,13 @@ final class FilterPushdown implements OptimiserPass {
     /**
      * Collects a copy of a conjunct that stays above the join because an outer step NULL-extends the one input it reads,
      * for that input to filter its rows too: the conjunct drops the rows the outer steps NULL-extend, see
-     * {@link OptimiserContext#isNullRejecting}, so the rows the copy drops lose only the joined rows the conjunct drops.
+     * {@link NullRowEvaluator#isNullRejecting}, so the rows the copy drops lose only the joined rows the conjunct drops.
      * A conjunct the pass copied once stays above the join, where the pass visits it again, and gets no second copy.
      */
     private void collectNullRejectingCopy(BoundExpression conjunct, JoinPlan join, int lastInput) {
         final int source = joinSourceOrdinal(conjunct, join);
         if (source >= 0 && nullRejectingCopied.indexOf(conjunct) < 0 && LogicalPlans.isOrderIndependent(conjunct)
-                && LogicalPlans.canPushNullRejectingJoinFilter(join, source, lastInput) && context.isNullRejecting(conjunct)) {
+                && LogicalPlans.canPushNullRejectingJoinFilter(join, source, lastInput) && nullRowEvaluator.isNullRejecting(conjunct)) {
             nullRejectingCopied.add(conjunct);
             nullRejectingCopies.add(context.getRewriter().copy(conjunct));
             nullRejectingCopySources.add(source);
@@ -788,12 +802,12 @@ final class FilterPushdown implements OptimiserPass {
 
     /**
      * Whether the transitive fact at {@code factIndex} of those {@link #collectTransitiveFacts} collected rejects NULL,
-     * see {@link OptimiserContext#isNullRejecting}, which the pass decides once per fact.
+     * see {@link NullRowEvaluator#isNullRejecting}, which the pass decides once per fact.
      */
     private boolean isNullRejectingFact(int factIndex) {
         int verdict = transitiveFactNullRejections.getQuick(factIndex);
         if (verdict == NULL_REJECTION_UNDECIDED) {
-            verdict = context.isNullRejecting(transitiveFacts.getQuick(factIndex)) ? 1 : 0;
+            verdict = nullRowEvaluator.isNullRejecting(transitiveFacts.getQuick(factIndex)) ? 1 : 0;
             transitiveFactNullRejections.setQuick(factIndex, verdict);
         }
         return verdict == 1;
@@ -824,7 +838,7 @@ final class FilterPushdown implements OptimiserPass {
      * Whether a WHERE fact on the columns of the join input {@code source} holds for every row a key's slave joins, so
      * the filter it derives for the slave drops only rows the fact drops above the join. The input must lead the join
      * or join by an INNER or CROSS step. When a step of the join NULL-extends its master, {@code isMasterNulled}, the
-     * fact holds only when it rejects NULL, see {@link OptimiserContext#isNullRejecting}; {@code factIndex} is the
+     * fact holds only when it rejects NULL, see {@link NullRowEvaluator#isNullRejecting}; {@code factIndex} is the
      * fact's index among those {@link #collectTransitiveFacts} collected, whose verdict {@link #isNullRejectingFact}
      * keeps, or -1 for a pushed predicate. Otherwise no step after the input may NULL-extend it, see
      * {@link LogicalPlans#canPushJoinFilter}. The steps after the slave keep the derived filter's result, see
@@ -836,7 +850,7 @@ final class FilterPushdown implements OptimiserPass {
             return false;
         }
         if (isMasterNulled) {
-            return factIndex < 0 ? context.isNullRejecting(fact) : isNullRejectingFact(factIndex);
+            return factIndex < 0 ? nullRowEvaluator.isNullRejecting(fact) : isNullRejectingFact(factIndex);
         }
         return LogicalPlans.canPushJoinFilter(join, source, join.getOrderedInputs().size() - 1);
     }
@@ -1068,8 +1082,8 @@ final class FilterPushdown implements OptimiserPass {
             return result;
         }
         final BoundExpression residual = conjunctSplit.getRemainder();
-        final BoundExpression substituted = context.getRewriter().substituteProjection(movable, project);
-        if (context.getRewriter().isDeepened(movable, substituted)) {
+        final BoundExpression substituted = context.getRewriter().trySubstituteProjection(movable, project);
+        if (substituted == null) {
             return result;
         }
         final FilterPlan pushed = filters.next().of(project.getChild(), substituted, substituted.getPosition());
@@ -1293,7 +1307,7 @@ final class FilterPushdown implements OptimiserPass {
      * branch reads that column at the operation's type, rewrites it over the branch's column when the operation widens
      * a coarser temporal type there and the predicate reads the column only as an instant, see
      * {@link BranchPrecisionRewrite}, or pushes false when the branch reads it at the NULL type and the predicate
-     * rejects NULL, see {@link OptimiserContext#isNullRejecting}; returns whether the branch took it.
+     * rejects NULL, see {@link NullRowEvaluator#isNullRejecting}; returns whether the branch took it.
      */
     private boolean pushSetBranch(SetOperationPlan operation, int branchIndex, BoundExpression predicate, int timestampIndex) throws SqlException {
         final LogicalPlan branch = operation.inputAt(branchIndex);
@@ -1311,7 +1325,7 @@ final class FilterPushdown implements OptimiserPass {
             if (replacement == null) {
                 return false;
             }
-        } else if (ColumnType.isNull(branchType) && context.isNullRejecting(predicate)) {
+        } else if (ColumnType.isNull(branchType) && nullRowEvaluator.isNullRejecting(predicate)) {
             replacement = context.getRewriter().newFalseConstant(predicate.getPosition());
         } else {
             return false;

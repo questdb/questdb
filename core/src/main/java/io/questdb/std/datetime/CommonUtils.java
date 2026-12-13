@@ -71,6 +71,7 @@ public class CommonUtils {
     public static final String WEEK_PATTERN = "YYYY-Www";
     public static final int YEAR_MONTHS = 12;
     public static final String YEAR_PATTERN = "yyyy";
+    private static final int DAYS_0000_TO_1970 = 719527;
 
     public static void assembleCheckTail(
             int assertNoTailIndex,
@@ -462,18 +463,6 @@ public class CommonUtils {
      * @param year of timestamp
      * @return difference in the days from the start of the year (January 1st) and the first ISO week
      */
-    /**
-     * Returns {@code floorMod(value - origin, width)} without overflowing when the value and the origin lie
-     * further apart than the long range.
-     */
-    public static long gridRemainder(long value, long width, long origin) {
-        final long shifted = value - origin;
-        if (((value ^ origin) & (value ^ shifted)) < 0) {
-            return Math.floorMod(Math.floorMod(value, width) - Math.floorMod(origin, width), width);
-        }
-        return Math.floorMod(shifted, width);
-    }
-
     public static int getIsoYearDayOffset(int year) {
         int dayOfTheWeekOfEndOfPreviousYear = Micros.getDayOfTheWeekOfEndOfYear(year - 1);
         return ((dayOfTheWeekOfEndOfPreviousYear <= 3) ? 0 : 7) - dayOfTheWeekOfEndOfPreviousYear;
@@ -520,6 +509,18 @@ public class CommonUtils {
     }
 
     /**
+     * Returns {@code floorMod(value - origin, width)} without overflowing when the value and the origin lie
+     * further apart than the long range.
+     */
+    public static long gridRemainder(long value, long width, long origin) {
+        final long shifted = value - origin;
+        if (((value ^ origin) & (value ^ shifted)) < 0) {
+            return Math.floorMod(Math.floorMod(value, width) - Math.floorMod(origin, width), width);
+        }
+        return Math.floorMod(shifted, width);
+    }
+
+    /**
      * Calculates if year is leap year using following algorithm:
      * <p>
      * <a href="http://en.wikipedia.org/wiki/Leap_year">...</a>
@@ -559,6 +560,28 @@ public class CommonUtils {
         } catch (ArithmeticException e) {
             throw ImplicitCastException.inconvertibleValue(micros, ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO);
         }
+    }
+
+    /**
+     * Returns the month of the year, from 1 to 12, at {@code millis} milliseconds from the start of the year.
+     */
+    public static int monthOfYearPosition(long millis, boolean leap) {
+        final int i = (int) (millis >> 10);
+        return leap
+                ? ((i < 182 * 84375)
+                   ? ((i < 91 * 84375)
+                      ? ((i < 31 * 84375) ? 1 : (i < 60 * 84375) ? 2 : 3)
+                      : ((i < 121 * 84375) ? 4 : (i < 152 * 84375) ? 5 : 6))
+                   : ((i < 274 * 84375)
+                      ? ((i < 213 * 84375) ? 7 : (i < 244 * 84375) ? 8 : 9)
+                      : ((i < 305 * 84375) ? 10 : (i < 335 * 84375) ? 11 : 12)))
+                : ((i < 181 * 84375)
+                   ? ((i < 90 * 84375)
+                      ? ((i < 31 * 84375) ? 1 : (i < 59 * 84375) ? 2 : 3)
+                      : ((i < 120 * 84375) ? 4 : (i < 151 * 84375) ? 5 : 6))
+                   : ((i < 273 * 84375)
+                      ? ((i < 212 * 84375) ? 7 : (i < 243 * 84375) ? 8 : 9)
+                      : ((i < 304 * 84375) ? 10 : (i < 334 * 84375) ? 11 : 12)));
     }
 
     public static long nanosToMicros(long nanos) {
@@ -733,6 +756,23 @@ public class CommonUtils {
         }
         final char next = sequence.charAt(p + 1);
         return next >= '0' && next <= '9';
+    }
+
+    /**
+     * Returns the count of days from 1970-01-01 to the start of the year.
+     */
+    public static long yearDays(int year, boolean leap) {
+        int leapYears = year / 100;
+        if (year < 0) {
+            leapYears = ((year + 3) >> 2) - leapYears + ((leapYears + 3) >> 2) - 1;
+        } else {
+            leapYears = (year >> 2) - leapYears + (leapYears >> 2);
+            if (leap) {
+                leapYears--;
+            }
+        }
+
+        return year * 365L + (leapYears - DAYS_0000_TO_1970);
     }
 
     /**

@@ -30,12 +30,12 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
+import io.questdb.griffin.engine.functions.NullRejectingFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.eq.EqVarcharFunctionFactory;
@@ -54,7 +54,7 @@ import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionF
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.escapeSpecialChars;
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.isMatchingPattern;
 
-public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFactory {
+public abstract class AbstractLikeVarcharFunctionFactory implements NullRejectingFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(

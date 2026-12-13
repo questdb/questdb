@@ -57,7 +57,6 @@ import io.questdb.std.GenericLexer;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.IntObjHashMap;
-import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -283,7 +282,7 @@ final class AggregateBinder implements Mutable {
         }
         final OutputSchema bindingScope = !(aggregate.getChild() instanceof WindowPlan) && expression.type != ExpressionNode.LITERAL
                 && scope.hasReferenceScopeColumns() ? scope.referenceScope() : groupingScope;
-        final int foldedReferenceCount = ctx.functionBinder.getFoldedReferences().size();
+        final int foldedReferenceMark = ctx.functionBinder.getFoldedReferenceCount();
         final BoundExpression bound;
         if (expression.type == ExpressionNode.LITERAL && !ctx.functionBinder.isOuterColumn(expression, bindingScope, sourceAlias(source))) {
             final int index = ctx.bindColumnIndex(expression, bindingScope, source);
@@ -297,7 +296,7 @@ final class AggregateBinder implements Mutable {
         // A constant key groups every row into one group, as no key does, except over no rows: a key that reads a column
         // keeps the GROUP BY keyed, so that it returns no row, even when the key folds to a constant.
         if (aggregateScope.isImplicitAggregation && ((bound.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0
-                && !isFoldedColumnRead(bindingScope, foldedReferenceCount)
+                && !ctx.functionBinder.hasFoldedColumnSince(foldedReferenceMark, bindingScope)
                 || bound instanceof FunctionExpression call && LogicalPlans.isStableWithinExecution(call)
                 && LogicalPlans.readsOnlyOuterColumns(call) && LogicalPlans.readsOnly(call, bindingScope))) {
             aggregateScope.projectionExpressions.put(expression, bound);
@@ -344,10 +343,6 @@ final class AggregateBinder implements Mutable {
         aggregate.getOutput().add(ctx.planNodes.nextColumnId(), ctx.createOutputName("grouping_set_fill_key"), bound.getDataType(), false);
     }
 
-    /**
-     * Adds the SAMPLE BY bucket as the next grouping key, under the name of the select expression at
-     * {@code timestampIndex}, or of the timestamp when -1.
-     */
     // keys the groups by a column that the non-aggregate part of an expression mixing aggregates reads
     private void addNestedGroupingColumn(int columnId, QueryModel model, QueryModel source, GroupingPlan aggregate, SqlExecutionContext context)
             throws SqlException {
@@ -360,6 +355,10 @@ final class AggregateBinder implements Mutable {
         }
     }
 
+    /**
+     * Adds the SAMPLE BY bucket as the next grouping key, under the name of the select expression at
+     * {@code timestampIndex}, or of the timestamp when -1.
+     */
     private void addSampleByBucket(QueryModel model, QueryModel source, GroupingPlan aggregate, BoundExpression bucket, int timestampIndex) {
         final BindScope scope = ctx.scope();
         final BindScope.AggregateScope agg = scope.aggregate();
@@ -914,7 +913,7 @@ final class AggregateBinder implements Mutable {
             if (!isConstantGroupingExpression(expression)) {
                 final OutputSchema bindingScope = groupingScope(ctx, aggregate);
                 final BindScope.CursorScope cursor = scope.cursorOrNull();
-                final int foldedReferenceCount = ctx.functionBinder.getFoldedReferences().size();
+                final int foldedReferenceMark = ctx.functionBinder.getFoldedReferenceCount();
                 final BoundExpression bound = cursor != null && cursor.nodes.size() > 0
                         ? ctx.functionBinder.bindValue(expression, bindingScope, sourceAlias(source), cursor.nodes, cursor.columns, context)
                         : ctx.functionBinder.bindValue(expression, bindingScope, sourceAlias(source), context);
@@ -923,9 +922,8 @@ final class AggregateBinder implements Mutable {
                 agg.columnMappings.clear();
                 collectNestedGroupingColumns(bound, model, source, aggregate, context);
                 // A column the expression reads groups the rows even when a fold drops it from the bound expression.
-                final LongList foldedReferences = ctx.functionBinder.getFoldedReferences();
-                for (int i = foldedReferenceCount, n = foldedReferences.size(); i < n; i++) {
-                    final int columnId = Numbers.decodeHighInt(foldedReferences.getQuick(i));
+                for (int i = foldedReferenceMark, n = ctx.functionBinder.getFoldedReferenceCount(); i < n; i++) {
+                    final int columnId = ctx.functionBinder.getFoldedReferenceColumnId(i);
                     if (bindingScope.getColumnIndexById(columnId) >= 0 && columnSpellings.get(columnId) != null) {
                         addNestedGroupingColumn(columnId, model, source, aggregate, context);
                     }
@@ -1281,21 +1279,6 @@ final class AggregateBinder implements Mutable {
             }
         }
         return true;
-    }
-
-    /**
-     * True when a fold dropped a column of {@code scope} from the expressions bound since the binder recorded
-     * {@code foldedReferenceCount} folded references, see {@link FunctionBinder#getFoldedReferences()}: the expression
-     * reads the column although its plan no longer does.
-     */
-    private boolean isFoldedColumnRead(OutputSchema scope, int foldedReferenceCount) {
-        final LongList references = ctx.functionBinder.getFoldedReferences();
-        for (int i = foldedReferenceCount, n = references.size(); i < n; i++) {
-            if (scope.getColumnIndexById(Numbers.decodeHighInt(references.getQuick(i))) >= 0) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private boolean isGroupingSelect(QueryModel model) {

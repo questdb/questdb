@@ -146,7 +146,7 @@ public class UniformFunctionFactory extends AbstractWindowFunctionFactory {
             throw SqlException.$(position, "uniform() does not support framing; remove ROWS/RANGE clause");
         }
 
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             throw SqlException.$(position, "uniform() does not support PARTITION BY");
         }
 

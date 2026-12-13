@@ -302,21 +302,12 @@ final class FilterFactoryGenerator implements Mutable {
     }
 
     /**
-     * Whether the JIT may compile a filter: the execution context enables it, the platform supports it, and the filter
-     * reads the target of an UPDATE only while WAL application runs the UPDATE.
-     */
-    static boolean isJitApplicable(boolean isUpdate, SqlExecutionContext executionContext) {
-        return executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported()
-                && (!isUpdate || executionContext.isWalApplication());
-    }
-
-    /**
      * Returns the JIT eligibility operator planning recorded for a filter, see {@link FilterPlan#isJitEligible}, which
      * the generator runs in parallel exactly when {@code isParallel}; under {@link ParanoiaState#PLAN_PARANOIA_MODE}
      * fails when the execution context decides otherwise.
      */
     static boolean verifyJitEligibility(boolean isJitEligible, boolean isParallel, boolean isUpdate, SqlExecutionContext executionContext) {
-        if (ParanoiaState.PLAN_PARANOIA_MODE && isJitEligible != (isParallel && isJitApplicable(isUpdate, executionContext))) {
+        if (ParanoiaState.PLAN_PARANOIA_MODE && isJitEligible != (isParallel && JitUtil.isJitApplicable(executionContext, isUpdate))) {
             throw new AssertionError("planned JIT eligibility of the filter differs from its execution context");
         }
         return isJitEligible;
@@ -337,7 +328,7 @@ final class FilterFactoryGenerator implements Mutable {
             boolean isUpdate,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        if (ParanoiaState.PLAN_PARANOIA_MODE && isJitEligible != (configuration.isSqlLatestByJitEnabled() && isJitApplicable(isUpdate, executionContext)
+        if (ParanoiaState.PLAN_PARANOIA_MODE && isJitEligible != (configuration.isSqlLatestByJitEnabled() && JitUtil.isJitApplicable(executionContext, isUpdate)
                 && !filter.isConstant() && !filter.isRuntimeConstant() && filter.isStableWithinExecution())) {
             throw new AssertionError("planned JIT eligibility of the LATEST BY filter differs from its function");
         }

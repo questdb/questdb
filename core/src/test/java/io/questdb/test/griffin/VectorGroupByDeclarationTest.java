@@ -88,10 +88,7 @@ public class VectorGroupByDeclarationTest extends AbstractCairoTest {
                         // the aggregate takes no such arguments
                         continue;
                     }
-                    final int count = bound.getArgumentCount();
-                    final boolean hasVectorImplementation = count == 0
-                            ? VectorAggregateConstructors.of(bound.getName(), ColumnType.UNDEFINED, true) != null
-                            : count == 1 && VectorAggregateConstructors.of(bound.getName(), bound.argumentAt(0).getDataType(), false) != null;
+                    final boolean hasVectorImplementation = VectorAggregateConstructors.of(bound.getName(), bound.getArguments()) != null;
                     final boolean isDeclared = (bound.getFunctionFlags() & BoundExpression.VECTOR_AGGREGATE) != 0;
                     if (isDeclared != hasVectorImplementation) {
                         mismatches.append(call).append(" declared=").append(isDeclared).append('\n');

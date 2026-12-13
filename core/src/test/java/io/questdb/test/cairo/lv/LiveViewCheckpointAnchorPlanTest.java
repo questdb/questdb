@@ -322,9 +322,10 @@ public class LiveViewCheckpointAnchorPlanTest extends AbstractLiveViewTest {
             final TimestampDriver.TimestampFloorWithOffsetMethod floor = driver.getTimestampFloorWithOffsetMethod('d');
             for (int stride = 1; stride <= 2; stride++) {
                 for (int originMinutes = 0; originMinutes < 24 * 60; originMinutes += 15) {
-                    final long origin = driver.fromMinutes(originMinutes);
+                    final long segmentOffset = driver.fromMinutes(originMinutes);
                     final LiveViewCheckpointAnchorPlan plan =
-                            LiveViewCheckpointAnchorPlan.of('d', stride, origin, timestampType);
+                            LiveViewCheckpointAnchorPlan.of('d', stride, segmentOffset, timestampType);
+                    final long origin = segmentOffset != 0 ? segmentOffset : Numbers.LONG_NULL;
                     Assert.assertNotNull(plan);
                     // Four days of quarter-hour probes, each also one tick either side, so
                     // every probe lands on, just below and just above a grid point.

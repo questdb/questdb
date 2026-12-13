@@ -43,7 +43,7 @@ public class CountGroupByFunctionFactory implements CountAggregate {
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
                 | BoundExpression.HASH_JOIN_FUSIBLE
-                | BoundExpression.VECTOR_AGGREGATE;
+                | VectorAggregateFlags.of(this, args);
     }
 
     @Override

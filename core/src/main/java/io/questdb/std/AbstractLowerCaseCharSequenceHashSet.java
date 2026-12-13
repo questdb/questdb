@@ -29,6 +29,7 @@ import java.util.Arrays;
 public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
     protected static final int MIN_INITIAL_CAPACITY = 16;
     protected static final CharSequence noEntryKey = null;
+    protected final int initialCapacity;
     protected final double loadFactor;
     protected int capacity;
     protected int free;
@@ -41,9 +42,17 @@ public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
         }
 
         free = this.capacity = Math.max(initialCapacity, MIN_INITIAL_CAPACITY);
+        this.initialCapacity = this.capacity;
         this.loadFactor = loadFactor;
         keys = new CharSequence[Numbers.ceilPow2((int) (this.capacity / loadFactor))];
         mask = keys.length - 1;
+    }
+
+    /**
+     * Returns how many keys the set holds before it grows.
+     */
+    public int capacity() {
+        return capacity;
     }
 
     @Override
@@ -188,4 +197,14 @@ public abstract class AbstractLowerCaseCharSequenceHashSet implements Mutable {
     abstract protected void erase(int index);
 
     abstract protected void move(int from, int to);
+
+    /**
+     * Empties the set and gives its keys back the capacity the set was created with. A subclass that keeps an array
+     * or a list alongside the keys gives it back too.
+     */
+    protected void restoreInitialCapacity() {
+        free = capacity = initialCapacity;
+        keys = new CharSequence[Numbers.ceilPow2((int) (capacity / loadFactor))];
+        mask = keys.length - 1;
+    }
 }

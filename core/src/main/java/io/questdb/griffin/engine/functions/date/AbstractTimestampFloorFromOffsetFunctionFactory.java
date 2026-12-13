@@ -102,12 +102,12 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         final TimeZoneRules tzRules = constantZoneRules(tz, call.argumentAt(4).getPosition(), timestampDriver);
         final long tzOffset = constantZoneOffset(tz, tzRules, timestampDriver);
         if (tzRules != null && !tzRules.hasFixedOffset()) {
-            return invertFloorNamedTz(io, timestampDriver, tzRules, timestampDriver.getTimestampFloorFromOriginMethod(unit), unit, stride, effectiveOffset, isReturnUtc());
+            return invertFloorNamedTz(io, timestampDriver, tzRules, timestampDriver.getTimestampFloorWithOffsetMethod(unit), unit, stride, effectiveOffset, isReturnUtc());
         }
         if (tzOffset == 0) {
             return TimestampFloorOffsetFunction.invert(io, timestampDriver, unit, stride, effectiveOffset);
         }
-        return invertFloorFixedTz(io, timestampDriver, timestampDriver.getTimestampFloorFromOriginMethod(unit), unit, stride, effectiveOffset, tzOffset, isReturnUtc());
+        return invertFloorFixedTz(io, timestampDriver, timestampDriver.getTimestampFloorWithOffsetMethod(unit), unit, stride, effectiveOffset, tzOffset, isReturnUtc());
     }
 
     @Override
@@ -220,7 +220,8 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
     @Override
     public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) throws SqlException {
         final long origin = effectiveOrigin(call, arguments, ColumnType.getTimestampDriver(call.getDataType()));
-        return MonotonicTimestampFunctionFactory.mapFloorFromRange(range, origin);
+        MonotonicTimestampFunctionFactory.mapFloorWithOriginRange(range, origin);
+        return true;
     }
 
     @Override
@@ -261,8 +262,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             return 0;
         }
         final long b0 = floorFunc.floor(offset != Numbers.LONG_NULL ? offset : 0, stride, offset);
-        // add()/dateadd use the lowercase microsecond unit while ceil/floor use the uppercase one
-        final long next = timestampDriver.add(b0, unit == 'U' ? 'u' : unit, stride);
+        final long next = timestampDriver.add(b0, TimestampDriver.addUnit(unit), stride);
         if (next > b0 && floorFunc.floor(next, stride, offset) == next && floorFunc.floor(next - 1, stride, offset) == b0) {
             return next - b0;
         }
@@ -281,7 +281,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
     ) {
         if (!returnUtc
                 && isFloorExactlyInvertible(timestampDriver, floorFunc, unit, stride, effectiveOffset)
-                && floorPreimageShifted(io, timestampDriver, floorFunc, unit == 'U' ? 'u' : unit, stride, effectiveOffset, tzOffset)) {
+                && floorPreimageShifted(io, timestampDriver, floorFunc, TimestampDriver.addUnit(unit), stride, effectiveOffset, tzOffset)) {
             return MonotonicTimestampFunction.EXACT;
         }
         return invertFloorSuperset(io, timestampDriver, unit, stride, effectiveOffset);
@@ -315,8 +315,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             return MonotonicTimestampFunction.NONE;
         }
         final long margin = timestampDriver.fromDays(2);
-        // add()/dateadd use the lowercase microsecond unit while ceil/floor use the uppercase one
-        final long bucket = timestampDriver.add(0, unit == 'U' ? 'u' : unit, stride);
+        final long bucket = timestampDriver.add(0, TimestampDriver.addUnit(unit), stride);
         if (bucket <= 0) {
             return MonotonicTimestampFunction.NONE;
         }
@@ -341,6 +340,18 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         }
         io.of(lo, hi);
         return MonotonicTimestampFunction.SUPERSET;
+    }
+
+    static boolean isFloorExactlyInvertible(
+            TimestampDriver timestampDriver,
+            TimestampDriver.TimestampFloorWithOffsetMethod floorFunc,
+            char unit,
+            int stride,
+            long offset
+    ) {
+        // The helper returns next - b0 only when next > b0, so a non-zero width holds exactly
+        // when add() reproduces the floor's bucket boundaries.
+        return computeFloorBucketWidth(timestampDriver, floorFunc, unit, stride, offset) != 0;
     }
 
     private static boolean canSkipDstGapCorrection(TimestampDriver timestampDriver, int stride, char unit, long from, long offset) {
@@ -503,22 +514,12 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             long effectiveOffset,
             boolean returnUtc
     ) {
-        long local = timestamp + tzOffset;
-        if (((timestamp ^ local) & (tzOffset ^ local)) < 0 || local == Numbers.LONG_NULL) {
-            if (tzOffset < 0) {
-                return Numbers.LONG_NULL;
-            }
-            local = Long.MAX_VALUE;
+        final long local = CommonUtils.shiftWithinRange(timestamp, tzOffset);
+        if (local == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
         }
         final long result = floorFunc.floor(local, stride, effectiveOffset);
-        if (!returnUtc || result == Numbers.LONG_NULL) {
-            return result;
-        }
-        final long utc = result - tzOffset;
-        if (((result ^ tzOffset) & (result ^ utc)) < 0 || utc == Numbers.LONG_NULL) {
-            return tzOffset > 0 ? Numbers.LONG_NULL : Long.MAX_VALUE;
-        }
-        return utc;
+        return returnUtc ? CommonUtils.shiftWithinRange(result, -tzOffset) : result;
     }
 
     private static boolean floorPreimageShifted(
@@ -591,18 +592,6 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
         return gapDuration != 0 ? floorFunc.floor(result - gapDuration, stride, effectiveOffset) : result;
     }
 
-    private static boolean isFloorExactlyInvertible(
-            TimestampDriver timestampDriver,
-            TimestampDriver.TimestampFloorWithOffsetMethod floorFunc,
-            char unit,
-            int stride,
-            long offset
-    ) {
-        // The helper returns next - b0 only when next > b0, so a non-zero width holds exactly
-        // when add() reproduces the floor's bucket boundaries.
-        return computeFloorBucketWidth(timestampDriver, floorFunc, unit, stride, offset) != 0;
-    }
-
     private static boolean tryFloorNamedTzExact(
             Interval io,
             TimestampDriver timestampDriver,
@@ -619,7 +608,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             return false;
         }
         final long c = tzRules.getOffset(isLoFinite ? loBound : hiBound);
-        if (!floorPreimageShifted(io, timestampDriver, floorFunc, unit == 'U' ? 'u' : unit, stride, Numbers.LONG_NULL, c)) {
+        if (!floorPreimageShifted(io, timestampDriver, floorFunc, TimestampDriver.addUnit(unit), stride, Numbers.LONG_NULL, c)) {
             return false;
         }
         final long tsLo = io.getLo();
@@ -746,7 +735,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             this.name = name;
             this.returnUtc = returnUtc;
             this.tsFunc = tsFunc;
-            this.floorFunc = timestampDriver.getTimestampFloorFromOriginMethod(unit);
+            this.floorFunc = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
             this.stride = stride;
             this.unit = unit;
             this.from = from;
@@ -841,7 +830,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             this.name = name;
             this.returnUtc = returnUtc;
             this.tsFunc = tsFunc;
-            this.floorFunc = timestampDriver.getTimestampFloorFromOriginMethod(unit);
+            this.floorFunc = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
             this.stride = stride;
             this.unit = unit;
             this.from = from;
@@ -932,7 +921,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             this.name = name;
             this.returnUtc = returnUtc;
             this.tsFunc = tsFunc;
-            this.floorFunc = timestampDriver.getTimestampFloorFromOriginMethod(unit);
+            this.floorFunc = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
             this.stride = stride;
             this.unit = unit;
             this.from = from;
@@ -1031,7 +1020,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             this.name = name;
             this.returnUtc = returnUtc;
             this.tsFunc = tsFunc;
-            this.floorFunc = timestampDriver.getTimestampFloorFromOriginMethod(unit);
+            this.floorFunc = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
             this.stride = stride;
             this.unit = unit;
             this.from = from;
@@ -1159,7 +1148,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             this.name = name;
             this.returnUtc = returnUtc;
             this.tsFunc = tsFunc;
-            this.floorFunc = timestampDriver.getTimestampFloorFromOriginMethod(unit);
+            this.floorFunc = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
             this.stride = stride;
             this.unit = unit;
             this.from = from;
@@ -1271,7 +1260,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             this.name = name;
             this.returnUtc = returnUtc;
             this.tsFunc = tsFunc;
-            this.floorFunc = timestampDriver.getTimestampFloorFromOriginMethod(unit);
+            this.floorFunc = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
             this.stride = stride;
             this.unit = unit;
             this.from = from;
@@ -1366,7 +1355,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             super(timestampType);
             this.name = name;
             this.returnUtc = returnUtc;
-            this.floorFunc = timestampDriver.getTimestampFloorFromOriginMethod(unit);
+            this.floorFunc = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
             this.tsFunc = tsFunc;
             this.stride = stride;
             this.unit = unit;
@@ -1469,7 +1458,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             this.name = name;
             this.returnUtc = returnUtc;
             this.tsFunc = tsFunc;
-            this.floorFunc = timestampDriver.getTimestampFloorFromOriginMethod(unit);
+            this.floorFunc = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
             this.stride = stride;
             this.unit = unit;
             this.from = from;

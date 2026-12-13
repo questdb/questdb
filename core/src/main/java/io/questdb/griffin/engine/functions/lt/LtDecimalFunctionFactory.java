@@ -29,11 +29,9 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.DecimalUtil;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.NullValue;
+import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -41,23 +39,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
-public class LtDecimalFunctionFactory implements FunctionFactory {
-
-    /**
-     * NULL is greater or less than, or equal to, NULL alone.
-     */
-    @Override
-    public int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.negatedOrdering(argValues);
-    }
-
-    /**
-     * No NULL is less or greater than another value.
-     */
-    @Override
-    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.ordering(argValues);
-    }
+public class LtDecimalFunctionFactory implements OrderingFunctionFactory {
 
     @Override
     public String getSignature() {

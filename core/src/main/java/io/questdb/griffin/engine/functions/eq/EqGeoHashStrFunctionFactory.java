@@ -28,12 +28,12 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.BindCallContext;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
-import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -41,7 +41,9 @@ import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
 
-public class EqGeoHashStrFunctionFactory extends EqGeoHashGeoHashFunctionFactory {
+public class EqGeoHashStrFunctionFactory implements FunctionFactory {
+    private static final EqGeoHashGeoHashFunctionFactory GEO_HASH_EQUALITY = new EqGeoHashGeoHashFunctionFactory();
+
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -61,17 +63,14 @@ public class EqGeoHashStrFunctionFactory extends EqGeoHashGeoHashFunctionFactory
         return null;
     }
 
-    /**
-     * Text may parse to the NULL geohash, the empty text for one.
-     */
-    @Override
-    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.UNKNOWN;
-    }
-
     @Override
     public String getSignature() {
         return "=(GS)";
+    }
+
+    @Override
+    public boolean isBoolean() {
+        return true;
     }
 
     @Override
@@ -89,6 +88,6 @@ public class EqGeoHashStrFunctionFactory extends EqGeoHashGeoHashFunctionFactory
         if (strFunc.isConstant()) {
             Misc.free(strFunc);
         }
-        return super.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
+        return GEO_HASH_EQUALITY.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
     }
 }

@@ -43,7 +43,7 @@ public class MinShortGroupByFunctionFactory implements MinAggregate {
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
                 | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.SHORT)
-                | VectorAggregateFlags.over(args, ColumnType.SHORT);
+                | VectorAggregateFlags.of(this, args);
     }
 
     @Override

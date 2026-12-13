@@ -24,89 +24,99 @@
 
 package io.questdb.griffin.engine.groupby.vect;
 
-import io.questdb.std.Chars;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntObjHashMap;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
+import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.ColumnType.*;
-import static io.questdb.griffin.SqlKeywords.isCountKeyword;
-import static io.questdb.griffin.SqlKeywords.isSumKeyword;
 
 /**
- * The vector implementations of the aggregate functions, by name and argument type.
+ * The vector implementations of the aggregate functions, by name and argument type. A group by factory declares
+ * {@link BoundExpression#VECTOR_AGGREGATE} for the calls this holds an implementation of, and a vector GROUP BY builds
+ * each call's implementation from it.
  */
 public final class VectorAggregateConstructors {
-    private static final VectorAggregateFunctionConstructor COUNT_CONSTRUCTOR = (keyKind, _, _, _) -> new CountVectorAggregateFunction(keyKind);
-    private static final IntObjHashMap<VectorAggregateFunctionConstructor> avgConstructors = new IntObjHashMap<>();
-    private static final IntObjHashMap<VectorAggregateFunctionConstructor> countConstructors = new IntObjHashMap<>();
-    private static final IntObjHashMap<VectorAggregateFunctionConstructor> ksumConstructors = new IntObjHashMap<>();
-    private static final IntObjHashMap<VectorAggregateFunctionConstructor> maxConstructors = new IntObjHashMap<>();
-    private static final IntObjHashMap<VectorAggregateFunctionConstructor> minConstructors = new IntObjHashMap<>();
-    private static final IntObjHashMap<VectorAggregateFunctionConstructor> nsumConstructors = new IntObjHashMap<>();
-    private static final IntObjHashMap<VectorAggregateFunctionConstructor> sumConstructors = new IntObjHashMap<>();
+    private static final LowerCaseCharSequenceObjHashMap<VectorAggregateFunctionConstructor> nullaryConstructors = new LowerCaseCharSequenceObjHashMap<>();
+    private static final LowerCaseCharSequenceObjHashMap<IntObjHashMap<VectorAggregateFunctionConstructor>> unaryConstructors = new LowerCaseCharSequenceObjHashMap<>();
 
-    public static VectorAggregateFunctionConstructor of(
-            CharSequence name, int argumentType, boolean isCountAll
+    /**
+     * The vector implementation of a call of the aggregate function {@code name} over {@code args}: over every row for
+     * a call without arguments, as {@code count()}, or over a column of the type of its only argument; null when there
+     * is none.
+     */
+    public static @Nullable VectorAggregateFunctionConstructor of(CharSequence name, @Transient ObjList<BoundExpression> args) {
+        return of(name, 0, name.length(), args);
+    }
+
+    /**
+     * {@link #of(CharSequence, ObjList)} for the name that {@code name} holds from {@code lo} to {@code hi}.
+     */
+    public static @Nullable VectorAggregateFunctionConstructor of(
+            CharSequence name,
+            int lo,
+            int hi,
+            @Transient ObjList<BoundExpression> args
     ) {
-        if (isSumKeyword(name)) {
-            return sumConstructors.get(argumentType);
+        return switch (args.size()) {
+            case 0 -> nullaryConstructors.get(name, lo, hi);
+            case 1 -> {
+                final IntObjHashMap<VectorAggregateFunctionConstructor> byType = unaryConstructors.get(name, lo, hi);
+                yield byType != null ? byType.get(args.getQuick(0).getDataType()) : null;
+            }
+            default -> null;
+        };
+    }
+
+    private static void put(String name, int argumentType, VectorAggregateFunctionConstructor constructor) {
+        IntObjHashMap<VectorAggregateFunctionConstructor> byType = unaryConstructors.get(name);
+        if (byType == null) {
+            byType = new IntObjHashMap<>();
+            unaryConstructors.put(name, byType);
         }
-        if (isCountKeyword(name)) {
-            return isCountAll ? COUNT_CONSTRUCTOR : countConstructors.get(argumentType);
-        }
-        if (Chars.equalsIgnoreCase(name, "ksum")) {
-            return ksumConstructors.get(argumentType);
-        }
-        if (Chars.equalsIgnoreCase(name, "nsum")) {
-            return nsumConstructors.get(argumentType);
-        }
-        if (Chars.equalsIgnoreCase(name, "avg")) {
-            return avgConstructors.get(argumentType);
-        }
-        if (Chars.equalsIgnoreCase(name, "min")) {
-            return minConstructors.get(argumentType);
-        }
-        if (Chars.equalsIgnoreCase(name, "max")) {
-            return maxConstructors.get(argumentType);
-        }
-        return null;
+        byType.put(argumentType, constructor);
     }
 
     static {
-        countConstructors.put(DOUBLE, CountDoubleVectorAggregateFunction::new);
-        countConstructors.put(INT, CountIntVectorAggregateFunction::new);
-        countConstructors.put(LONG, CountLongVectorAggregateFunction::new);
-        countConstructors.put(DATE, CountLongVectorAggregateFunction::new);
-        countConstructors.put(TIMESTAMP_MICRO, CountLongVectorAggregateFunction::new);
-        countConstructors.put(TIMESTAMP_NANO, CountLongVectorAggregateFunction::new);
+        nullaryConstructors.put("count", (keyKind, _, _, _) -> new CountVectorAggregateFunction(keyKind));
 
-        sumConstructors.put(DOUBLE, SumDoubleVectorAggregateFunction::new);
-        sumConstructors.put(INT, SumIntVectorAggregateFunction::new);
-        sumConstructors.put(LONG, SumLongVectorAggregateFunction::new);
-        sumConstructors.put(LONG256, SumLong256VectorAggregateFunction::new);
-        sumConstructors.put(SHORT, SumShortVectorAggregateFunction::new);
+        put("count", DOUBLE, CountDoubleVectorAggregateFunction::new);
+        put("count", INT, CountIntVectorAggregateFunction::new);
+        put("count", LONG, CountLongVectorAggregateFunction::new);
+        put("count", DATE, CountLongVectorAggregateFunction::new);
+        put("count", TIMESTAMP_MICRO, CountLongVectorAggregateFunction::new);
+        put("count", TIMESTAMP_NANO, CountLongVectorAggregateFunction::new);
 
-        ksumConstructors.put(DOUBLE, KSumDoubleVectorAggregateFunction::new);
-        nsumConstructors.put(DOUBLE, NSumDoubleVectorAggregateFunction::new);
+        put("sum", DOUBLE, SumDoubleVectorAggregateFunction::new);
+        put("sum", INT, SumIntVectorAggregateFunction::new);
+        put("sum", LONG, SumLongVectorAggregateFunction::new);
+        put("sum", LONG256, SumLong256VectorAggregateFunction::new);
+        put("sum", SHORT, SumShortVectorAggregateFunction::new);
 
-        avgConstructors.put(DOUBLE, AvgDoubleVectorAggregateFunction::new);
-        avgConstructors.put(LONG, AvgLongVectorAggregateFunction::new);
-        avgConstructors.put(INT, AvgIntVectorAggregateFunction::new);
-        avgConstructors.put(SHORT, AvgShortVectorAggregateFunction::new);
+        put("ksum", DOUBLE, KSumDoubleVectorAggregateFunction::new);
+        put("nsum", DOUBLE, NSumDoubleVectorAggregateFunction::new);
 
-        minConstructors.put(DOUBLE, MinDoubleVectorAggregateFunction::new);
-        minConstructors.put(LONG, MinLongVectorAggregateFunction::new);
-        minConstructors.put(DATE, MinDateVectorAggregateFunction::new);
-        minConstructors.put(TIMESTAMP_MICRO, (int keyKind, int columnIndex, int timestampIndex, int _) -> new MinTimestampVectorAggregateFunction(keyKind, columnIndex, TIMESTAMP_MICRO, timestampIndex));
-        minConstructors.put(TIMESTAMP_NANO, (int keyKind, int columnIndex, int timestampIndex, int _) -> new MinTimestampVectorAggregateFunction(keyKind, columnIndex, TIMESTAMP_NANO, timestampIndex));
-        minConstructors.put(INT, MinIntVectorAggregateFunction::new);
-        minConstructors.put(SHORT, MinShortVectorAggregateFunction::new);
+        put("avg", DOUBLE, AvgDoubleVectorAggregateFunction::new);
+        put("avg", LONG, AvgLongVectorAggregateFunction::new);
+        put("avg", INT, AvgIntVectorAggregateFunction::new);
+        put("avg", SHORT, AvgShortVectorAggregateFunction::new);
 
-        maxConstructors.put(DOUBLE, MaxDoubleVectorAggregateFunction::new);
-        maxConstructors.put(LONG, MaxLongVectorAggregateFunction::new);
-        maxConstructors.put(DATE, MaxDateVectorAggregateFunction::new);
-        maxConstructors.put(TIMESTAMP_MICRO, (int keyKind, int columnIndex, int timestampIndex, int _) -> new MaxTimestampVectorAggregateFunction(keyKind, columnIndex, TIMESTAMP_MICRO, timestampIndex));
-        maxConstructors.put(TIMESTAMP_NANO, (int keyKind, int columnIndex, int timestampIndex, int _) -> new MaxTimestampVectorAggregateFunction(keyKind, columnIndex, TIMESTAMP_NANO, timestampIndex));
-        maxConstructors.put(INT, MaxIntVectorAggregateFunction::new);
-        maxConstructors.put(SHORT, MaxShortVectorAggregateFunction::new);
+        put("min", DOUBLE, MinDoubleVectorAggregateFunction::new);
+        put("min", LONG, MinLongVectorAggregateFunction::new);
+        put("min", DATE, MinDateVectorAggregateFunction::new);
+        put("min", TIMESTAMP_MICRO, (int keyKind, int columnIndex, int timestampIndex, int _) -> new MinTimestampVectorAggregateFunction(keyKind, columnIndex, TIMESTAMP_MICRO, timestampIndex));
+        put("min", TIMESTAMP_NANO, (int keyKind, int columnIndex, int timestampIndex, int _) -> new MinTimestampVectorAggregateFunction(keyKind, columnIndex, TIMESTAMP_NANO, timestampIndex));
+        put("min", INT, MinIntVectorAggregateFunction::new);
+        put("min", SHORT, MinShortVectorAggregateFunction::new);
+
+        put("max", DOUBLE, MaxDoubleVectorAggregateFunction::new);
+        put("max", LONG, MaxLongVectorAggregateFunction::new);
+        put("max", DATE, MaxDateVectorAggregateFunction::new);
+        put("max", TIMESTAMP_MICRO, (int keyKind, int columnIndex, int timestampIndex, int _) -> new MaxTimestampVectorAggregateFunction(keyKind, columnIndex, TIMESTAMP_MICRO, timestampIndex));
+        put("max", TIMESTAMP_NANO, (int keyKind, int columnIndex, int timestampIndex, int _) -> new MaxTimestampVectorAggregateFunction(keyKind, columnIndex, TIMESTAMP_NANO, timestampIndex));
+        put("max", INT, MaxIntVectorAggregateFunction::new);
+        put("max", SHORT, MaxShortVectorAggregateFunction::new);
     }
 }

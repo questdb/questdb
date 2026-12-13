@@ -41,6 +41,10 @@ public abstract class AbstractCharSequenceHashSet implements Mutable {
      */
     protected static final CharSequence noEntryKey = null;
     /**
+     * The capacity the hash set was created with.
+     */
+    protected final int initialCapacity;
+    /**
      * The load factor for the hash set.
      */
     protected final double loadFactor;
@@ -73,10 +77,18 @@ public abstract class AbstractCharSequenceHashSet implements Mutable {
         }
 
         free = this.capacity = initialCapacity < MIN_INITIAL_CAPACITY ? MIN_INITIAL_CAPACITY : Numbers.ceilPow2(initialCapacity);
+        this.initialCapacity = this.capacity;
         this.loadFactor = loadFactor;
         int len = Numbers.ceilPow2((int) (this.capacity / loadFactor));
         keys = new CharSequence[len];
         mask = len - 1;
+    }
+
+    /**
+     * Returns how many keys the set holds before it grows.
+     */
+    public int capacity() {
+        return capacity;
     }
 
     @Override
@@ -270,4 +282,16 @@ public abstract class AbstractCharSequenceHashSet implements Mutable {
      * @param to   the destination index
      */
     abstract protected void move(int from, int to);
+
+    /**
+     * Empties the set and gives its keys back the capacity the set was created with. A subclass that keeps an array
+     * or a list alongside the keys gives it back too.
+     */
+    protected void restoreInitialCapacity() {
+        capacity = initialCapacity;
+        final int len = Numbers.ceilPow2((int) (capacity / loadFactor));
+        keys = new CharSequence[len];
+        mask = len - 1;
+        clear();
+    }
 }

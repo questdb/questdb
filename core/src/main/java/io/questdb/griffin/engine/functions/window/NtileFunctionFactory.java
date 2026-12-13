@@ -158,7 +158,7 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
         }
         int bucketCount = (int) bucketCountLong;
 
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             // Lazy: reopen() allocates the backing after setMemoryTracker() binds
             // the per-query tracker, keeping malloc/free on the per-query counter.
             Map map = MapFactory.createUnorderedMap(

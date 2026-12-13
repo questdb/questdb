@@ -34,8 +34,8 @@ import org.jetbrains.annotations.NotNull;
 public class WeekTimestampMicrosSampler implements TimestampSampler {
     private final long bucket;
     private final int stepWeeks;
-    private boolean hasOrigin;
-    private long start;
+    // the origin of the grid, LONG_NULL for the calendar's Monday weeks
+    private long origin = Numbers.LONG_NULL;
 
     public WeekTimestampMicrosSampler(int stepWeeks) {
         this.stepWeeks = stepWeeks;
@@ -89,11 +89,7 @@ public class WeekTimestampMicrosSampler implements TimestampSampler {
 
     @Override
     public long round(long value) {
-        if (start != 0 || !hasOrigin) {
-            return Micros.floorWW(value, stepWeeks, start);
-        }
-        // weeks from an origin at the epoch start on its Thursday, not on the calendar's Monday
-        return value < 0 ? 0 : value - value % bucket;
+        return Micros.floorWW(value, stepWeeks, origin);
     }
 
     /**
@@ -102,14 +98,12 @@ public class WeekTimestampMicrosSampler implements TimestampSampler {
      */
     @Override
     public void setOffset(long timestamp) {
-        this.start = timestamp;
-        this.hasOrigin = false;
+        this.origin = timestamp != 0 ? timestamp : Numbers.LONG_NULL;
     }
 
     @Override
     public void setStart(long timestamp) {
-        this.start = timestamp;
-        this.hasOrigin = true;
+        this.origin = timestamp;
     }
 
     @Override

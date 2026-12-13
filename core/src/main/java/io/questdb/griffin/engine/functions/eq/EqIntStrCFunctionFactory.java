@@ -29,15 +29,14 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
-import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -46,7 +45,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class EqIntStrCFunctionFactory implements FunctionFactory {
+public class EqIntStrCFunctionFactory implements EqualityFunctionFactory {
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -70,12 +69,9 @@ public class EqIntStrCFunctionFactory implements FunctionFactory {
         return null;
     }
 
-    /**
-     * Both arguments read as INT, text that parses to NULL included: NULL equals NULL and no other value.
-     */
     @Override
-    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.equalityAs(args, argValues, ColumnType.INT);
+    public short getComparedType() {
+        return ColumnType.INT;
     }
 
     @Override

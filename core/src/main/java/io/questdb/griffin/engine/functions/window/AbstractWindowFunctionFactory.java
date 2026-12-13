@@ -77,46 +77,24 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         final int framingMode = windowContext.getFramingMode();
         final long rowsLo = windowContext.getRowsLo();
         final long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getPartitionByRecord() != null) {
-            if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isWholePartitionFrame()) {
-                    return BoundExpression.MULTI_PASS;
-                }
-                if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
-                    return 0;
-                }
-                if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
-                    throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
-                }
-                windowContext.getTimestampIndex();
+        if (framingMode == WindowExpression.FRAMING_RANGE) {
+            if (windowContext.isWholePartitionFrame()) {
+                return BoundExpression.MULTI_PASS;
+            }
+            if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                 return 0;
             }
-            if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
-                    return BoundExpression.MULTI_PASS;
-                }
-                return 0;
+            if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
+                throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
             }
-        } else {
-            if (framingMode == WindowExpression.FRAMING_RANGE) {
-                if (windowContext.isWholePartitionFrame()) {
-                    return BoundExpression.MULTI_PASS;
-                }
-                if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
-                    return 0;
-                }
-                if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
-                    throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
-                }
-                windowContext.getTimestampIndex();
-                return 0;
+            windowContext.getTimestampIndex();
+            return 0;
+        }
+        if (framingMode == WindowExpression.FRAMING_ROWS) {
+            if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                return BoundExpression.MULTI_PASS;
             }
-            if (framingMode == WindowExpression.FRAMING_ROWS) {
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
-                    return BoundExpression.MULTI_PASS;
-                }
-                return 0;
-            }
+            return 0;
         }
         throw SqlException.$(position, "function not implemented for given window parameters");
     }

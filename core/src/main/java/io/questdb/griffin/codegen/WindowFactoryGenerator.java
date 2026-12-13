@@ -392,7 +392,7 @@ final class WindowFactoryGenerator {
             final LiveViewCheckpointRangePlan rangePlan = LiveViewCheckpointFunctionCompiler.rangePlan(functions, positions);
             final LiveViewWindowStatePlan windowStatePlan = LiveViewCheckpointFunctionCompiler.windowStatePlan(functions,
                     anchorable, inputMetadata);
-            final LiveViewAnchor anchor = frame.own(compileAnchor(plan, functions, anchorable, input, inputMetadata, executionContext));
+            final LiveViewAnchor anchor = compileAnchor(frame, mark, plan, functions, anchorable, input, inputMetadata, executionContext);
             frame.commitResources(mark);
             return generateStreamingWindow(base, metadata, functions, null, anchorable, keyProjector, rangePlan, rowsPlan,
                     windowStatePlan, anchor);
@@ -437,9 +437,12 @@ final class WindowFactoryGenerator {
      * Compiles the ANCHOR clause of a live view's window, which every function over the anchored window carries, or
      * returns null when no function is anchored. The anchor reads the input of the window, as its window functions do.
      * The binder has checked the anchored window, see {@code LiveViewWindowRules.validateAnchor}: it is the only one of
-     * its block, and it partitions its rows by columns of its input.
+     * its block, and it partitions its rows by columns of its input. The frame owns the anchor from {@code mark} on once
+     * this returns.
      */
     private LiveViewAnchor compileAnchor(
+            GenerationFrame frame,
+            int mark,
             WindowPlan plan,
             ObjList<Function> functions,
             ObjList<WindowFunction> anchorable,
@@ -475,14 +478,12 @@ final class WindowFactoryGenerator {
         final LiveViewCheckpointAnchorPlan checkpointPlan = LiveViewCheckpointFunctionCompiler.anchorPlan(spec, input,
                 inputMetadata.getTimestampType(), windowFunctions, anchorable);
         final boolean isMonotone = LiveViewCheckpointFunctionCompiler.isAnchorMonotone(spec.getAnchor(), input);
-        final Function function = functionInstantiator.instantiate(spec.getAnchor(), input, inputMetadata, executionContext);
-        try {
-            assert GenerationFault.WINDOW_ANCHOR.isClear();
-            return new LiveViewAnchor(Chars.toString(spec.getWindowName()), function, partitionColumnIndexes, isMonotone, checkpointPlan);
-        } catch (Throwable th) {
-            Misc.free(function, th);
-            throw th;
-        }
+        final Function function = frame.own(functionInstantiator.instantiate(spec.getAnchor(), input, inputMetadata, executionContext));
+        assert GenerationFault.WINDOW_ANCHOR.isClear();
+        final LiveViewAnchor anchor = new LiveViewAnchor(Chars.toString(spec.getWindowName()), function, partitionColumnIndexes,
+                isMonotone, checkpointPlan);
+        frame.untrack(mark, function);
+        return frame.own(anchor);
     }
 
     /**

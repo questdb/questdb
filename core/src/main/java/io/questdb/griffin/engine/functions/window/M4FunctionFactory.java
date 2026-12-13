@@ -117,7 +117,7 @@ public class M4FunctionFactory extends AbstractWindowFunctionFactory {
             throw SqlException.$(position, "m4() does not support framing; remove ROWS/RANGE clause");
         }
 
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             throw SqlException.$(position, "m4() does not support PARTITION BY");
         }
 

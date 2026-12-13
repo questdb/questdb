@@ -77,9 +77,13 @@ public interface FunctionFactory {
     /**
      * The value of a call over arguments of which the optimiser knows only the {@link NullValue} each holds on a row
      * whose every column they read is NULL, or {@link NullValue#UNKNOWN} when the value depends on more than that. A
-     * NULL-propagating function, see {@link #isNullPropagating()}, returns NULL when any argument is NULL; every other
-     * factory declares nothing unless it overrides this. The optimiser decides from it whether a filter drops the rows
-     * a join NULL-extends.
+     * NULL-propagating function, see {@link #isNullPropagating()}, returns NULL when any argument is NULL; a factory
+     * that declares a family of comparisons or predicates takes the rule of the family, see
+     * {@link io.questdb.griffin.engine.functions.EqualityFunctionFactory},
+     * {@link io.questdb.griffin.engine.functions.OrderingFunctionFactory},
+     * {@link io.questdb.griffin.engine.functions.MembershipFunctionFactory} and
+     * {@link io.questdb.griffin.engine.functions.NullRejectingFunctionFactory}; every other factory declares nothing
+     * unless it overrides this. The optimiser decides from it whether a filter drops the rows a join NULL-extends.
      *
      * @param args      the bound arguments of the call, which the factory may reorder only while it runs
      * @param argValues the {@link NullValue} of each argument, in the order of {@code args}
@@ -92,7 +96,7 @@ public interface FunctionFactory {
      * The value of the negation of a call of a boolean function, see
      * {@link io.questdb.griffin.engine.functions.NegatingFunctionFactory}, over arguments of the {@link NullValue}
      * values: the negation of {@link #getNullArgumentValue} unless the negated function treats NULL on its own, as a
-     * comparison for order, which no NULL satisfies negated or not, does.
+     * comparison for order does, see {@link io.questdb.griffin.engine.functions.OrderingFunctionFactory}.
      */
     default int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
         return NullValue.not(getNullArgumentValue(args, argValues));

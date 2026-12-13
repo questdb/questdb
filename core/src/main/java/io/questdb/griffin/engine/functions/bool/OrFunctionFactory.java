@@ -71,11 +71,11 @@ public class OrFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * True when either argument is true, false when both are false.
+     * The disjunction of the arguments, see {@link NullValue#or}.
      */
     @Override
     public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return argValues.contains(NullValue.TRUE) ? NullValue.TRUE : argValues.getQuick(0) == NullValue.FALSE && argValues.getQuick(1) == NullValue.FALSE ? NullValue.FALSE : NullValue.UNKNOWN;
+        return NullValue.or(argValues.getQuick(0), argValues.getQuick(1));
     }
 
     @Override

@@ -146,4 +146,16 @@ public abstract class AbstractIntHashSet implements Mutable {
     abstract protected void erase(int index);
 
     abstract protected void move(int from, int to);
+
+    /**
+     * Empties the set and gives its keys back the capacity the set was created with. A subclass that keeps an array
+     * or a list alongside the keys gives it back too.
+     */
+    protected void restoreInitialCapacity() {
+        capacity = initialCapacity;
+        final int len = Numbers.ceilPow2((int) (capacity / loadFactor));
+        keys = new int[len];
+        mask = len - 1;
+        clear();
+    }
 }

@@ -31,6 +31,7 @@ import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
@@ -63,7 +64,8 @@ public final class LogicalPlans {
     private static final int SEQUENCE_STABLE = RESULT_STABLE | ORDER_STABLE;
     private static final PlanVisitor SOURCE_READ_REBUILDS = plan -> plan instanceof SourceReadPlan || plan instanceof DomainReadPlan
             || plan instanceof AggregatePlan aggregate && aggregate.getReaderCount() > 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
-    private static final ThreadLocal<OrderRange> tlOrderRange = ThreadLocal.withInitial(OrderRange::new);
+    private static final FiberLocal<OrderRange> tlOrderRange = new FiberLocal<>(OrderRange::new);
+    private static final ExpressionVisitor UNSTABLE_NODES = expression -> isStableWithinExecution(expression) ? TreeWalk.CONTINUE : TreeWalk.STOP;
     private static final PlanVisitor UPDATE_SCANS = plan -> plan instanceof ScanPlan scan && scan.isUpdate() ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final ExpressionVisitor VOLATILE_NODES = expression -> !isStableWithinExecution(expression)
             || !(expression instanceof FunctionExpression || expression instanceof ColumnExpression || expression instanceof ConstantExpression
@@ -997,18 +999,7 @@ public final class LogicalPlans {
                     input = project.getChild();
                     inputColumnId = column.getColumnId();
                 }
-                case JoinPlan join -> {
-                    for (int i = 0, n = join.inputCount(); i < n && input == null; i++) {
-                        if (join.inputAt(i).getOutput().getColumnIndexById(columnId) >= 0) {
-                            input = join.inputAt(i);
-                        }
-                    }
-                }
-                case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, SortPlan _, WindowPlan _ ->
-                        input = plan.inputAt(0);
-                default -> {
-                    return false;
-                }
+                default -> input = passingInput(plan, columnId);
             }
             if (input == null) {
                 return false;
@@ -1057,6 +1048,16 @@ public final class LogicalPlans {
      */
     public static boolean isTimestampEndpointBackward(FunctionExpression call) {
         return call.getEndpointRow() == FunctionFactory.EndpointRow.LAST;
+    }
+
+    /**
+     * Whether two evaluations of the expression within one execution may yield two values: a node of it is not stable
+     * within an execution, see {@link #isStableWithinExecution}. The walk sees what the flag of a call does not, as a
+     * window call is stable whatever its arguments. Unlike {@link #isVolatile}, it takes an outer column for stable.
+     * A null expression is stable.
+     */
+    public static boolean isUnstableWithinExecution(@Nullable BoundExpression expression) {
+        return expression != null && !expression.walk(UNSTABLE_NODES);
     }
 
     /**
@@ -1701,6 +1702,26 @@ public final class LogicalPlans {
         return expression == null || isStableWithinExecution(expression);
     }
 
+    /**
+     * The input that passes the column on under the same id: the input of a filter, a LIMIT, a sort, a DISTINCT, a
+     * LATEST BY or a window, or the first input of a join whose output holds the column; null for any other plan, or
+     * when no input of the join holds the column.
+     */
+    private static LogicalPlan passingInput(LogicalPlan plan, int columnId) {
+        return switch (plan) {
+            case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, SortPlan _, WindowPlan _ -> plan.inputAt(0);
+            case JoinPlan join -> {
+                for (int i = 0, n = join.inputCount(); i < n; i++) {
+                    if (join.inputAt(i).getOutput().getColumnIndexById(columnId) >= 0) {
+                        yield join.inputAt(i);
+                    }
+                }
+                yield null;
+            }
+            default -> null;
+        };
+    }
+
     private static boolean readsOnlySource(BoundExpression expression, LogicalPlan input, LogicalPlan source) {
         if (expression instanceof ColumnExpression column) {
             return columnSource(input, column.getColumnId()) == source;
@@ -1815,13 +1836,6 @@ public final class LogicalPlans {
                     }
                     return;
                 }
-                case JoinPlan join -> {
-                    for (int i = 0, n = join.inputCount(); i < n && input == null; i++) {
-                        if (join.inputAt(i).getOutput().getColumnIndexById(columnId) >= 0) {
-                            input = join.inputAt(i);
-                        }
-                    }
-                }
                 case SetOperationPlan operation -> {
                     final LogicalPlan left = operation.getLeft();
                     final LogicalPlan right = operation.getRight();
@@ -1834,11 +1848,7 @@ public final class LogicalPlans {
                     }
                     return;
                 }
-                case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, SortPlan _, WindowPlan _ ->
-                        input = plan.inputAt(0);
-                default -> {
-                    return;
-                }
+                default -> input = passingInput(plan, columnId);
             }
             if (input == null) {
                 return;
@@ -1878,7 +1888,7 @@ public final class LogicalPlans {
     }
 
     /**
-     * The scratch state of an order proof, see {@link #mapOrderRange}, one per thread that compiles.
+     * The scratch state of an order proof, see {@link #mapOrderRange}, one per fiber that compiles.
      */
     private static final class OrderRange {
         private final MonotonicTimestampFunctionFactory.ConstantArguments arguments = new MonotonicTimestampFunctionFactory.ConstantArguments();

@@ -24,11 +24,22 @@
 
 package io.questdb.jit;
 
+import io.questdb.cairo.SqlJitMode;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Os;
 
 public final class JitUtil {
 
     private JitUtil() {
+    }
+
+    /**
+     * Whether the JIT may compile a filter: the execution context enables it, the platform supports it, and the filter
+     * reads the target of an UPDATE, {@code isUpdate}, only while WAL application runs the UPDATE.
+     */
+    public static boolean isJitApplicable(SqlExecutionContext executionContext, boolean isUpdate) {
+        return executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED && isJitSupported()
+                && (!isUpdate || executionContext.isWalApplication());
     }
 
     public static boolean isJitSupported() {

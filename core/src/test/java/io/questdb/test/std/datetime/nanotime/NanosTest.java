@@ -1106,7 +1106,7 @@ public class NanosTest {
         );
         assertNanos(
                 expected,
-                Nanos.floorDD(parseNSecUTC(timestamp), 1, 0)
+                Nanos.floorDD(parseNSecUTC(timestamp), 1, Numbers.LONG_NULL)
         );
     }
 
@@ -1121,7 +1121,7 @@ public class NanosTest {
         );
         assertNanos(
                 expected,
-                Nanos.floorHH(parseNSecUTC(timestamp), 1, 0)
+                Nanos.floorHH(parseNSecUTC(timestamp), 1, Numbers.LONG_NULL)
         );
     }
 
@@ -1136,7 +1136,7 @@ public class NanosTest {
         );
         assertNanos(
                 expected,
-                Nanos.floorMC(parseNSecUTC(timestamp), 1, 0)
+                Nanos.floorMC(parseNSecUTC(timestamp), 1, Numbers.LONG_NULL)
         );
     }
 
@@ -1151,7 +1151,7 @@ public class NanosTest {
         );
         assertNanos(
                 expected,
-                Nanos.floorMI(parseNSecUTC(timestamp), 1, 0)
+                Nanos.floorMI(parseNSecUTC(timestamp), 1, Numbers.LONG_NULL)
         );
     }
 
@@ -1166,7 +1166,7 @@ public class NanosTest {
         );
         assertNanos(
                 expected,
-                Nanos.floorMM(parseNSecUTC(timestamp), 1, 0)
+                Nanos.floorMM(parseNSecUTC(timestamp), 1, Numbers.LONG_NULL)
         );
     }
 
@@ -1181,7 +1181,7 @@ public class NanosTest {
         );
         assertNanos(
                 expected,
-                Nanos.floorMS(parseNSecUTC(timestamp), 1, 0)
+                Nanos.floorMS(parseNSecUTC(timestamp), 1, Numbers.LONG_NULL)
         );
     }
 
@@ -1196,7 +1196,7 @@ public class NanosTest {
         );
         assertNanos(
                 expected,
-                Nanos.floorNS(parseNSecUTC(timestamp), 1, 0)
+                Nanos.floorNS(parseNSecUTC(timestamp), 1, Numbers.LONG_NULL)
         );
     }
 
@@ -1211,7 +1211,7 @@ public class NanosTest {
         );
         assertNanos(
                 expected,
-                Nanos.floorSS(parseNSecUTC(timestamp), 1, 0)
+                Nanos.floorSS(parseNSecUTC(timestamp), 1, Numbers.LONG_NULL)
         );
     }
 
@@ -1226,7 +1226,7 @@ public class NanosTest {
         );
         assertNanos(
                 expected,
-                Nanos.floorWW(parseNSecUTC(timestamp), 1, 0)
+                Nanos.floorWW(parseNSecUTC(timestamp), 1, Numbers.LONG_NULL)
         );
     }
 
@@ -1241,7 +1241,7 @@ public class NanosTest {
         );
         assertNanos(
                 expected,
-                Nanos.floorYYYY(parseNSecUTC(timestamp), 1, 0)
+                Nanos.floorYYYY(parseNSecUTC(timestamp), 1, Numbers.LONG_NULL)
         );
     }
 

@@ -96,6 +96,11 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHashJoinGroupByGateConstruction() throws Exception {
+        assertOwnedFailure(GenerationFault.HASH_JOIN_GATE, "SELECT count() n, sum(a.v) s FROM t a JOIN t b ON a.k = b.k AND owned_long(1) = 1");
+    }
+
+    @Test
     public void testHashJoinGroupByGateInstantiation() throws Exception {
         assertMemoryLeak(() -> {
             createTable();

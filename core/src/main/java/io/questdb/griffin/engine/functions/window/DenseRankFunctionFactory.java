@@ -98,7 +98,7 @@ public class DenseRankFunctionFactory extends AbstractWindowFunctionFactory {
         // Sacrifice a little runtime performance to reuse the 'rank' function code.
         if (windowContext.isOrdered()) {
             // Rank() over (partition by xxx order by xxx)
-            if (windowContext.getPartitionByRecord() != null) {
+            if (windowContext.isPartitioned()) {
                 return new RankFunctionFactory.RankOverPartitionFunction(
                         windowContext.getPartitionByKeyTypes(),
                         windowContext.getPartitionByRecord(),

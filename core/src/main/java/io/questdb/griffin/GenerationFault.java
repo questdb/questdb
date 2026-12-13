@@ -34,6 +34,7 @@ import org.jetbrains.annotations.TestOnly;
 public enum GenerationFault {
     FILTER_STATS,
     GROUP_BY_BATCH,
+    HASH_JOIN_GATE,
     KEYED_ATOM,
     NOT_KEYED_ATOM,
     SUBQUERY,

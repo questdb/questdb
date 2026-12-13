@@ -32,16 +32,15 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.MembershipFunctionFactory;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -51,7 +50,7 @@ import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
-public class InSymbolFunctionFactory implements FunctionFactory {
+public class InSymbolFunctionFactory implements MembershipFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -93,14 +92,6 @@ public class InSymbolFunctionFactory implements FunctionFactory {
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
-    }
-
-    /**
-     * NULL is in a list that holds NULL, and in no other list.
-     */
-    @Override
-    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.membership(argValues);
     }
 
     @Override

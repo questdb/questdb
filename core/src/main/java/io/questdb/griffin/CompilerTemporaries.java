@@ -41,7 +41,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
-import io.questdb.std.RetainedCapacity;
+import io.questdb.std.RetainedRoom;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.TestOnly;
 
@@ -76,23 +76,19 @@ public final class CompilerTemporaries implements Mutable {
     public final CharSequenceHashSet tokens = new CharSequenceHashSet();
     public final UniqueColumnNames uniqueNames = new UniqueColumnNames();
     public final IntList values = new IntList();
-    private final Room argumentsRoom = new Room(arguments.capacity());
-    private final Room expressionsRoom = new Room(expressions.capacity());
-    private final Room functionsRoom = new Room(functions.capacity());
-    private final Room idMapRoom = new Room(idMap.capacity());
-    private final Room idsRoom = new Room(ids.capacity());
-    // the room each int list had when its statement began, which tells whether the statement grew it
-    private final IntList intListCapacities = new IntList();
-    private final ObjList<RetainedCapacity> intListRetainedCapacities = new ObjList<>();
+    private final RetainedRoom argumentsRoom = new RetainedRoom(arguments.capacity());
+    private final RetainedRoom expressionsRoom = new RetainedRoom(expressions.capacity());
+    private final RetainedRoom functionsRoom = new RetainedRoom(functions.capacity());
+    private final RetainedRoom idMapRoom = new RetainedRoom(idMap.capacity());
+    private final RetainedRoom idsRoom = new RetainedRoom(ids.capacity());
+    private final ObjList<RetainedRoom> intListRooms = new ObjList<>();
     private final ObjList<IntList> intLists = new ObjList<>();
-    // the room each long list had when its statement began
-    private final IntList longListCapacities = new IntList();
-    private final ObjList<RetainedCapacity> longListRetainedCapacities = new ObjList<>();
+    private final ObjList<RetainedRoom> longListRooms = new ObjList<>();
     private final ObjList<LongList> longLists = new ObjList<>();
-    private final Room namesRoom = new Room(names.capacity());
-    private final Room nodesRoom = new Room(nodes.capacity());
-    private final Room sinkRoom = new Room(sink.capacity());
-    private final Room tokensRoom = new Room(tokens.capacity());
+    private final RetainedRoom namesRoom = new RetainedRoom(names.capacity());
+    private final RetainedRoom nodesRoom = new RetainedRoom(nodes.capacity());
+    private final RetainedRoom sinkRoom = new RetainedRoom(sink.capacity());
+    private final RetainedRoom tokensRoom = new RetainedRoom(tokens.capacity());
 
     public CompilerTemporaries(int minRetainedJoinNodes) {
         this.joinChildrenPool = new ObjectPool<>(IntHashSet::new, 4, minRetainedJoinNodes);
@@ -109,55 +105,56 @@ public final class CompilerTemporaries implements Mutable {
      * Empties the shared scratch collections that the compiler releases between statements, and trims the int and long
      * lists, the shared ones and those of {@link #newIntList()} and {@link #newLongList()}, and the shared object lists,
      * hash sets and maps and the sink, so they keep the room their recent statements needed, see
-     * {@link RetainedCapacity}. A statement that grew a collection needed about its new room; one that did not needed
-     * no more than the room the collection had, and at least the values the collection holds at the end.
+     * {@link RetainedRoom}.
      */
     @Override
     public void clear() {
         arguments.clearAndTrim(argumentsRoom.endUse(arguments.capacity(), arguments.size()));
-        argumentsRoom.startCapacity = arguments.capacity();
+        argumentsRoom.startUse(arguments.capacity());
         expressions.clearAndTrim(expressionsRoom.endUse(expressions.capacity(), expressions.size()));
-        expressionsRoom.startCapacity = expressions.capacity();
+        expressionsRoom.startUse(expressions.capacity());
         functions.clearAndTrim(functionsRoom.endUse(functions.capacity(), functions.size()));
-        functionsRoom.startCapacity = functions.capacity();
+        functionsRoom.startUse(functions.capacity());
         final int retainedIdMapCapacity = idMapRoom.endUse(idMap.capacity(), idMap.size());
         if (idMap.size() > 0 || idMap.capacity() > retainedIdMapCapacity) {
             idMap.clearAndTrim(retainedIdMapCapacity);
         }
-        idMapRoom.startCapacity = idMap.capacity();
+        idMapRoom.startUse(idMap.capacity());
         final int retainedIdsCapacity = idsRoom.endUse(ids.capacity(), ids.size());
         if (ids.size() > 0 || ids.capacity() > retainedIdsCapacity) {
             ids.clearAndTrim(retainedIdsCapacity);
         }
-        idsRoom.startCapacity = ids.capacity();
+        idsRoom.startUse(ids.capacity());
         joinChildren.clear();
         joinChildrenPool.clear();
         joinDependencies.clear();
         joinTypes.clear();
         names.clearAndTrim(namesRoom.endUse(names.capacity(), names.size()));
-        namesRoom.startCapacity = names.capacity();
+        namesRoom.startUse(names.capacity());
         nodes.clearAndTrim(nodesRoom.endUse(nodes.capacity(), nodes.size()));
-        nodesRoom.startCapacity = nodes.capacity();
+        nodesRoom.startUse(nodes.capacity());
         readyInputs.clear();
         scope.clearAndTrim();
         sink.clearAndTrim(sinkRoom.endUse(sink.capacity(), sink.length()));
-        sinkRoom.startCapacity = sink.capacity();
+        sinkRoom.startUse(sink.capacity());
         stack.clear();
         final int retainedTokensCapacity = tokensRoom.endUse(tokens.capacity(), tokens.size());
         if (tokens.size() > 0 || tokens.capacity() > retainedTokensCapacity) {
             tokens.clearAndTrim(retainedTokensCapacity);
         }
-        tokensRoom.startCapacity = tokens.capacity();
+        tokensRoom.startUse(tokens.capacity());
         uniqueNames.clear();
         for (int i = 0, n = intLists.size(); i < n; i++) {
             final IntList list = intLists.getQuick(i);
-            list.clearAndTrim(intListRetainedCapacities.getQuick(i).endUse(used(list.capacity(), intListCapacities.getQuick(i), list.size())));
-            intListCapacities.setQuick(i, list.capacity());
+            final RetainedRoom room = intListRooms.getQuick(i);
+            list.clearAndTrim(room.endUse(list.capacity(), list.size()));
+            room.startUse(list.capacity());
         }
         for (int i = 0, n = longLists.size(); i < n; i++) {
             final LongList list = longLists.getQuick(i);
-            list.clearAndTrim(longListRetainedCapacities.getQuick(i).endUse(used(list.capacity(), longListCapacities.getQuick(i), list.size())));
-            longListCapacities.setQuick(i, list.capacity());
+            final RetainedRoom room = longListRooms.getQuick(i);
+            list.clearAndTrim(room.endUse(list.capacity(), list.size()));
+            room.startUse(list.capacity());
         }
     }
 
@@ -212,38 +209,13 @@ public final class CompilerTemporaries implements Mutable {
         return capacity;
     }
 
-    // The room a statement needed from a list: the room it grew the list to, or, when it did not grow the list, no
-    // more than the room the list had and at least the values the list holds at the end.
-    private static int used(int capacity, int startCapacity, int size) {
-        return capacity > startCapacity ? capacity : size;
-    }
-
     private void retain(IntList list) {
         intLists.add(list);
-        intListCapacities.add(list.capacity());
-        intListRetainedCapacities.add(new RetainedCapacity(list.capacity()));
+        intListRooms.add(new RetainedRoom(list.capacity()));
     }
 
     private void retain(LongList list) {
         longLists.add(list);
-        longListCapacities.add(list.capacity());
-        longListRetainedCapacities.add(new RetainedCapacity(list.capacity()));
-    }
-
-    // The room a shared collection had when its statement began, and the room its recent statements needed.
-    private static final class Room {
-        private final RetainedCapacity retainedCapacity;
-        private int startCapacity;
-
-        private Room(int capacity) {
-            retainedCapacity = new RetainedCapacity(capacity);
-            startCapacity = capacity;
-        }
-
-        // Ends the statement of a collection that has room for capacity values and holds size of them, and returns
-        // the room the collection keeps.
-        private int endUse(int capacity, int size) {
-            return retainedCapacity.endUse(used(capacity, startCapacity, size));
-        }
+        longListRooms.add(new RetainedRoom(list.capacity()));
     }
 }

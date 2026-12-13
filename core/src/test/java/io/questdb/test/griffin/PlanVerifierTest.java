@@ -536,6 +536,23 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCopyPushdownFact() {
+        final FunctionSourcePlan original = source();
+        final FunctionSourcePlan copy = source();
+        final PlanFactRecorder sourceFacts = new PlanFactRecorder();
+        final PlanFactRecorder copiedFacts = new PlanFactRecorder();
+        original.getPushdown().addCondition(1, PushdownFilterExtractor.OP_GE, TemporalReading.CEIL, false, 0);
+        copy.getPushdown().addCondition(1, PushdownFilterExtractor.OP_GE, TemporalReading.CEIL, true, 0);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "isPushdownNullMatching", "FunctionSourcePlan");
+        copy.getPushdown().clear();
+        copy.getPushdown().addCondition(1, PushdownFilterExtractor.OP_GE, TemporalReading.FLOOR, false, 0);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "pushdownReadings", "FunctionSourcePlan");
+        copy.getPushdown().clear();
+        copy.getPushdown().addCondition(1, PushdownFilterExtractor.OP_GE, TemporalReading.CEIL, false, 0);
+        PlanVerifier.verifyCopy(original, copy, sourceFacts, copiedFacts);
+    }
+
+    @Test
     public void testCopyReadsInput() {
         // A source read of an input of the join stands in the copy for the input's subtree, but not a read of another
         // input; the join still compares fact by fact

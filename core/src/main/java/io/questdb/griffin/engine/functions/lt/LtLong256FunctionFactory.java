@@ -27,34 +27,25 @@ package io.questdb.griffin.engine.functions.lt;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.ComparisonFunction;
+import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
-public class LtLong256FunctionFactory implements FunctionFactory {
+public class LtLong256FunctionFactory implements OrderingFunctionFactory {
     /**
      * No NULL is less or greater than, or equal to, another value or NULL.
      */
     @Override
     public int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.ordering(argValues);
-    }
-
-    /**
-     * No NULL is less or greater than another value.
-     */
-    @Override
-    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.ordering(argValues);
+        return getNullArgumentValue(args, argValues);
     }
 
     @Override

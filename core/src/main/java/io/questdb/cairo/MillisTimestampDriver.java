@@ -604,11 +604,6 @@ public class MillisTimestampDriver implements TimestampDriver {
     }
 
     @Override
-    public void validateTimestampSampler(long interval, char timeUnit, int position) {
-        throw new UnsupportedOperationException();
-    }
-
-    @Override
     public int getTimestampType() {
         return ColumnType.DATE;
     }

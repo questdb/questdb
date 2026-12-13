@@ -28,28 +28,17 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TemporalReading;
-import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.NullValue;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
-import io.questdb.std.Transient;
 
-public class EqDateFunctionFactory implements FunctionFactory {
+public class EqDateFunctionFactory implements EqualityFunctionFactory {
     @Override
     public int getComparedTimestampIndex(int index) {
         return 1 - index;
-    }
-
-    /**
-     * NULL equals NULL and no other value.
-     */
-    @Override
-    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.equality(argValues);
     }
 
     @Override

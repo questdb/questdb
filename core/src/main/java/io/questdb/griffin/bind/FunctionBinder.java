@@ -118,8 +118,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private final BitSet discardedArguments = new BitSet(BitSet.BITS_PER_WORD);
     private final ObjList<BoundExpression> expressionStack = new ObjList<>();
     /**
-     * The column references of the expressions folds drop, each as {@code columnId << 32 | position}: the query
-     * references the columns although its plan no longer reads them, see {@link #getFoldedReferences}.
+     * The column references of the expressions folds drop, each with the column id in the high int and the text
+     * position in the low int: the query references the columns although its plan no longer reads them.
      */
     private final LongList foldedReferences;
     private final ExpressionVisitor foldedReferenceRecorder;
@@ -162,7 +162,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         this.foldedReferenceRecorder = expression -> {
             final int columnId = ReferencedColumns.referencedColumnId(expression);
             if (columnId > -1) {
-                foldedReferences.add(foldedReference(columnId, expression.getPosition()));
+                recordFoldedReference(columnId, expression.getPosition());
             }
             return TreeWalk.CONTINUE;
         };
@@ -826,10 +826,6 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 ? getColumnIndexQuiet(input, null, name, dot + 1, name.length()) : -1;
     }
 
-    private static long foldedReference(int columnId, int position) {
-        return (long) columnId << 32 | (position & 0xFFFF_FFFFL);
-    }
-
     private static int getColumnIndexQuiet(OutputSchema input, CharSequence qualifier, CharSequence name, int lo, int hi) {
         final int index = input.getColumnIndexQuiet(qualifier, name, lo, hi);
         return index != -1 || !SqlUtil.isQuoteProtectedAlias(name, lo, hi)
@@ -1054,7 +1050,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         if (parent == null || parent.type != ExpressionNode.FUNCTION || !isArgumentIgnoring(parent.token)) {
             throw SqlException.$(node.position, "constant expected");
         }
-        foldedReferences.add(foldedReference(input.getColumnId(columnIndex), node.position));
+        recordFoldedReference(input.getColumnId(columnIndex), node.position);
         return captureTypedNull(input.getColumnType(columnIndex), node.position);
     }
 
@@ -1793,7 +1789,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                     throw SqlException.position(callPositions.getQuick(i)).put("Aggregate function cannot be passed as an argument");
                 }
                 if (arg instanceof ColumnExpression column && ColumnType.isNull(column.getDataType())) {
-                    foldedReferences.add(foldedReference(column.getColumnId(), column.getPosition()));
+                    recordFoldedReference(column.getColumnId(), column.getPosition());
                     arguments.setQuick(i, ctx.planNodes.constants.next().ofNull(column.getPosition()));
                 }
             }
@@ -2263,11 +2259,38 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     /**
-     * The column references of the expressions the folds of the statement dropped, each as
-     * {@code columnId << 32 | position}, with the position of the reference in the text.
+     * The id of the column of the folded reference at {@code index}, see {@link #getFoldedReferenceCount}.
      */
-    LongList getFoldedReferences() {
-        return foldedReferences;
+    int getFoldedReferenceColumnId(int index) {
+        return Numbers.decodeHighInt(foldedReferences.getQuick(index));
+    }
+
+    /**
+     * The number of column references the folds of the statement have dropped so far, each at its own index: a mark
+     * that later reads start from to see only the references dropped since.
+     */
+    int getFoldedReferenceCount() {
+        return foldedReferences.size();
+    }
+
+    /**
+     * The text position of the folded reference at {@code index}, see {@link #getFoldedReferenceCount}.
+     */
+    int getFoldedReferencePosition(int index) {
+        return Numbers.decodeLowInt(foldedReferences.getQuick(index));
+    }
+
+    /**
+     * True when a fold dropped a column of {@code output} from the expressions bound since {@code mark}, see
+     * {@link #getFoldedReferenceCount}: an expression reads the column although its plan no longer does.
+     */
+    boolean hasFoldedColumnSince(int mark, OutputSchema output) {
+        for (int i = mark, n = foldedReferences.size(); i < n; i++) {
+            if (output.getColumnIndexById(getFoldedReferenceColumnId(i)) >= 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -2320,7 +2343,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     void recordFoldedReference(int columnId, int position) {
-        foldedReferences.add(foldedReference(columnId, position));
+        foldedReferences.add(Numbers.encodeLowHighInts(position, columnId));
     }
 
     void recordFoldedReferences(BoundExpression expression) {

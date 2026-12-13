@@ -68,9 +68,10 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
      */
     public void clearAndTrim(int maxRetainedCapacity) {
         if (buffer.length > maxRetainedCapacity) {
-            buffer = new char[initialCapacity];
+            restoreInitialCapacity();
+        } else {
+            clear();
         }
-        pos = 0;
     }
 
     @Override
@@ -183,6 +184,15 @@ public class StringSink implements MutableUtf16Sink, CharSequence, CloneableMuta
                 buffer[i] = to;
             }
         }
+    }
+
+    /**
+     * Empties the sink and gives it back the capacity it was created with, so that a sink one large use grew does not
+     * keep that memory.
+     */
+    public void restoreInitialCapacity() {
+        buffer = new char[initialCapacity];
+        pos = 0;
     }
 
     @Override

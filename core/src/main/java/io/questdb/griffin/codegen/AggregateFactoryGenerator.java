@@ -590,18 +590,23 @@ public final class AggregateFactoryGenerator {
                 final FunctionExpression call = plan.getAggregates().getQuick(i - 1);
                 final int index = call.getArgumentCount() == 0 ? -1
                         : input.getColumnIndexById(((ColumnExpression) call.argumentAt(0)).getColumnId());
-                final VectorAggregateFunctionConstructor constructor = call.getArgumentCount() == 0
-                        ? VectorAggregateConstructors.of(call.getName(), ColumnType.UNDEFINED, true)
-                        : VectorAggregateConstructors.of(call.getName(), call.argumentAt(0).getDataType(), false);
+                final VectorAggregateFunctionConstructor constructor = VectorAggregateConstructors.of(call.getName(), call.getArguments());
                 assert constructor != null;
                 final VectorAggregateFunction function = constructor.create(keyKind,
                         index, base.getMetadata().getTimestampIndex(), ParallelWorkers.count(executionContext));
                 functions.add(function);
             }
+            if (functions.size() == 0) {
+                functions.add(new CountVectorAggregateFunction(keyKind));
+            }
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                assert GenerationFault.VECTOR_TYPES.isClear();
+                functions.getQuick(i).pushValueTypes(types);
+            }
             frame.commitResources(mark);
-            return generateVectorGroupBy(
-                    base, metadata, types, functions, keyKind, keyIndex, symbolIndexes, executionContext
-            );
+            // The factory frees the base and the functions when its constructor fails.
+            return new GroupByRecordCursorFactory(executionContext.getCairoEngine(), configuration, base, metadata, types,
+                    executionContext.getSharedQueryWorkerCount(), functions, keyIndex, 0, symbolIndexes);
         } catch (Throwable th) {
             frame.releaseResources(mark, th);
             throw th;
@@ -619,7 +624,7 @@ public final class AggregateFactoryGenerator {
         if (step.getKeys().size() == 0) {
             return null;
         }
-        final JoinKeyLayout keys = new JoinKeyLayout(frame.symbolKeyFlags, frame.masterSymbolColumns, frame.slaveSymbolColumns);
+        final JoinKeyLayout keys = new JoinKeyLayout(frame.masterSymbolColumns, frame.slaveSymbolColumns);
         JoinFactoryGenerator.resolveKeys(masterOutput, step.getInput().getOutput(), step.getKeys(), keys);
         if (slaveCrossIndex != null) {
             for (int i = 0, n = keys.slaveIndexes.size(); i < n; i++) {
@@ -1237,38 +1242,5 @@ public final class AggregateFactoryGenerator {
         } finally {
             frame.horizonKeys.clear();
         }
-    }
-
-    /**
-     * Consumes the aggregate functions and input on entry.
-     */
-    RecordCursorFactory generateVectorGroupBy(
-            RecordCursorFactory base,
-            RecordMetadata metadata,
-            ArrayColumnTypes columnTypes,
-            ObjList<VectorAggregateFunction> functions,
-            int keyKind,
-            int inputKeyIndex,
-            IntList symbolIndexes,
-            SqlExecutionContext executionContext
-    ) {
-        try {
-            if (functions.size() == 0) {
-                functions.add(new CountVectorAggregateFunction(keyKind));
-            }
-            for (int i = 0, n = functions.size(); i < n; i++) {
-                assert GenerationFault.VECTOR_TYPES.isClear();
-                functions.getQuick(i).pushValueTypes(columnTypes);
-            }
-        } catch (Throwable th) {
-            Misc.freeObjList(functions, th);
-            Misc.free(base, th);
-            throw th;
-        }
-        // The factory frees the base and the functions when its constructor fails.
-        return new GroupByRecordCursorFactory(
-                executionContext.getCairoEngine(), configuration, base, metadata, columnTypes,
-                executionContext.getSharedQueryWorkerCount(), functions, inputKeyIndex, 0, symbolIndexes
-        );
     }
 }

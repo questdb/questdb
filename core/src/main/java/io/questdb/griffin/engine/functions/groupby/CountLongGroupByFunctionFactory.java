@@ -43,7 +43,7 @@ public class CountLongGroupByFunctionFactory implements CountAggregate {
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
                 | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.LONG)
-                | VectorAggregateFlags.over(args, ColumnType.LONG) | VectorAggregateFlags.over(args, ColumnType.DATE) | VectorAggregateFlags.over(args, ColumnType.TIMESTAMP_MICRO) | VectorAggregateFlags.over(args, ColumnType.TIMESTAMP_NANO);
+                | VectorAggregateFlags.of(this, args);
     }
 
     @Override

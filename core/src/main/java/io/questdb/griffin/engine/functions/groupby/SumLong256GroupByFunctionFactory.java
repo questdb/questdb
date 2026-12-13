@@ -42,7 +42,7 @@ public class SumLong256GroupByFunctionFactory implements SumAggregate {
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
                 | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.LONG256)
-                | VectorAggregateFlags.over(args, ColumnType.LONG256);
+                | VectorAggregateFlags.of(this, args);
     }
 
     @Override

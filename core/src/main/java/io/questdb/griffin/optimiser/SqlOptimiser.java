@@ -177,19 +177,18 @@ public final class SqlOptimiser implements Mutable {
     }
 
     /**
-     * Starts a statement: forgets the facts of the previous one, see {@link OptimiserContext#clear()}, along with the
-     * state of the passes. The compiler calls it before it binds the statement, when it empties the plan-node pools.
+     * Ends the statement: forgets its facts, see {@link #reset()}, and trims the room the passes keep to what the
+     * recent statements needed, see {@link FilterPushdown#endStatement()}. The compiler calls it when it clears.
      */
     @Override
     public void clear() {
-        clearPasses();
-        accessPathPlanning.clear();
-        operatorPlanning.clear();
-        context.clear();
-        reachedStage = null;
-        if (verifier != null) {
-            verifier.clear();
-        }
+        reset();
+        filterPushdown.endStatement();
+    }
+
+    @TestOnly
+    public int getNullRowEvaluatorCapacity() {
+        return filterPushdown.getNullRowEvaluatorCapacity();
     }
 
     @TestOnly
@@ -249,6 +248,22 @@ public final class SqlOptimiser implements Mutable {
                 reachStage(activeVerifier, subqueryRoot, PlanStage.PHYSICAL, ACCESS_PATH_PLANNING);
                 activeVerifier.verifySharedSources(subqueryRoot, hasSharedSources);
             }
+        }
+    }
+
+    /**
+     * Starts a statement: forgets the facts of the previous one, see {@link OptimiserContext#clear()}, along with the
+     * state of the passes, without ending the statement's retention window, see {@link #clear()}. The compiler calls it
+     * before it binds the statement, when it empties the plan-node pools.
+     */
+    public void reset() {
+        clearPasses();
+        accessPathPlanning.clear();
+        operatorPlanning.clear();
+        context.clear();
+        reachedStage = null;
+        if (verifier != null) {
+            verifier.clear();
         }
     }
 

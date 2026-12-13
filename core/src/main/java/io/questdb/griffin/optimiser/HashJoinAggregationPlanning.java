@@ -418,7 +418,6 @@ final class HashJoinAggregationPlanning implements Mutable {
      */
     private BoundExpression resolve(BoundExpression expression) {
         final BoundExpressionRewriter rewriter = context.getRewriter();
-        final BoundExpression original = expression;
         hasConstantSubstitution = false;
         for (int i = 0, n = projections.size(); i < n; i++) {
             projection = projections.getQuick(i);
@@ -434,8 +433,8 @@ final class HashJoinAggregationPlanning implements Mutable {
                     hasConstantSubstitution = true;
                 }
             }
-            expression = rewriter.substituteColumns(expression, projectedIds, expressions);
-            if (rewriter.isDeepened(original, expression)) {
+            expression = rewriter.trySubstituteColumns(expression, projectedIds, expressions);
+            if (expression == null) {
                 return null;
             }
         }

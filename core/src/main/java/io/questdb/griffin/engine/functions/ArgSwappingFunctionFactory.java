@@ -124,12 +124,12 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
     @Override
     public int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
         swapBoundArgs(args);
-        swapArgTypes(argValues);
+        swapFirstTwo(argValues);
         try {
             return delegate.getNegatedNullArgumentValue(args, argValues);
         } finally {
             swapBoundArgs(args);
-            swapArgTypes(argValues);
+            swapFirstTwo(argValues);
         }
     }
 
@@ -139,20 +139,20 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
     @Override
     public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
         swapBoundArgs(args);
-        swapArgTypes(argValues);
+        swapFirstTwo(argValues);
         try {
             return delegate.getNullArgumentValue(args, argValues);
         } finally {
             swapBoundArgs(args);
-            swapArgTypes(argValues);
+            swapFirstTwo(argValues);
         }
     }
 
     @Override
     public int getResultType(IntList argTypes) {
-        swapArgTypes(argTypes);
+        swapFirstTwo(argTypes);
         final int type = delegate.getResultType(argTypes);
-        swapArgTypes(argTypes);
+        swapFirstTwo(argTypes);
         return type;
     }
 
@@ -272,23 +272,19 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
 
     private static void swapBoundArgs(ObjList<BoundExpression> args, IntList argPositions) {
         swapBoundArgs(args);
-        final int tmpPosition = argPositions.getQuick(0);
-        argPositions.setQuick(0, argPositions.getQuick(1));
-        argPositions.setQuick(1, tmpPosition);
+        swapFirstTwo(argPositions);
     }
 
     private static void swapArgs(ObjList<Function> args, IntList argPositions) {
         Function tmpArg = args.getQuick(0);
         args.setQuick(0, args.getQuick(1));
         args.setQuick(1, tmpArg);
-        int tmpPosition = argPositions.getQuick(0);
-        argPositions.setQuick(0, argPositions.getQuick(1));
-        argPositions.setQuick(1, tmpPosition);
+        swapFirstTwo(argPositions);
     }
 
-    private static void swapArgTypes(IntList argTypes) {
-        final int first = argTypes.getQuick(0);
-        argTypes.setQuick(0, argTypes.getQuick(1));
-        argTypes.setQuick(1, first);
+    private static void swapFirstTwo(IntList values) {
+        final int first = values.getQuick(0);
+        values.setQuick(0, values.getQuick(1));
+        values.setQuick(1, first);
     }
 }

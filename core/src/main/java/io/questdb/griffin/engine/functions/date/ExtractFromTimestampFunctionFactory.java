@@ -45,7 +45,6 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Misc;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -100,8 +99,7 @@ public class ExtractFromTimestampFunctionFactory implements FunctionFactory, Mon
 
     @Override
     public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
-        range.of(Numbers.LONG_NULL + 1, Long.MAX_VALUE);
-        return true;
+        return YearFunctionFactory.YearFunction.mapRange(range);
     }
 
     @Override

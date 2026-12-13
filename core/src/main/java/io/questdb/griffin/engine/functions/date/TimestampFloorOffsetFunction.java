@@ -33,7 +33,6 @@ import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
-import io.questdb.std.datetime.CommonUtils;
 
 public final class TimestampFloorOffsetFunction extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
     private final char addUnit;
@@ -52,10 +51,9 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
         this.stride = stride;
         this.offset = offset;
         this.unit = unit;
-        // add()/dateadd use the lowercase microsecond unit while ceil/floor use the uppercase one
-        this.addUnit = addUnit(unit);
-        floor = this.timestampDriver.getTimestampFloorFromOriginMethod(unit);
-        this.isExactlyInvertible = isExactlyInvertible(timestampDriver, floor, unit, addUnit, stride, offset);
+        this.addUnit = TimestampDriver.addUnit(unit);
+        floor = this.timestampDriver.getTimestampFloorWithOffsetMethod(unit);
+        this.isExactlyInvertible = AbstractTimestampFloorFromOffsetFunctionFactory.isFloorExactlyInvertible(timestampDriver, floor, unit, stride, offset);
     }
 
     @Override
@@ -94,10 +92,6 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
             sink.val(",'").val(timestampDriver.toMSecString(offset)).val('\'');
         }
         sink.val(')');
-    }
-
-    private static char addUnit(char unit) {
-        return unit == 'U' ? 'u' : unit;
     }
 
     private static int invert(
@@ -145,24 +139,6 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
         return EXACT;
     }
 
-    // EXACT only when add() reproduces the floor's bucket boundaries; a sub-resolution
-    // stride (e.g. nanoseconds on a micro column) does not, and must stay a row filter.
-    private static boolean isExactlyInvertible(
-            TimestampDriver timestampDriver,
-            TimestampDriver.TimestampFloorWithOffsetMethod floor,
-            char unit,
-            char addUnit,
-            int stride,
-            long offset
-    ) {
-        if (!CommonUtils.isFixedAlignedUnit(unit)) {
-            return false;
-        }
-        final long b0 = floor.floor(offset != Numbers.LONG_NULL ? offset : 0, stride, offset);
-        final long next = timestampDriver.add(b0, addUnit, stride);
-        return next > b0 && floor.floor(next, stride, offset) == next && floor.floor(next - 1, stride, offset) == b0;
-    }
-
     /**
      * The {@code preservesTimestampOrder()} of the function over an argument of {@code argumentType}, returning
      * {@code type}, on the grid of {@code origin}, {@link Numbers#LONG_NULL} for the calendar grid.
@@ -176,8 +152,15 @@ public final class TimestampFloorOffsetFunction extends TimestampFunction implem
     }
 
     static int invert(Interval io, TimestampDriver timestampDriver, char unit, int stride, long offset) {
-        final TimestampDriver.TimestampFloorWithOffsetMethod floor = timestampDriver.getTimestampFloorFromOriginMethod(unit);
-        final char addUnit = addUnit(unit);
-        return invert(io, timestampDriver, floor, addUnit, stride, offset, isExactlyInvertible(timestampDriver, floor, unit, addUnit, stride, offset));
+        final TimestampDriver.TimestampFloorWithOffsetMethod floor = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
+        return invert(
+                io,
+                timestampDriver,
+                floor,
+                TimestampDriver.addUnit(unit),
+                stride,
+                offset,
+                AbstractTimestampFloorFromOffsetFunctionFactory.isFloorExactlyInvertible(timestampDriver, floor, unit, stride, offset)
+        );
     }
 }

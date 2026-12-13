@@ -29,14 +29,12 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.DecimalUtil;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.lt.CompareDecimal128Function;
 import io.questdb.griffin.engine.functions.lt.CompareDecimal256Function;
 import io.questdb.griffin.engine.functions.lt.CompareDecimal64Function;
-import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
@@ -44,15 +42,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
-public class EqDecimalFunctionFactory implements FunctionFactory {
-
-    /**
-     * NULL equals NULL and no other value.
-     */
-    @Override
-    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.equality(argValues);
-    }
+public class EqDecimalFunctionFactory implements EqualityFunctionFactory {
 
     @Override
     public String getSignature() {

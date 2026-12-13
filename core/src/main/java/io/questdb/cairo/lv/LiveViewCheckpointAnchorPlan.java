@@ -59,7 +59,8 @@ public final class LiveViewCheckpointAnchorPlan {
     private final char addUnit;
     private final TimestampDriver driver;
     private final TimestampDriver.TimestampFloorWithOffsetMethod floor;
-    private final long segmentOffset;
+    // the origin the floor reads: LONG_NULL, the calendar grid, for a zero segment offset
+    private final long origin;
     private final int stride;
     private final int timestampType;
     // How far from either end of the timestamp domain the zone conversions stop being
@@ -75,7 +76,7 @@ public final class LiveViewCheckpointAnchorPlan {
             char unit,
             char addUnit,
             int stride,
-            long segmentOffset,
+            long origin,
             int timestampType,
             TimestampDriver driver,
             TimestampDriver.TimestampFloorWithOffsetMethod floor,
@@ -84,7 +85,7 @@ public final class LiveViewCheckpointAnchorPlan {
         this.unit = unit;
         this.addUnit = addUnit;
         this.stride = stride;
-        this.segmentOffset = segmentOffset;
+        this.origin = origin;
         this.timestampType = timestampType;
         this.driver = driver;
         this.floor = floor;
@@ -173,15 +174,15 @@ public final class LiveViewCheckpointAnchorPlan {
         // first aligned bucket above it. Those timestamps therefore share the first bucket's
         // segment and end where it ends: the floor names the origin as their start, and the
         // end is computed from it the same way as from any other start.
-        final long start = floor.floor(timestamp, stride, segmentOffset);
+        final long start = floor.floor(timestamp, stride, origin);
         final long end = driver.add(start, addUnit, stride);
         // The end has to be the floor's own next boundary: one past it must floor back
         // to this segment, and it must floor to itself. A unit finer than the column's
         // resolution fails the first test by not advancing at all, and an addition that
         // overflows fails it by going backwards.
         if (end <= timestamp
-                || floor.floor(end, stride, segmentOffset) != end
-                || floor.floor(end - 1, stride, segmentOffset) != start) {
+                || floor.floor(end, stride, origin) != end
+                || floor.floor(end - 1, stride, origin) != start) {
             return Numbers.LONG_NULL;
         }
         return end;
@@ -194,7 +195,7 @@ public final class LiveViewCheckpointAnchorPlan {
      * {@code timestamp_floor_utc} reads its own {@code from} argument.
      */
     public long getSegmentOffset() {
-        return segmentOffset;
+        return origin != Numbers.LONG_NULL ? origin : 0;
     }
 
     /**
@@ -211,7 +212,7 @@ public final class LiveViewCheckpointAnchorPlan {
         if (tzRules != null) {
             return tzSegmentStart(timestamp);
         }
-        final long start = floor.floor(timestamp, stride, segmentOffset);
+        final long start = floor.floor(timestamp, stride, origin);
         if (start > timestamp || start == Long.MIN_VALUE) {
             return Long.MIN_VALUE;
         }
@@ -220,7 +221,7 @@ public final class LiveViewCheckpointAnchorPlan {
         // itself, so the first aligned bucket's start floors back to it instead: the rows below
         // the origin carry the same anchor value, and a replay floored at the origin would
         // restart their run part way through. The zone branch runs the same check.
-        return floor.floor(start - 1, stride, segmentOffset) == start ? Long.MIN_VALUE : start;
+        return floor.floor(start - 1, stride, origin) == start ? Long.MIN_VALUE : start;
     }
 
     /**
@@ -256,13 +257,13 @@ public final class LiveViewCheckpointAnchorPlan {
         if (floor == null) {
             return null;
         }
-        // add() and floor() spell the microsecond unit differently; every other unit is
-        // shared. An unknown unit makes add() return LONG_NULL, which no boundary can be.
-        final char addUnit = unit == 'U' ? 'u' : unit;
+        // An unknown unit makes add() return LONG_NULL, which no boundary can be.
+        final char addUnit = TimestampDriver.addUnit(unit);
         if (driver.add(0, addUnit, stride) == Numbers.LONG_NULL) {
             return null;
         }
-        return new LiveViewCheckpointAnchorPlan(unit, addUnit, stride, segmentOffset, timestampType, driver, floor, tzRules);
+        final long origin = segmentOffset != 0 ? segmentOffset : Numbers.LONG_NULL;
+        return new LiveViewCheckpointAnchorPlan(unit, addUnit, stride, origin, timestampType, driver, floor, tzRules);
     }
 
     /**
@@ -285,7 +286,7 @@ public final class LiveViewCheckpointAnchorPlan {
     private long tzFloor(long timestamp) {
         return CommonUtils.floorLocalToUtc(
                 tzRules,
-                floor.floor(CommonUtils.floorUtcToLocal(tzRules, timestamp, unit), stride, segmentOffset),
+                floor.floor(CommonUtils.floorUtcToLocal(tzRules, timestamp, unit), stride, origin),
                 unit
         );
     }
@@ -295,7 +296,7 @@ public final class LiveViewCheckpointAnchorPlan {
             return Numbers.LONG_NULL;
         }
         final long local = CommonUtils.floorUtcToLocal(tzRules, timestamp, unit);
-        final long localStart = floor.floor(local, stride, segmentOffset);
+        final long localStart = floor.floor(local, stride, origin);
         // Every local time below the origin floors to it. So does the whole first aligned
         // bucket above it, so the pair this names for such a probe - an end where that bucket
         // starts - reads one instant twice, and the end <= start check below refuses it.

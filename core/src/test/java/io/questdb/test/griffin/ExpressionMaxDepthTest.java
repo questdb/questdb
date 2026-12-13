@@ -66,6 +66,30 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testChainInWindowPastConfiguredLimitRegrouped() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 3);
+            final String chain = "x = 1 OR x = 3 OR x = 5 OR x = 7";
+            assertRowsOnly("SELECT x FROM t WHERE " + chain, "x\n1\n3\n");
+            assertRowsOnly("SELECT x, " + chain + " m FROM t", "x\tm\n1\ttrue\n-2\tfalse\n3\ttrue\n");
+            assertRowsOnly("SELECT x, sum(x) OVER (PARTITION BY " + chain + ") y FROM t", "x\ty\n1\t4.0\n-2\t-2.0\n3\t4.0\n");
+            assertRowsOnly("SELECT x, sum(x) OVER w y FROM t WINDOW w AS (PARTITION BY " + chain + ")", "x\ty\n1\t4.0\n-2\t-2.0\n3\t4.0\n");
+            final String pastLimit = chain + " OR x = 9";
+            final String[] queries = {
+                    "SELECT x FROM t WHERE " + pastLimit,
+                    "SELECT x, " + pastLimit + " m FROM t",
+                    "SELECT x, sum(x) OVER (PARTITION BY " + pastLimit + ") y FROM t",
+                    "SELECT x, sum(x) OVER (ORDER BY " + pastLimit + ") y FROM t",
+                    "SELECT x, sum(x) OVER w y FROM t WINDOW w AS (PARTITION BY " + pastLimit + ")",
+            };
+            for (String sql : queries) {
+                assertExceptionNoLeakCheck(sql, sql.lastIndexOf("OR"), "expression is too deeply nested [max=3]");
+            }
+        });
+    }
+
+    @Test
     public void testChainPastConfiguredLimitRegrouped() throws Exception {
         assertMemoryLeak(() -> {
             createTable();

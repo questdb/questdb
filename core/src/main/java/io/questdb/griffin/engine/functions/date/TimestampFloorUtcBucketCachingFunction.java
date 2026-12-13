@@ -89,7 +89,7 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
         super(timestampType);
         long width = 0;
         if (isBucketCached) {
-            final TimestampDriver.TimestampFloorWithOffsetMethod floor = timestampDriver.getTimestampFloorFromOriginMethod(unit);
+            final TimestampDriver.TimestampFloorWithOffsetMethod floor = timestampDriver.getTimestampFloorWithOffsetMethod(unit);
             width = computeFixedBucketWidth(timestampDriver, floor, unit, stride, effectiveOffset);
         }
         this.nearMissDistance = width / 8;
@@ -213,7 +213,7 @@ abstract class TimestampFloorUtcBucketCachingFunction extends TimestampFunction 
     // nor a multiplication.
     private long floorFixedWidth(long timestamp, long effectiveOffset) {
         if (effectiveOffset == Numbers.LONG_NULL) {
-            return timestamp - CommonUtils.gridRemainder(timestamp, bucketWidth, 0);
+            return timestamp - Math.floorMod(timestamp, bucketWidth);
         }
         if (timestamp < effectiveOffset) {
             // the floor clamps timestamps below the origin to the origin

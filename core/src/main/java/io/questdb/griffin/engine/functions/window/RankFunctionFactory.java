@@ -137,7 +137,7 @@ public class RankFunctionFactory extends AbstractWindowFunctionFactory {
 
         if (windowContext.isOrdered()) {
             // Rank() over (partition by xxx order by xxx)
-            if (windowContext.getPartitionByRecord() != null) {
+            if (windowContext.isPartitioned()) {
                 return new RankOverPartitionFunction(
                         windowContext.getPartitionByKeyTypes(),
                         windowContext.getPartitionByRecord(),

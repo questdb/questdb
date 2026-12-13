@@ -156,9 +156,9 @@ public final class PlanVerifier {
     public static final String OUTER_COLUMN_SCOPE = "outer column outside a dependent join step";
     public static final String OUTER_COLUMN_UNRESOLVED = "outer column is not a column of a preceding join input";
     public static final String OUTPUT_COPY = "row copy holds a column no copy holds, gives what the node it copies already offers, or copies a node the generator never builds alone";
-    public static final String PARQUET_PUSHDOWN = "Parquet pushdown contradicts the predicate the node reads its rows under";
     public static final String OUTPUT_FORWARDING = "output does not forward the input columns";
     public static final String OUTPUT_TIMESTAMP = "designated timestamp differs from the input's";
+    public static final String PARQUET_PUSHDOWN = "Parquet pushdown contradicts the predicate the node reads its rows under";
     public static final String PREDICATE_CONSTANT = "constant predicate is not folded to a literal";
     public static final String GROUPING_CALL = "GROUPING call reads no grouping key of its grouping sets";
     public static final String GROUPING_SET_KEY = "grouping set lists an index that is no grouping key";
@@ -212,6 +212,7 @@ public final class PlanVerifier {
     private final DecorrelationVerifier decorrelation;
     private final IntHashSet expressionIdentities = new IntHashSet();
     private final OutputSchema joinScope;
+    private final SymbolKeyTranslationPlanning keyTranslations = new SymbolKeyTranslationPlanning();
     private final OccurrenceCounter occurrences = new OccurrenceCounter();
     private final ObjList<JoinInput> outerInputs;
     private final IntList readIds = new IntList();
@@ -1173,7 +1174,7 @@ public final class PlanVerifier {
             case LimitPlan limit -> limit(limit);
         }
         if (stage.isRewritten()) {
-            failIfViolated(PhysicalChoiceVerifier.check(plan, isPlanned()));
+            failIfViolated(PhysicalChoiceVerifier.check(plan, isPlanned(), keyTranslations));
         }
         site = null;
         reads(plan);

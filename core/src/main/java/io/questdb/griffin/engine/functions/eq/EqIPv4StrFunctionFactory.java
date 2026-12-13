@@ -30,24 +30,23 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
-import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class EqIPv4StrFunctionFactory implements FunctionFactory {
+public class EqIPv4StrFunctionFactory implements EqualityFunctionFactory {
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -73,12 +72,9 @@ public class EqIPv4StrFunctionFactory implements FunctionFactory {
     }
 
 
-    /**
-     * Both arguments read as IPv4, text that parses to NULL included: NULL equals NULL and no other value.
-     */
     @Override
-    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.equalityAs(args, argValues, ColumnType.IPv4);
+    public short getComparedType() {
+        return ColumnType.IPv4;
     }
 
     @Override

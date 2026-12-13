@@ -220,7 +220,7 @@ public class SdtWindowFunctionFactory extends AbstractWindowFunctionFactory {
                 MemoryTag.NATIVE_CIRCULAR_BUFFER
         );
 
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             Map map = MapFactory.createUnorderedMap(
                     configuration,
                     windowContext.getPartitionByKeyTypes(),

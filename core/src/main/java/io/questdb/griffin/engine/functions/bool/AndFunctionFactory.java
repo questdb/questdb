@@ -73,11 +73,11 @@ public class AndFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * False when either argument is false, true when both are true.
+     * The conjunction of the arguments, see {@link NullValue#and}.
      */
     @Override
     public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return argValues.contains(NullValue.FALSE) ? NullValue.FALSE : argValues.getQuick(0) == NullValue.TRUE && argValues.getQuick(1) == NullValue.TRUE ? NullValue.TRUE : NullValue.UNKNOWN;
+        return NullValue.and(argValues.getQuick(0), argValues.getQuick(1));
     }
 
     @Override

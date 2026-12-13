@@ -107,8 +107,7 @@ import org.jetbrains.annotations.Nullable;
 /**
  * Builds table scans, index scans, function sources and LATEST BY over a table: the access path
  * {@link io.questdb.griffin.optimiser.SqlOptimiser#planAccessPaths access path planning} recorded on
- * the {@link ScanPlan}, over the interval model and Parquet pushdown of the current
- * {@link GenerationFrame}.
+ * the {@link ScanPlan}, over the interval model of the current {@link GenerationFrame}.
  */
 final class ScanFactoryGenerator {
     private final CairoConfiguration configuration;
@@ -215,8 +214,8 @@ final class ScanFactoryGenerator {
         }
     }
 
-    private static void verifyPushdown(ParquetPushdown pushdown, @Nullable BoundExpression residual, SqlExecutionContext executionContext) {
-        if (ParanoiaState.PLAN_PARANOIA_MODE && pushdown.isPushed() != (residual != null && executionContext.isParquetRowGroupPruningEnabled())) {
+    private static void verifyPushdown(ParquetPushdown pushdown, @Nullable BoundExpression predicate, SqlExecutionContext executionContext) {
+        if (pushdown.isPushed() != (predicate != null && executionContext.isParquetRowGroupPruningEnabled())) {
             throw new AssertionError("planned Parquet pushdown differs from the predicate the generator reads the rows under");
         }
     }
@@ -244,13 +243,15 @@ final class ScanFactoryGenerator {
     /**
      * Prunes the Parquet row groups the frames read by the conditions operator planning records for the scan, see
      * {@link ScanPlan#getPushdown}, when the table has Parquet partitions. Under
-     * {@link ParanoiaState#PLAN_PARANOIA_MODE} checks the plan against {@code residual}, the predicate the generator
-     * reads the rows under, or null.
+     * {@link ParanoiaState#PLAN_PARANOIA_MODE} checks the plan against the predicate that prunes them, see
+     * {@link PlanToFactoryRules#pushdownPredicate}.
      */
-    private void configurePushdown(GenerationFrame frame, PartitionFrameCursorFactory frames, @Nullable BoundExpression residual, ScanPlan scan,
-                                   RecordMetadata metadata, PlanTable table, SqlExecutionContext executionContext) throws SqlException {
+    private void configurePushdown(PartitionFrameCursorFactory frames, ScanPlan scan, RecordMetadata metadata, PlanTable table,
+                                   SqlExecutionContext executionContext) throws SqlException {
         final ParquetPushdown pushdown = scan.getPushdown();
-        verifyPushdown(pushdown, residual, executionContext);
+        if (ParanoiaState.PLAN_PARANOIA_MODE) {
+            verifyPushdown(pushdown, PlanToFactoryRules.pushdownPredicate(scan), executionContext);
+        }
         if (!pushdown.isPushed()) {
             return;
         }
@@ -259,16 +260,13 @@ final class ScanFactoryGenerator {
             frames.setPushdownFilterCondition(partitionTableVersion, null);
             return;
         }
-        final ObjList<PushdownFilterExtractor.PushdownFilterCondition> conditions = frame.pushdown.build(pushdown, scan.getOutput(),
-                metadata, null, metadata, functionInstantiator, executionContext);
+        final ObjList<PushdownFilterExtractor.PushdownFilterCondition> conditions = PushdownFilterConditionBuilder.build(pushdown,
+                scan.getOutput(), metadata, null, metadata, functionInstantiator, executionContext);
         if (conditions != null) {
             frames.setPushdownFilterCondition(partitionTableVersion, conditions);
         }
     }
 
-    /**
-     * Filters the base, the scan the generator placed at {@code placementLo}, see {@link GenerationFrame#placeScan}.
-     */
     /**
      * Ends the interval extraction of the scan, which the scan's factory holds the result of: clears the extractor and
      * frees the declined sub-query bounds the residual of the scan did not adopt, see
@@ -289,6 +287,9 @@ final class ScanFactoryGenerator {
         functionInstantiator.releaseParkedSubqueries(primary, scan.getOutput());
     }
 
+    /**
+     * Filters the base, the scan the generator placed at {@code placementLo}, see {@link GenerationFrame#placeScan}.
+     */
     private RecordCursorFactory filterScan(GenerationFrame frame, RecordCursorFactory base, ScanPlan scan, BoundExpression residual,
                                            @Nullable PreparedFilter stolenFilter, int placementLo, SqlExecutionContext executionContext)
             throws SqlException {
@@ -337,7 +338,7 @@ final class ScanFactoryGenerator {
             }
             isIntervalModelTransferred = true;
             frames = newFrames(scan, intervalModel, table, frameOrder(scan));
-            configurePushdown(frame, frames, residual, scan, metadata, table, executionContext);
+            configurePushdown(frames, scan, metadata, table, executionContext);
         } catch (Throwable th) {
             Misc.free(frames, th);
             Misc.freeObjList(keys, th);
@@ -401,8 +402,7 @@ final class ScanFactoryGenerator {
             instantiateKeys(scan.getIndexKeys(), keys, scan, metadata, executionContext);
             instantiateKeys(scan.getExcludedKeys(), excludedKeys, scan, metadata, executionContext);
             frames = newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan));
-            configurePushdown(frame, frames, residual != null && !residual.isConstantOrRuntimeConstant() ? residual : null, scan, metadata,
-                    table, executionContext);
+            configurePushdown(frames, scan, metadata, table, executionContext);
             if (keySubquery != null) {
                 subquery = functionInstantiator.generateSubquery(keySubquery, executionContext);
                 keyGetter = subqueryKeyGetter(subquery.getMetadata().getColumnType(0));
@@ -432,7 +432,7 @@ final class ScanFactoryGenerator {
         final int order = frameOrder(scan);
         final PartitionFrameCursorFactory frames = newFrames(scan, buildIntervals(scan, scanIntervals, table), table, order);
         try {
-            configurePushdown(frame, frames, residual, scan, metadata, table, executionContext);
+            configurePushdown(frames, scan, metadata, table, executionContext);
         } catch (Throwable th) {
             Misc.free(frames, th);
             throw th;
@@ -496,8 +496,8 @@ final class ScanFactoryGenerator {
             case SYMBOL_INDEX, EXCLUDED_SYMBOL_INDEX ->
                     generateIndexedScan(frame, scan, executionContext, scanIntervals, metadata,
                             table, indexes, shifts, stolenFilter);
-            case SYMBOL_SUBQUERY -> generateSubqueryScan(frame, scan, executionContext, scanIntervals, metadata, table,
-                    indexes, shifts);
+            case SYMBOL_SUBQUERY ->
+                    generateSubqueryScan(scan, executionContext, scanIntervals, metadata, table, indexes, shifts);
             case SYMBOL_PATTERN -> generateSymbolPatternIndex(frame, scan, executionContext, scanIntervals, metadata,
                     table, indexes, shifts, stolenFilter);
             case LATEST_BY_SUBQUERY, LATEST_BY_VALUE, LATEST_BY_VALUES, LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL,
@@ -519,10 +519,9 @@ final class ScanFactoryGenerator {
         return new LiveViewRecordCursorFactory(executionContext.getCairoEngine(), scan.getTableToken(), factory);
     }
 
-    private RecordCursorFactory generateSubqueryScan(GenerationFrame frame, ScanPlan scan, SqlExecutionContext executionContext,
-                                                     IntervalExtractor scanIntervals, GenericRecordMetadata metadata,
-                                                     PlanTable table,
-                                                     IntList indexes, IntList shifts) throws SqlException {
+    private RecordCursorFactory generateSubqueryScan(ScanPlan scan, SqlExecutionContext executionContext, IntervalExtractor scanIntervals,
+                                                     GenericRecordMetadata metadata, PlanTable table, IntList indexes,
+                                                     IntList shifts) throws SqlException {
         final BoundExpression residual = scan.getResidual();
         PartitionFrameCursorFactory frames = null;
         Function filter = null;
@@ -530,7 +529,7 @@ final class ScanFactoryGenerator {
         final Record.CharSequenceFunction keyGetter;
         try {
             frames = newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan));
-            configurePushdown(frame, frames, residual, scan, metadata, table, executionContext);
+            configurePushdown(frames, scan, metadata, table, executionContext);
             filter = residual == null ? null : functionInstantiator.instantiate(residual, scan.getOutput(), metadata, executionContext);
             subquery = functionInstantiator.generateSubquery(scan.getKeySubquery(), executionContext);
             keyGetter = subqueryKeyGetter(subquery.getMetadata().getColumnType(0));
@@ -572,7 +571,7 @@ final class ScanFactoryGenerator {
                 }
             }
             final PartitionFrameCursorFactory frames = frame.own(newFrames(scan, buildIntervals(scan, scanIntervals, table), table, frameOrder(scan)));
-            configurePushdown(frame, frames, predicate, scan, metadata, table, executionContext);
+            configurePushdown(frames, scan, metadata, table, executionContext);
             final int limitPosition = limitCount == null ? 0 : limitCount.getPosition();
             final boolean isTimeFrameSupported = PhysicalProperties.supportsPageFrameTimeFrameCursor(scan, true) == PhysicalProperties.Capability.YES;
             final boolean isPreTouched = scan.isResidualPreTouched();
@@ -724,13 +723,15 @@ final class ScanFactoryGenerator {
      * predicate of the filter over it, see {@link FunctionSourcePlan#getPushdown}, when the source may have Parquet
      * partitions. Under {@link ParanoiaState#PLAN_PARANOIA_MODE} checks the plan against {@code residual}, that predicate.
      */
-    void configurePushdown(GenerationFrame frame, FunctionSourcePlan source, RecordCursorFactory base, BoundExpression residual,
+    void configurePushdown(FunctionSourcePlan source, RecordCursorFactory base, BoundExpression residual,
                            SqlExecutionContext executionContext) throws SqlException {
         final ParquetPushdown pushdown = source.getPushdown();
-        verifyPushdown(pushdown, residual, executionContext);
+        if (ParanoiaState.PLAN_PARANOIA_MODE) {
+            verifyPushdown(pushdown, residual, executionContext);
+        }
         final RecordCursorFactory target = CodegenSupport.unwrapSelected(base);
         if (pushdown.isPushed() && target.mayHaveParquetPartitions(executionContext)) {
-            target.setPushdownFilterCondition(frame.pushdown.build(pushdown, source.getOutput(), base.getMetadata(),
+            target.setPushdownFilterCondition(PushdownFilterConditionBuilder.build(pushdown, source.getOutput(), base.getMetadata(),
                     target == base ? null : source.getSourceColumnIndexes(), target.getMetadata(), functionInstantiator, executionContext));
         }
     }

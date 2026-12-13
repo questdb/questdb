@@ -26,7 +26,6 @@ package io.questdb.std;
 
 public class LowerCaseCharSequenceHashSet extends AbstractLowerCaseCharSequenceHashSet {
     private static final int MIN_INITIAL_CAPACITY = 16;
-    private final int initialCapacity;
 
     public LowerCaseCharSequenceHashSet() {
         this(MIN_INITIAL_CAPACITY);
@@ -38,7 +37,6 @@ public class LowerCaseCharSequenceHashSet extends AbstractLowerCaseCharSequenceH
 
     private LowerCaseCharSequenceHashSet(int initialCapacity, double loadFactor) {
         super(initialCapacity, loadFactor);
-        this.initialCapacity = capacity;
         clear();
     }
 
@@ -66,21 +64,12 @@ public class LowerCaseCharSequenceHashSet extends AbstractLowerCaseCharSequenceH
     }
 
     /**
-     * Returns how many keys the set holds before it grows.
-     */
-    public int capacity() {
-        return capacity;
-    }
-
-    /**
      * Empties the set, and gives it back its initial capacity when it has room for more than
      * {@code maxRetainedCapacity} keys, so that a set one large use grew does not keep that memory.
      */
     public void clearAndTrim(int maxRetainedCapacity) {
         if (capacity > maxRetainedCapacity) {
-            free = capacity = initialCapacity;
-            keys = new CharSequence[Numbers.ceilPow2((int) (capacity / loadFactor))];
-            mask = keys.length - 1;
+            restoreInitialCapacity();
         } else {
             clear();
         }

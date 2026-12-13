@@ -356,7 +356,6 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // the frame holds every row (no order by, default frame) or (order by, unbounded preceding to unbounded following)
                 if (windowContext.isWholePartitionFrame()) {
                     return new BivarStatOverWholeResultSetFunction(argY, argX, isCorrelation, isSample, name);
                 } // between unbounded preceding and current row

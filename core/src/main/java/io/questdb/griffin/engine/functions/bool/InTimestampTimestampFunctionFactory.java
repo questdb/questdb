@@ -38,6 +38,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.MembershipFunctionFactory;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -50,7 +51,6 @@ import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
-import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -66,7 +66,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.model.IntervalUtils.isInIntervals;
 
-public class InTimestampTimestampFunctionFactory implements FunctionFactory {
+public class InTimestampTimestampFunctionFactory implements MembershipFunctionFactory {
     private static final FiberLocal<TextElementReader> CONSTANT_TEXT_READER = new FiberLocal<>(TextElementReader::new);
     private static final int LIST_CONSTANT = 0;
     private static final int LIST_INTERVAL = 1;
@@ -188,14 +188,6 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
-    }
-
-    /**
-     * NULL is in a list that holds NULL, and in no other list.
-     */
-    @Override
-    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.membership(argValues);
     }
 
     @Override

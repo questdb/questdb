@@ -79,14 +79,9 @@ public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>,
      * Empties the map, and gives it back its initial capacity when it has room for more than
      * {@code maxRetainedCapacity} entries, so that a map one large use grew does not keep that memory.
      */
-    @SuppressWarnings("unchecked")
     public void clearAndTrim(int maxRetainedCapacity) {
         if (capacity > maxRetainedCapacity) {
-            capacity = initialCapacity;
-            keys = (K[]) new Object[Numbers.ceilPow2((int) (capacity / loadFactor))];
-            values = (V[]) new Object[keys.length];
-            mask = keys.length - 1;
-            free = capacity;
+            restoreInitialCapacity();
         } else {
             clear();
         }
@@ -150,6 +145,19 @@ public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>,
             return -index - 1;
         }
         return -1;
+    }
+
+    /**
+     * Empties the map and gives it back the capacity it was created with, so that a map one large use grew does not
+     * keep that memory.
+     */
+    @SuppressWarnings("unchecked")
+    public void restoreInitialCapacity() {
+        capacity = initialCapacity;
+        keys = (K[]) new Object[Numbers.ceilPow2((int) (capacity / loadFactor))];
+        values = (V[]) new Object[keys.length];
+        mask = keys.length - 1;
+        free = capacity;
     }
 
     public int size() {

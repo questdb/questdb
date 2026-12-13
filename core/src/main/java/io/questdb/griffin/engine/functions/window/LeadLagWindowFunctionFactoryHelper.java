@@ -167,7 +167,7 @@ public class LeadLagWindowFunctionFactoryHelper {
             return result;
         }
 
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             final boolean liveView = windowContext.isLiveView();
             final ColumnTypes partitionByKeyTypes = windowContext.getPartitionByKeyTypes();
             Map map = null;

@@ -2696,7 +2696,7 @@ public class ExpressionParser {
     }
 
     void setMaxExpressionDepth(int maxExpressionDepth) {
-        windowExprTreeBuilder.maxDepth = maxExpressionDepth;
+        windowExprTreeBuilder.depthLimit.setMaxDepth(maxExpressionDepth);
     }
 
     /**
@@ -2732,14 +2732,14 @@ public class ExpressionParser {
      * Uses lhs/rhs for paramCount < 3, args for paramCount >= 3.
      */
     private static class WindowExprTreeBuilder implements ExpressionParserListener {
-        // the nesting depth of each node on the stack, see ExpressionTreeBuilder.checkDepth()
+        private final ExpressionTreeBuilder.DepthLimit depthLimit;
+        // the nesting depth of each node on the stack, see ExpressionTreeBuilder.DepthLimit
         private final IntStack depthStack = new IntStack();
         private final ObjStack<ExpressionNode> stack = new ObjStack<>();
-        private int maxDepth;
         private boolean subQueryAllowed;
 
         WindowExprTreeBuilder(int maxDepth) {
-            this.maxDepth = maxDepth;
+            this.depthLimit = new ExpressionTreeBuilder.DepthLimit(maxDepth);
         }
 
         public ExpressionNode getResult() {
@@ -2764,16 +2764,16 @@ public class ExpressionParser {
             }
 
             // Match ExpressionTreeBuilder's behavior exactly
-            int operandDepth = node.paramCount == 0 ? -1 : 0;
+            int operandDepth = -1;
             switch (node.paramCount) {
                 case 0:
                     break;
                 case 1:
-                    operandDepth = Math.max(operandDepth, depthStack.pop());
+                    operandDepth = depthStack.pop();
                     node.rhs = stack.pop();
                     break;
                 case 2:
-                    operandDepth = Math.max(operandDepth, Math.max(depthStack.pop(), depthStack.pop()));
+                    operandDepth = Math.max(depthStack.pop(), depthStack.pop());
                     node.rhs = stack.pop();
                     node.lhs = stack.pop();
                     break;
@@ -2784,8 +2784,7 @@ public class ExpressionParser {
                     }
                     break;
             }
-            depthStack.push(ExpressionTreeBuilder.checkDepth(node.position, operandDepth, maxDepth));
-            stack.push(node);
+            stack.push(depthLimit.push(node, operandDepth, depthStack));
         }
 
         public void reset() {

@@ -42,7 +42,7 @@ public class MaxTimestampGroupByFunctionFactory implements MaxAggregate {
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
                 | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.TIMESTAMP)
-                | VectorAggregateFlags.over(args, ColumnType.TIMESTAMP_MICRO) | VectorAggregateFlags.over(args, ColumnType.TIMESTAMP_NANO);
+                | VectorAggregateFlags.of(this, args);
     }
 
     @Override

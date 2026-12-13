@@ -196,6 +196,10 @@ public final class ParquetPushdown implements Mutable {
         visitor.fact("isPushdownPushed", isPushed);
         visitor.columnIds("pushdownColumnIds", columnIds);
         visitor.facts("pushdownOperations", operations);
+        visitor.facts("pushdownReadings", readings);
+        for (int i = 0, n = nullMatching.size(); i < n; i++) {
+            visitor.fact("isPushdownNullMatching", nullMatching.get(i));
+        }
         visitor.facts("pushdownValueCounts", valueCounts);
         visitor.facts("pushdownRanges", ranges);
     }

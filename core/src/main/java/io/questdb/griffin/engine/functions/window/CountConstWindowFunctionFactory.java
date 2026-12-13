@@ -266,7 +266,6 @@ public class CountConstWindowFunctionFactory extends AbstractWindowFunctionFacto
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // the frame holds every row (no order by, default frame) or (order by, unbounded preceding to unbounded following)
                 if (windowContext.isWholePartitionFrame()) {
                     return new CountFunctionFactoryHelper.CountOverWholeResultSetFunction(null, isRecordNotNull);
                 } // between unbounded preceding and current row

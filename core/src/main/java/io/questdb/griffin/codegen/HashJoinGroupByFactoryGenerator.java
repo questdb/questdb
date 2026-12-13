@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionInstantiator;
+import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.HashJoinGroupByFunctions;
 import io.questdb.griffin.HashJoinGroupByMetadata;
 import io.questdb.griffin.SqlException;
@@ -111,9 +112,11 @@ final class HashJoinGroupByFactoryGenerator {
     private RecordCursorFactory gate(GenerationFrame frame, int mark, BoundExpression gate, RecordCursorFactory input,
                                      OutputSchema output, SqlExecutionContext executionContext) throws SqlException {
         final Function filter = frame.own(instantiator.instantiate(gate, output, executionContext));
+        assert GenerationFault.HASH_JOIN_GATE.isClear();
+        final RecordCursorFactory gated = new RuntimeConstGateRecordCursorFactory(input, filter);
         frame.untrack(mark, filter);
         frame.untrack(mark, input);
-        return frame.own(new RuntimeConstGateRecordCursorFactory(input, filter));
+        return frame.own(gated);
     }
 
     private AsyncHashJoinGroupByRecordCursorFactory generateOrientation(GenerationFrame frame, HashJoinAggregation hashJoin,

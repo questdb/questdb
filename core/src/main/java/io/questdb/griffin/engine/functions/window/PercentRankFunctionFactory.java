@@ -132,7 +132,7 @@ public class PercentRankFunctionFactory extends AbstractWindowFunctionFactory {
 
         if (windowContext.isOrdered()) {
             // percent_rank() over (partition by xxx order by xxx)
-            if (windowContext.getPartitionByRecord() != null) {
+            if (windowContext.isPartitioned()) {
                 return new PercentRankOverPartitionFunction(
                         windowContext.getPartitionByKeyTypes(),
                         windowContext.getPartitionByRecord(),

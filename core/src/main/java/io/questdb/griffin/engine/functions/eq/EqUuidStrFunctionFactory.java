@@ -31,11 +31,11 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
@@ -51,7 +51,7 @@ import io.questdb.std.Transient;
 import io.questdb.std.Uuid;
 import org.jetbrains.annotations.Nullable;
 
-public final class EqUuidStrFunctionFactory implements FunctionFactory {
+public final class EqUuidStrFunctionFactory implements EqualityFunctionFactory {
     private static final FiberLocal<Uuid> CONSTANT_UUID = new FiberLocal<>(Uuid::new);
 
     @Override
@@ -75,6 +75,11 @@ public final class EqUuidStrFunctionFactory implements FunctionFactory {
             }
         }
         return null;
+    }
+
+    @Override
+    public short getComparedType() {
+        return ColumnType.UUID;
     }
 
     @Override

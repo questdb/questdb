@@ -99,7 +99,8 @@ public class DateTruncFunctionFactory implements FunctionFactory, MonotonicTimes
 
     @Override
     public boolean mapTimestampRange(FunctionExpression call, ConstantArguments arguments, Interval range) {
-        return MonotonicTimestampFunctionFactory.mapFloorRange(range, Numbers.LONG_NULL);
+        MonotonicTimestampFunctionFactory.mapFloorRange(range, Numbers.LONG_NULL);
+        return true;
     }
 
     @Override

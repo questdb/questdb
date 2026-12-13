@@ -312,7 +312,6 @@ public class MinDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // the frame holds every row (no order by, default frame) or (order by, unbounded preceding to unbounded following)
                 if (windowContext.isWholePartitionFrame()) {
                     return new MaxDoubleWindowFunctionFactory.MaxMinOverWholeResultSetFunction(args.get(0), LESS_THAN, NAME);
                 } // between unbounded preceding and current row

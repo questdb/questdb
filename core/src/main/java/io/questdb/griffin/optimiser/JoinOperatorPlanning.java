@@ -81,7 +81,7 @@ final class JoinOperatorPlanning implements Mutable {
     private final OptimiserContext context;
     private final BoundExpressionRewriter.ConjunctTest keepResidualConjunct;
     private final IntHashSet keyColumnIds = new IntHashSet();
-    private final IntList keyTranslations = new IntList();
+    private final SymbolKeyTranslationPlanning keyTranslations = new SymbolKeyTranslationPlanning();
     private final OrderProof proof;
     private final RowCopyPlanning rowCopyPlanning;
     private final IntList undecidedInputIndexes = new IntList();
@@ -555,7 +555,7 @@ final class JoinOperatorPlanning implements Mutable {
         for (int i = 0, n = slaves.size(); i < n; i++) {
             final HorizonJoinSlave slave = slaves.getQuick(i);
             slave.setKeyCheck(planKeyLookups(slave.getKeys(), master));
-            JoinKey.planSymbolKeyTranslations(slave.getKeys(), master, slave.getInput().getOutput(), keyTranslations);
+            keyTranslations.plan(slave.getKeys(), master, slave.getInput().getOutput());
         }
     }
 
@@ -616,7 +616,7 @@ final class JoinOperatorPlanning implements Mutable {
                 }
             }
             if (step.getKeys().size() > 0) {
-                JoinKey.planSymbolKeyTranslations(step.getKeys(), masterOutput, slave.getOutput(), keyTranslations);
+                keyTranslations.plan(step.getKeys(), masterOutput, slave.getOutput());
             }
             step.setMatchFilter(PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual());
             step.setFilterAlgorithm(joinFilterAlgorithm(step));

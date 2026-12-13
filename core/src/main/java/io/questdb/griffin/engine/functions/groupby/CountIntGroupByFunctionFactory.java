@@ -43,7 +43,7 @@ public class CountIntGroupByFunctionFactory implements CountAggregate {
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
                 | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.INT)
-                | VectorAggregateFlags.over(args, ColumnType.INT);
+                | VectorAggregateFlags.of(this, args);
     }
 
     @Override

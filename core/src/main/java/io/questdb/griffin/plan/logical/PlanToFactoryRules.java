@@ -879,6 +879,26 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * The predicate whose conditions prune the Parquet row groups the scan reads, see {@link ScanPlan#getPushdown}: the
+     * residual of an access path that reads page frames or index keys, but not of a live view, whose in-memory rows
+     * bypass the scan, and not the residual of a LATEST BY scan that is a constant or a runtime constant; null when none
+     * prunes them.
+     */
+    public static @Nullable BoundExpression pushdownPredicate(ScanPlan scan) {
+        final BoundExpression residual = scan.getResidual();
+        if (residual == null) {
+            return null;
+        }
+        return switch (scan.getAccessPath()) {
+            case PAGE_FRAMES -> scan.getTableToken().isLiveView() ? null : residual;
+            case SYMBOL_INDEX, EXCLUDED_SYMBOL_INDEX, SYMBOL_SUBQUERY, SYMBOL_PATTERN -> residual;
+            case LATEST_BY_SUBQUERY, LATEST_BY_VALUE, LATEST_BY_VALUES, LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL,
+                 LATEST_BY_SYMBOLS, LATEST_BY_ALL -> residual.isConstantOrRuntimeConstant() ? null : residual;
+            case null, default -> null;
+        };
+    }
+
+    /**
      * The node whose rows the factory of the plan reads as its input {@code index}, see {@link #inputAccess}: the
      * ordered input of a join, the master of the HORIZON JOIN an aggregate builds, the base of a LATEST BY, the base of
      * the SAMPLE BY a fill reads the cursor of, see {@link FillPlan.Algorithm#SAMPLE_BY_ROWS}, the input of the sort a

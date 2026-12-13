@@ -719,6 +719,39 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWideNullRejectingFilterReturnsRoom() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE nr_a (x LONG)");
+            execute("CREATE TABLE nr_c (z LONG)");
+            execute("CREATE TABLE nr_d (k LONG)");
+            final int listSize = 2_000;
+            final StringSink sql = new StringSink();
+            sql.put("SELECT a.x, d.k FROM nr_a a CROSS JOIN nr_c c RIGHT JOIN nr_d d ON a.x = d.k WHERE a.x IN (");
+            for (int i = 0; i < listSize; i++) {
+                if (i > 0) {
+                    sql.put(", ");
+                }
+                sql.put(i);
+            }
+            sql.put(')');
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final int floor = compiler.getNullRowEvaluatorCapacity();
+                compileAndClose(compiler, sql);
+                final int peak = compiler.getNullRowEvaluatorCapacity();
+                Assert.assertTrue(peak > listSize);
+                for (int i = 0; i < RetainedCapacity.WINDOW_USES; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(peak, compiler.getNullRowEvaluatorCapacity());
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(floor, compiler.getNullRowEvaluatorCapacity());
+            }
+        });
+    }
+
+    @Test
     public void testWideSelectReturnsExpressions() throws Exception {
         assertMemoryLeak(() -> {
             final int ceiling = configuration.getSqlExpressionPoolCapacity();

@@ -77,6 +77,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.RetainedCapacity;
+import io.questdb.std.RetainedRoom;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -141,11 +142,11 @@ final class BindContext implements Mutable {
     private final BoolList rowCountAnswers = new BoolList();
     // the calls classifyRowCount() classified in this compile
     private final ObjList<ExpressionNode> rowCountCalls = new ObjList<>();
-    // the room the map of the select overrides needed in its recent statements, see trimSelectOverrides()
-    private final RetainedCapacity retainedSelectOverrideMapCapacity;
     // the select overrides that the pool keeps once its statement ends, see trimSelectOverrides()
     private final RetainedCapacity retainedSelectOverrides = new RetainedCapacity(MIN_RETAINED_SELECT_OVERRIDES);
     private final BindScopeStack scopes;
+    // the room the map of the select overrides needed in its recent statements, see trimSelectOverrides()
+    private final RetainedRoom selectOverrideMapRoom;
     private final ObjList<SelectOverrides> selectOverridePool = new ObjList<>();
     private final ObjObjHashMap<QueryModel, SelectOverrides> selectOverrides = new ObjObjHashMap<>();
     // type and position of each key the statement binds that a map key cannot hold, see addKey()
@@ -159,8 +160,6 @@ final class BindContext implements Mutable {
     // the most select overrides that a binding of the statement took from the pool
     private int peakSelectOverrideCount;
     private int selectOverrideCount;
-    // the room the map of the select overrides had when its statement began
-    private int selectOverrideMapStartCapacity;
 
     /**
      * The context of the planner's binder; the statement's preparations, the expression rewriter and the function
@@ -198,8 +197,7 @@ final class BindContext implements Mutable {
         this.planReadIds = planReadIds;
         this.functionFactoryCache = functionParser.getFunctionFactoryCache();
         this.functionBinder = new FunctionBinder(this, functionParser.getFunctionResolver(), subqueryCompiler, traverseAlgo, temporaries);
-        this.retainedSelectOverrideMapCapacity = new RetainedCapacity(selectOverrides.capacity());
-        this.selectOverrideMapStartCapacity = selectOverrides.capacity();
+        this.selectOverrideMapRoom = new RetainedRoom(selectOverrides.capacity());
     }
 
     @Override
@@ -232,11 +230,6 @@ final class BindContext implements Mutable {
      */
     static QueryModel groupingBlock(QueryModel model, QueryModel source) {
         return source.isPivot() ? model : source;
-    }
-
-    // The room a statement needed from a collection it emptied: the room it grew the collection to, or none.
-    static int grown(int capacity, int startCapacity) {
-        return capacity > startCapacity ? capacity : 0;
     }
 
     static SqlException groupingCallOutsideGroupingSets(ExpressionNode call) {
@@ -940,11 +933,11 @@ final class BindContext implements Mutable {
             selectOverridePool.getQuick(i).trim();
         }
         final int mapCapacity = selectOverrides.capacity();
-        final int retainedMapCapacity = retainedSelectOverrideMapCapacity.endUse(grown(mapCapacity, selectOverrideMapStartCapacity));
+        final int retainedMapCapacity = selectOverrideMapRoom.endUse(mapCapacity);
         if (mapCapacity > retainedMapCapacity) {
             selectOverrides.clearAndTrim(retainedMapCapacity);
         }
-        selectOverrideMapStartCapacity = selectOverrides.capacity();
+        selectOverrideMapRoom.startUse(selectOverrides.capacity());
     }
 
     /**
@@ -1126,13 +1119,9 @@ final class BindContext implements Mutable {
         final ObjList<CharSequence> aliases = new ObjList<>();
         final ObjList<ExpressionNode> asts = new ObjList<>();
         // the room each collection needed in the recent statements of the override, see trim()
-        private final RetainedCapacity retainedAliasSetCapacity = new RetainedCapacity(aliasSet.capacity());
-        private final RetainedCapacity retainedAliasesCapacity = new RetainedCapacity(aliases.capacity());
-        private final RetainedCapacity retainedAstsCapacity = new RetainedCapacity(asts.capacity());
-        // the room each collection had when its statement began
-        private int aliasSetStartCapacity = aliasSet.capacity();
-        private int aliasesStartCapacity = aliases.capacity();
-        private int astsStartCapacity = asts.capacity();
+        private final RetainedRoom aliasSetRoom = new RetainedRoom(aliasSet.capacity());
+        private final RetainedRoom aliasesRoom = new RetainedRoom(aliases.capacity());
+        private final RetainedRoom astsRoom = new RetainedRoom(asts.capacity());
 
         @Override
         public void clear() {
@@ -1177,15 +1166,15 @@ final class BindContext implements Mutable {
         // Ends the statement of the emptied override: each collection keeps the room its recent statements grew it to.
         void trim() {
             final int aliasSetCapacity = aliasSet.capacity();
-            final int retainedAliasSet = retainedAliasSetCapacity.endUse(grown(aliasSetCapacity, aliasSetStartCapacity));
+            final int retainedAliasSet = aliasSetRoom.endUse(aliasSetCapacity);
             if (aliasSetCapacity > retainedAliasSet) {
                 aliasSet.clearAndTrim(retainedAliasSet);
             }
-            aliasSetStartCapacity = aliasSet.capacity();
-            aliases.clearAndTrim(retainedAliasesCapacity.endUse(grown(aliases.capacity(), aliasesStartCapacity)));
-            aliasesStartCapacity = aliases.capacity();
-            asts.clearAndTrim(retainedAstsCapacity.endUse(grown(asts.capacity(), astsStartCapacity)));
-            astsStartCapacity = asts.capacity();
+            aliasSetRoom.startUse(aliasSet.capacity());
+            aliases.clearAndTrim(aliasesRoom.endUse(aliases.capacity()));
+            aliasesRoom.startUse(aliases.capacity());
+            asts.clearAndTrim(astsRoom.endUse(asts.capacity()));
+            astsRoom.startUse(asts.capacity());
         }
     }
 }

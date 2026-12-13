@@ -110,16 +110,17 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether the keys of a join step record the symbol key translations {@link JoinKey#planSymbolKeyTranslations}
-     * derives from the master output {@code master} and the slave output {@code slave}, or, before operator planning
-     * plans them, {@code isPlanned}, none.
+     * Whether the keys of a join step record the symbol key translations {@code keyTranslations} derives from the
+     * master output {@code master} and the slave output {@code slave}, or, before operator planning plans them,
+     * {@code isPlanned}, none.
      */
-    private static boolean areSymbolKeyTranslationsPlanned(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, boolean isPlanned) {
+    private static boolean areSymbolKeyTranslationsPlanned(ObjList<JoinKey> keys, OutputSchema master, OutputSchema slave, boolean isPlanned,
+                                                           SymbolKeyTranslationPlanning keyTranslations) {
         boolean isTranslated = false;
         for (int k = 0, n = keys.size(); k < n; k++) {
             isTranslated |= keys.getQuick(k).isSymbolKeyTranslated();
         }
-        return !isPlanned && !isTranslated || JoinKey.areSymbolKeyTranslationsPlanned(keys, master, slave, new IntList());
+        return !isPlanned && !isTranslated || keyTranslations.isPlanned(keys, master, slave);
     }
 
     private static boolean areTemporalTimestampsDesignated(JoinPlan join) {
@@ -281,13 +282,6 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether the input, which a consumer reads again, computes its rows again although a copy could hold them, see
-     * {@link LogicalPlan#getOutputCopy()}: operator planning copies such rows unless they have a value no copy holds,
-     * see {@link PlanToFactoryRules#copyRejectedColumn}. A consumer that reads them once more, {@code isReadOnceMore},
-     * takes a copy that replays them under the input for one, see {@link PhysicalProperties#rewindRecomputesUncopied};
-     * one that reads them again for each row of another input does not, see {@link PhysicalProperties#rewindRecomputes}.
-     */
-    /**
      * Whether the pushdown records the conditions of the predicate over a node with output {@code input}, whose source
      * holds its columns at {@code sourceIndexes}, if given, see {@link ParquetPushdownPlanning}, or none when it pushes
      * nothing. Whether the execution context enables row-group pruning is no fact of the plan: the generator checks
@@ -303,6 +297,13 @@ final class PhysicalChoiceVerifier {
         return expected.isSame(pushdown);
     }
 
+    /**
+     * Whether the input, which a consumer reads again, computes its rows again although a copy could hold them, see
+     * {@link LogicalPlan#getOutputCopy()}: operator planning copies such rows unless they have a value no copy holds,
+     * see {@link PlanToFactoryRules#copyRejectedColumn}. A consumer that reads them once more, {@code isReadOnceMore},
+     * takes a copy that replays them under the input for one, see {@link PhysicalProperties#rewindRecomputesUncopied};
+     * one that reads them again for each row of another input does not, see {@link PhysicalProperties#rewindRecomputes}.
+     */
     private static boolean isRecomputedOnRewind(LogicalPlan input, boolean isReadOnceMore) {
         return (isReadOnceMore ? PhysicalProperties.rewindRecomputesUncopied(input) : PhysicalProperties.rewindRecomputes(input))
                 == PhysicalProperties.Capability.YES
@@ -374,11 +375,11 @@ final class PhysicalChoiceVerifier {
         return true;
     }
 
-    private static String joinSteps(JoinPlan join, boolean isPlanned) {
+    private static String joinSteps(JoinPlan join, boolean isPlanned, SymbolKeyTranslationPlanning keyTranslations) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final ObjList<JoinInput> steps = ordered.size() > 0 ? ordered : join.getInputs();
         for (int i = 0, n = steps.size(); i < n; i++) {
-            final String violation = joinStep(join, ordered.size() > 0 ? i : -1, steps.getQuick(i), isPlanned);
+            final String violation = joinStep(join, ordered.size() > 0 ? i : -1, steps.getQuick(i), isPlanned, keyTranslations);
             if (violation != null) {
                 return violation;
             }
@@ -497,7 +498,7 @@ final class PhysicalChoiceVerifier {
      * The invariant that a physical choice operator planning records on the node breaks, or null: the choices of the node
      * and of the parts it owns, and the timestamps and the order they read from its inputs.
      */
-    static String check(LogicalPlan plan, boolean isPlanned) {
+    static String check(LogicalPlan plan, boolean isPlanned, SymbolKeyTranslationPlanning keyTranslations) {
         final String copy = outputCopy(plan);
         if (copy != null) {
             return copy;
@@ -508,8 +509,8 @@ final class PhysicalChoiceVerifier {
             case DomainReadPlan read -> domainRead(read, isPlanned);
             case FillPlan fill -> fill(fill, isPlanned);
             case FilterPlan filter -> filter(filter, isPlanned);
-            case HorizonJoinPlan horizon -> horizon(horizon, isPlanned);
-            case JoinPlan join -> joinSteps(join, isPlanned);
+            case HorizonJoinPlan horizon -> horizon(horizon, isPlanned, keyTranslations);
+            case JoinPlan join -> joinSteps(join, isPlanned, keyTranslations);
             case LatestByPlan latest -> latestBy(latest, isPlanned);
             case LimitPlan limit -> limit(limit, isPlanned);
             case SampleByPlan sample -> sampleBy(sample, isPlanned);
@@ -638,13 +639,14 @@ final class PhysicalChoiceVerifier {
      * reads its master: a fused aggregate records no choice on the join, a projection records the one the master
      * serves, see {@link OperatorPlanning}.
      */
-    static String horizon(HorizonJoinPlan horizon, boolean isPlanned) {
+    static String horizon(HorizonJoinPlan horizon, boolean isPlanned, SymbolKeyTranslationPlanning keyTranslations) {
         for (int i = 0, n = horizon.getSlaves().size(); i < n; i++) {
             final HorizonJoinSlave slave = horizon.getSlaves().getQuick(i);
             if (!areKeyLookupsPlanned(slave.getKeys(), horizon.getMaster().getOutput(), isPlanned, slave.getKeyCheck())) {
                 return PlanVerifier.JOIN_KEY_LOOKUP;
             }
-            if (!areSymbolKeyTranslationsPlanned(slave.getKeys(), horizon.getMaster().getOutput(), slave.getInput().getOutput(), isPlanned)) {
+            if (!areSymbolKeyTranslationsPlanned(slave.getKeys(), horizon.getMaster().getOutput(), slave.getInput().getOutput(), isPlanned,
+                    keyTranslations)) {
                 return PlanVerifier.JOIN_KEY_TRANSLATION;
             }
         }
@@ -675,7 +677,7 @@ final class PhysicalChoiceVerifier {
     /**
      * Checks the join step at ordered position {@code position}, -1 for a step of a join without an order.
      */
-    static String joinStep(JoinPlan join, int position, JoinInput step, boolean isPlanned) {
+    static String joinStep(JoinPlan join, int position, JoinInput step, boolean isPlanned, SymbolKeyTranslationPlanning keyTranslations) {
         if (isPlanned && position > 0 && !step.isAlgorithmDecided()) {
             return PlanVerifier.CHOICE_UNPLANNED;
         }
@@ -707,7 +709,7 @@ final class PhysicalChoiceVerifier {
             return PlanVerifier.JOIN_KEY_LOOKUP;
         }
         if (position > 0 && step.getKeys().size() > 0 && !areSymbolKeyTranslationsPlanned(step.getKeys(), join.getOrderedInputs().getQuick(position - 1).getOutput(),
-                step.getInput().getOutput(), isPlanned)) {
+                step.getInput().getOutput(), isPlanned, keyTranslations)) {
             return PlanVerifier.JOIN_KEY_TRANSLATION;
         }
         if ((step.getNullKeyCheck() != null) != PlanToFactoryRules.isMasterNullKeyChecked(step)
@@ -863,7 +865,7 @@ final class PhysicalChoiceVerifier {
         if (scan.isResidualJitEligible() && !OperatorPlanning.isJitResidualShape(scan) && !OperatorPlanning.isJitLatestByResidualShape(scan)) {
             return PlanVerifier.FILTER_ALGORITHM;
         }
-        if (!isPushdownPlanned(scan.getPushdown(), ParquetPushdownPlanning.pushdownPredicate(scan), scan.getOutput(), null)) {
+        if (!isPushdownPlanned(scan.getPushdown(), PlanToFactoryRules.pushdownPredicate(scan), scan.getOutput(), null)) {
             return PlanVerifier.PARQUET_PUSHDOWN;
         }
         if (algorithm == null) {

@@ -520,8 +520,10 @@ public class TimestampFloorUtcBucketCachingFunctionTest extends AbstractCairoTes
                 final TimestampDriver.TimestampFloorWithOffsetMethod floor = driver.getTimestampFloorWithOffsetMethod(unit);
                 for (Object[] origin : ORIGINS) {
                     final long fromMicros = (long) origin[2];
-                    final long from = fromMicros != Numbers.LONG_NULL ? driver.from(fromMicros, ColumnType.TIMESTAMP_MICRO) : 0;
-                    final long effectiveOffset = from + driver.fromMinutes((int) origin[1]);
+                    final long offset = driver.fromMinutes((int) origin[1]);
+                    final long effectiveOffset = fromMicros != Numbers.LONG_NULL
+                            ? driver.from(fromMicros, ColumnType.TIMESTAMP_MICRO) + offset
+                            : offset != 0 ? offset : Numbers.LONG_NULL;
                     final LongList boundaryRuns = newBoundaryRuns(driver, centers, floor, strideMultiple, unit, effectiveOffset, rules);
                     final TimestampHolder holder = new TimestampHolder(driver.getTimestampType());
                     final Function func = newFloorFunction(factories[f], holder, stride, fromMicros, (String) origin[0], zone);

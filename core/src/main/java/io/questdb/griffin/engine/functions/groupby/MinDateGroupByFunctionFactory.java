@@ -42,7 +42,7 @@ public class MinDateGroupByFunctionFactory implements MinAggregate {
                 | BoundExpression.SELF_CONTAINED_STATE
                 | BoundExpression.BATCH_COMPUTATION
                 | HashJoinGroupByAggregates.fusibleOver(args, ColumnType.DATE)
-                | VectorAggregateFlags.over(args, ColumnType.DATE);
+                | VectorAggregateFlags.of(this, args);
     }
 
     @Override

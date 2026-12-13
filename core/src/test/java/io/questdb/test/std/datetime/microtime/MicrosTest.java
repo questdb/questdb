@@ -1139,7 +1139,7 @@ public class MicrosTest {
         MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorDD(micros, 1));
         TestUtils.assertEquals(expected, sink);
         sink.clear();
-        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorDD(micros, 1, 0));
+        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorDD(micros, 1, Numbers.LONG_NULL));
         TestUtils.assertEquals(expected, sink);
     }
 
@@ -1152,7 +1152,7 @@ public class MicrosTest {
         MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorHH(micros, 1));
         TestUtils.assertEquals(expected, sink);
         sink.clear();
-        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorHH(micros, 1, 0));
+        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorHH(micros, 1, Numbers.LONG_NULL));
         TestUtils.assertEquals(expected, sink);
     }
 
@@ -1165,7 +1165,7 @@ public class MicrosTest {
         MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorMC(micros, 1));
         TestUtils.assertEquals(expected, sink);
         sink.clear();
-        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorMC(micros, 1, 0));
+        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorMC(micros, 1, Numbers.LONG_NULL));
         TestUtils.assertEquals(expected, sink);
     }
 
@@ -1178,7 +1178,7 @@ public class MicrosTest {
         MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorMI(micros, 1));
         TestUtils.assertEquals(expected, sink);
         sink.clear();
-        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorMI(micros, 1, 0));
+        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorMI(micros, 1, Numbers.LONG_NULL));
         TestUtils.assertEquals(expected, sink);
     }
 
@@ -1191,7 +1191,7 @@ public class MicrosTest {
         MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorMM(micros, 1));
         TestUtils.assertEquals(expected, sink);
         sink.clear();
-        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorMM(micros, 1, 0));
+        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorMM(micros, 1, Numbers.LONG_NULL));
         TestUtils.assertEquals(expected, sink);
     }
 
@@ -1204,7 +1204,7 @@ public class MicrosTest {
         MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorMS(micros, 1));
         TestUtils.assertEquals(expected, sink);
         sink.clear();
-        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorMS(micros, 1, 0));
+        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorMS(micros, 1, Numbers.LONG_NULL));
         TestUtils.assertEquals(expected, sink);
     }
 
@@ -1217,7 +1217,7 @@ public class MicrosTest {
         MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorNS(micros, 1));
         TestUtils.assertEquals(expected, sink);
         sink.clear();
-        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorNS(micros, 1, 0));
+        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorNS(micros, 1, Numbers.LONG_NULL));
         TestUtils.assertEquals(expected, sink);
     }
 
@@ -1230,7 +1230,7 @@ public class MicrosTest {
         MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorSS(micros, 1));
         TestUtils.assertEquals(expected, sink);
         sink.clear();
-        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorSS(micros, 1, 0));
+        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorSS(micros, 1, Numbers.LONG_NULL));
         TestUtils.assertEquals(expected, sink);
     }
 
@@ -1243,7 +1243,7 @@ public class MicrosTest {
         MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorWW(micros, 1));
         TestUtils.assertEquals(expected, sink);
         sink.clear();
-        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorWW(micros, 1, 0));
+        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorWW(micros, 1, Numbers.LONG_NULL));
         TestUtils.assertEquals(expected, sink);
     }
 
@@ -1256,7 +1256,7 @@ public class MicrosTest {
         MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorYYYY(micros, 1));
         TestUtils.assertEquals(expected, sink);
         sink.clear();
-        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorYYYY(micros, 1, 0));
+        MicrosFormatUtils.appendDateTimeUSec(sink, Micros.floorYYYY(micros, 1, Numbers.LONG_NULL));
         TestUtils.assertEquals(expected, sink);
     }
 

@@ -37,7 +37,6 @@ import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.IntIntHashMap;
-import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.RetainedCapacity;
 import org.jetbrains.annotations.TestOnly;
@@ -174,14 +173,13 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
 
     /**
      * Records the references of a bound query level on its scans, before any pass prunes their columns, together with
-     * the references that binding folded away, each {@code columnId << 32 | position}.
+     * the references that the binder folded away.
      */
-    void mark(LogicalPlan plan, LongList foldedReferences) {
+    void mark(LogicalPlan plan, FunctionBinder binder) {
         peakSize = Math.max(peakSize, positions.size());
         positions.clear();
-        for (int i = 0, n = foldedReferences.size(); i < n; i++) {
-            final long reference = foldedReferences.getQuick(i);
-            visitColumnId((int) (reference >>> 32), (int) reference);
+        for (int i = 0, n = binder.getFoldedReferenceCount(); i < n; i++) {
+            visitColumnId(binder.getFoldedReferenceColumnId(i), binder.getFoldedReferencePosition(i));
         }
         plan.walkTopDown(statedReads);
         plan.walkTopDown(passedReads);

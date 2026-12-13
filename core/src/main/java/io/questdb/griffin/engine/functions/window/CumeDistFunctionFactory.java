@@ -148,7 +148,7 @@ public class CumeDistFunctionFactory extends AbstractWindowFunctionFactory {
         }
 
         if (windowContext.isOrdered()) {
-            if (windowContext.getPartitionByRecord() != null) {
+            if (windowContext.isPartitioned()) {
                 MemoryARW memory = Vm.getCARWInstance(
                         configuration.getSqlWindowStorePageSize(),
                         configuration.getSqlWindowStoreMaxPages(),

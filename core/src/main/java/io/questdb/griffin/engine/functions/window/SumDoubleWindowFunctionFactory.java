@@ -278,7 +278,6 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // the frame holds every row (no order by, default frame) or (order by, unbounded preceding to unbounded following)
                 if (windowContext.isWholePartitionFrame()) {
                     return new SumOverWholeResultSetFunction(args.get(0));
                 } // between unbounded preceding and current row

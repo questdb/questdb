@@ -311,7 +311,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         scopes.reset();
         resetExpressionStages();
         binder.reset();
-        optimiser.clear();
+        optimiser.reset();
         planNodePools.reset();
         try {
             root = binder.bind(model, parserCallback, executionContext);
@@ -479,6 +479,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @TestOnly
     int getBoundFunctionCount() {
         return planNodePools.functions.getPos();
+    }
+
+    @TestOnly
+    int getNullRowEvaluatorCapacity() {
+        return optimiser.getNullRowEvaluatorCapacity();
     }
 
     @TestOnly

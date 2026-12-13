@@ -120,7 +120,7 @@ public class RowNumberFunctionFactory implements FunctionFactory {
             throw SqlException.emptyWindowContext(position);
         }
 
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             // The WindowContext's partitionByKeyTypes is a transient buffer owned by
             // SqlCodeGenerator that gets cleared on every window function compile.
             // The live-view frontier sweep needs to allocate a scratch Map with the same

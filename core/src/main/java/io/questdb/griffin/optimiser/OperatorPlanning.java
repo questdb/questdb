@@ -74,6 +74,7 @@ import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -289,7 +290,7 @@ final class OperatorPlanning implements Mutable {
             case LATEST_BY_SUBQUERY, LATEST_BY_VALUE, LATEST_BY_VALUES, LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL,
                  LATEST_BY_SYMBOLS, LATEST_BY_ALL ->
                     residual != null && scan.getIndexRead() == ScanPlan.IndexRead.NONE && !residual.isConstantOrRuntimeConstant()
-                            && (residual.getFunctionFlags() & BoundExpression.STABLE_WITHIN_EXECUTION) != 0;
+                            && LogicalPlans.isStableWithinExecution(residual);
             case null, default -> false;
         };
     }
@@ -975,7 +976,8 @@ final class OperatorPlanning implements Mutable {
         if (!PlanToFactoryRules.isFusedFilter(filter)) {
             final FilterPlan.Algorithm algorithm = filterAlgorithm(filter, isKnownYes(PhysicalProperties.supportsPageFrameCursor(filter.getChild())));
             filter.setAlgorithm(algorithm);
-            filter.setJitEligible(algorithm == FilterPlan.Algorithm.PARALLEL && context.isJitEnabled(LogicalPlans.hasUpdateScan(filter.getChild())));
+            filter.setJitEligible(algorithm == FilterPlan.Algorithm.PARALLEL
+                    && JitUtil.isJitApplicable(context.getExecutionContext(), LogicalPlans.hasUpdateScan(filter.getChild())));
             if (filter.getChild() instanceof FunctionSourcePlan source) {
                 ParquetPushdownPlanning.plan(source, filter.getPredicate(), context.isParquetRowGroupPruningEnabled());
             }
@@ -990,7 +992,7 @@ final class OperatorPlanning implements Mutable {
         final FilterPlan.Algorithm folded = scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES ? foldedAlgorithm(scan.getResidual(), true) : null;
         scan.setResidualAlgorithm(folded != null ? folded
                 : isParallelEnabled && isParallelResidual(scan) ? FilterPlan.Algorithm.PARALLEL : FilterPlan.Algorithm.SERIAL);
-        scan.setResidualJitEligible(isJitResidualShape(scan) && context.isJitEnabled(scan.isUpdate()));
+        scan.setResidualJitEligible(isJitResidualShape(scan) && JitUtil.isJitApplicable(context.getExecutionContext(), scan.isUpdate()));
     }
 
     /**
@@ -1002,7 +1004,8 @@ final class OperatorPlanning implements Mutable {
     private void planLatestBy(LatestByPlan latest) {
         final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
         if (scan != null) {
-            scan.setResidualJitEligible(isJitLatestByResidualShape(scan) && context.isLatestByJitEnabled(scan.isUpdate()));
+            scan.setResidualJitEligible(isJitLatestByResidualShape(scan) && configuration.isSqlLatestByJitEnabled()
+                    && JitUtil.isJitApplicable(context.getExecutionContext(), scan.isUpdate()));
             return;
         }
         final LogicalPlan base = PlanToFactoryRules.latestByBase(latest);

@@ -38,6 +38,7 @@ import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ParquetPushdown;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -55,19 +56,19 @@ final class ParquetPushdownPlanning {
     }
 
     /**
-     * Records in {@code target} the pushdown of the predicate the generator filters the rows of the function source
-     * by, when {@code isPruningEnabled}.
+     * Records in the source's pushdown the conditions of the predicate the generator filters the rows of the function
+     * source by, when {@code isPruningEnabled}.
      */
     static void plan(FunctionSourcePlan source, BoundExpression predicate, boolean isPruningEnabled) {
         plan(predicate, source.getOutput(), source.getSourceColumnIndexes(), isPruningEnabled, source.getPushdown());
     }
 
     /**
-     * Records in the scan's pushdown the conditions of its predicate, see {@link #pushdownPredicate}, when
-     * {@code isPruningEnabled}.
+     * Records in the scan's pushdown the conditions of its predicate, see {@link PlanToFactoryRules#pushdownPredicate},
+     * when {@code isPruningEnabled}.
      */
     static void plan(ScanPlan scan, boolean isPruningEnabled) {
-        plan(pushdownPredicate(scan), scan.getOutput(), null, isPruningEnabled, scan.getPushdown());
+        plan(PlanToFactoryRules.pushdownPredicate(scan), scan.getOutput(), null, isPruningEnabled, scan.getPushdown());
     }
 
     /**
@@ -81,25 +82,6 @@ final class ParquetPushdownPlanning {
             target.setPushed(true);
             collect(predicate, input, sourceIndexes, target);
         }
-    }
-
-    /**
-     * The predicate whose conditions prune the Parquet row groups the scan reads: the residual of an access path that
-     * reads page frames or index keys, but not of a live view, whose in-memory rows bypass the scan, and not the
-     * residual of a LATEST BY scan that is a constant or a runtime constant; null when none prunes them.
-     */
-    static @Nullable BoundExpression pushdownPredicate(ScanPlan scan) {
-        final BoundExpression residual = scan.getResidual();
-        if (residual == null) {
-            return null;
-        }
-        return switch (scan.getAccessPath()) {
-            case PAGE_FRAMES -> scan.getTableToken().isLiveView() ? null : residual;
-            case SYMBOL_INDEX, EXCLUDED_SYMBOL_INDEX, SYMBOL_SUBQUERY, SYMBOL_PATTERN -> residual;
-            case LATEST_BY_SUBQUERY, LATEST_BY_VALUE, LATEST_BY_VALUES, LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL,
-                 LATEST_BY_SYMBOLS, LATEST_BY_ALL -> residual.isConstantOrRuntimeConstant() ? null : residual;
-            case null, default -> null;
-        };
     }
 
     private static void collect(BoundExpression expression, OutputSchema input, @Nullable IntList sourceIndexes, ParquetPushdown target) {
@@ -330,18 +312,18 @@ final class ParquetPushdownPlanning {
             return;
         }
         final int columnType = input.getColumnType(input.getColumnIndexById(columnId));
-        for (int i = valueMark, n = target.valueMark(); i < n; i++) {
+        final int valueEnd = target.valueMark();
+        // ParquetRowGroupFilter cannot encode LONG256 values. IS [NOT] NULL needs no value.
+        boolean isPushable = columnType != ColumnType.LONG256 || valueEnd == valueMark;
+        for (int i = valueMark; i < valueEnd && isPushable; i++) {
             final BoundExpression value = target.getValue(i);
-            // ParquetRowGroupFilter cannot encode LONG256 values. IS [NOT] NULL needs no value.
-            if (columnType == ColumnType.LONG256
-                    || LogicalPlans.hasSubquery(value) || !value.isConstantOrRuntimeConstant()
-                    || ColumnType.isDecimal(columnType) && ColumnType.isDecimal(value.getDataType()) && !isSameDecimalStorage(columnType, value.getDataType())
-                    && !value.isConstant()) {
-                target.truncateValues(valueMark);
-                return;
-            }
+            isPushable = !LogicalPlans.hasSubquery(value) && value.isConstantOrRuntimeConstant() && !isUnrescalableDecimal(columnType, value);
         }
-        target.addCondition(columnId, operation, reading, isNullMatching, valueMark);
+        if (isPushable) {
+            target.addCondition(columnId, operation, reading, isNullMatching, valueMark);
+        } else {
+            target.truncateValues(valueMark);
+        }
     }
 
     private static int complement(int operation) {
@@ -368,9 +350,14 @@ final class ParquetPushdownPlanning {
         return expression instanceof ConstantExpression && expression.getDataType() == ColumnType.NULL;
     }
 
-    private static boolean isSameDecimalStorage(int columnType, int valueType) {
-        return ColumnType.tagOf(columnType) == ColumnType.tagOf(valueType)
-                && ColumnType.getDecimalScale(columnType) == ColumnType.getDecimalScale(valueType);
+    /**
+     * Whether the value is a DECIMAL of another storage or scale than the DECIMAL column that is no constant, which the
+     * generator cannot rescale to the column's.
+     */
+    private static boolean isUnrescalableDecimal(int columnType, BoundExpression value) {
+        final int valueType = value.getDataType();
+        return ColumnType.isDecimal(columnType) && ColumnType.isDecimal(valueType)
+                && !PushdownFilterExtractor.isSameDecimalStorage(columnType, valueType) && !value.isConstant();
     }
 
     private static int operation(String name) {

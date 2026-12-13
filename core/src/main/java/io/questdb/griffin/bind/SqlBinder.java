@@ -194,7 +194,7 @@ public final class SqlBinder implements Mutable {
         this.parserCallback = parserCallback;
         ctx.scope().hintAliasRoot = model;
         final LogicalPlan plan = model.isUpdate() ? updateBinder.bind(model, executionContext) : bindQuery(model, executionContext);
-        referencedColumns.mark(plan, ctx.functionBinder.getFoldedReferences());
+        referencedColumns.mark(plan, ctx.functionBinder);
         return plan;
     }
 

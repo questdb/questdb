@@ -29,8 +29,9 @@ import io.questdb.cairo.ImplicitCastException;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
-import org.jetbrains.annotations.Nullable;
+import io.questdb.std.Uuid;
 
 /**
  * What the optimiser knows of the value of an expression on a row whose every column the expression reads is NULL, as
@@ -64,12 +65,37 @@ public final class NullValue {
     }
 
     /**
-     * The value of a comparison for equality of its two arguments, under which NULL equals NULL and no other value:
-     * true when both are NULL or both are the same boolean, false when exactly one is NULL or they are different
-     * booleans.
+     * The value of a conjunction of booleans of the values: false when either is false, true when both are true.
+     */
+    public static int and(int left, int right) {
+        if (left == FALSE || right == FALSE) {
+            return FALSE;
+        }
+        return left == TRUE && right == TRUE ? TRUE : UNKNOWN;
+    }
+
+    /**
+     * The value of {@link #equality(int, int)} of the two arguments of a comparison.
      */
     public static int equality(IntList argValues) {
         return equality(argValues.getQuick(0), argValues.getQuick(1));
+    }
+
+    /**
+     * The value of a comparison for equality of the values, under which NULL equals NULL and no other value: true when
+     * both are NULL or both are the same boolean, false when exactly one is NULL or they are different booleans.
+     */
+    public static int equality(int left, int right) {
+        if (left == UNKNOWN || right == UNKNOWN) {
+            return UNKNOWN;
+        }
+        if (left == NULL || right == NULL) {
+            return left == right ? TRUE : FALSE;
+        }
+        if (isBoolean(left) && isBoolean(right)) {
+            return left == right ? TRUE : FALSE;
+        }
+        return UNKNOWN;
     }
 
     /**
@@ -91,19 +117,6 @@ public final class NullValue {
      */
     public static int falseOnNull(IntList argValues, int index) {
         return argValues.getQuick(index) == NULL ? FALSE : UNKNOWN;
-    }
-
-    private static int equality(int left, int right) {
-        if (left == UNKNOWN || right == UNKNOWN) {
-            return UNKNOWN;
-        }
-        if (left == NULL || right == NULL) {
-            return left == right ? TRUE : FALSE;
-        }
-        if (isBoolean(left) && isBoolean(right)) {
-            return left == right ? TRUE : FALSE;
-        }
-        return UNKNOWN;
     }
 
     /**
@@ -174,23 +187,17 @@ public final class NullValue {
     /**
      * The value of the membership of the first argument in the list of the others, under which NULL equals NULL and no
      * other value: true when the first argument and an element are NULL, false when the first argument is NULL and no
-     * element is.
+     * element is. A variadic list keeps the types its elements have at binding, so an element reads as
+     * {@code elementType} through the conversion the set of the list applies, see {@link #ofArgument}, where text such
+     * as 0.0.0.0 reads as a typed NULL; it reads as its own type for {@link ColumnType#UNDEFINED}.
      */
-    public static int membership(IntList argValues) {
-        return membership(null, argValues, ColumnType.UNDEFINED);
-    }
-
-    /**
-     * A variadic IN list retains the element types at binding. Test membership after the conversions
-     * the set builder applies, since text such as 0.0.0.0 can represent a typed NULL.
-     */
-    public static int membership(@Nullable ObjList<BoundExpression> args, IntList argValues, short elementType) {
+    public static int membership(ObjList<BoundExpression> args, IntList argValues, short elementType) {
         if (argValues.getQuick(0) != NULL) {
             return UNKNOWN;
         }
         int value = FALSE;
         for (int i = 1, n = argValues.size(); i < n; i++) {
-            final int element = args == null ? argValues.getQuick(i) : ofArgument(args.getQuick(i), argValues.getQuick(i), elementType);
+            final int element = elementType == ColumnType.UNDEFINED ? argValues.getQuick(i) : ofArgument(args.getQuick(i), argValues.getQuick(i), elementType);
             if (element == NULL) {
                 return TRUE;
             }
@@ -202,6 +209,17 @@ public final class NullValue {
     }
 
     /**
+     * The value of the negation of a pattern match of a value: a NULL pattern matches nothing, so its negation is
+     * false too, and a NULL value matches no pattern, so its negation is true.
+     */
+    public static int negatedMatch(int value, int pattern) {
+        if (pattern == NULL) {
+            return FALSE;
+        }
+        return value == NULL ? TRUE : UNKNOWN;
+    }
+
+    /**
      * The value of the negation of a boolean of the value.
      */
     public static int not(int value) {
@@ -210,6 +228,16 @@ public final class NullValue {
             case FALSE -> TRUE;
             default -> UNKNOWN;
         };
+    }
+
+    /**
+     * The value of a disjunction of booleans of the values: true when either is true, false when both are false.
+     */
+    public static int or(int left, int right) {
+        if (left == TRUE || right == TRUE) {
+            return TRUE;
+        }
+        return left == FALSE && right == FALSE ? FALSE : UNKNOWN;
     }
 
     /**
@@ -305,6 +333,8 @@ public final class NullValue {
             case ColumnType.DATE -> constant.getDate() == Numbers.LONG_NULL ? NULL : NOT_NULL;
             case ColumnType.TIMESTAMP -> constant.getTimestamp() == Numbers.LONG_NULL ? NULL : NOT_NULL;
             case ColumnType.IPv4 -> constant.getIPv4() == Numbers.IPv4_NULL ? NULL : NOT_NULL;
+            case ColumnType.UUID -> ofUuid(constant);
+            case ColumnType.LONG256 -> ofLong256(constant);
             case ColumnType.DOUBLE -> ofDouble(constant.getDouble());
             case ColumnType.FLOAT -> ofDouble(constant.getFloat());
             default -> UNKNOWN;
@@ -353,6 +383,42 @@ public final class NullValue {
 
     private static boolean isBoolean(int value) {
         return value == TRUE || value == FALSE;
+    }
+
+    /**
+     * The value of a constant read as a LONG256: its own value, or NULL for NULL text. The implicit conversion and the
+     * comparison of a LONG256 with text decode other text apart, the empty text for one, so its value is unknown.
+     */
+    private static int ofLong256(ConstantExpression constant) {
+        return switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.LONG256 -> of(constant);
+            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR -> constant.isNull() ? NULL : UNKNOWN;
+            default -> UNKNOWN;
+        };
+    }
+
+    /**
+     * The value of a constant read as a UUID: its own value, or the value of the UUID that text spells, NULL for NULL
+     * text. The implicit conversion reads the empty text as NULL while a comparison with text reads it as no UUID, so
+     * its value, as that of text that spells no UUID, is unknown.
+     */
+    private static int ofUuid(ConstantExpression constant) {
+        return switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.UUID -> of(constant);
+            case ColumnType.STRING, ColumnType.SYMBOL, ColumnType.VARCHAR -> {
+                final CharSequence text = constant.getStr();
+                if (text == null) {
+                    yield NULL;
+                }
+                try {
+                    Uuid.checkDashesAndLength(text);
+                    yield Uuid.isNull(Uuid.parseLo(text), Uuid.parseHi(text)) ? NULL : NOT_NULL;
+                } catch (NumericException e) {
+                    yield UNKNOWN;
+                }
+            }
+            default -> UNKNOWN;
+        };
     }
 
     private static int ofDouble(double value) {

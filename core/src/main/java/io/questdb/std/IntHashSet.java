@@ -104,13 +104,10 @@ public class IntHashSet extends AbstractIntHashSet implements Sinkable {
      */
     public void clearAndTrim(int maxRetainedCapacity) {
         if (capacity > maxRetainedCapacity) {
-            capacity = initialCapacity;
-            final int len = Numbers.ceilPow2((int) (capacity / loadFactor));
-            keys = new int[len];
-            mask = len - 1;
-            list.restoreInitialCapacity();
+            restoreInitialCapacity();
+        } else {
+            clear();
         }
-        clear();
     }
 
     public boolean contains(int key) {
@@ -187,5 +184,11 @@ public class IntHashSet extends AbstractIntHashSet implements Sinkable {
     protected void move(int from, int to) {
         keys[to] = keys[from];
         erase(from);
+    }
+
+    @Override
+    protected void restoreInitialCapacity() {
+        super.restoreInitialCapacity();
+        list.restoreInitialCapacity();
     }
 }

@@ -36,6 +36,8 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.ArgSwappingFunctionFactory;
+import io.questdb.griffin.engine.functions.NegatingFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -55,6 +57,7 @@ import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.List;
 import java.util.TreeSet;
 
 /**
@@ -64,8 +67,10 @@ import java.util.TreeSet;
  */
 public class NullArgumentValueTest extends AbstractCairoTest {
     // the text of a constant that is not NULL, which a parameter of another type may convert: a number, an IPv4
-    // address, a geohash of 20 bits, and the empty text
-    private static final String[] TEXTS = {"3", "1.2.3.4", "sp05", ""};
+    // address, a geohash of 20 bits, the empty text, a UUID, and the text of the NULL UUID
+    private static final String[] TEXTS = {
+            "3", "1.2.3.4", "sp05", "", "11111111-1111-1111-1111-111111111111", "80000000-0000-0000-8000-000000000000"
+    };
     // a sample argument is a value that is not NULL, the NULL of the parameter type, or the NULL literal for a type
     // without a NULL
     private static final int STATES = 3;
@@ -86,6 +91,12 @@ public class NullArgumentValueTest extends AbstractCairoTest {
     // a pattern, and the empty text
     private static final String[] ROW_TEXTS = {"3", "2024-01-01T00:00:00.000000Z", "1.2.3.4", "sp05", "%a", ""};
     private static final String[] STATE_NAMES = {"val", "null", "nullLiteral"};
+    // the names of the comparisons and predicates whose every overload declares the value of a call over NULL
+    // arguments, see FunctionFactory.getNullArgumentValue(), unless the test lists it as one that declares none
+    private static final TreeSet<String> DECLARING_FAMILIES = new TreeSet<>(List.of(
+            "!=", "!~", "<", "<<", "<<=", "<=", "<>", "<>all", "=", ">", ">=", ">>", ">>=", "and", "between", "cast",
+            "glob", "ilike", "in", "like", "not", "or", "starts_with", "within", "~"
+    ));
 
     @Test
     public void testEveryScalarOverloadDeclaresTheValueItReturns() throws Exception {
@@ -102,6 +113,8 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             final IntList parameterTypes = new IntList();
             final ObjList<Function> functions = new ObjList<>();
             final IntList positions = new IntList();
+            final TreeSet<String> familyOverloads = new TreeSet<>();
+            final TreeSet<String> declaringOverloads = new TreeSet<>();
             int checked = 0;
             for (int i = 0, n = names.size(); i < n; i++) {
                 final ObjList<FunctionFactoryDescriptor> overloads = factories.get(names.getQuick(i));
@@ -109,6 +122,9 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                     final FunctionFactoryDescriptor overload = overloads.getQuick(k);
                     final FunctionFactory factory = overload.getFactory();
                     final int sigCount = overload.getSigArgCount();
+                    if (isFamilyOverload(overload)) {
+                        familyOverloads.add(factory.getSignature());
+                    }
                     if (factory.isGroupBy() || factory.isWindow() || factory.isCursor() || sigCount == 0 || sigCount > 3) {
                         continue;
                     }
@@ -162,6 +178,7 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                                 continue;
                             }
                             declaring.add(overload.getName());
+                            declaringOverloads.add(factory.getSignature());
                             declaredSignatures.add(factory.getSignature() + values);
                             positions.clear();
                             for (int a = 0; a < count; a++) {
@@ -203,6 +220,23 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                     "[!=, !~, %, *, +, -, /, <, <<, <<=, <=, <>, =, >, >=, >>, >>=, and, between, cast, glob, hour, ilike, in, "
                             + "is_end_of_month, is_leap_year, like, not, or, starts_with, within, ~]",
                     declaring.toString()
+            );
+            // the overloads of the families that declare no value over NULL arguments:
+            // - a BYTE or SHORT has no NULL, and the character zero a CHAR holds in place of NULL reads as unknown, see
+            //   NullValue.of(): =(AA), =(BB), =(EE), <(AA), in(Av), cast(At), cast(Bt), cast(Et)
+            // - a sub-query, whose value the optimiser does not probe, see OptimiserContext.isNullRejecting(): the
+            //   overloads over C
+            // - an array, whose elements decide the value: =(D[]D[]), the in() over a VARCHAR[] bind variable, and
+            //   <>all(), which is true over an empty array and false over another when the first argument is NULL
+            // - =(GS): text may parse to the NULL geohash, the empty text for one
+            // - no predicate: the table function glob(s) and the bitwise complement ~()
+            familyOverloads.removeAll(declaringOverloads);
+            Assert.assertEquals(
+                    "[<(AA), <(DC), <(IC), <(LC), <(NC), <(SC), <>all(Kw), <>all(Sw), <>all(Øw), =(AA), =(BB), =(DC), "
+                            + "=(D[]D[]), =(EE), =(GS), =(IC), =(LC), =(NC), =(SC), =(oC), >(DC), >(IC), >(LC), >(NC), "
+                            + ">(SC), between(NCC), between(NCN), between(NNC), cast(At), cast(Bt), cast(Et), glob(s), "
+                            + "in(Av), in(KC), in(KØ[]), in(SØ[]), in(ØØ[]), ~(I), ~(L), ~(X)]",
+                    familyOverloads.toString()
             );
         });
     }
@@ -347,20 +381,18 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             // - a NULL-extended BYTE, SHORT or CHAR column reads as zero, which NullValue does not tell apart from
             //   another value that is not NULL: the CHAR comparisons, =(BB), =(EE), cast(Bt), cast(Et), in(Av), and
             //   the CHAR column side of =(AK), =(AS), =(AL), =(KA), =(SA), =(LA)
-            // - text that is not NULL parses to the NULL of GEOHASH, LONG256 or UUID, the empty text for one, and
-            //   NullValue does not parse these types: =(GS), =(HS), =(ZS) and their swaps
+            // - text that is not NULL parses to the NULL of GEOHASH, LONG256 or UUID, the empty text for one, which
+            //   NullValue reads as unknown: =(GS), =(HS), =(ZS), their swaps, and the negations of =(GS)
             // - symbol or text that does not parse as a number compares unequal to a NULL number, while NullValue
             //   reads its value as unknown: =(KL), =(LK), =(Is), =(sI)
-            // - BOOLEAN against a CHAR: !=(Ta), !=(aT)
             // - or() over the NULL literal folds to the NULL constant, which reads as false only in a filter
             // - cancel_query() is administrative
             Assert.assertEquals(
-                    "[!=(AA), !=(AK), !=(AS), !=(BB), !=(EE), !=(GS), !=(HS), !=(KA), !=(SA), !=(SG), !=(SH), !=(SZ), "
-                            + "!=(Ta), !=(ZS), !=(aT), <(AA), <=(AA), <>(AA), <>(AK), <>(AS), <>(BB), <>(EE), <>(GS), "
-                            + "<>(HS), <>(KA), <>(SA), <>(SG), <>(SH), <>(SZ), <>(Ta), <>(ZS), <>(aT), =(AA), =(AK), "
-                            + "=(AL), =(AS), =(BB), =(EE), =(GS), =(HS), =(Is), =(KA), =(KL), =(LA), =(LK), =(SA), "
-                            + "=(SG), =(SH), =(SZ), =(ZS), =(sI), >(AA), >=(AA), cancel_query(L), cast(Bt), cast(Et), "
-                            + "in(Av), or(TT)]",
+                    "[!=(AA), !=(AK), !=(AS), !=(BB), !=(EE), !=(GS), !=(KA), !=(SA), !=(SG), <(AA), <=(AA), <>(AA), "
+                            + "<>(AK), <>(AS), <>(BB), <>(EE), <>(GS), <>(KA), <>(SA), <>(SG), =(AA), =(AK), =(AL), "
+                            + "=(AS), =(BB), =(EE), =(GS), =(HS), =(Is), =(KA), =(KL), =(LA), =(LK), =(SA), =(SG), "
+                            + "=(SH), =(SZ), =(ZS), =(sI), >(AA), >=(AA), cancel_query(L), cast(Bt), cast(Et), in(Av), "
+                            + "or(TT)]",
                     kept.toString()
             );
         });
@@ -380,6 +412,18 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                  ColumnType.BYTE, ColumnType.SHORT, ColumnType.BOOLEAN -> true;
             default -> false;
         };
+    }
+
+    /**
+     * Whether the overload belongs to a family of {@link #DECLARING_FAMILIES}: it is no negation or swap of another
+     * overload, whose value its delegate declares, and a cast of the family returns a BOOLEAN.
+     */
+    private static boolean isFamilyOverload(FunctionFactoryDescriptor overload) {
+        final FunctionFactory factory = overload.getFactory();
+        final String name = overload.getName();
+        return DECLARING_FAMILIES.contains(name)
+                && !(factory instanceof NegatingFunctionFactory) && !(factory instanceof ArgSwappingFunctionFactory)
+                && (!"cast".equals(name) || factory.getSignature().endsWith("t)"));
     }
 
     private static int columnType(int typeWithFlags) {

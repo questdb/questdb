@@ -660,7 +660,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
                 if (input instanceof FunctionSourcePlan source) {
                     try {
-                        scanGenerator.configurePushdown(frame, source, base, residual, executionContext);
+                        scanGenerator.configurePushdown(source, base, residual, executionContext);
                     } catch (Throwable th) {
                         Misc.free(predicate, th);
                         Misc.free(base, th);
@@ -807,7 +807,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 target.of(predicate, input.getOutput(), function, FilterFactoryGenerator.verifyJitEligibility(filter.isJitEligible(),
                         filter.getAlgorithm().isParallel(), LogicalPlans.hasUpdateScan(filter.getChild()), executionContext));
                 if (input instanceof FunctionSourcePlan source) {
-                    scanGenerator.configurePushdown(frame, source, leaf, predicate, executionContext);
+                    scanGenerator.configurePushdown(source, leaf, predicate, executionContext);
                 }
             } catch (Throwable th) {
                 Misc.free(leaf, th);

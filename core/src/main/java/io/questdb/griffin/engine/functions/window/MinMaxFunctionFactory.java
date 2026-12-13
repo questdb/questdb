@@ -109,7 +109,7 @@ public class MinMaxFunctionFactory extends AbstractWindowFunctionFactory {
             throw SqlException.$(position, "minmax() does not support framing; remove ROWS/RANGE clause");
         }
 
-        if (windowContext.getPartitionByRecord() != null) {
+        if (windowContext.isPartitioned()) {
             throw SqlException.$(position, "minmax() does not support PARTITION BY");
         }
 

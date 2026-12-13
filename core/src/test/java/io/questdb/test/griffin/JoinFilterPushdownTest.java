@@ -165,6 +165,48 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullRejectingUuidTextEqualityFiltersNullExtendedInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE nu_a (k INT, u UUID)");
+            execute("CREATE TABLE nu_b (k INT)");
+            execute("""
+                    INSERT INTO nu_a VALUES
+                        (1, '11111111-1111-1111-1111-111111111111'),
+                        (2, '22222222-2222-2222-2222-222222222222'),
+                        (3, NULL)
+                    """);
+            execute("INSERT INTO nu_b VALUES (1), (2), (3), (4)");
+            assertQuery("""
+                    SELECT a.k, b.k
+                    FROM nu_a a RIGHT JOIN nu_b b ON a.k = b.k
+                    WHERE a.u = '22222222-2222-2222-2222-222222222222'
+                    ORDER BY b.k
+                    """)
+                    .withPlan("""
+                            Encode sort
+                              keys: [k1]
+                                SelectedRecord
+                                    Filter filter: a.u='22222222-2222-2222-2222-222222222222'
+                                        Hash Right Outer Join Light
+                                          condition: b.k=a.k
+                                            Async JIT Filter workers: 1
+                                              filter: u='22222222-2222-2222-2222-222222222222'
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: nu_a
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: nu_b
+                            """)
+                    .returns("""
+                            k\tk1
+                            2\t2
+                            """);
+        });
+    }
+
+    @Test
     public void testNullRejectingWhereFiltersNullExtendedInput() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE nr_a (x INT, y INT)");

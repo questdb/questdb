@@ -415,10 +415,6 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
-     * The predicate the access path filters the rows it reads with, null for none. The pattern access path filters
-     * with it whole, its key pattern included.
-     */
-    /**
      * The Parquet row-group pushdown conditions of the residual, which operator planning records, see
      * {@link ParquetPushdown}.
      */
@@ -427,6 +423,10 @@ public final class ScanPlan extends LeafPlan {
         return pushdown;
     }
 
+    /**
+     * The predicate the access path filters the rows it reads with, null for none. The pattern access path filters
+     * with it whole, its key pattern included.
+     */
     public BoundExpression getResidual() {
         checkAccessPath("ScanPlan.residual");
         return residual;

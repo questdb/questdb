@@ -64,8 +64,6 @@ public final class SymbolKeyExtractor implements Mutable {
     private final ObjHashSet<BoundExpression> intrinsics = new ObjHashSet<>();
     private final KeySet merged = new KeySet();
     private final KeySet pending = new KeySet();
-    // the included values the exclusions remove, which applyRemovals() drops from the included values in one pass
-    private final KeySet removed = new KeySet();
     private int columnId = -1;
     private boolean hasKey;
     private boolean isFalse;
@@ -134,7 +132,6 @@ public final class SymbolKeyExtractor implements Mutable {
         excluded.clear();
         pending.clear();
         merged.clear();
-        removed.clear();
         includedConjuncts.clear();
         excludedConjuncts.clear();
         intrinsics.clear();
@@ -163,7 +160,7 @@ public final class SymbolKeyExtractor implements Mutable {
     }
 
     public ObjList<BoundExpression> getExcludedValues() {
-        return excluded.values;
+        return excluded.values();
     }
 
     public CursorExpression getSubquery() {
@@ -171,11 +168,11 @@ public final class SymbolKeyExtractor implements Mutable {
     }
 
     public ObjList<BoundExpression> getValues() {
-        return included.values;
+        return included.values();
     }
 
     public boolean hasKey() {
-        return hasKey && !isFalse && (included.values.size() > 0 || excluded.values.size() > 0);
+        return hasKey && !isFalse && (included.size() > 0 || excluded.size() > 0);
     }
 
     public boolean isFalse() {
@@ -325,7 +322,6 @@ public final class SymbolKeyExtractor implements Mutable {
             markIncluded(call);
             return;
         }
-        applyRemovals();
         if (!included.isKnown || isBind(value) && included.size() > 0) {
             return;
         }
@@ -356,7 +352,6 @@ public final class SymbolKeyExtractor implements Mutable {
         if (!isNewKey && !included.isKnown) {
             return;
         }
-        applyRemovals();
         if (hasRejectedValue(call, !isNewKey && included.size() > 0)) {
             return;
         }
@@ -374,8 +369,9 @@ public final class SymbolKeyExtractor implements Mutable {
         }
         final boolean isKnown = included.isKnown && pending.isKnown;
         merged.clear();
-        for (int i = 0, n = pending.size(); i < n; i++) {
-            final BoundExpression value = pending.values.getQuick(i);
+        final ObjList<BoundExpression> pendingValues = pending.values();
+        for (int i = 0, n = pendingValues.size(); i < n; i++) {
+            final BoundExpression value = pendingValues.getQuick(i);
             if (included.contains(value)) {
                 merged.add(value);
             }
@@ -401,9 +397,9 @@ public final class SymbolKeyExtractor implements Mutable {
         }
         if (excluded.contains(value)) {
             markExcluded(call);
-        } else if (!isBind(value) && included.isKnown && included.contains(value) && removed.add(value)) {
+        } else if (!isBind(value) && included.isKnown && included.remove(value)) {
             removeIncludedConjuncts(value);
-            if (removed.size() == included.size()) {
+            if (included.size() == 0) {
                 isFalse = true;
             }
             markExcluded(call);
@@ -433,7 +429,6 @@ public final class SymbolKeyExtractor implements Mutable {
     }
 
     private void applyExclusions() {
-        applyRemovals();
         if (!hasKey || included.size() == 0 || excludedConjuncts.size() == 0) {
             return;
         }
@@ -451,7 +446,6 @@ public final class SymbolKeyExtractor implements Mutable {
                 }
                 mark(conjunct);
             }
-            applyRemovals();
         }
         if (included.size() > 0 && excluded.size() > 0) {
             if (!included.isKnown || !excluded.isKnown) {
@@ -464,13 +458,6 @@ public final class SymbolKeyExtractor implements Mutable {
     /**
      * The code of a one-character constant, CHAR, STRING or VARCHAR, so that every spelling compares equal; -1 otherwise.
      */
-    private void applyRemovals() {
-        if (removed.size() > 0) {
-            included.removeAll(removed);
-            removed.clear();
-        }
-    }
-
     private int charCodeOf(BoundExpression value) {
         if (!(value instanceof ConstantExpression constant)) {
             return -1;
@@ -491,7 +478,7 @@ public final class SymbolKeyExtractor implements Mutable {
     }
 
     private void excludeIncluded(BoundExpression value) {
-        if (included.contains(value) && removed.add(value) && removed.size() == included.size()) {
+        if (included.remove(value) && included.size() == 0) {
             isFalse = true;
         }
     }
@@ -625,24 +612,107 @@ public final class SymbolKeyExtractor implements Mutable {
     private void startKey() {
         hasKey = true;
         included.clear();
-        removed.clear();
         excluded.clear();
         revert(includedConjuncts);
         revert(excludedConjuncts);
     }
 
+    /**
+     * Key values in the order they were added, each key once. A removal stays pending until the values are read, which
+     * drops every pending removal in one pass; {@link #contains} and {@link #size} already leave out the values pending
+     * removal.
+     */
     private final class KeySet {
+        private final Keys keys = new Keys();
+        private final Keys removedKeys = new Keys();
+        private final ObjList<BoundExpression> values = new ObjList<>();
+        private boolean isKnown = true;
+        private int removedCount;
+
+        void add(BoundExpression value) {
+            compact();
+            if (keys.add(value)) {
+                values.add(value);
+                isKnown &= !isBind(value);
+            }
+        }
+
+        void addAll(KeySet that) {
+            final ObjList<BoundExpression> thatValues = that.values();
+            for (int i = 0, n = thatValues.size(); i < n; i++) {
+                add(thatValues.getQuick(i));
+            }
+        }
+
+        void clear() {
+            keys.clear();
+            removedKeys.clear();
+            values.clear();
+            removedCount = 0;
+            isKnown = true;
+        }
+
+        boolean contains(BoundExpression value) {
+            return keys.contains(value) && (removedCount == 0 || !removedKeys.contains(value));
+        }
+
+        /**
+         * Removes the value, if held, once the values are read next; returns whether it was held.
+         */
+        boolean remove(BoundExpression value) {
+            if (!contains(value)) {
+                return false;
+            }
+            removedKeys.add(value);
+            removedCount++;
+            return true;
+        }
+
+        int size() {
+            return values.size() - removedCount;
+        }
+
+        /**
+         * The values, without the values pending removal, in the order they were added.
+         */
+        ObjList<BoundExpression> values() {
+            compact();
+            return values;
+        }
+
+        private void compact() {
+            if (removedCount == 0) {
+                return;
+            }
+            keys.clear();
+            int kept = 0;
+            for (int i = 0, n = values.size(); i < n; i++) {
+                final BoundExpression value = values.getQuick(i);
+                if (!removedKeys.contains(value)) {
+                    keys.add(value);
+                    values.setQuick(kept++, value);
+                }
+            }
+            values.setPos(kept);
+            removedKeys.clear();
+            removedCount = 0;
+        }
+    }
+
+    /**
+     * Distinct keys, each spelling of a key once: bind variables by name, one-character constants by character code and
+     * other constants by text.
+     */
+    private final class Keys {
         private final CharSequenceHashSet binds = new CharSequenceHashSet();
         private final IntHashSet chars = new IntHashSet();
         private final CharSequenceHashSet constants = new CharSequenceHashSet();
-        private final ObjList<BoundExpression> values = new ObjList<>();
-        private boolean isKnown = true;
 
         /**
          * Adds the text without copying it: a bind variable's name, or the text of a constant, which the constant
          * holds or formats into a sink it owns, lives as long as the plan.
          */
-        private boolean addText(CharSequenceHashSet set, CharSequence text) {
+        private static boolean addText(CharSequenceHashSet set, CharSequence text) {
             if (text == null) {
                 return set.addNull();
             }
@@ -654,7 +724,7 @@ public final class SymbolKeyExtractor implements Mutable {
             return true;
         }
 
-        private boolean addKey(BoundExpression value) {
+        boolean add(BoundExpression value) {
             if (value instanceof BindVariableExpression parameter) {
                 return addText(binds, parameter.getName());
             }
@@ -662,27 +732,10 @@ public final class SymbolKeyExtractor implements Mutable {
             return code >= 0 ? chars.add(code) : addText(constants, textOf(value));
         }
 
-        boolean add(BoundExpression value) {
-            if (addKey(value)) {
-                values.add(value);
-                isKnown &= !isBind(value);
-                return true;
-            }
-            return false;
-        }
-
-        void addAll(KeySet that) {
-            for (int i = 0, n = that.size(); i < n; i++) {
-                add(that.values.getQuick(i));
-            }
-        }
-
         void clear() {
             binds.clear();
             chars.clear();
             constants.clear();
-            values.clear();
-            isKnown = true;
         }
 
         boolean contains(BoundExpression value) {
@@ -691,31 +744,6 @@ public final class SymbolKeyExtractor implements Mutable {
             }
             final int code = charCodeOf(value);
             return code >= 0 ? chars.contains(code) : constants.contains(textOf(value));
-        }
-
-        /**
-         * Removes the values {@code that} holds in one pass, keeping the order of the others.
-         */
-        void removeAll(KeySet that) {
-            if (that.size() == 0) {
-                return;
-            }
-            binds.clear();
-            chars.clear();
-            constants.clear();
-            int kept = 0;
-            for (int i = 0, n = values.size(); i < n; i++) {
-                final BoundExpression value = values.getQuick(i);
-                if (!that.contains(value)) {
-                    addKey(value);
-                    values.setQuick(kept++, value);
-                }
-            }
-            values.setPos(kept);
-        }
-
-        int size() {
-            return values.size();
         }
     }
 }
