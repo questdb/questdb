@@ -28,28 +28,42 @@ import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameState;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import org.jetbrains.annotations.Nullable;
 
 public class FullFwdPartitionFrameCursor extends AbstractFullPartitionFrameCursor {
 
     @Override
     public void calculateSize(RecordCursor.Counter counter) {
+        calculateSize(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, counter);
+    }
+
+    @Override
+    public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+        final SqlExecutionCircuitBreaker cb = circuitBreaker != null
+                ? circuitBreaker
+                : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+        // Metadata counts exact partitions without opening them, including size-0 partitions
+        // that have no directory; only inexact windows decode their timestamps and dedup keys.
         while (partitionIndex < partitionScanHi) {
-            // Skip empty partitions without opening them, exactly as next() and the interval cursors
-            // do. A size-0 partition (e.g. one a backup left out of the restore) has no directory on
-            // disk, so openPartition() would throw "partition does not exist" instead of contributing
-            // 0 rows.
-            if (reader.getPartitionRowCountFromMetadata(partitionIndex) > 0
-                    || reader.getTxFile().getPartitionHasDelta(partitionIndex)) {
-                final long hi = reader.openPartition(partitionIndex);
-                counter.add(getLogicalPartitionRowCount(partitionIndex, hi));
-            }
+            cb.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            counter.add(reader.getResolvedPartitionRowCount(partitionIndex, cb));
             partitionIndex++;
         }
     }
 
     @Override
+    public long getFrameCountUpperBound() {
+        return Math.max(0, partitionScanHi - partitionIndex);
+    }
+
+    @Override
     public @Nullable PartitionFrame next(long skipTarget) {
+        return next(skipTarget, false);
+    }
+
+    @Override
+    public @Nullable PartitionFrame next(long skipTarget, boolean isParquetRowGroupFilterActive) {
         while (partitionIndex < partitionScanHi) {
             final long hi = reader.getPartitionRowCountFromMetadata(partitionIndex);
             if (hi < 1 && !reader.getTxFile().getPartitionHasDelta(partitionIndex)) {
@@ -59,7 +73,9 @@ public class FullFwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
                 frame.partitionIndex = partitionIndex;
                 frame.rowLo = 0;
                 frame.rowHi = hi;
-                if (hi <= skipTarget && !reader.getTxFile().getPartitionHasDelta(partitionIndex)) {
+                if (hi <= skipTarget
+                        && !reader.getTxFile().getPartitionHasDelta(partitionIndex)
+                        && (!isParquetRowGroupFilterActive || !reader.getTxFile().isPartitionParquet(partitionIndex))) {
                     // Skip-only skeleton: drop any prior nextSlow()'s state view.
                     frame.format = PartitionFormat.NATIVE;
                     frame.parquetMetaDecoder = null;

@@ -50,6 +50,7 @@ import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.vm.api.MemoryCR;
@@ -58,10 +59,10 @@ import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.log.LogFactory;
 import io.questdb.mp.Job;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
@@ -93,6 +94,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongPredicate;
 
 /**
  * Shared driver helpers for the live view tests. Every test in this package advances a live view by
@@ -147,6 +149,11 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     protected static final int SEED_COMPLETION_PASSES = 2000;
     // How long a test waits for a thread it started to reach a point or to finish; only a broken run waits it out.
     protected static final long THREAD_JOIN_MILLIS = 60_000;
+    // The view of the tie-group cases, over the base createTieBase makes.
+    protected static final String TIE_SELECT = "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts "
+            + "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS v FROM base";
+    // The timestamp most tie-group cases put their rows at.
+    protected static final String TIE_TS = "2026-01-01T12:00:00.000000Z";
     // Hosted Windows CI agents run these suites about 15-20x slower than Linux/mac (measured
     // against build 280635: LiveViewConcurrencyTest 205s vs 9.5s, LiveViewCheckpointKeyedScanTest
     // 235s vs 15s). The soak tests are pure redundancy: each extra row only deepens race exposure,
@@ -161,6 +168,8 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     protected static final int TIER_READ_RECOMPUTE = 1;
     protected static final int TIER_READ_SKIPPED = 0;
     protected static final int TIER_READ_TABLE_ONLY = 2;
+    // The designated timestamp's type of the base createTieBase made, which insertTieRows casts to.
+    private String tieTimestampType = "TIMESTAMP";
 
 
     /**
@@ -1203,22 +1212,19 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
         }
     }
 
-    // A stalled stdout backs the async log ring up, and a full ring drops every record that
-    // does not wait for a slot. Hosted CI agents stall it for seconds at a time, which dropped
-    // the refresh job lines tests assert through LogCapture. A guaranteed logger waits instead.
-    // LiveViewCheckpointLifecycle, whose purge sweep runs inside the refresh job's seals, gets
-    // the same logger mode. Both hooks carry their own names, so a subclass overriding setUp()
-    // or tearDown() without calling super cannot skip them.
-    @Before
-    public void enableGuaranteedRefreshJobLogging() {
-        if (isRefreshJobLoggingGuaranteed()) {
-            LogFactory.enableGuaranteedLogging(LiveViewRefreshJob.class, LiveViewCheckpointLifecycle.class);
-        }
+    // Removes the filter installSeedFilter installs, which would otherwise answer test_latched_counter() in the
+    // next test of the JVM. A hook of its own name, like the one below, so a subclass overriding tearDown()
+    // without calling super cannot skip it.
+    @After
+    public void clearSeedFilter() {
+        TestLatchedCounterFunctionFactory.reset(null);
     }
 
+    // A recorder a failed test did not stop would keep recording into the next test. The hook
+    // carries its own name, so a subclass overriding tearDown() without calling super cannot skip it.
     @After
-    public void restoreRefreshJobLogging() {
-        LogFactory.disableGuaranteedLogging(LiveViewRefreshJob.class, LiveViewCheckpointLifecycle.class);
+    public void stopLiveViewEventRecorders() {
+        LiveViewEventRecorder.stopAll();
     }
 
     @Before
@@ -1537,6 +1543,127 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     /**
+     * The view's rows against {@code oracleSelect}'s, both sorted by timestamp and x, which the tie-group cases keep
+     * unique.
+     */
+    protected static void assertTieViewEquals(String oracleSelect) throws Exception {
+        TestUtils.assertSqlCursors(
+                engine,
+                sqlExecutionContext,
+                "(" + oracleSelect + ") ORDER BY 1, 3",
+                "(lv) ORDER BY 1, 3",
+                LOG,
+                true
+        );
+    }
+
+    /**
+     * Runs the named seeding view's turns, one refresh pass each, until its seed completes, adding the rows
+     * each turn fed to {@code fedRowsPerTurn}, which it returns.
+     */
+    protected static LongList driveSeedTurns(LiveViewRefreshJob job, String viewName, LongList fedRowsPerTurn) {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(viewName);
+        Assert.assertNotNull(instance);
+        for (int turn = 0; turn < 10_000 && instance.getStateReader().getSeedState() == LiveViewState.SEED_STATE_SEEDING; turn++) {
+            runSeedTurn(job, viewName, fedRowsPerTurn);
+        }
+        Assert.assertEquals(LiveViewState.SEED_STATE_ACTIVE, instance.getStateReader().getSeedState());
+        return fedRowsPerTurn;
+    }
+
+    /**
+     * Has {@code test_latched_counter()} pass the rows of the named view's base whose x column {@code isPassing}
+     * accepts. Call it before the view's CREATE, whose filter takes the callback it finds.
+     * {@link #clearSeedFilter} removes it after the test.
+     */
+    protected static LiveViewSeedSweepModel.FilterCallback installSeedFilter(String viewName, LongPredicate isPassing) {
+        final LiveViewSeedSweepModel.FilterCallback callback = new LiveViewSeedSweepModel.FilterCallback(engine, viewName, isPassing);
+        TestLatchedCounterFunctionFactory.reset(callback);
+        return callback;
+    }
+
+    /**
+     * Runs one turn of the named seeding view on the next refresh pass, and adds the rows it fed to
+     * {@code fedRowsPerTurn}.
+     */
+    protected static void runSeedTurn(LiveViewRefreshJob job, String viewName, LongList fedRowsPerTurn) {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(viewName);
+        Assert.assertNotNull(instance);
+        Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, instance.getStateReader().getSeedState());
+        final long rowsBefore = instance.getLvRowsTotal();
+        advanceClockToNextRefreshPass();
+        job.run();
+        drainWalQueue();
+        fedRowsPerTurn.add(instance.getLvRowsTotal() - rowsBefore);
+    }
+
+    /**
+     * The seed's model over the base rows {@code scanSql} reads, as {@code (ts, x)}, in the order the sweep's
+     * cursor reads them: those whose x {@code isYielded} accepts, of which the view's filter passes those whose x
+     * {@code isPassing} accepts.
+     */
+    protected static LiveViewSeedSweepModel seedSweepModel(
+            String scanSql,
+            LongPredicate isYielded,
+            LongPredicate isPassing,
+            long turnRows
+    ) throws SqlException {
+        try (
+                RecordCursorFactory factory = select(scanSql);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            return LiveViewSeedSweepModel.of(cursor, isYielded, isPassing, turnRows);
+        }
+    }
+
+    /**
+     * Creates view lv over {@link #TIE_SELECT} and {@code where} from the beginning, seeds it over the base as it
+     * stands, {@code turnRows} rows a turn, and checks every turn's rows and the sweep's counters against the model
+     * over the base rows the scan yields, those whose x {@code isYielded} accepts, of which the view passes those whose
+     * x {@code isPassing} accepts. A {@code where} naming {@code test_latched_counter()} gets the filter
+     * {@link #installSeedFilter} installs for {@code isPassing}, whose runs it checks against the model too. The
+     * turns that skip by count are the model's, and each of their skips reads no row of the scan and decodes only the
+     * frame it lands in. Last, it compares the view with {@link #TIE_SELECT} and {@code oracleWhere}, and returns the
+     * model.
+     */
+    protected LiveViewSeedSweepModel assertTieSeedMatchesModel(
+            String where,
+            LongPredicate isYielded,
+            LongPredicate isPassing,
+            String oracleWhere,
+            int turnRows
+    ) throws Exception {
+        final boolean hasSeedFilter = where.contains(TestLatchedCounterFunctionFactory.SIGNATURE);
+        if (hasSeedFilter) {
+            installSeedFilter("lv", isPassing);
+        }
+        final LiveViewSeedSweepModel model = seedSweepModel("SELECT ts, x FROM base", isYielded, isPassing, turnRows);
+        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + TIE_SELECT + where);
+        final int evaluationsBefore = TestLatchedCounterFunctionFactory.getCount();
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            final LiveViewSeedSkipCost seedSkipCost = LiveViewSeedSkipCost.install(job);
+            final LongList fedRowsPerTurn = driveSeedTurns(job, "lv", new LongList());
+            if (hasSeedFilter) {
+                Assert.assertEquals("filter runs", model.evaluations, TestLatchedCounterFunctionFactory.getCount() - evaluationsBefore);
+            }
+            model.assertTurns(job.getStatsForTest(), fedRowsPerTurn);
+            seedSkipCost.assertSkipsReadNoRow(model.countedSkipCount);
+            driveRefreshToQuiescence(job);
+            assertNoRefreshFaults("lv");
+        }
+        assertTieViewEquals(TIE_SELECT + oracleWhere);
+        return model;
+    }
+
+    /**
+     * A base for the tie-group cases, which {@link #insertTieRows} fills.
+     */
+    protected void createTieBase(String timestampType, String symbolType) throws Exception {
+        tieTimestampType = timestampType;
+        execute("CREATE TABLE base (ts " + timestampType + ", sym " + symbolType + ", x LONG, tag VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+    }
+
+    /**
      * Advances the clock and drives the refresh job until it makes no further progress. Fails if the
      * job is still finding work after {@link #REFRESH_QUIESCENCE_PASSES} passes, which means the view
      * never converged and any assertion the caller makes next would be reading a half-refreshed view.
@@ -1607,6 +1734,18 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     /**
+     * Inserts {@code count} rows at {@code ts} into {@code table}, numbered on from {@code firstN}: x is
+     * {@code xOfN} with {@code {n}} standing for the row's number, sym is 'a' where the number divides by three and
+     * 'b' or 'c' otherwise, and tag is 'tag_' and its last digit.
+     */
+    protected void insertTieRows(String table, String ts, long firstN, long count, String xOfN) throws Exception {
+        final String n = "(x + " + (firstN - 1) + ")";
+        execute("INSERT INTO " + table + " SELECT '" + ts + "'::" + tieTimestampType
+                + ", CASE " + n + " % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END, "
+                + xOfN.replace("{n}", n) + ", 'tag_' || (" + n + " % 10) FROM long_sequence(" + count + ")");
+    }
+
+    /**
      * Whether the millisecond clock this test's engine reads - the clock the storage engine measures
      * every spin deadline against - is the simulated one the tests hand-drive through
      * {@code setCurrentMicros}, rather than the production wall clock.
@@ -1627,17 +1766,6 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
      * exists to prevent.
      */
     protected boolean isMillisecondClockSimulated() {
-        return true;
-    }
-
-    /**
-     * Whether {@link LiveViewRefreshJob} and {@link LiveViewCheckpointLifecycle} log through a
-     * guaranteed logger for the test. A guaranteed record waits for a ring slot, so while stdout
-     * stalls the refresh job stalls with it. A suite that asserts no refresh job lines and runs
-     * refresh workers under a liveness deadline overrides this to return false, keeping a stdout
-     * stall out of its refresh workers.
-     */
-    protected boolean isRefreshJobLoggingGuaranteed() {
         return true;
     }
 

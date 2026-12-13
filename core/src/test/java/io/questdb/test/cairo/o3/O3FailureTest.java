@@ -625,6 +625,7 @@ public class O3FailureTest extends AbstractO3Test {
         // A WAL commit that merges into a partition dedups on the extra keys k and k2, so it reads both from
         // the partition. The merge succeeds, then releasing k throws: the commit must fail without leaking
         // k2, and the retry must apply the commit.
+        isO3PartitionMergeAppendEnabled = false;
         executeWithPool(
                 0,
                 O3FailureTest::testDedupMergeKeyColumnCloseThrows0,
@@ -637,6 +638,7 @@ public class O3FailureTest extends AbstractO3Test {
         // A WAL commit that merges into a partition dedups on the extra key k, so it opens k of the
         // partition and maps it. Mapping k fails: the commit must fail without leaking the descriptor
         // the dedup opened, and the retry must apply the commit.
+        isO3PartitionMergeAppendEnabled = false;
         executeWithPool(
                 0,
                 (engine, compiler, sqlExecutionContext, timestampTypeName) -> testDedupMergeKeyColumnReadFails0(
@@ -650,6 +652,7 @@ public class O3FailureTest extends AbstractO3Test {
     public void testDedupMergeKeyColumnMapFailsAndCloseThrows() throws Exception {
         // Mapping k fails, then closing the descriptor the dedup opened for k throws: the error the table
         // suspends with must be the failed map, and nothing may leak.
+        isO3PartitionMergeAppendEnabled = false;
         executeWithPool(
                 0,
                 (engine, compiler, sqlExecutionContext, timestampTypeName) -> testDedupMergeKeyColumnReadFails0(
@@ -664,6 +667,7 @@ public class O3FailureTest extends AbstractO3Test {
         // A WAL commit that merges into a partition dedups on the extra key k, so it reads k from the
         // partition. Opening k fails: the commit must fail without leaking the merge index the dedup
         // fills, and the retry must apply the commit.
+        isO3PartitionMergeAppendEnabled = false;
         executeWithPool(
                 0,
                 (engine, compiler, sqlExecutionContext, timestampTypeName) -> testDedupMergeKeyColumnReadFails0(
@@ -677,6 +681,7 @@ public class O3FailureTest extends AbstractO3Test {
     public void testDedupMergeVarKeyColumnAuxMapFails() throws Exception {
         // The dedup reads a var-size key through its aux file first. Mapping the aux file fails: the
         // commit must fail without leaking the aux descriptor.
+        isO3PartitionMergeAppendEnabled = false;
         executeWithPool(
                 0,
                 (engine, compiler, sqlExecutionContext, timestampTypeName) -> testDedupMergeKeyColumnReadFails0(
@@ -690,6 +695,7 @@ public class O3FailureTest extends AbstractO3Test {
     public void testDedupMergeVarKeyColumnDataMapFails() throws Exception {
         // The dedup maps the aux file of a var-size key, then opens and maps its data file. Mapping the
         // data file fails: the commit must fail without leaking either descriptor or the aux mapping.
+        isO3PartitionMergeAppendEnabled = false;
         executeWithPool(
                 0,
                 (engine, compiler, sqlExecutionContext, timestampTypeName) -> testDedupMergeKeyColumnReadFails0(
@@ -703,6 +709,7 @@ public class O3FailureTest extends AbstractO3Test {
     public void testDedupMergeVarKeyColumnDataOpenFails() throws Exception {
         // The dedup maps the aux file of a var-size key, then opens its data file. Opening the data file
         // fails: the commit must fail without leaking the aux descriptor or the aux mapping.
+        isO3PartitionMergeAppendEnabled = false;
         executeWithPool(
                 0,
                 (engine, compiler, sqlExecutionContext, timestampTypeName) -> testDedupMergeKeyColumnReadFails0(
@@ -717,6 +724,7 @@ public class O3FailureTest extends AbstractO3Test {
         // A WAL commit whose rows all match rows already in a partition leaves that partition as it is.
         // Releasing the partition's timestamp column throws: the partition must complete exactly once,
         // and the commit must fail.
+        isO3PartitionMergeAppendEnabled = false;
         executeWithPool(
                 0,
                 O3FailureTest::testDedupNoopCommitTimestampCloseThrows0,

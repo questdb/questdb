@@ -147,8 +147,9 @@ public abstract class AbstractSampleByFillRecordCursorFactory extends AbstractSa
         final AbstractNoRecordSampleByCursor cursor = detachRawCursor();
         this.groupByFunctions = null; // groupByFunctions are included in recordFunctions
         this.map = null; // the cursor owns the map allocation lifecycle
-        Throwable failure = closeSampleByOwnersBestEffort(null);
-        failure = Misc.freeBestEffort(failure, cursor);
+        // the cursor releases the functions' cursor state on close, so it closes before them
+        Throwable failure = Misc.freeBestEffort(null, cursor);
+        failure = closeSampleByOwnersBestEffort(failure);
         CairoException.rethrowCleanupFailure(failure);
     }
 }

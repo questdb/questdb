@@ -1,12 +1,13 @@
 FROM debian:bookworm AS builder
 
 ARG tag_name
-ARG GRAAL_JDK_VERSION=25.0.2
+ARG GRAALVM_RELEASE_TAG=graal-25.6.5.1
+ARG GRAALVM_ARCHIVE_VERSION=25i6-25.0.5.1
 ARG TARGETARCH
 # Pinned cargo-deny version used to regenerate THIRD_PARTY_LICENSES.txt.
 ARG CARGO_DENY_VERSION=0.19.8
 
-ENV GOSU_VERSION=1.19-go1.27.4
+ENV GOSU_VERSION=1.19-go1.27.5
 ENV DEBIAN_FRONTEND=noninteractive
 
 # 1) Base tools + Maven + build-essential (for native compilation)
@@ -33,13 +34,12 @@ RUN set -eux; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     echo "Building for TARGETARCH=${TARGETARCH}, using GraalVM suffix ${ARCH_SUFFIX}"; \
-    TAG="jdk-${GRAAL_JDK_VERSION}"; \
-    FILENAME="graalvm-community-jdk-${GRAAL_JDK_VERSION}_${ARCH_SUFFIX}_bin.tar.gz"; \
-    BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${TAG}"; \
+    FILENAME="graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}_${ARCH_SUFFIX}_bin.tar.gz"; \
+    BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${GRAALVM_RELEASE_TAG}"; \
     mkdir -p /tmp/graalvm; \
     cd /tmp/graalvm; \
-    curl -L -o "${FILENAME}" "${BASE_URL}/${FILENAME}"; \
-    curl -L -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
+    curl -fsSL -o "${FILENAME}" "${BASE_URL}/${FILENAME}"; \
+    curl -fsSL -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
 
 # 4) Verify SHA256 and install GraalVM CE
 RUN set -eux; \
@@ -50,16 +50,16 @@ RUN set -eux; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     cd /tmp/graalvm; \
-    FILENAME="graalvm-community-jdk-${GRAAL_JDK_VERSION}_${ARCH_SUFFIX}_bin.tar.gz"; \
+    FILENAME="graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}_${ARCH_SUFFIX}_bin.tar.gz"; \
     # .sha256 contains only the hash, so wrap it with filename for sha256sum -c
-    HASH="$(cut -d ' ' -f1 "${FILENAME}.sha256")"; \
+    HASH="$(awk '{sub(/\r$/, "")} NF {print $1; exit}' "${FILENAME}.sha256")"; \
     echo "${HASH}  ${FILENAME}" | sha256sum -c -; \
-    INSTALL_DIR="/usr/lib/jvm/graalvm-community-jdk-${GRAAL_JDK_VERSION}"; \
+    INSTALL_DIR="/usr/lib/jvm/graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}"; \
     mkdir -p "${INSTALL_DIR}"; \
     tar -xzf "${FILENAME}" -C "${INSTALL_DIR}" --strip-components=1; \
     rm -rf /tmp/graalvm
 
-ENV JAVA_HOME=/usr/lib/jvm/graalvm-community-jdk-${GRAAL_JDK_VERSION}
+ENV JAVA_HOME=/usr/lib/jvm/graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}
 ENV PATH="${JAVA_HOME}/bin:${PATH}"
 
 RUN echo tag_name ${tag_name:-master}

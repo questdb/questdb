@@ -387,6 +387,19 @@ public class AsyncWindowJoinAtom implements StatefulAtom, PerWorkerLockOwner, Re
         cleanupFailure = Misc.clearBestEffort(cleanupFailure, ownerSelectivityStats);
         cleanupFailure = Misc.clearObjListBestEffort(cleanupFailure, perWorkerSelectivityStats);
 
+        // The page frame sequence clears the atom only once no task runs, so no worker still reads
+        // these functions here.
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, ownerMasterFilter);
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, perWorkerMasterFilters);
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, ownerGroupByFunctions);
+        cleanupFailure = PerWorkerFunctionList.cursorClosedEachBestEffort(cleanupFailure, perWorkerGroupByFunctions);
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, ownerJoinFilter);
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, perWorkerJoinFilters);
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, ownerWindowLoFunc);
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, ownerWindowHiFunc);
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, perWorkerWindowLoFuncs);
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, perWorkerWindowHiFuncs);
+
         // Let the subclass release its keyed state.
         try {
             clearKeyedState();

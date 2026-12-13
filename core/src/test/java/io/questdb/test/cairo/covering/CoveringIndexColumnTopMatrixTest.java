@@ -52,18 +52,14 @@ import org.junit.Test;
  * the query would have got under {@code /*+ no_covering *}{@code /} -- and most of these
  * cases pin which of the two runs and that the two agree.
  * <p>
- * Every case answers correctly on a posting index. Three departures are pinned as such, so
- * that changing any of them turns its test red rather than leaving it silently asserting the
- * old answer:
+ * Every case answers correctly. Two departures are pinned as such, so that changing either
+ * of them turns its test red rather than leaving it silently asserting the old answer:
  * <ul>
  *     <li>{@link #testFullyPresentCoveredScan} takes the backup for the NULL key even
  *     though the queried partition carries no top, because the check is whole-table.</li>
  *     <li>{@code SAMPLE BY} first/last gives up its index-backed factory for any posting
  *     index, not only where a frame cursor would actually be needed -- see
  *     {@link #testSampleByFirstLastOnPartitionCarryingTheColumn}.</li>
- *     <li>{@link #testSampleByFirstLastOverBitmapDropsNullPrefix} is a real bug, and the
- *     only case here that answers wrongly. It is pre-existing, reachable only through a
- *     BITMAP index, and pinned so the case above knows not to use one as its oracle.</li>
  * </ul>
  */
 public class CoveringIndexColumnTopMatrixTest extends AbstractCairoTest {
@@ -349,12 +345,6 @@ public class CoveringIndexColumnTopMatrixTest extends AbstractCairoTest {
         // SqlCodeGenerator now picks that factory only for a BITMAP index, so a posting key
         // runs the ordinary SAMPLE BY group-by, which reads the same rows through the row
         // cursor.
-        // <p>
-        // The oracle is the UNINDEXED twin, not the BITMAP one. See
-        // testSampleByFirstLastOverBitmapDropsNullPrefix: the index-backed factory reads only
-        // index frames, and no index carries an entry for a row below the column top, so the
-        // bitmap fast path drops the null prefix. Comparing against it would pin that bug as
-        // if it were the right answer.
         assertMemoryLeak(() -> {
             createMatrixTable("m_sbfl_covering");
             createBaseTable("m_sbfl_posting");
@@ -381,14 +371,10 @@ public class CoveringIndexColumnTopMatrixTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSampleByFirstLastOverBitmapDropsNullPrefix() throws Exception {
-        // A SEPARATE KNOWN GAP, pre-existing and untouched, pinned here because matrix row 10
-        // has to know not to use a BITMAP index as its oracle. SampleByFirstLast reads row ids
-        // out of index frames and nothing else, and no index -- bitmap or posting -- holds an
-        // entry for a row below the indexed column's top. So the NULL key over a partition
-        // that carries a top comes back missing its null prefix, while every other plan
-        // returns those rows. Only BITMAP still reaches that factory, which is why only
-        // BITMAP still shows the loss. Fixing it turns this test red.
+    public void testSampleByFirstLastOverBitmapIncludesNullPrefix() throws Exception {
+        // SampleByFirstLast over a BITMAP index must include implicit NULL rows below the
+        // indexed column's top in addition to explicit NULL rows above it, matching the
+        // unindexed plan.
         assertMemoryLeak(() -> {
             createBaseTable("m_sbfl_bmp");
             execute("ALTER TABLE m_sbfl_bmp ALTER COLUMN sym ADD INDEX");
@@ -398,29 +384,26 @@ public class CoveringIndexColumnTopMatrixTest extends AbstractCairoTest {
 
             // 2024-01-02 carries a top of 2: rows 00:00 and 01:00 predate sym and match the
             // NULL key implicitly, 03:00 is an explicit NULL above the top.
+            final String expected = """
+                    ts\tsym\tfo\tlo
+                    2024-01-02T00:00:00.000000Z\t\t300.0\t300.0
+                    2024-01-02T01:00:00.000000Z\t\t400.0\t400.0
+                    2024-01-02T03:00:00.000000Z\t\t600.0\t600.0
+                    """;
             assertQuery(sampleByFirstLastSql("m_sbfl_bmp", "null", "2024-01-02"))
                     .noLeakCheck()
                     .noRandomAccess()
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanContaining("SampleByFirstLast")
-                    .returns("""
-                            ts\tsym\tfo\tlo
-                            2024-01-02T03:00:00.000000Z\t\t600.0\t600.0
-                            """);
-            // The same query with no index at all returns the two dropped rows as well.
+                    .returns(expected);
             assertQuery(sampleByFirstLastSql("m_sbfl_none", "null", "2024-01-02"))
                     .noLeakCheck()
                     .noRandomAccess()
                     .sizeMayVary()
                     .timestamp("ts")
                     .withPlanNotContaining("SampleByFirstLast")
-                    .returns("""
-                            ts\tsym\tfo\tlo
-                            2024-01-02T00:00:00.000000Z\t\t300.0\t300.0
-                            2024-01-02T01:00:00.000000Z\t\t400.0\t400.0
-                            2024-01-02T03:00:00.000000Z\t\t600.0\t600.0
-                            """);
+                    .returns(expected);
         });
     }
 

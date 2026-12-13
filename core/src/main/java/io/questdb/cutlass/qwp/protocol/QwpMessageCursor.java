@@ -32,6 +32,7 @@ import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cutlass.qwp.protocol.QwpConstants.DEFAULT_MAX_ROWS_PER_TABLE;
 import static io.questdb.cutlass.qwp.protocol.QwpConstants.HEADER_SIZE;
+import static io.questdb.cutlass.qwp.protocol.QwpConstants.MAX_COLUMN_NAME_LENGTH;
 import static io.questdb.cutlass.qwp.protocol.QwpConstants.MAX_SYMBOL_DICTIONARY_SIZE;
 
 /**
@@ -81,7 +82,16 @@ public class QwpMessageCursor implements Mutable {
     }
 
     public QwpMessageCursor(int maxRowsPerTable) {
-        this.tableBlockCursor = new QwpTableBlockCursor(maxRowsPerTable);
+        this(maxRowsPerTable, MAX_COLUMN_NAME_LENGTH);
+    }
+
+    /**
+     * @param maxRowsPerTable maximum row count accepted in a table block
+     * @param maxNameLength   maximum table and column name length in bytes,
+     *                        normally the server's {@code cairo.max.file.name.length}
+     */
+    public QwpMessageCursor(int maxRowsPerTable, int maxNameLength) {
+        this.tableBlockCursor = new QwpTableBlockCursor(maxRowsPerTable, maxNameLength);
     }
 
     @Override

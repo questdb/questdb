@@ -27,7 +27,6 @@ package io.questdb.test.cairo.fuzz;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
-import io.questdb.cairo.LogRecordSinkAdapter;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
@@ -44,7 +43,6 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.log.Log;
-import io.questdb.log.LogRecord;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -455,6 +453,43 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testRandomColumnsDedupAllEqualTimestamps() throws Exception {
+        Rnd rnd = generateRandomAndProps();
+        boolean createAsParquet = rnd.nextBoolean();
+        setFuzzProbabilities(
+                rnd.nextDouble() / 100,
+                rnd.nextDouble(),
+                rnd.nextDouble(),
+                0.1 * rnd.nextDouble(),
+                0.1 * rnd.nextDouble(),
+                0,
+                rnd.nextDouble(),
+                0.0,
+                rnd.nextDouble(),
+                1.0,
+                0.0,
+                0.1 * rnd.nextDouble(),
+                0.0,
+                0.0,
+                0.0,
+                0
+        );
+
+        setFuzzCounts(
+                rnd.nextBoolean(),
+                500 + rnd.nextInt(50_000),
+                5 + rnd.nextInt(20),
+                rnd.nextInt(20),
+                rnd.nextInt(20),
+                10 + rnd.nextInt(500),
+                0,
+                1
+        );
+
+        runFuzzWithRandomColsDedup(rnd, 1 + rnd.nextInt(3), createAsParquet, false, rnd.nextBoolean(), true);
     }
 
     @Test
@@ -932,22 +967,13 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
                         try {
                             assertEquals(dedupWrapper, factory.getMetadata(), actualCursor, factory2.getMetadata(), false);
                         } catch (AssertionError e) {
-                            dedupWrapper.toTop();
-                            actualCursor.toTop();
-                            log.xDebugW().$();
-
-                            LogRecordSinkAdapter recordSinkAdapter = new LogRecordSinkAdapter();
-                            LogRecord record = log.xDebugW().$("java.lang.AssertionError: expected:<");
-                            CursorPrinter.printHeader(factory.getMetadata(), recordSinkAdapter.of(record));
-                            record.$();
-                            CursorPrinter.println(dedupWrapper, factory.getMetadata(), false, log);
-
-                            record = log.xDebugW().$("> but was:<");
-                            CursorPrinter.printHeader(factory2.getMetadata(), recordSinkAdapter.of(record));
-                            record.$();
-
-                            CursorPrinter.println(actualCursor, factory2.getMetadata(), false, log);
-                            log.xDebugW().$(">").$();
+                            try {
+                                dedupWrapper.toTop();
+                                actualCursor.toTop();
+                                TestUtils.logCursors(log, dedupWrapper, factory.getMetadata(), actualCursor, factory2.getMetadata());
+                            } catch (Throwable th) {
+                                e.addSuppressed(th);
+                            }
                             throw e;
                         }
                     }
@@ -1121,6 +1147,7 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
         Rnd rnd = fuzzer.generateRandom(io.questdb.test.AbstractCairoTest.LOG);
         setFuzzProperties(rnd);
         setRandomAppendPageSize(rnd);
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, String.valueOf(rnd.nextBoolean()));
         return rnd;
     }
 
@@ -1129,6 +1156,7 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
         Rnd rnd = fuzzer.generateRandom(io.questdb.test.AbstractCairoTest.LOG, s0, s1);
         setFuzzProperties(rnd);
         setRandomAppendPageSize(rnd);
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, String.valueOf(rnd.nextBoolean()));
         return rnd;
     }
 
@@ -1301,19 +1329,16 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
     /**
      * Half the runs ask the compaction job to convert random partitions to parquet while WAL apply lands between a
      * conversion's build and its swap; the caller turns the requests on for the upserts, so a swap that installs a
-     * build the upserts overwrote fails the assertions. Those runs turn merge-append off half the time, the
-     * production default: an upsert into an older partition then splits it, and a squash puts the split back in
-     * place, keeping the name txn and the row count the build saw. Half the time a small prefix splits the
-     * partition and the squash runs in the commit that split it.
+     * build the upserts overwrote fails the assertions. Merge-append is already randomized per run by
+     * {@link #generateRandomAndProps()}: with merge-append off (the production default), an upsert into an older
+     * partition splits it, and a squash puts the split back in place, keeping the name txn and the row count the
+     * build saw. Half the time a small prefix splits the partition and the squash runs in the commit that split it.
      *
      * @return the per-apply-step request probability, 0 for a run without requests
      */
     private double randomParquetConversionRequestProb(Rnd rnd) {
         if (!rnd.nextBoolean()) {
             return 0.0;
-        }
-        if (rnd.nextBoolean()) {
-            setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         }
         if (rnd.nextBoolean()) {
             // These partitions hold a few hundred rows: a split needs a prefix of a few rows, and squashes at once,
@@ -1727,6 +1752,17 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
             boolean convertToParquet,
             boolean isSkipMode
     ) throws Exception {
+        runFuzzWithRandomColsDedup(rnd, dedupKeys, createAsParquet, convertToParquet, isSkipMode, false);
+    }
+
+    private void runFuzzWithRandomColsDedup(
+            Rnd rnd,
+            int dedupKeys,
+            boolean createAsParquet,
+            boolean convertToParquet,
+            boolean isSkipMode,
+            boolean allEqualTimestamps
+    ) throws Exception {
         assertMemoryLeak(() -> {
             String tableNameBase = getTestName();
             String tableNameDedup = tableNameBase + "_wal";
@@ -1782,6 +1818,10 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
                         Misc.freeObjListAndClear(transactions);
                         transactions = generateSet(rnd, sequencerMetadata, readerMetadata, start, end, tableNameWalNoDedup);
                     }
+                    if (allEqualTimestamps) {
+                        long fixedTs = ColumnType.getTimestampDriver(readerMetadata.getTimestampType()).fromMicros(start);
+                        pinAllInsertTimestamps(transactions, fixedTs);
+                    }
                     comaSeparatedUpsertCols = toCommaSeparatedString(readerMetadata, upsertKeyIndexes);
                 }
                 String alterStatement = String.format(
@@ -1818,6 +1858,14 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
 
                     fuzzer.assertCounts(tableNameDedup, timestampColumnName);
                     fuzzer.assertStringColDensity(tableNameDedup);
+                    if (allEqualTimestamps) {
+                        try (TableReader reader = getReader(tableNameDedup)) {
+                            Assert.assertTrue("expected at most 1 partition", reader.getPartitionCount() <= 1);
+                            if (reader.size() > 0) {
+                                Assert.assertEquals("all rows must share one timestamp", reader.getMinTimestamp(), reader.getMaxTimestamp());
+                            }
+                        }
+                    }
 
                     counts.log(LOG, getTestName());
 
@@ -1855,6 +1903,18 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
                 Misc.freeObjListAndClear(transactions);
             }
         });
+    }
+
+    private static void pinAllInsertTimestamps(ObjList<FuzzTransaction> transactions, long fixedTs) {
+        for (int i = 0, n = transactions.size(); i < n; i++) {
+            ObjList<FuzzTransactionOperation> ops = transactions.getQuick(i).operationList;
+            for (int j = 0, m = ops.size(); j < m; j++) {
+                FuzzTransactionOperation op = ops.getQuick(j);
+                if (op instanceof FuzzInsertOperation insertOp) {
+                    ops.setQuick(j, new FuzzInsertOperation(insertOp, fixedTs));
+                }
+            }
+        }
     }
 
     private void runFuzzWithRepeatDedup(Rnd rnd, boolean convertToParquet, boolean isSkipMode, double conversionRequestProb) throws Exception {

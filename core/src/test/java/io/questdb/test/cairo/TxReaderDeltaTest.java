@@ -266,6 +266,37 @@ public class TxReaderDeltaTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGetPartitionHasDeltaByPartitionTimestamp() throws Exception {
+        withTxn((writer, reader, path) -> {
+            final long day0 = 0L;
+            final long day1 = Micros.DAY_MICROS;
+            final long day2 = 2 * Micros.DAY_MICROS;
+            final long absent = 3 * Micros.DAY_MICROS;
+            appendPartition(writer, day0);
+            appendPartition(writer, day1);
+            appendPartition(writer, day2);
+            // Day 0: non-delta; day 1: delta-active without catalog; day 2: delta with catalog.
+            writer.setPartitionDeltaActiveByTimestamp(day1);
+            setDelta(writer, 2);
+            writer.bumpPartitionTableVersion();
+            commit(writer);
+
+            Assert.assertTrue(reader.unsafeLoadAll());
+            Assert.assertFalse(reader.getPartitionHasDeltaByPartitionTimestamp(absent));
+            Assert.assertFalse(reader.getPartitionHasDeltaByPartitionTimestamp(day0));
+            Assert.assertTrue(reader.isPartitionDeltaActiveByPartitionTimestamp(day1));
+            Assert.assertFalse(reader.getPartitionHasDeltaByPartitionTimestamp(day1));
+            Assert.assertTrue(reader.getPartitionHasDeltaByPartitionTimestamp(day2));
+
+            writer.setPartitionHasDelta(2, false);
+            writer.bumpPartitionTableVersion();
+            commit(writer);
+            Assert.assertTrue(reader.unsafeLoadAll());
+            Assert.assertFalse(reader.getPartitionHasDeltaByPartitionTimestamp(day2));
+        });
+    }
+
+    @Test
     public void testLegacyClearedFlag() throws Exception {
         withTxn((writer, reader, path) -> {
             appendPartition(writer, 0);

@@ -146,8 +146,9 @@ public class CompositeFrameCacheTest extends AbstractCairoTest {
             }
             drainWalQueue();
 
-            // Every row replaces one the day holds: the plan reserves the piece's rows plus the incoming ones and
-            // writes only the piece's, over-reserving its cached frame by well over a page per column.
+            // Every row replaces one the day holds: each var-size column reserves the data of the piece's rows plus
+            // the incoming ones, and the merge drops the replaced rows' data, over-reserving the var-size files of its
+            // cached frame by well over a page each.
             execute("INSERT INTO t (v, s, ts, w, l, str) SELECT x + 100_000 v, 'abc' s, "
                     + "timestamp_sequence('" + DAY + "T01:00:00', 1_000_000L) ts, ('w' || x)::VARCHAR w, x l, 'str' || x str "
                     + "FROM long_sequence(20_000)");

@@ -36,6 +36,8 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class O3ParquetCounters {
     private static final AtomicLong dedupIdenticalCount = new AtomicLong();
+    private static final AtomicLong dedupKeyOrderedMergeCount = new AtomicLong();
+    private static final AtomicLong dedupKeySortCount = new AtomicLong();
     private static final AtomicLong dropInPlaceCount = new AtomicLong();
     private static final AtomicLong dropRewriteCount = new AtomicLong();
     private static final AtomicLong inPlaceCount = new AtomicLong();
@@ -54,6 +56,22 @@ public final class O3ParquetCounters {
     @TestOnly
     public static long getDedupIdenticalCount() {
         return dedupIdenticalCount.get();
+    }
+
+    /**
+     * Row group dedup merges that used the key-ordered two-pointer merge directly without re-sorting.
+     */
+    @TestOnly
+    public static long getDedupKeyOrderedMergeCount() {
+        return dedupKeyOrderedMergeCount.get();
+    }
+
+    /**
+     * Row group dedup merges that ran a post-merge key sort pass (directly or via pending key sort).
+     */
+    @TestOnly
+    public static long getDedupKeySortCount() {
+        return dedupKeySortCount.get();
     }
 
     /**
@@ -114,6 +132,14 @@ public final class O3ParquetCounters {
 
     static void onDedupIdentical() {
         dedupIdenticalCount.incrementAndGet();
+    }
+
+    static void onDedupKeyOrderedMerge() {
+        dedupKeyOrderedMergeCount.incrementAndGet();
+    }
+
+    static void onDedupKeySort() {
+        dedupKeySortCount.incrementAndGet();
     }
 
     static void onDrop(boolean isInPlace) {

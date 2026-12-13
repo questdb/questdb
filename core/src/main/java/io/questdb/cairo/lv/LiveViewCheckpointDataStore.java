@@ -271,7 +271,7 @@ public class LiveViewCheckpointDataStore implements Closeable {
                         continue;
                     }
                     if (isSegmentDurablyCatalogued(segmentId)) {
-                        LOG.info()
+                        LiveViewEvent.COMPACTION_TARGET_KEPT.info(LOG)
                                 .$("keeping an abandoned live view checkpoint compaction target the durable catalogue names [dir=")
                                 .$(checkpointsDir)
                                 .$(", segmentId=").$(segmentId).I$();
@@ -359,7 +359,7 @@ public class LiveViewCheckpointDataStore implements Closeable {
             durableDirectory.of(checkpointsDir, superblock.segmentDirectoryRootRef);
             return durableDirectory.find(segmentId, lookupEntry);
         } catch (CairoException e) {
-            LOG.error()
+            LiveViewEvent.COMPACTION_TARGET_CATALOGUE_UNREADABLE.error(LOG)
                     .$("could not read the live view checkpoint catalogue while abandoning a compaction target [dir=")
                     .$(checkpointsDir)
                     .$(", segmentId=").$(segmentId)
@@ -764,7 +764,7 @@ public class LiveViewCheckpointDataStore implements Closeable {
                 } else {
                     failedSegments++;
                     obsoleteBytes = checkedAdd(obsoleteBytes, entry.fileLength);
-                    LOG.error()
+                    LiveViewEvent.SEGMENT_PURGE_FAILED.error(LOG)
                             .$("could not purge live view checkpoint segment [path=")
                             .$(path)
                             .$(',').$(" errno=").$(ff.errno()).I$();

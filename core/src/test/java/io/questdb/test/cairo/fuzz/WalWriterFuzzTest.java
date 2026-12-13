@@ -766,7 +766,7 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
         );
         // Three in four runs write in order, through newRow(), whose files the failures hit. Out-of-order rows go to
         // memory, so the failures of the other runs hit the O3 commit. Without type changes, the no-sentinel setting
-        // only makes the generator write in order.
+        // only makes the generator write in order and keep the last text column.
         final boolean isInOrder = rnd.nextInt(4) > 0;
         fuzzer.setNoSentinelTypeChangeEnabled(isInOrder);
         fuzzer.setFuzzCounts(!isInOrder && rnd.nextBoolean(), 50_000, 50, 20, 10, 1000, 100, 3 + rnd.nextInt(8), -1, 5 + rnd.nextInt(6));

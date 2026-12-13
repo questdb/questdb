@@ -170,6 +170,8 @@ public class QueryModel implements IQueryModel {
     // columns (e.g. they lack virtual columns), so they should be skipped when rewriting positional ORDER BY.
     private boolean isSelectTranslation = false;
     private boolean isUpdateModel;
+    // whether the parser parsed the model from the text of a view the statement reads, see isWrittenInView()
+    private boolean isWrittenInView;
     private ExpressionNode joinCriteria;
     private int joinKeywordPosition;
     private int joinType = JOIN_NONE;
@@ -493,6 +495,7 @@ public class QueryModel implements IQueryModel {
         // TODO: replace booleans with an enum-like type: UPDATE/MAT_VIEW/INSERT_AS_SELECT/SELECT
         //  default is SELECT
         isUpdateModel = false;
+        isWrittenInView = false;
         isCteModel = false;
         isExpiryKeepFilter = false;
         isExpiryStructuralPolicy = false;
@@ -1533,6 +1536,11 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public boolean isWrittenInView() {
+        return isWrittenInView;
+    }
+
+    @Override
     public void makeCorrelatedAtDepth(int depth, int flags) {
         int ki = correlatedDepths.keyIndex(depth);
         if (ki < 0) {
@@ -2207,6 +2215,11 @@ public class QueryModel implements IQueryModel {
     @Override
     public void setWhereClause(ExpressionNode whereClause) {
         this.whereClause = whereClause;
+    }
+
+    @Override
+    public void setWrittenInView(boolean isWrittenInView) {
+        this.isWrittenInView = isWrittenInView;
     }
 
     @Override
