@@ -1470,6 +1470,7 @@ public class PageFrameSequence<T extends StatefulAtom> extends AbstractPageFrame
         if (task == null) {
             task = localTaskFactory.getInstance();
             task.setTaskType(taskType);
+            task.markAsResultSlot();
             resultTasks.setQuick(slot, task);
         }
         task.of(this, taskIndex, countOnly);
