@@ -671,9 +671,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
     // Each recursively active generate() invocation owns separate parser scratch state.
     private final ObjList<WhereClauseParser> whereClauseParsers = new ObjList<>();
-    // Per active worker-cloning depth: maps each live owner sub-query model to its already-compiled
-    // factory so worker clones borrow it instead of recompiling nested sub-queries.
-    private final ObjList<IdentityHashMap<IQueryModel, RecordCursorFactory>> workerBorrowMaps = new ObjList<>();
+    // Active during per-worker cloning: maps each live owner sub-query model to its already-compiled
+    // factory so worker clones borrow it instead of recompiling nested sub-queries. Worker cloning
+    // disables nested parallel operators, so at most one borrow scope is active at a time.
+    private final IdentityHashMap<IQueryModel, RecordCursorFactory> workerBorrowMap = new IdentityHashMap<>();
     private final WindowJoinAggColumnVectorizedCheck windowJoinAggColumnVectorizedCheck = new WindowJoinAggColumnVectorizedCheck();
     private final WindowJoinColCheckVisitor windowJoinColCheckVisitor = new WindowJoinColCheckVisitor();
     // a bitset of string/symbol columns forced to be serialised as varchar
@@ -703,6 +704,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // id: whether a parallel filter or the parallel HORIZON JOIN above rowIdOrderByModel may read the page frames its
     // rows arrive in.
     private boolean isRowIdOrderByFrameReaderAbove;
+    private boolean isWorkerBorrowActive;
     // Used to pass ORDER BY context from outer query down to join generation for markout horizon optimization
     // Tracks the last model with non-empty ORDER BY as we descend through nested models
     private IQueryModel lastSeenOrderByModel;
@@ -713,7 +715,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private int symbolPatternSubQueryDepth;
     private boolean symbolPatternSubQuerySpeculated;
     private int whereClauseParserDepth;
-    private int workerBorrowDepth;
     @Nullable
     private UnionSymbolProjectionTestHook unionSymbolProjectionTestHook;
 
@@ -909,13 +910,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         clearScanFilterScratch();
         clearScanFilterCopyIds();
         functionWalkStack.clear();
-        for (int i = 0, n = workerBorrowMaps.size(); i < n; i++) {
-            workerBorrowMaps.getQuick(i).clear();
-        }
-        if (workerBorrowMaps.size() > MAX_RETAINED_WHERE_CLAUSE_PARSERS) {
-            workerBorrowMaps.remove(MAX_RETAINED_WHERE_CLAUSE_PARSERS, workerBorrowMaps.size() - 1);
-        }
-        workerBorrowDepth = 0;
+        workerBorrowMap.clear();
+        isWorkerBorrowActive = false;
         clearSharedFactories();
         generationState.clear();
     }
@@ -1106,7 +1102,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (isOutermost) {
                 // The cache borrows factories from the returned tree. A retry can reuse model
                 // identities, so neither borrowed factories nor snapshots may survive an attempt.
-                assert workerBorrowDepth == 0;
+                assert !isWorkerBorrowActive;
                 generateCallCount = 0;
                 generationState.clear();
                 clearSharedFactories();
@@ -5061,11 +5057,26 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 borrowed = collectShareableCursorFunctions(ownerFunction, borrowed);
             }
         }
+        // Compile per-worker projection clones with nested parallel operators disabled: a worker
+        // clone either inherits the owner's materialized sub-query state via offerStateTo() or
+        // runs inside an already-parallel worker, so spawning nested parallel factories inside it
+        // would both blow up compile time exponentially on nested unborrowed sub-queries and risk
+        // re-entrant work-stealing deadlocks on PerWorkerLocks.
+        final boolean savedParallelFilter = executionContext.isParallelFilterEnabled();
+        final boolean savedParallelGroupBy = executionContext.isParallelGroupByEnabled();
+        final boolean savedParallelTopK = executionContext.isParallelTopKEnabled();
+        final boolean savedParallelHorizonJoin = executionContext.isParallelHorizonJoinEnabled();
+        final boolean savedParallelWindowJoin = executionContext.isParallelWindowJoinEnabled();
+        executionContext.setParallelFilterEnabled(false);
+        executionContext.setParallelGroupByEnabled(false);
+        executionContext.setParallelTopKEnabled(false);
+        executionContext.setParallelHorizonJoinEnabled(false);
+        executionContext.setParallelWindowJoinEnabled(false);
         final IdentityHashMap<IQueryModel, RecordCursorFactory> prevBorrowed = borrowed != null
                 ? functionParser.setBorrowedSubQueryFactories(borrowed)
                 : null;
         if (borrowed != null) {
-            workerBorrowDepth++;
+            isWorkerBorrowActive = true;
         }
         try {
             for (int i = 0; i < workerCount; i++) {
@@ -5133,8 +5144,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (borrowed != null) {
                 functionParser.setBorrowedSubQueryFactories(prevBorrowed);
                 borrowed.clear();
-                workerBorrowDepth--;
+                isWorkerBorrowActive = false;
             }
+            executionContext.setParallelFilterEnabled(savedParallelFilter);
+            executionContext.setParallelGroupByEnabled(savedParallelGroupBy);
+            executionContext.setParallelTopKEnabled(savedParallelTopK);
+            executionContext.setParallelHorizonJoinEnabled(savedParallelHorizonJoin);
+            executionContext.setParallelWindowJoinEnabled(savedParallelWindowJoin);
         }
         return new WorkerFunctionLists(perWorkerGroupByFunctions, perWorkerKeyFunctions);
     }
@@ -5156,7 +5172,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 ? functionParser.setBorrowedSubQueryFactories(borrowed)
                 : null;
         if (borrowed != null) {
-            workerBorrowDepth++;
+            isWorkerBorrowActive = true;
         }
         Function workerProvider = null;
         Function workerResidual = null;
@@ -5192,7 +5208,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (borrowed != null) {
                 functionParser.setBorrowedSubQueryFactories(prevBorrowed);
                 borrowed.clear();
-                workerBorrowDepth--;
+                isWorkerBorrowActive = false;
             }
         }
         return workerFilters;
@@ -5246,7 +5262,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     ? functionParser.setBorrowedSubQueryFactories(borrowed)
                     : null;
             if (borrowed != null) {
-                workerBorrowDepth++;
+                isWorkerBorrowActive = true;
             }
             try {
                 for (int i = 0; i < sharedQueryWorkerCount; i++) {
@@ -5262,7 +5278,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 if (borrowed != null) {
                     functionParser.setBorrowedSubQueryFactories(prevBorrowed);
                     borrowed.clear();
-                    workerBorrowDepth--;
+                    isWorkerBorrowActive = false;
                 }
             }
             return workerFilters;
@@ -20319,12 +20335,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     private IdentityHashMap<IQueryModel, RecordCursorFactory> acquireWorkerBorrowMap() {
-        while (workerBorrowMaps.size() <= workerBorrowDepth) {
-            workerBorrowMaps.add(new IdentityHashMap<>());
-        }
-        final IdentityHashMap<IQueryModel, RecordCursorFactory> map = workerBorrowMaps.getQuick(workerBorrowDepth);
-        map.clear();
-        return map;
+        assert !isWorkerBorrowActive;
+        workerBorrowMap.clear();
+        return workerBorrowMap;
     }
 
     private @Nullable IdentityHashMap<IQueryModel, RecordCursorFactory> collectShareableCursorFunctions(

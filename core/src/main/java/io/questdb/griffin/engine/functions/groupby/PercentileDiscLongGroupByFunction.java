@@ -35,9 +35,9 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
-import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByLongList;
 import io.questdb.std.Misc;
@@ -45,7 +45,7 @@ import org.jetbrains.annotations.NotNull;
 
 import static io.questdb.std.Numbers.LONG_NULL;
 
-public class PercentileDiscLongGroupByFunction extends LongFunction implements UnaryFunction, GroupByFunction {
+public class PercentileDiscLongGroupByFunction extends LongFunction implements BinaryFunction, GroupByFunction {
     private final Function arg;
     private final GroupByLongList listA;
     private final GroupByLongList listB;
@@ -107,7 +107,7 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements U
     }
 
     @Override
-    public Function getArg() {
+    public Function getLeft() {
         return arg;
     }
 
@@ -132,6 +132,11 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements U
     @Override
     public String getName() {
         return "percentile_disc";
+    }
+
+    @Override
+    public Function getRight() {
+        return percentileFunc;
     }
 
     @Override
@@ -169,6 +174,11 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements U
 
     @Override
     public boolean isConstant() {
+        return false;
+    }
+
+    @Override
+    public boolean isRuntimeConstant() {
         return false;
     }
 
@@ -223,7 +233,7 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements U
 
     @Override
     public boolean supportsParallelism() {
-        return UnaryFunction.super.supportsParallelism();
+        return BinaryFunction.super.supportsParallelism();
     }
 
     @Override
@@ -233,7 +243,7 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements U
 
     @Override
     public void toTop() {
-        UnaryFunction.super.toTop();
+        BinaryFunction.super.toTop();
     }
 
     @Override

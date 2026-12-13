@@ -1296,33 +1296,275 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testUnborrowedDeadBranchAlongsideBorrowedSubQueryTrimsBorrowMaps() throws Exception {
+    public void testNestedExactPercentileFunctionsBorrowSubQueriesLinearly() throws Exception {
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
         assertMemoryLeak(() -> {
-            // Use 1 worker so nesting 9 levels of (borrowed subquery + dead-branch unborrowed subquery)
-            // runs in 2^9 = 512 compiles, exercises the unborrowed-miss path in FunctionParser and
-            // restoreWhereClause(), pushes workerBorrowDepth > MAX_RETAINED_WHERE_CLAUSE_PARSERS (8),
-            // and trims workerBorrowMaps on the next compile's clear().
-            final WorkerPool pool = new TestWorkerPool(1, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
-            executeWithPool(pool, (engine, compiler, ctx) -> {
-                createStandardTables(engine, ctx, 10);
-                // Use projection-level CASE expressions with 1 worker (no WHERE mutation and no filter-steal
-                // multiplier) so 9 nested levels of (borrowed subquery + dead-branch unborrowed subquery) take
-                // 2^9 = 512 compiles, push workerBorrowDepth to 9 > MAX_RETAINED_WHERE_CLAUSE_PARSERS (8),
-                // and trim workerBorrowMaps on the follow-up compile's clear().
-                final StringBuilder sql = new StringBuilder();
-                final int depth = 9;
-                for (int i = 0; i < depth; i++) {
-                    sql.append("SELECT sum(CASE WHEN (s ~ 'a' AND id <= (SELECT max(id) FROM t WHERE id <= 10)) OR (false AND id < (");
+            // 16 workers: depth-3 nested percentile previously needed 17 + 289 + 4,913 = 5,219 compiles
+            // and hit the 4,096 sub-query compilation limit. With BinaryFunction on all 5 exact percentile
+            // classes, each level borrows the owner's CursorFunction factory and compiles once.
+            final WorkerPool pool16 = new TestWorkerPool(16, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            executeWithPool(pool16, (engine, compiler, ctx) -> {
+                createStandardTables(engine, ctx, 20);
+
+                // All 5 exact percentile classes plus quantile_* aliases at D=3, W=16.
+                final String[][] scalarCases = {
+                        {"percentile_disc", "d", "percentile_disc\n20.0\n"},
+                        {"percentile_cont", "d", "percentile_cont\n20.0\n"},
+                        {"percentile_disc", "l", "percentile_disc\n20\n"},
+                        {"quantile_disc", "d", "quantile_disc\n20.0\n"},
+                        {"quantile_cont", "d", "quantile_cont\n20.0\n"},
+                        {"quantile_disc", "l", "quantile_disc\n20\n"},
+                };
+                for (String[] c : scalarCases) {
+                    TestCloseCounterFunctionFactory.reset();
+                    final String sql = buildNestedPercentileCastSql(c[0], c[1], 3, true);
+                    try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                        TestUtils.assertContains(planToString(factory, ctx), "Async Group By");
+                        assertFactory(factory)
+                                .withContext(ctx)
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns(c[2]);
+                    }
+                    for (int lvl = 1; lvl <= 3; lvl++) {
+                        final String tag = "p" + lvl;
+                        Assert.assertEquals(c[0] + "(" + c[1] + ") " + tag + " created", 1, TestCloseCounterFunctionFactory.created(tag));
+                        Assert.assertEquals(c[0] + "(" + c[1] + ") " + tag + " closed", 1, TestCloseCounterFunctionFactory.closeCalls(tag));
+                    }
+                    Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
                 }
-                sql.append("SELECT max(id) FROM t WHERE id <= 5");
-                for (int i = 0; i < depth; i++) {
-                    sql.append(")) THEN id ELSE 0 END) FROM t");
+
+                // MultiPercentileDiscDoubleGroupByFunction and MultiPercentileContDoubleGroupByFunction
+                // (both percentile_* and quantile_* aliases) at D=3, W=16.
+                final String[][] arrayCases = {
+                        {"percentile_disc", "percentile_disc\n[20.0]\n"},
+                        {"percentile_cont", "percentile_cont\n[20.0]\n"},
+                        {"quantile_disc", "quantile_disc\n[20.0]\n"},
+                        {"quantile_cont", "quantile_cont\n[20.0]\n"},
+                };
+                for (String[] c : arrayCases) {
+                    TestCloseCounterFunctionFactory.reset();
+                    final String sql = buildNestedMultiPercentileCastSql(c[0], 3, true);
+                    try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                        TestUtils.assertContains(planToString(factory, ctx), "Async Group By");
+                        assertFactory(factory)
+                                .withContext(ctx)
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns(c[1]);
+                    }
+                    for (int lvl = 1; lvl <= 3; lvl++) {
+                        final String tag = "p" + lvl;
+                        Assert.assertEquals("multi " + c[0] + " " + tag + " created", 1, TestCloseCounterFunctionFactory.created(tag));
+                        Assert.assertEquals("multi " + c[0] + " " + tag + " closed", 1, TestCloseCounterFunctionFactory.closeCalls(tag));
+                    }
+                    Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
                 }
-                assertParallelQuery(engine, compiler, ctx, sql).noRandomAccess().expectSize().returns("sum\n55\n");
-                // Follow-up compile runs compileUsingModel() -> codeGenerator.clear() and trims workerBorrowMaps.
-                assertParallelQuery(engine, compiler, ctx, "SELECT id FROM t WHERE id = 1").returns("id\n1\n");
+
+                // Two distinct depth-2 percentile columns in one query: previously 2 * (17 + 289) = 612
+                // (and 8,064 > 4,096 at W=62); now each subquery compiles once (4 total).
+                TestCloseCounterFunctionFactory.reset();
+                final String twoColSql = """
+                        SELECT
+                            percentile_disc(d, (SELECT percentile_disc(d, (SELECT count() + length(test_close_counter('c1_2')) > 0 FROM t)::double) + length(test_close_counter('c1_1')) > 0 FROM t)::double) AS p1,
+                            percentile_cont(d, (SELECT percentile_cont(d, (SELECT count() + length(test_close_counter('c2_2')) > 0 FROM t)::double) + length(test_close_counter('c2_1')) > 0 FROM t)::double) AS p2
+                        FROM t
+                        """;
+                try (RecordCursorFactory factory = compiler.compile(twoColSql, ctx).getRecordCursorFactory()) {
+                    TestUtils.assertContains(planToString(factory, ctx), "Async Group By");
+                    assertFactory(factory)
+                            .withContext(ctx)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("p1\tp2\n20.0\t20.0\n");
+                }
+                for (String tag : new String[]{"c1_1", "c1_2", "c2_1", "c2_2"}) {
+                    Assert.assertEquals(tag + " created", 1, TestCloseCounterFunctionFactory.created(tag));
+                    Assert.assertEquals(tag + " closed", 1, TestCloseCounterFunctionFactory.closeCalls(tag));
+                }
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+
+                // Keyed parallel GROUP BY + constant value arg with runtime-constant subquery percentile:
+                // verifies isRuntimeConstant() == false and correct re-execution across table mutations.
+                TestCloseCounterFunctionFactory.reset();
+                final String keyedAndConstSql = """
+                        SELECT
+                            sym,
+                            percentile_disc(1.0, (SELECT count() + length(test_close_counter('kc1')) > 0 FROM t)::double) AS pc_d,
+                            percentile_cont(1.0, (SELECT count() + length(test_close_counter('kc2')) > 0 FROM t)::double) AS pcc_d,
+                            percentile_disc(1L, (SELECT count() + length(test_close_counter('kc3')) > 0 FROM t)::double) AS pc_l,
+                            percentile_disc(1.0, ARRAY[(SELECT count() + length(test_close_counter('kc4')) > 0 FROM t)::double]) AS pc_arr,
+                            percentile_disc(d, CASE WHEN NOT (SELECT count() + length(test_close_counter('kc5')) > 0 FROM t) THEN 0.5 ELSE 0.9 END) AS pd
+                        FROM t
+                        GROUP BY sym
+                        ORDER BY sym
+                        """;
+                try (RecordCursorFactory factory = compiler.compile(keyedAndConstSql, ctx).getRecordCursorFactory()) {
+                    TestUtils.assertContains(planToString(factory, ctx), "Async Group By");
+                    // k0 has even d in {2,4,...,20} (10 values -> 0.9 index = 8 -> 18.0);
+                    // k1 has odd d in {1,3,...,19} (10 values -> 0.9 index = 8 -> 17.0).
+                    assertFactory(factory)
+                            .withContext(ctx)
+                            .expectSize()
+                            .returns(
+                                    """
+                                            sym\tpc_d\tpcc_d\tpc_l\tpc_arr\tpd
+                                            k0\t1.0\t1.0\t1\t[1.0]\t18.0
+                                            k1\t1.0\t1.0\t1\t[1.0]\t17.0
+                                            """
+                            );
+
+                    // Empty table: re-execution must not return stale cached values.
+                    engine.execute("TRUNCATE TABLE t", ctx);
+                    assertFactory(factory)
+                            .withContext(ctx)
+                            .expectSize()
+                            .returns("sym\tpc_d\tpcc_d\tpc_l\tpc_arr\tpd\n");
+
+                    // Re-populate with 2 rows: k0={100.0}, k1={50.0}.
+                    engine.execute(
+                            """
+                                    INSERT INTO t VALUES
+                                        (1, 100, 100.0, 'a1', 'k0', '{"a":1}', 0.0, '2024-01-01T00:00:01Z', '2024-01-01T00:00:01Z'),
+                                        (2, 50, 50.0, 'a2', 'k1', '{"a":2}', 1.0, '2024-01-01T00:00:02Z', '2024-01-01T00:00:02Z')
+                                    """,
+                            ctx
+                    );
+                    assertFactory(factory)
+                            .withContext(ctx)
+                            .expectSize()
+                            .returns(
+                                    """
+                                            sym\tpc_d\tpcc_d\tpc_l\tpc_arr\tpd
+                                            k0\t1.0\t1.0\t1\t[1.0]\t100.0
+                                            k1\t1.0\t1.0\t1\t[1.0]\t50.0
+                                            """
+                            );
+                }
+                for (int i = 1; i <= 5; i++) {
+                    final String tag = "kc" + i;
+                    Assert.assertEquals(tag + " created", 1, TestCloseCounterFunctionFactory.created(tag));
+                    Assert.assertEquals(tag + " closed", 1, TestCloseCounterFunctionFactory.closeCalls(tag));
+                }
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
             });
+        });
+
+        assertMemoryLeak(() -> {
+            // W=4, D=6 CASE WHEN NOT (...) previously needed 19,530 compiles (> 4,096); now compiles once per level.
+            final WorkerPool pool4 = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            executeWithPool(pool4, (engine, compiler, ctx) -> {
+                engine.execute("DROP TABLE IF EXISTS t", ctx);
+                createStandardTables(engine, ctx, 20);
+                TestCloseCounterFunctionFactory.reset();
+                final String sql = buildNestedPercentileCaseNotSql(6, true);
+                try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                    TestUtils.assertContains(planToString(factory, ctx), "Async Group By");
+                    assertFactory(factory)
+                            .withContext(ctx)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("percentile_disc\n18.0\n");
+                }
+                for (int lvl = 1; lvl <= 6; lvl++) {
+                    final String tag = "cn" + lvl;
+                    Assert.assertEquals(tag + " created", 1, TestCloseCounterFunctionFactory.created(tag));
+                    Assert.assertEquals(tag + " closed", 1, TestCloseCounterFunctionFactory.closeCalls(tag));
+                }
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+            });
+        });
+
+        assertMemoryLeak(() -> {
+            // W=8, D=4 CASE WHEN NOT (...) previously needed 7,380 compiles (> 4,096); now compiles once per level.
+            final WorkerPool pool8 = new TestWorkerPool(8, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            executeWithPool(pool8, (engine, compiler, ctx) -> {
+                engine.execute("DROP TABLE IF EXISTS t", ctx);
+                createStandardTables(engine, ctx, 20);
+                TestCloseCounterFunctionFactory.reset();
+                final String sql = buildNestedPercentileCaseNotSql(4, true);
+                try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                    TestUtils.assertContains(planToString(factory, ctx), "Async Group By");
+                    assertFactory(factory)
+                            .withContext(ctx)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("percentile_disc\n18.0\n");
+                }
+                for (int lvl = 1; lvl <= 4; lvl++) {
+                    final String tag = "cn" + lvl;
+                    Assert.assertEquals(tag + " created", 1, TestCloseCounterFunctionFactory.created(tag));
+                    Assert.assertEquals(tag + " closed", 1, TestCloseCounterFunctionFactory.closeCalls(tag));
+                }
+                Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+            });
+        });
+    }
+
+    @Test
+    public void testUnborrowedDeadBranchProjectionDisablesNestedParallelism() throws Exception {
+        withParallelPool((engine, compiler, ctx) -> {
+            createStandardTables(engine, ctx, 10);
+            // With 4 workers, 9 nested levels of (borrowed subquery + constant-folded dead-branch
+            // unborrowed subquery) in a GROUP BY projection would take 5^9 = 1,953,125 compiles if
+            // worker projection cloning kept nested parallel flags enabled. Disabling nested
+            // parallel flags in compilePerWorkerInnerProjectionFunctions() bounds the dead branch
+            // to O(W * D^2) serial worker compiles while keeping the outer owner plan parallel.
+            TestCloseCounterFunctionFactory.reset();
+            final StringBuilder sql = new StringBuilder();
+            final int depth = 9;
+            for (int i = 0; i < depth; i++) {
+                sql.append("SELECT sum(CASE WHEN (s ~ 'a' AND id <= (SELECT max(id + length(test_close_counter('live")
+                        .append(i)
+                        .append("')) - ")
+                        .append(("live" + i).length())
+                        .append(") FROM t WHERE id <= 10)) OR (false AND id < (");
+            }
+            sql.append("SELECT max(id + length(test_close_counter('dead_leaf')) - 9) FROM t WHERE id <= 5");
+            for (int i = 0; i < depth; i++) {
+                sql.append(")) THEN id ELSE 0 END) FROM t");
+            }
+            try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                TestUtils.assertContains(planToString(factory, ctx), "Async Group By");
+                assertFactory(factory)
+                        .withContext(ctx)
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("sum\n55\n");
+            }
+            // Each level's live branch is borrowed by its workers and only recompiled when an
+            // ancestor's worker walks the dead branch serially: at most 1 + W * (depth - i) times.
+            // Owner chain compiles dead_leaf once (before constant folding discards the dead RHS),
+            // and each level's W workers descend the dead branch serially once: 1 + W * depth = 37 (not 5^9).
+            Assert.assertEquals(1 + 4 * depth, TestCloseCounterFunctionFactory.created("dead_leaf"));
+            Assert.assertEquals(1 + 4 * depth, TestCloseCounterFunctionFactory.closeCalls("dead_leaf"));
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+            // All five parallel flags must be restored after worker projection cloning.
+            Assert.assertTrue(ctx.isParallelFilterEnabled());
+            Assert.assertTrue(ctx.isParallelGroupByEnabled());
+            Assert.assertTrue(ctx.isParallelTopKEnabled());
+            Assert.assertTrue(ctx.isParallelHorizonJoinEnabled());
+            Assert.assertTrue(ctx.isParallelWindowJoinEnabled());
+
+            // Mid-worker compile failure inside compilePerWorkerInnerProjectionFunctions() must
+            // also restore all five parallel flags and leave no borrow state active.
+            try (SqlCompilerImpl compilerImpl = new SqlCompilerImpl(engine)) {
+                compilerImpl.setMaxSubQueryCompilesForTesting(12);
+                try {
+                    compilerImpl.compile(sql, ctx);
+                    Assert.fail("expected sub-query compilation limit exceeded");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "sub-query compilation limit exceeded [limit=12]");
+                }
+                Assert.assertTrue(ctx.isParallelFilterEnabled());
+                Assert.assertTrue(ctx.isParallelGroupByEnabled());
+                Assert.assertTrue(ctx.isParallelTopKEnabled());
+                Assert.assertTrue(ctx.isParallelHorizonJoinEnabled());
+                Assert.assertTrue(ctx.isParallelWindowJoinEnabled());
+
+                compilerImpl.setMaxSubQueryCompilesForTesting(4_096);
+                assertParallelQuery(engine, compilerImpl, ctx, "SELECT id FROM t WHERE id = 1").returns("id\n1\n");
+            }
         });
     }
 
@@ -1344,6 +1586,72 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
         }
         for (int i = 0; i < depth; i++) {
             sb.append(')');
+        }
+        return sb.toString();
+    }
+
+    private static String buildNestedMultiPercentileCastSql(String funcName, int depth, boolean withCloseCounter) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < depth; i++) {
+            sb.append("SELECT ").append(funcName).append("(d, ARRAY[(");
+        }
+        if (withCloseCounter) {
+            sb.append("SELECT count() + length(test_close_counter('p").append(depth).append("')) > 0 FROM t");
+        } else {
+            sb.append("SELECT count() > 0 FROM t");
+        }
+        for (int i = depth - 1; i >= 0; i--) {
+            if (i == 0) {
+                sb.append(")::double]) FROM t");
+            } else if (withCloseCounter) {
+                sb.append(")::double])[1] + length(test_close_counter('p").append(i).append("')) > 0 FROM t");
+            } else {
+                sb.append(")::double])[1] > 0 FROM t");
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String buildNestedPercentileCaseNotSql(int depth, boolean withCloseCounter) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < depth; i++) {
+            sb.append("SELECT percentile_disc(d, CASE WHEN NOT (");
+        }
+        if (withCloseCounter) {
+            sb.append("SELECT count() + length(test_close_counter('cn").append(depth).append("')) > 0 FROM t");
+        } else {
+            sb.append("SELECT count() > 0 FROM t");
+        }
+        for (int i = depth - 1; i >= 0; i--) {
+            if (i == 0) {
+                sb.append(") THEN 0.5 ELSE 0.9 END) FROM t");
+            } else if (withCloseCounter) {
+                sb.append(") THEN 0.5 ELSE 0.9 END) + length(test_close_counter('cn").append(i).append("')) > 0 FROM t");
+            } else {
+                sb.append(") THEN 0.5 ELSE 0.9 END) > 0 FROM t");
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String buildNestedPercentileCastSql(String funcName, String col, int depth, boolean withCloseCounter) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < depth; i++) {
+            sb.append("SELECT ").append(funcName).append('(').append(col).append(", (");
+        }
+        if (withCloseCounter) {
+            sb.append("SELECT count() + length(test_close_counter('p").append(depth).append("')) > 0 FROM t");
+        } else {
+            sb.append("SELECT count() > 0 FROM t");
+        }
+        for (int i = depth - 1; i >= 0; i--) {
+            if (i == 0) {
+                sb.append(")::double) FROM t");
+            } else if (withCloseCounter) {
+                sb.append(")::double) + length(test_close_counter('p").append(i).append("')) > 0 FROM t");
+            } else {
+                sb.append(")::double) > 0 FROM t");
+            }
         }
         return sb.toString();
     }

@@ -49,6 +49,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
@@ -3488,6 +3489,34 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 }
             };
             final UnaryFunction mismatchedUnary = new MismatchedUnaryProbe(probeArg);
+            final BinaryFunction mismatchedBinary = new MismatchedBinaryProbe(probeArg, probePct);
+            final Function constArg = new DoubleFunction() {
+                @Override
+                public double getDouble(Record rec) {
+                    return 1.0;
+                }
+
+                @Override
+                public boolean isConstant() {
+                    return true;
+                }
+            };
+            final Function runtimeConstNonParallelPct = new DoubleFunction() {
+                @Override
+                public double getDouble(Record rec) {
+                    return 0.5;
+                }
+
+                @Override
+                public boolean isRuntimeConstant() {
+                    return true;
+                }
+
+                @Override
+                public boolean supportsParallelism() {
+                    return false;
+                }
+            };
 
             final ObjList<GroupByFunction> parallelPercentiles = new ObjList<>();
             parallelPercentiles.add(new PercentileDiscLongGroupByFunction(configuration, probeArg, probePct, 0));
@@ -3495,6 +3524,13 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             parallelPercentiles.add(new PercentileContDoubleGroupByFunction(configuration, probeArg, probePct, 0));
             parallelPercentiles.add(new MultiPercentileDiscDoubleGroupByFunction(configuration, probeArg, probePct, 0));
             parallelPercentiles.add(new MultiPercentileContDoubleGroupByFunction(configuration, probeArg, probePct, 0));
+
+            final ObjList<GroupByFunction> nonParallelArgPercentiles = new ObjList<>();
+            nonParallelArgPercentiles.add(new PercentileDiscLongGroupByFunction(configuration, constArg, runtimeConstNonParallelPct, 0));
+            nonParallelArgPercentiles.add(new PercentileDiscDoubleGroupByFunction(configuration, constArg, runtimeConstNonParallelPct, 0));
+            nonParallelArgPercentiles.add(new PercentileContDoubleGroupByFunction(configuration, constArg, runtimeConstNonParallelPct, 0));
+            nonParallelArgPercentiles.add(new MultiPercentileDiscDoubleGroupByFunction(configuration, constArg, runtimeConstNonParallelPct, 0));
+            nonParallelArgPercentiles.add(new MultiPercentileContDoubleGroupByFunction(configuration, constArg, runtimeConstNonParallelPct, 0));
 
             final ObjList<GroupByFunction> parallelPercentileClones = new ObjList<>();
             parallelPercentileClones.add(new PercentileDiscLongGroupByFunction(configuration, cloneArg, clonePct, 0));
@@ -3512,8 +3548,22 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             try {
                 for (int i = 0, n = parallelPercentiles.size(); i < n; i++) {
                     final GroupByFunction fn = parallelPercentiles.getQuick(i);
-                    // Mismatched UnaryFunction must NOT receive state (fails if override is removed).
+                    Assert.assertTrue(fn instanceof BinaryFunction);
+                    final BinaryFunction binary = (BinaryFunction) fn;
+                    Assert.assertSame(probeArg, binary.getLeft());
+                    Assert.assertSame(probePct, binary.getRight());
+                    Assert.assertFalse(fn.isConstant());
+                    Assert.assertFalse(fn.isRuntimeConstant());
+                    Assert.assertTrue(fn.supportsParallelism());
+                    // Mismatched UnaryFunction and BinaryFunction must NOT receive state (fails if override is removed).
                     fn.offerStateTo(mismatchedUnary);
+                    fn.offerStateTo(mismatchedBinary);
+                }
+                for (int i = 0, n = nonParallelArgPercentiles.size(); i < n; i++) {
+                    final GroupByFunction fn = nonParallelArgPercentiles.getQuick(i);
+                    Assert.assertFalse(fn.isConstant());
+                    Assert.assertFalse(fn.isRuntimeConstant());
+                    Assert.assertFalse(fn.supportsParallelism());
                 }
                 Assert.assertEquals(0, argOffers[0]);
                 Assert.assertEquals(0, pctOffers[0]);
@@ -3532,7 +3582,14 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 Assert.assertEquals(0, argToTop[0]);
                 Assert.assertEquals(parallelPercentiles.size(), pctToTop[0]);
 
+                for (int i = 0, n = parallelPercentiles.size(); i < n; i++) {
+                    parallelPercentiles.getQuick(i).toTop();
+                }
+                Assert.assertEquals(parallelPercentiles.size(), argToTop[0]);
+                Assert.assertEquals(parallelPercentiles.size() * 2, pctToTop[0]);
+
                 argClosed[0] = 0;
+                argToTop[0] = 0;
                 pctClosed[0] = 0;
                 pctToTop[0] = 0;
                 for (int i = 0, n = nonParallelPercentiles.size(); i < n; i++) {
@@ -3547,6 +3604,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 Assert.assertEquals(nonParallelPercentiles.size(), pctToTop[0]);
             } finally {
                 Misc.freeObjList(parallelPercentiles);
+                Misc.freeObjList(nonParallelArgPercentiles);
                 Misc.freeObjList(parallelPercentileClones);
                 Misc.freeObjList(nonParallelPercentiles);
             }
@@ -5558,6 +5616,31 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     private interface CloseableSymbolTable extends SymbolTable, Closeable {
         @Override
         void close();
+    }
+
+    private static final class MismatchedBinaryProbe extends DoubleFunction implements BinaryFunction {
+        private final Function left;
+        private final Function right;
+
+        private MismatchedBinaryProbe(Function left, Function right) {
+            this.left = left;
+            this.right = right;
+        }
+
+        @Override
+        public double getDouble(Record rec) {
+            return 0.0;
+        }
+
+        @Override
+        public Function getLeft() {
+            return left;
+        }
+
+        @Override
+        public Function getRight() {
+            return right;
+        }
     }
 
     private static final class MismatchedUnaryProbe extends DoubleFunction implements UnaryFunction {
