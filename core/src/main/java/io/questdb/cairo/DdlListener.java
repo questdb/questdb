@@ -32,7 +32,9 @@ package io.questdb.cairo;
  * (e.g. {@code DROP TABLE IF EXISTS} for a non-existent table, or
  * {@code ADD COLUMN} for a duplicate column caught by ILP) do not trigger them. The pair of calls
  * around a {@code DROP} statement, see {@link #onTableOrViewOrMatViewDropStarted(CharSequence)},
- * fires whether the statement drops anything or not.
+ * fires whether the statement drops anything or not, except for a live view: the engine calls the pair
+ * around the teardown of a live view that exists, once it has stopped the refresh of the view, see
+ * {@link CairoEngine#dropLiveView(CharSequence, SecurityContext)}.
  * <p>
  * These {@code CREATE} statements drop the object they have created when they fail after that, which
  * the listener hears of as of a {@code DROP} statement: {@code CREATE TABLE AS SELECT} when the copy
@@ -106,6 +108,12 @@ public interface DdlListener {
      * session can create an object under the name in between, which
      * {@link #onTableOrViewOrMatViewCreated(SecurityContext, TableToken, int)} reports first. A listener that
      * keeps its state by name can hold such a creation back until the pair ends.
+     * <p>
+     * The drop of a live view, by {@code DROP LIVE VIEW} or {@code DROP ALL}, calls the pair only once no
+     * refresh turn of the view runs, see {@link CairoEngine#dropLiveView(CharSequence, SecurityContext)}: a
+     * turn commits under the role-switch read lock, which it takes afresh, and a pending role switch holds
+     * such a taker back, so a listener that took that lock here, and kept it, would otherwise make the drop
+     * wait for the turn while the turn waits for the role switch, and the role switch for the drop.
      *
      * @param name the name of the table, view or materialized view, as the statement spells it
      */

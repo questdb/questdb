@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo;
 
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DdlListener;
 import io.questdb.cairo.DefaultDdlListener;
@@ -31,9 +32,11 @@ import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.log.Log;
 import io.questdb.metrics.QueryTracingJob;
 import io.questdb.std.Chars;
@@ -43,14 +46,19 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.wal.FailingWalSegmentMetaFilesFacade;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.cairo.TableUtils.TABLE_DOES_NOT_EXIST;
 import static io.questdb.test.tools.TestUtils.assertContains;
@@ -352,6 +360,82 @@ public class DdlListenerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDdlListenerHearsOfTheDropOfALiveViewOnceItsRefreshStops() throws Exception {
+        // The drop of a live view waits for an in-flight refresh turn, which commits under the role-switch read lock that
+        // it takes afresh, behind a pending role switch. A listener that took that lock at the start of the pair of calls
+        // around the drop, and kept it to the end, would make the drop wait for the turn under it, so the engine starts
+        // the pair only once the view is marked dropped and no turn runs, for DROP LIVE VIEW and DROP ALL alike, once per
+        // view.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    calls.put("finished ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    calls.put("started ").put(name);
+                    final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(name);
+                    if (instance != null) {
+                        calls.put(instance.isDropped() ? ", view dropped" : ", view not dropped");
+                        if (instance.tryLockForRefresh()) {
+                            instance.unlockAfterRefresh();
+                            calls.put(", no refresh turn");
+                        } else {
+                            calls.put(", a refresh turn runs");
+                        }
+                    }
+                    calls.put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                    calls.put("dropped ").put(tableToken.getTableName()).put('\n');
+                }
+            });
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS (SELECT ts, x, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM tab)");
+            drainWalQueue();
+            execute("DROP LIVE VIEW lv");
+            // a live view that does not exist drops nothing, and the listener hears of nothing
+            execute("DROP LIVE VIEW IF EXISTS lv");
+            drainWalQueue();
+            assertEquals(
+                    """
+                            started lv, view dropped, no refresh turn
+                            dropped lv
+                            finished lv
+                            """,
+                    calls
+            );
+
+            calls.clear();
+            execute("CREATE LIVE VIEW lv2 FLUSH EVERY 1s START FROM NOW AS (SELECT ts, x, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM tab)");
+            drainWalQueue();
+            execute("DROP ALL");
+            drainWalQueue();
+            // DROP ALL drops the objects in no particular order
+            final String[] lines = calls.toString().split("\n");
+            Arrays.sort(lines);
+            Assert.assertArrayEquals(
+                    new String[]{
+                            "dropped lv2",
+                            "dropped tab",
+                            "finished lv2",
+                            "finished tab",
+                            "started lv2, view dropped, no refresh turn",
+                            "started tab"
+                    },
+                    lines
+            );
+        });
+    }
+
+    @Test
     public void testDdlListenerHearsOfTheDropOfAFailedCreateTableAsSelect() throws Exception {
         // CREATE TABLE AS SELECT tells the listener of the table it creates before it copies the rows, and drops the table
         // when the copy fails. The listener hears of that drop as it hears of a DROP statement, between the same pair of
@@ -493,6 +577,79 @@ public class DdlListenerTest extends AbstractCairoTest {
             );
             Assert.assertNotNull(engine.getTableTokenIfExists("x"));
             execute("DROP TABLE x");
+        });
+    }
+
+    @Test
+    public void testFailedCreateTableAsSelectLeavesTheNameLockOfAnotherCreate() throws Exception {
+        // The drop that undoes a CREATE TABLE AS SELECT whose copy fails frees the name, and a CREATE of the name in
+        // another session can lock it before the undo ends. The undo leaves that lock alone: the CREATE TABLE AS SELECT
+        // registered the name before it copied the rows, which ended its own lock of the name.
+        assertMemoryLeak(() -> {
+            final Thread ctasThread = Thread.currentThread();
+            final AtomicReference<Thread> createThread = new AtomicReference<>();
+            final CountDownLatch isNameLocked = new CountDownLatch(1);
+            final CountDownLatch isUndoDone = new CountDownLatch(1);
+            final AtomicReference<Throwable> createFailure = new AtomicReference<>();
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewCreated(SecurityContext securityContext, TableToken tableToken, int tableKind) {
+                    // The engine calls this once it has locked the name, and registers the name after it. The CREATE of
+                    // the other session holds its lock here until the undo has ended.
+                    if (Thread.currentThread() == createThread.get()) {
+                        isNameLocked.countDown();
+                        try {
+                            Assert.assertTrue(isUndoDone.await(60, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                }
+            });
+            final AtomicBoolean isArmed = new AtomicBoolean(true);
+            // runs on the thread of the drop of a WAL table, once the drop has freed the name
+            CairoEngine.setRoleSwitchMintObserver(() -> {
+                if (Thread.currentThread() == ctasThread && engine.getTableTokenIfExists("x") == null && isArmed.compareAndSet(true, false)) {
+                    final Thread thread = new Thread(() -> {
+                        try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
+                            engine.execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", executionContext);
+                        } catch (Throwable th) {
+                            createFailure.set(th);
+                        } finally {
+                            Path.clearThreadLocals();
+                        }
+                    });
+                    createThread.set(thread);
+                    thread.start();
+                    try {
+                        Assert.assertTrue(isNameLocked.await(60, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            });
+            try {
+                // the second row has no designated timestamp
+                assertExceptionNoLeakCheck(
+                        "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
+                                + "TIMESTAMP(ts) PARTITION BY DAY WAL",
+                        13,
+                        "designated timestamp column cannot be NULL"
+                );
+            } finally {
+                CairoEngine.setRoleSwitchMintObserver(null);
+                isUndoDone.countDown();
+            }
+            Assert.assertFalse(isArmed.get());
+            final Thread thread = createThread.get();
+            thread.join(60_000);
+            Assert.assertFalse(thread.isAlive());
+            if (createFailure.get() != null) {
+                throw new AssertionError("the CREATE of the other session failed", createFailure.get());
+            }
+            Assert.assertNotNull(engine.getTableTokenIfExists("x"));
+            execute("DROP TABLE x");
+            drainWalQueue();
         });
     }
 

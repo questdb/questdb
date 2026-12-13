@@ -43,7 +43,7 @@ public class GenericDropOperation implements Operation {
     public OperationFuture execute(SqlExecutionContext sqlExecutionContext, @Nullable SCSequence eventSubSeq) throws SqlException {
         final CairoEngine engine = sqlExecutionContext.getCairoEngine();
         switch (operationCode) {
-            case DROP_TABLE, DROP_MAT_VIEW, DROP_VIEW, DROP_LIVE_VIEW -> {
+            case DROP_TABLE, DROP_MAT_VIEW, DROP_VIEW -> {
                 final DdlListener ddlListener = engine.getDdlListener(entityName);
                 ddlListener.onTableOrViewOrMatViewDropStarted(entityName);
                 try {
@@ -55,6 +55,8 @@ public class GenericDropOperation implements Operation {
                     ddlListener.onTableOrViewOrMatViewDropFinished(entityName);
                 }
             }
+            // CairoEngine.dropLiveView() tells the DDL listener of the drop of a live view itself, once it has fenced
+            // the refresh worker of the view, see DdlListener.onTableOrViewOrMatViewDropStarted()
             default -> executeWithCompiler(engine, sqlExecutionContext);
         }
         return ImmutableDoneOperationFuture.INSTANCE;

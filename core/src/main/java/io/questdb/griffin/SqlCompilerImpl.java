@@ -850,6 +850,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      * {@code DROP ALL} is a special case: it fires {@link io.questdb.cairo.DdlListener#onTableOrViewOrMatViewDropped}
      * per successfully dropped entity inside {@code executeDropAllTables}, so its return value
      * only indicates whether at least one entity was dropped rather than gating a single callback.
+     * The drop of a live view, by {@code DROP LIVE VIEW} or {@code DROP ALL}, fires the callbacks inside
+     * {@link io.questdb.cairo.CairoEngine#dropLiveView}.
      */
     @Override
     public boolean execute(final Operation op, SqlExecutionContext executionContext) throws SqlException {
@@ -6790,7 +6792,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // and one that keeps state by name would otherwise keep that state for the next table of the name. The drop frees
     // the name, and the pair of calls around it lets the listener hold back such a table until it has removed the
     // state. A failure of the listener is added to that of the copy, which the caller throws: the table is dropped all
-    // the same.
+    // the same. The name needs no unlock: CairoEngine.createTable() registered it before the copy, which ends its lock,
+    // so once the drop frees the name, a lock of it can only be that of a CREATE in another session.
     private void dropTableOfFailedCreateAsSelect(TableToken tableToken, Throwable copyFailure) {
         final DdlListener ddlListener = engine.getDdlListener(tableToken);
         final String tableName = tableToken.getTableName();
@@ -6803,11 +6806,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
         try {
             engine.dropTableOrViewOrMatView(path, tableToken);
-            // Kept right after the drop: the drop frees the name, and a CREATE of the name in another session locks it,
-            // then the listener may hold the CREATE back until the pair of calls ends, see
-            // DdlListener.onTableOrViewOrMatViewDropStarted(). Unlocking the name after the pair would remove the lock
-            // of that CREATE.
-            engine.unlockTableName(tableToken);
             try {
                 ddlListener.onTableOrViewOrMatViewDropped(tableToken);
             } catch (Throwable th) {
@@ -7409,23 +7407,26 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         // throw lands in dropAllTablesFailures below, so the rest still drop.
                         engine.checkTableDroppable(tableToken);
                     }
-                    final DdlListener ddlListener = engine.getDdlListener(tableName);
-                    ddlListener.onTableOrViewOrMatViewDropStarted(tableName);
-                    try {
-                        if (tableToken.isLiveView()) {
-                            // A live view carries state the generic drop does not know about:
-                            // the registry entry, the dependents graph edge and the durable
-                            // _lv.drop sentinel. It also has to fence the refresh worker before
-                            // the table teardown. dropLiveView does all of that and calls
-                            // dropTableOrViewOrMatView itself.
-                            engine.dropLiveView(tableName, securityContext);
-                        } else {
-                            engine.dropTableOrViewOrMatView(path, tableToken);
-                        }
+                    if (tableToken.isLiveView()) {
+                        // A live view carries state the generic drop does not know about:
+                        // the registry entry, the dependents graph edge and the durable
+                        // _lv.drop sentinel. It also has to fence the refresh worker before
+                        // the table teardown. dropLiveView does all of that, calls
+                        // dropTableOrViewOrMatView itself, and tells the DDL listener of the
+                        // drop once the refresh worker is fenced, see
+                        // DdlListener.onTableOrViewOrMatViewDropStarted().
+                        engine.dropLiveView(tableName, securityContext);
                         hasDroppedAny = true;
-                        op.onTableOrViewOrMatViewDropped(ddlListener, tableToken);
-                    } finally {
-                        ddlListener.onTableOrViewOrMatViewDropFinished(tableName);
+                    } else {
+                        final DdlListener ddlListener = engine.getDdlListener(tableName);
+                        ddlListener.onTableOrViewOrMatViewDropStarted(tableName);
+                        try {
+                            engine.dropTableOrViewOrMatView(path, tableToken);
+                            hasDroppedAny = true;
+                            op.onTableOrViewOrMatViewDropped(ddlListener, tableToken);
+                        } finally {
+                            ddlListener.onTableOrViewOrMatViewDropFinished(tableName);
+                        }
                     }
                 } catch (Exception e) {
                     LOG.error().$("Error while dropping table, view or materialized view [").$safe(tableName).$(", error=").$(e).I$();
