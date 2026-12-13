@@ -2148,7 +2148,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
             }
         } catch (CairoException e) {
-            dropTableOrViewOrMatView(path, matViewToken);
+            dropViewOrMatViewOfFailedCreate(path, matViewToken, e);
             throw e;
         }
         return matViewDefinition;
@@ -2213,7 +2213,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 viewStateStore.createViewState(viewDefinition, metadata);
             }
         } catch (CairoException e) {
-            dropTableOrViewOrMatView(path, viewToken);
+            dropViewOrMatViewOfFailedCreate(path, viewToken, e);
             throw e;
         }
         return viewDefinition;
@@ -5345,6 +5345,40 @@ public class CairoEngine implements Closeable, WriterSource {
                 enqueueCompileView(tableToken);
             }
             return tableToken;
+        }
+    }
+
+    // Drops the view or materialized view that createView() or createMatView() has created, when registering it fails,
+    // and tells the DDL listener of the drop as GenericDropOperation tells it of a DROP statement: the listener heard of
+    // the creation, and one that keeps state by name would otherwise keep that state for the next object of the name.
+    // The drop frees the name, and the pair of calls around it lets the listener hold back such an object until it has
+    // removed the state. A failure of the listener is added to that of the creation, which the caller throws: the
+    // object is dropped all the same.
+    private void dropViewOrMatViewOfFailedCreate(Path path, TableToken viewToken, Throwable createFailure) {
+        final DdlListener ddlListener = getDdlListener(viewToken);
+        final String viewName = viewToken.getTableName();
+        boolean isDropStarted = false;
+        try {
+            ddlListener.onTableOrViewOrMatViewDropStarted(viewName);
+            isDropStarted = true;
+        } catch (Throwable th) {
+            createFailure.addSuppressed(th);
+        }
+        try {
+            dropTableOrViewOrMatView(path, viewToken);
+            try {
+                ddlListener.onTableOrViewOrMatViewDropped(viewToken);
+            } catch (Throwable th) {
+                createFailure.addSuppressed(th);
+            }
+        } finally {
+            if (isDropStarted) {
+                try {
+                    ddlListener.onTableOrViewOrMatViewDropFinished(viewName);
+                } catch (Throwable th) {
+                    createFailure.addSuppressed(th);
+                }
+            }
         }
     }
 

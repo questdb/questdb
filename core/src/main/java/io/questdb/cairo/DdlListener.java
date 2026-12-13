@@ -33,6 +33,11 @@ package io.questdb.cairo;
  * {@code ADD COLUMN} for a duplicate column caught by ILP) do not trigger them. The pair of calls
  * around a {@code DROP} statement, see {@link #onTableOrViewOrMatViewDropStarted(CharSequence)},
  * fires whether the statement drops anything or not.
+ * <p>
+ * These {@code CREATE} statements drop the object they have created when they fail after that, which
+ * the listener hears of as of a {@code DROP} statement: {@code CREATE TABLE AS SELECT} when the copy
+ * of the rows fails, and {@code CREATE VIEW} or {@code CREATE MATERIALIZED VIEW} when the engine
+ * refuses to register the view, as it refuses a materialized view that would close a dependency loop.
  */
 public interface DdlListener {
 
@@ -83,7 +88,8 @@ public interface DdlListener {
     /**
      * Called once a {@code DROP} statement is done with the name that
      * {@link #onTableOrViewOrMatViewDropStarted(CharSequence)} received: it has dropped the object and called
-     * {@link #onTableOrViewOrMatViewDropped(TableToken)}, or it has failed, or found nothing to drop.
+     * {@link #onTableOrViewOrMatViewDropped(TableToken)}, or it has failed, or found nothing to drop. Likewise
+     * once a failed {@code CREATE} statement has dropped the object it created, see {@link DdlListener}.
      *
      * @param name the name that {@link #onTableOrViewOrMatViewDropStarted(CharSequence)} received
      */
@@ -93,7 +99,8 @@ public interface DdlListener {
     /**
      * Called before a {@code DROP} statement drops the table, view or materialized view of the name, and
      * always followed by {@link #onTableOrViewOrMatViewDropFinished(CharSequence)}, unless it throws.
-     * {@code DROP ALL} calls the pair around the drop of each object.
+     * {@code DROP ALL} calls the pair around the drop of each object, and a failed {@code CREATE} statement
+     * around the drop of the object it created, see {@link DdlListener}.
      * <p>
      * The drop frees the name before it calls {@link #onTableOrViewOrMatViewDropped(TableToken)}, so another
      * session can create an object under the name in between, which
@@ -106,7 +113,8 @@ public interface DdlListener {
     }
 
     /**
-     * Called when a table, view or materialized view is dropped.
+     * Called when a table, view or materialized view is dropped, also when a failed {@code CREATE} statement
+     * drops the object it created, see {@link DdlListener}.
      * <p>
      * {@code DROP ALL} also calls this method once per successfully dropped entity, skipping
      * system tables and tables that could not be locked. Tables that fail to drop are collected
