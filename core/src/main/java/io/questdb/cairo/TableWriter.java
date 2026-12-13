@@ -568,6 +568,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // commit00() only takes the global metadata-cache write lock when the flag flips.
     private boolean hasNotifiedParquetPartitions;
     private boolean hasPostingIndexers;
+    private boolean hasTrimmedPartitionFile;
     // True once housekeeping's TTL pass has evicted a partition since the last WAL
     // apply counter reset. The eviction runs INSIDE a DATA commit, so its row loss
     // is invisible to the skip/dedup outcome that commit otherwise reports; the
@@ -856,7 +857,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             this.o3ColumnOverrides = metadata.isWalEnabled() ? new ObjList<>() : null;
             final int frameCacheSize = configuration.getO3PartitionMergeAppendFrameCacheSize();
             this.compositeFrameCache = frameCacheSize > 0 && isMergeAppendTable()
-                    ? new CompositeFrameCache(frameCacheSize, timestampDriver, engine)
+                    ? new CompositeFrameCache(frameCacheSize, timestampDriver, engine, tableToken, timestampType, partitionBy)
                     : null;
             this.parquetBloomFilterIndexes = new DirectIntList(8, MemoryTag.NATIVE_TABLE_WRITER, true);
             this.parquetColumnIdsAndTypes = new DirectIntList(2, MemoryTag.NATIVE_TABLE_WRITER);
@@ -6530,6 +6531,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     public void updateTableToken(TableToken tableToken) {
         this.tableToken = tableToken;
         this.metadata.updateTableToken(tableToken);
+        if (compositeFrameCache != null) {
+            compositeFrameCache.updateTableToken(tableToken);
+        }
     }
 
     public void upsertColumnVersion(long partitionTimestamp, int columnIndex, long columnTop) {
@@ -14155,6 +14159,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         setPathForNativePartition(path, timestampType, partitionBy, partitionTs, partitionNameTxn);
         final int plen = path.size();
         boolean isAllTrimmed = true;
+        hasTrimmedPartitionFile = false;
         try {
             for (int colIdx = 0; colIdx < columnCount; colIdx++) {
                 final int columnType = metadata.getColumnType(colIdx);
@@ -14203,6 +14208,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     .I$();
             return false;
         } finally {
+            if (hasTrimmedPartitionFile) {
+                hasTrimmedPartitionFile = false;
+                engine.getTableDiskSizeCache().evictPartition(tableToken, timestampType, partitionBy, partitionTs, partitionNameTxn);
+            }
             path.trimTo(pathSize);
         }
     }
@@ -14300,6 +14309,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     .put(", to=").put(targetBytes)
                     .put(']');
         }
+        hasTrimmedPartitionFile = true;
         return true;
     }
 

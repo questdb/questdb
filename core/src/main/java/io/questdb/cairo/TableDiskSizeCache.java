@@ -90,6 +90,30 @@ public class TableDiskSizeCache {
     }
 
     /**
+     * Forgets the cached size of one native partition without disturbing the table's other cached partitions.
+     * Call it after a partition's files change in place without a {@code _txn} commit or directory modification
+     * time change.
+     */
+    public void evictPartition(
+            @NotNull TableToken tableToken,
+            int timestampType,
+            int partitionBy,
+            long partitionTimestamp,
+            long partitionNameTxn
+    ) {
+        final TableEntry entry = tables.get(tableToken.getDirName());
+        if (entry == null) {
+            return;
+        }
+        entry.lock.lock();
+        try {
+            entry.evictPartition(timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+        } finally {
+            entry.lock.unlock();
+        }
+    }
+
+    /**
      * Returns the total size of the regular files below the table directory, following symlinks to directories, the
      * same value that {@link FilesFacade#getDirSize(Path)} returns for it.
      *
@@ -414,6 +438,8 @@ public class TableDiskSizeCache {
     }
 
     private static class TableEntry {
+        // Scratch for evictPartition(); protected by lock.
+        private final Utf8StringSink evictNameSink = new Utf8StringSink();
         private final ReentrantLock lock = new ReentrantLock();
         private final Utf8SequenceObjHashMap<PartitionEntry> partitions = new Utf8SequenceObjHashMap<>();
         private long epoch;
@@ -521,6 +547,24 @@ public class TableDiskSizeCache {
                 }
             }
             partitions.clear();
+        }
+
+        private void evictPartition(int timestampType, int partitionBy, long partitionTimestamp, long partitionNameTxn) {
+            if (partitions.size() == 0) {
+                return;
+            }
+            evictNameSink.clear();
+            TableUtils.setSinkForNativePartition(
+                    evictNameSink,
+                    timestampType,
+                    partitionBy,
+                    partitionTimestamp,
+                    partitionNameTxn
+            );
+            final int keyIndex = partitions.keyIndex(evictNameSink);
+            if (keyIndex < 0) {
+                partitions.valueAtQuick(keyIndex).forget();
+            }
         }
 
         private void evictStalePartitions(long epoch) {

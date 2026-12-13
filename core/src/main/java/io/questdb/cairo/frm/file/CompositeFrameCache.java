@@ -25,6 +25,9 @@
 package io.questdb.cairo.frm.file;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.frm.Frame;
@@ -65,21 +68,34 @@ public class CompositeFrameCache implements QuietCloseable {
     private static final int MAX_PENDING_TRIMS = 64;
     private final @Nullable CairoEngine engine;
     private final Entry[] entries;
+    private final int partitionBy;
     private final TimestampDriver timestampDriver;
+    private final int timestampType;
     private long clock;
     private volatile boolean hasPendingTrims;
     // Flat (partitionTimestamp, nameTxn) pairs whose trim was refused on eviction; lazily allocated on first refusal.
     private LongList pendingTrims;
+    private @Nullable TableToken tableToken;
 
     public CompositeFrameCache(int capacity, TimestampDriver timestampDriver) {
-        this(capacity, timestampDriver, null);
+        this(capacity, timestampDriver, null, null, ColumnType.TIMESTAMP, PartitionBy.NONE);
     }
 
-    public CompositeFrameCache(int capacity, TimestampDriver timestampDriver, @Nullable CairoEngine engine) {
+    public CompositeFrameCache(
+            int capacity,
+            TimestampDriver timestampDriver,
+            @Nullable CairoEngine engine,
+            @Nullable TableToken tableToken,
+            int timestampType,
+            int partitionBy
+    ) {
         assert capacity > 0;
         this.engine = engine;
         this.entries = new Entry[capacity];
+        this.tableToken = tableToken;
         this.timestampDriver = timestampDriver;
+        this.timestampType = timestampType;
+        this.partitionBy = partitionBy;
         for (int i = 0; i < capacity; i++) {
             entries[i] = new Entry();
         }
@@ -156,7 +172,11 @@ public class CompositeFrameCache implements QuietCloseable {
                         if (e.source != null) {
                             e.source.releaseKeptColumns();
                         }
-                        e.target.trimUnusedReservation();
+                        try {
+                            e.target.trimUnusedReservation();
+                        } finally {
+                            evictPartitionDiskSize(e.partitionTimestamp, e.nameTxn);
+                        }
                     }
                     if (txReader.isPartitionComposite(partitionIndex)) {
                         e.hasPlainBounds = false;
@@ -340,6 +360,10 @@ public class CompositeFrameCache implements QuietCloseable {
         pendingTrims.add(partitionTs, nameTxn);
     }
 
+    public synchronized void updateTableToken(@Nullable TableToken tableToken) {
+        this.tableToken = tableToken;
+    }
+
     private synchronized void clearPendingTrims() {
         if (pendingTrims != null) {
             pendingTrims.clear();
@@ -351,8 +375,23 @@ public class CompositeFrameCache implements QuietCloseable {
         final long partitionTs = e.partitionTimestamp;
         final long nameTxn = e.nameTxn;
         final boolean isTrim = isTrimUnused && (engine == null || !engine.isDurabilityFailed());
-        if (!e.evict(isTrim, timestampDriver)) {
+        final boolean hasUnused = isTrim && e.target != null && e.target.hasUnusedReservation();
+        final boolean isTrimmed;
+        try {
+            isTrimmed = e.evict(isTrim, timestampDriver);
+        } finally {
+            if (hasUnused) {
+                evictPartitionDiskSize(partitionTs, nameTxn);
+            }
+        }
+        if (!isTrimmed) {
             recordPendingTrim(partitionTs, nameTxn);
+        }
+    }
+
+    private void evictPartitionDiskSize(long partitionTs, long nameTxn) {
+        if (engine != null && tableToken != null) {
+            engine.getTableDiskSizeCache().evictPartition(tableToken, timestampType, partitionBy, partitionTs, nameTxn);
         }
     }
 
