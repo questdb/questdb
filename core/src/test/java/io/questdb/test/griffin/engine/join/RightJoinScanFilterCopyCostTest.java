@@ -3070,7 +3070,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns(expectedChained);
 
-            // Chained conditional null-extension filters: unguarded (a.k = $1) and guarded (rnd_int + a.s = $1).
+            // Chained non-equi RIGHT JOIN (RESCANNED): a.k = $1 and guarded (rnd_int + a.s = $1) prune from
+            // a_sc's scan, so Nested Loop Right Join must not carry a spurious Conditional/Null-Extension Filter.
             bindVariableService.clear();
             bindVariableService.setInt(0, 10);
             assertQuery("""
@@ -3080,7 +3081,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     ORDER BY a.id, b.val, cid
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Conditional Filter", "Nested Loop Right Join")
+                    .withPlanContaining("Nested Loop Right Join")
+                    .withPlanNotContaining("Conditional Filter", "Null-Extension Filter")
                     .returns(expectedChained);
             bindVariableService.clear();
             bindVariableService.setInt(0, 200);
@@ -3092,6 +3094,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .withPlanContaining("Nested Loop Right Join")
+                    .withPlanNotContaining("Conditional Filter", "Null-Extension Filter")
                     .returns(expectedChained);
 
             bindVariableService.clear();

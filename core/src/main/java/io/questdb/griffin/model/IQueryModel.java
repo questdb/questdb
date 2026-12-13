@@ -348,8 +348,6 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     ObjList<QueryColumn> getColumns();
 
-    ExpressionNode getConditionalPostJoinFilter();
-
     ExpressionNode getConditionalScanFilter();
 
     ExpressionNode getConstWhereClause();
@@ -583,6 +581,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     boolean isCacheable();
 
+    boolean isConditionalNullExtensionMatched();
+
     boolean isCorrelatedAtDepth(int depth);
 
     boolean isCteModel();
@@ -729,7 +729,7 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     void setCacheable(boolean b);
 
-    void setConditionalPostJoinFilter(ExpressionNode conditionalPostJoinFilter);
+    void setConditionalNullExtensionMatched(boolean conditionalNullExtensionMatched);
 
     void setConditionalScanFilter(ExpressionNode conditionalScanFilter);
 

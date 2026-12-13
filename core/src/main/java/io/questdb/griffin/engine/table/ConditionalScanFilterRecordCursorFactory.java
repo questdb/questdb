@@ -180,6 +180,10 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
         return (shouldFilter(executionContext) ? filtered : unfiltered).getPageFrameCursor(executionContext, order);
     }
 
+    public Function getProbeFilter() {
+        return probeFilter;
+    }
+
     @Override
     public int getScanDirection() {
         if (filtered == null) {
@@ -238,6 +242,22 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
         return filtered.recordCursorSupportsRandomAccess() && unfiltered.recordCursorSupportsRandomAccess();
     }
 
+    public boolean shouldFilter(SqlExecutionContext executionContext) throws SqlException {
+        try {
+            probeFilter.init(NULL_SYMBOL_TABLE_SOURCE, executionContext);
+            return !probeFilter.getBool(nullRecord);
+        } catch (CairoException e) {
+            if (e.isInterruption() || e.isOutOfMemory()) {
+                throw e;
+            }
+            return false;
+        } catch (ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
+            return false;
+        } finally {
+            probeFilter.cursorClosed();
+        }
+    }
+
     @Override
     public boolean supportsPageFrameCursor() {
         return filtered != null
@@ -276,22 +296,6 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
     @Override
     public boolean usesIndex() {
         return unfiltered.usesIndex() || (filtered != null && filtered.usesIndex());
-    }
-
-    private boolean shouldFilter(SqlExecutionContext executionContext) throws SqlException {
-        try {
-            probeFilter.init(NULL_SYMBOL_TABLE_SOURCE, executionContext);
-            return !probeFilter.getBool(nullRecord);
-        } catch (CairoException e) {
-            if (e.isInterruption() || e.isOutOfMemory()) {
-                throw e;
-            }
-            return false;
-        } catch (ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
-            return false;
-        } finally {
-            probeFilter.cursorClosed();
-        }
     }
 
     @Override

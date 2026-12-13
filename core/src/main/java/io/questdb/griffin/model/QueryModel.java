@@ -144,7 +144,6 @@ public class QueryModel implements IQueryModel {
     // Runtime-guarded scan-filter copy placed on a join model that sits before a master-nulling
     // join when its WHERE conjuncts contain bind variables or runtime constants. Codegen wraps
     // the scan in ConditionalScanFilterRecordCursorFactory instead of merging into whereClause.
-    private ExpressionNode conditionalPostJoinFilter;
     private ExpressionNode conditionalScanFilter;
     // where clause expressions that do not reference any tables, not necessarily constants. On a join model
     // other than the first, the conjuncts of its INNER join ON clause that read no table and have one value
@@ -174,6 +173,7 @@ public class QueryModel implements IQueryModel {
     private ObjList<ExpressionNode> fullJoinTagMasterExprs;
     private ObjList<CharSequence> fullJoinTagNames;
     private ObjList<ExpressionNode> fullJoinTagSlaveExprs;
+    private boolean isConditionalNullExtensionMatched;
     private boolean isCteModel;
     private boolean isExpiryKeepFilter;
     private boolean isExpiryStructuralPolicy;
@@ -461,7 +461,7 @@ public class QueryModel implements IQueryModel {
         whereClause = null;
         backupWhereClause = null;
         conditionalScanFilter = null;
-        conditionalPostJoinFilter = null;
+        isConditionalNullExtensionMatched = false;
         constWhereClause = null;
         nestedModel = null;
         tableNameExpr = null;
@@ -807,11 +807,6 @@ public class QueryModel implements IQueryModel {
     @Override
     public ObjList<QueryColumn> getColumns() {
         return topDownColumns.size() > 0 ? topDownColumns : bottomUpColumns;
-    }
-
-    @Override
-    public ExpressionNode getConditionalPostJoinFilter() {
-        return conditionalPostJoinFilter;
     }
 
     @Override
@@ -1416,6 +1411,11 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public boolean isConditionalNullExtensionMatched() {
+        return isConditionalNullExtensionMatched;
+    }
+
+    @Override
     public boolean isCorrelatedAtDepth(int depth) {
         if (nestedModel != null) {
             if (nestedModel.isCorrelatedAtDepth(depth)) {
@@ -1979,8 +1979,8 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
-    public void setConditionalPostJoinFilter(ExpressionNode conditionalPostJoinFilter) {
-        this.conditionalPostJoinFilter = conditionalPostJoinFilter;
+    public void setConditionalNullExtensionMatched(boolean conditionalNullExtensionMatched) {
+        this.isConditionalNullExtensionMatched = conditionalNullExtensionMatched;
     }
 
     @Override

@@ -38,15 +38,17 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Nested Loop with filter join.
  * Iterates on slave factory in outer loop and on master factory in inner loop
  * and returns all row pairs matching filter plus all unmatched rows from slave factory.
  */
-public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory implements OuterJoinRecordSource {
     private NestedLoopRightRecordCursor cursor;
     private Function filter;
+    private boolean isCursorOpened;
 
     public NestedLoopRightJoinRecordCursorFactory(
             RecordMetadata metadata,
@@ -74,6 +76,7 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
             masterCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
             slaveCursor = slaveFactory.getCursor(executionContext);
             cursor.of(masterCursor, slaveCursor, executionContext);
+            isCursorOpened = true;
             return cursor;
         } catch (Throwable ex) {
             cursor.masterCursor = null;
@@ -82,6 +85,11 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
             Misc.free(slaveCursor);
             throw ex;
         }
+    }
+
+    @Override
+    public @Nullable Record getOuterJoinRecord() {
+        return isCursorOpened && cursor != null ? cursor.getRecord() : null;
     }
 
     @Override
@@ -109,6 +117,7 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
 
     @Override
     protected void _close() {
+        isCursorOpened = false;
         final NestedLoopRightRecordCursor cursor = this.cursor;
         this.cursor = null;
         final Function filter = this.filter;

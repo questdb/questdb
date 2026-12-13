@@ -488,6 +488,9 @@ public class SqlOptimiser implements Mutable {
     private final LongList nullRejectionUncheckedModelBits = new LongList(NULL_REJECTION_BITS_MAX_RETAINED_CAPACITY);
     private final IntList nullRejectionUncheckedNext = new IntList();
     private final IntList nullRejectionUncheckedTails = new IntList();
+    // Suffix-min referenced execution position for joins in (p, anchorExecPos], computed lazily once per level
+    // in O(N) by isNullExtensionMatched() and invalidated by precomputeNullingJoinAnchors().
+    private final IntList nullExtensionMinRefByExecPos = new IntList();
     // Per-level master-nulling-join anchors filled by precomputeNullingJoinAnchors for O(1) lookups.
     // By exec position: model index of the last master-nulling join strictly after it, or -1.
     private final IntList nullingAnchorByExecPos = new IntList();
@@ -612,6 +615,9 @@ public class SqlOptimiser implements Mutable {
     private ObjIntHashMap<QueryColumn> computedColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
     private ObjObjHashMap<QueryColumn, IQueryModel> computedUnionColumnTypeModels = new ObjObjHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY);
     private ObjIntHashMap<QueryColumn> computedUnionColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
+    // Tables of the current level whose intermediate master-nulling joins have already been marked by
+    // markConditionalNullExtensionJoins().
+    private IntHashSet conditionalNullExtMarkedTables = new IntHashSet(SCAN_FILTER_COPY_SCRATCH_CAPACITY);
     // Tables of the current level whose single-table WHERE conjuncts depend on a bind variable or runtime
     // constant so null-rejection is decided once per execution; see addScanFilterCopyCandidate().
     private IntHashSet conditionalScanFilteredTables = new IntHashSet(SCAN_FILTER_COPY_SCRATCH_CAPACITY);
@@ -749,6 +755,7 @@ public class SqlOptimiser implements Mutable {
     private int nextScanFilterCopyId;
     // Model indexes of the master-nulling joins of a level that addNullExtensionFilters() considered.
     private IntHashSet nullExtensionCheckedJoins = new IntHashSet(SCAN_FILTER_COPY_SCRATCH_CAPACITY);
+    private int nullExtensionMatchedAnchorPos = -1;
     // Number of AST nodes visited by walkPredicateAst() over the life
     // of the optimiser. clear() keeps it, so tests read the delta around a compile.
     private long nullProbeAstVisits;
@@ -1005,6 +1012,8 @@ public class SqlOptimiser implements Mutable {
         keptWholeSetPool.clear();
         pivotInValueRecorder = null;
         pivotInValueSource = null;
+        nullExtensionMatchedAnchorPos = -1;
+        nullExtensionMinRefByExecPos.clear();
         nullingAnchorByExecPos.clear();
         nullingAnchorByModelPos.clear();
         nullingExecPosByModel.clear();
@@ -2458,7 +2467,7 @@ public class SqlOptimiser implements Mutable {
     // moveWhereInsideSubQueries pushes outer WHERE predicates into it):
     // -1 = no pre-existing filter, >= 0 = only that single table has a pre-existing whereClause,
     // -2 = any constWhereClause, outerJoinExpressionClause, postJoinWhereClause,
-    //      conditionalPostJoinFilter, conditionalScanFilter, or multiple tables with whereClause.
+    //      conditionalNullExtensionMatched, conditionalScanFilter, or multiple tables with whereClause.
     private static int preExistingGuardTable(IQueryModel model) {
         if (model.getConstWhereClause() != null) {
             return -2;
@@ -2470,7 +2479,7 @@ public class SqlOptimiser implements Mutable {
             if (jm.getConstWhereClause() != null
                     || jm.getOuterJoinExpressionClause() != null
                     || jm.getPostJoinWhereClause() != null
-                    || jm.getConditionalPostJoinFilter() != null
+                    || jm.isConditionalNullExtensionMatched()
                     || jm.getConditionalScanFilter() != null) {
                 return -2;
             }
@@ -3390,52 +3399,6 @@ public class SqlOptimiser implements Mutable {
         addMultiModelOnPredicateBehindNullingJoin(parent, node, tempIntHashSet, joinIndex);
     }
 
-    // Gives a copy of the WHERE conjunct, which reads only the table at tableIndex and is false on the NULL
-    // row of the table, to the post-join filter of each master-nulling join that executes after the table
-    // and before the join at anchorIndex, the last one, which filters by the conjunct itself, when a later
-    // join matches rows on a table that the master-nulling join NULL-extends, see isNullExtensionMatched().
-    // Once copies of the conjuncts filter the scan of the table, the master-nulling join finds no match for
-    // more of its right rows, and NULL-extends the table in each of them. The later join matches all those
-    // rows on NULL, as NULL = NULL holds: "ta a RIGHT JOIN tb b ON a.id = b.k RIGHT JOIN td d ON a.x = d.k
-    // WHERE a.x > 999000" joined each NULL key of td with every tb row. The copy drops these rows where the
-    // join makes them, and changes no result: the table reads NULL or a rejected value in a row that the
-    // copy drops, in every row that the row leads to, and in every row that a later master-nulling join
-    // NULL-extends instead, and the conjunct drops them all after the anchor. The other master-nulling joins
-    // get no copy: the later joins return no more rows for a row that such a join NULL-extends than for the
-    // rows of the table that the copies on the scan dropped. One copy per join suffices, as the join
-    // NULL-extends all the tables before it at once.
-    private void addConditionalNullExtensionFilters(
-            IQueryModel parent,
-            int tableIndex,
-            int anchorIndex,
-            ExpressionNode node,
-            boolean isGuarded
-    ) throws SqlException {
-        assert isNullingExecOrderValid;
-        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
-        final IntList ordered = parent.getOrderedJoinModels();
-        for (int p = nullingExecPosByModel.getQuick(tableIndex) + 1, n = nullingExecPosByModel.getQuick(anchorIndex); p < n; p++) {
-            final int joinIndex = ordered.getQuick(p);
-            final IQueryModel joinModel = joinModels.getQuick(joinIndex);
-            if (isMasterNullingJoinType(joinModel.getJoinType())
-                    && nullExtensionCheckedJoins.excludes(joinIndex)
-                    && isNullExtensionMatched(parent, p, n)) {
-                final ExpressionNode clone = ExpressionNode.deepClone(expressionNodePool, node);
-                clone.scanFilterCopyKind = isGuarded
-                        ? ExpressionNode.SCAN_FILTER_COPY_AMPLIFIED
-                        : ExpressionNode.SCAN_FILTER_COPY_NONE;
-                clone.scanFilterCopyId = 0;
-                clone.scanFilterOriginId = 0;
-                clone.isScanFilterCopyGuarded = isGuarded;
-                addConditionalPostJoinFilter(joinModel, clone);
-            }
-        }
-    }
-
-    private void addConditionalPostJoinFilter(IQueryModel model, ExpressionNode node) {
-        model.setConditionalPostJoinFilter(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, model.getConditionalPostJoinFilter(), node));
-    }
-
     private void addConditionalScanFilter(IQueryModel model, ExpressionNode node) {
         model.setConditionalScanFilter(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, model.getConditionalScanFilter(), node));
     }
@@ -3466,7 +3429,7 @@ public class SqlOptimiser implements Mutable {
                         && nullExtensionCheckedJoins.add(joinIndex)
                         && isNullExtensionMatched(parent, p, anchorExecPos)) {
                     hasScanFilterCopyScratch = true;
-                    joinModel.setConditionalPostJoinFilter(null);
+                    joinModel.setConditionalNullExtensionMatched(false);
                     final ExpressionNode clone;
                     if (mode == NULL_EXT_CLONE_NOT_NULL) {
                         if (bareNullRejectCol == null) {
@@ -4862,7 +4825,7 @@ public class SqlOptimiser implements Mutable {
                                 final byte copyKind = scanFilterCopyKind(parent, tableIndex, nullingJoinIndex);
                                 final ExpressionNode copy = copyConjunctBeforeNullingJoin(node, copyKind, -1, isGuarded);
                                 addConditionalScanFilter(tableModel, copy);
-                                addConditionalNullExtensionFilters(parent, tableIndex, nullingJoinIndex, node, isGuarded);
+                                markConditionalNullExtensionJoins(parent, tableIndex, nullingJoinIndex);
                             }
                         }
                     }
@@ -5730,6 +5693,7 @@ public class SqlOptimiser implements Mutable {
             return;
         }
         hasScanFilterCopyScratch = false;
+        conditionalNullExtMarkedTables = clearOrResetIntHashSet(conditionalNullExtMarkedTables);
         conditionalScanFilteredTables = clearOrResetIntHashSet(conditionalScanFilteredTables);
         nullExtensionCheckedJoins = clearOrResetIntHashSet(nullExtensionCheckedJoins);
         scanFilterCheapNullRejectors = clearOrResetIntHashSet(scanFilterCheapNullRejectors);
@@ -5915,7 +5879,7 @@ public class SqlOptimiser implements Mutable {
                     || m.getLimitHi() != null
                     || m.getOrderBy().size() > 0
                     || m.getConditionalScanFilter() != null
-                    || m.getConditionalPostJoinFilter() != null
+                    || m.isConditionalNullExtensionMatched()
                     || m.hasSharedRefs()) {
                 return null;
             }
@@ -6084,7 +6048,7 @@ public class SqlOptimiser implements Mutable {
                         && nested.getSelectModelType() == IQueryModel.SELECT_MODEL_CHOOSE
                         && nested.getBottomUpColumns().size() <= model.getBottomUpColumns().size()
                         && nested.getConditionalScanFilter() == null
-                        && nested.getConditionalPostJoinFilter() == null
+                        && !nested.isConditionalNullExtensionMatched()
                         && !nested.hasSharedRefs()
         ) {
             IQueryModel nn = nested.getNestedModel();
@@ -9246,14 +9210,6 @@ public class SqlOptimiser implements Mutable {
                     traversalAlgo.traverse(postJoinWhere, columnPrefixEraser);
                 }
             }
-            final ExpressionNode conditionalPostJoin = first.getConditionalPostJoinFilter();
-            if (conditionalPostJoin != null) {
-                if (conditionalPostJoin.type == LITERAL) {
-                    first.setConditionalPostJoinFilter(columnPrefixEraser.rewrite(conditionalPostJoin));
-                } else {
-                    traversalAlgo.traverse(conditionalPostJoin, columnPrefixEraser);
-                }
-            }
         }
     }
 
@@ -11744,7 +11700,7 @@ public class SqlOptimiser implements Mutable {
                 || model.getUnionModel() != null || model.getTableNameFunction() != null
                 || model.isDistinct() || model.getSampleBy() != null || model.getGroupBy().size() > 0
                 || model.getConstWhereClause() != null || model.getPostJoinWhereClause() != null
-                || model.getConditionalScanFilter() != null || model.getConditionalPostJoinFilter() != null
+                || model.getConditionalScanFilter() != null || model.isConditionalNullExtensionMatched()
                 || model.getParsedWhere().size() > 0 || (!hasOuterFilter && model.getWhereClause() != null)
                 || (!hasOuterOrder && (model.getOrderBy().size() > 0 || model.getLimitLo() != null || model.getLimitHi() != null))) {
             return false;
@@ -11914,33 +11870,52 @@ public class SqlOptimiser implements Mutable {
     // key is NULL. A join that matches on later tables alone finds for such a row the rows that it finds for
     // each row of the table that a filter of its scan dropped. The filters after the joins only drop rows.
     private boolean isNullExtensionMatched(IQueryModel parent, int nullingExecPos, int anchorExecPos) throws SqlException {
-        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
-        final IntList ordered = parent.getOrderedJoinModels();
-        for (int p = nullingExecPos + 1; p <= anchorExecPos; p++) {
-            final IQueryModel joinModel = joinModels.getQuick(ordered.getQuick(p));
-            final JoinContext context = joinModel.getJoinContext();
-            if (context != null) {
-                for (int i = 0, n = context.aIndexes.size(); i < n; i++) {
-                    if (nullingExecPosByModel.getQuick(context.aIndexes.getQuick(i)) < nullingExecPos
-                            || nullingExecPosByModel.getQuick(context.bIndexes.getQuick(i)) < nullingExecPos) {
-                        return true;
+        assert isNullingExecOrderValid;
+        assert nullingExecPos >= 0 && nullingExecPos < anchorExecPos;
+        if (nullExtensionMatchedAnchorPos != anchorExecPos) {
+            final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+            final IntList ordered = parent.getOrderedJoinModels();
+            nullExtensionMinRefByExecPos.setPos(anchorExecPos);
+            int runningMinRef = Integer.MAX_VALUE;
+            for (int p = anchorExecPos; p > 0; p--) {
+                final IQueryModel joinModel = joinModels.getQuick(ordered.getQuick(p));
+                final JoinContext context = joinModel.getJoinContext();
+                if (context != null) {
+                    for (int i = 0, k = context.aIndexes.size(); i < k; i++) {
+                        final int aPos = nullingExecPosByModel.getQuick(context.aIndexes.getQuick(i));
+                        if (aPos < runningMinRef) {
+                            runningMinRef = aPos;
+                        }
+                        final int bPos = nullingExecPosByModel.getQuick(context.bIndexes.getQuick(i));
+                        if (bPos < runningMinRef) {
+                            runningMinRef = bPos;
+                        }
                     }
                 }
-            }
-            final ExpressionNode outerJoinExpression = joinModel.getOuterJoinExpressionClause();
-            if (outerJoinExpression != null) {
-                tempIntHashSet.clear();
-                final boolean isResolved = collectReferencedJoinModels(parent, outerJoinExpression, tempIntHashSet);
-                // processJoinConditions() resolved every name of the expression to one model of the level
-                assert isResolved;
-                for (int i = 0, n = tempIntHashSet.size(); i < n; i++) {
-                    if (nullingExecPosByModel.getQuick(tempIntHashSet.get(i)) < nullingExecPos) {
-                        return true;
+                final ExpressionNode outerJoinExpression = joinModel.getOuterJoinExpressionClause();
+                if (outerJoinExpression != null && runningMinRef > 0) {
+                    tempIntHashSet.clear();
+                    final boolean isResolved = collectReferencedJoinModels(parent, outerJoinExpression, tempIntHashSet);
+                    // processJoinConditions() resolved every name of the expression to one model of the level
+                    assert isResolved;
+                    for (int i = 0, k = tempIntHashSet.size(); i < k; i++) {
+                        final int refPos = nullingExecPosByModel.getQuick(tempIntHashSet.get(i));
+                        if (refPos < runningMinRef) {
+                            runningMinRef = refPos;
+                        }
                     }
                 }
+                nullExtensionMinRefByExecPos.setQuick(p - 1, runningMinRef);
+                if (runningMinRef == 0) {
+                    for (int q = p - 2; q >= 0; q--) {
+                        nullExtensionMinRefByExecPos.setQuick(q, 0);
+                    }
+                    break;
+                }
             }
+            nullExtensionMatchedAnchorPos = anchorExecPos;
         }
-        return false;
+        return nullExtensionMinRefByExecPos.getQuick(nullingExecPos) < nullingExecPos;
     }
 
     // Returns the ColumnType of the expression (>= 0, or UNDEFINED if folded) when it reads a column,
@@ -13051,6 +13026,38 @@ public class SqlOptimiser implements Mutable {
         return node;
     }
 
+    // Marks each master-nulling join that executes after tableIndex and before anchorIndex when a later
+    // join matches rows on a table that the master-nulling join NULL-extends, see isNullExtensionMatched().
+    // Once a conditional scan-filter copy filters the scan of tableIndex, the master-nulling join finds no
+    // match for more of its right rows and NULL-extends the master side on each of them. A later join would
+    // match all those rows on NULL, as NULL = NULL holds: "ta a RIGHT JOIN tb b ON a.id = b.k RIGHT JOIN
+    // td d ON a.x = d.k WHERE a.x = $1" joined each NULL key of td with every tb row. Codegen wraps a
+    // marked intermediate join in NullExtensionFilterRecordCursorFactory only when an upstream conditional
+    // scan filter actually survives compilation, dropping !hasMaster() rows in O(1) without re-evaluating
+    // the WHERE predicates.
+    private void markConditionalNullExtensionJoins(
+            IQueryModel parent,
+            int tableIndex,
+            int anchorIndex
+    ) throws SqlException {
+        assert isNullingExecOrderValid;
+        if (!conditionalNullExtMarkedTables.add(tableIndex)) {
+            return;
+        }
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final IntList ordered = parent.getOrderedJoinModels();
+        for (int p = nullingExecPosByModel.getQuick(tableIndex) + 1, n = nullingExecPosByModel.getQuick(anchorIndex); p < n; p++) {
+            final int joinIndex = ordered.getQuick(p);
+            final IQueryModel joinModel = joinModels.getQuick(joinIndex);
+            if (isMasterNullingJoinType(joinModel.getJoinType())
+                    && !joinModel.isConditionalNullExtensionMatched()
+                    && nullExtensionCheckedJoins.excludes(joinIndex)
+                    && isNullExtensionMatched(parent, p, n)) {
+                joinModel.setConditionalNullExtensionMatched(true);
+            }
+        }
+    }
+
     // Marks the models that a key or a deferred edge links to the model that runFromModelFirst placed.
     private void markLinkedToPlaced(int index) {
         for (int link = fromModelLinkHeads.getQuick(index); link != -1; link = fromModelLinks.getQuick(link + 1)) {
@@ -13794,7 +13801,7 @@ public class SqlOptimiser implements Mutable {
                                 }
                                 node = copy;
                             } else if (conditionalScanFilteredTables.contains(tableIndex)) {
-                                addConditionalNullExtensionFilters(model, tableIndex, nullingJoinIndex, node, isGuarded);
+                                markConditionalNullExtensionJoins(model, tableIndex, nullingJoinIndex);
                                 addConditionalScanFilter(
                                         parent,
                                         copyConjunctBeforeNullingJoin(node, scanFilterCopyKind(model, tableIndex, nullingJoinIndex), -1, isGuarded)
@@ -15042,6 +15049,7 @@ public class SqlOptimiser implements Mutable {
      * the ordered join models are a full permutation; otherwise callers fall back conservatively.
      */
     private void precomputeNullingJoinAnchors(IQueryModel parent) {
+        nullExtensionMatchedAnchorPos = -1;
         final ObjList<IQueryModel> joinModels = parent.getJoinModels();
         final int n = joinModels.size();
         nullingAnchorByModelPos.setAll(n, -1);
@@ -15538,12 +15546,6 @@ public class SqlOptimiser implements Mutable {
                 emitLiteralsTopDown(postJoinWhere, model);
             }
 
-            final ExpressionNode conditionalPostJoinFilter = jm.getConditionalPostJoinFilter();
-            if (conditionalPostJoinFilter != null) {
-                emitLiteralsTopDown(conditionalPostJoinFilter, jm);
-                emitLiteralsTopDown(conditionalPostJoinFilter, model);
-            }
-
             final ExpressionNode leftJoinWhere = jm.getOuterJoinExpressionClause();
             if (leftJoinWhere != null) {
                 emitLiteralsTopDown(leftJoinWhere, jm);
@@ -15610,11 +15612,6 @@ public class SqlOptimiser implements Mutable {
         final ExpressionNode postJoinWhere = model.getPostJoinWhereClause();
         if (postJoinWhere != null) {
             emitLiteralsTopDown(postJoinWhere, model);
-        }
-
-        final ExpressionNode conditionalPostJoinFilter = model.getConditionalPostJoinFilter();
-        if (conditionalPostJoinFilter != null) {
-            emitLiteralsTopDown(conditionalPostJoinFilter, model);
         }
 
         // propagate join models columns in separate loop to catch columns added to models prior to the current one
@@ -15950,7 +15947,7 @@ public class SqlOptimiser implements Mutable {
                         && nested.getOrderBy().size() > 1 // only for multi-sort case, to get limited size cursor
                         && nested.getWhereClause() == null
                         && nested.getConditionalScanFilter() == null
-                        && nested.getConditionalPostJoinFilter() == null
+                        && !nested.isConditionalNullExtensionMatched()
                         && nested.getTimestamp() != null
                         && Chars.equalsIgnoreCase(nested.getTimestamp().token, nested.getOrderBy().get(0).token)
                         && nested.getOrderByDirection().get(0) == IQueryModel.ORDER_DIRECTION_DESCENDING
@@ -16172,7 +16169,6 @@ public class SqlOptimiser implements Mutable {
             final IQueryModel m = joinModels.getQuick(i);
             WhereClauseParser.rebuildStrandedAndOffsets(expressionNodePool, m.getPostJoinWhereClause(), null);
             WhereClauseParser.rebuildStrandedAndOffsets(expressionNodePool, m.getConditionalScanFilter(), null);
-            WhereClauseParser.rebuildStrandedAndOffsets(expressionNodePool, m.getConditionalPostJoinFilter(), null);
             rebuildStrandedAndOffsets(m.getNestedModel());
             rebuildStrandedAndOffsets(m.getUnionModel());
         }
@@ -23062,7 +23058,7 @@ public class SqlOptimiser implements Mutable {
                         && model.getJoinModels().size() == 1
                         && model.getWhereClause() == null
                         && model.getConditionalScanFilter() == null
-                        && model.getConditionalPostJoinFilter() == null
+                        && !model.isConditionalNullExtensionMatched()
                         && model.getLatestBy().size() == 0
                         // rewriteSampleBy keeps SAMPLE BY FILL on this model, which has no table
                         // when grouping sets sample a sub-query, and generateFill looks for it here.

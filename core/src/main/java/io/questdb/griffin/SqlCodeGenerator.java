@@ -288,6 +288,7 @@ import io.questdb.griffin.engine.join.NestedLoopFullJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.NestedLoopLeftJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.NestedLoopRightJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.NoopSymbolShortCircuit;
+import io.questdb.griffin.engine.join.NullExtensionFilterRecordCursorFactory;
 import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.engine.join.OuterJoinNullCheck;
 import io.questdb.griffin.engine.join.OuterJoinRecordSource;
@@ -555,6 +556,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> maxConstructors = new IntObjHashMap<>();
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> minConstructors = new IntObjHashMap<>();
     private static final IntObjHashMap<VectorAggregateFunctionConstructor> nsumConstructors = new IntObjHashMap<>();
+    // Survival outcome of a join operand's conditional scan filter, see recordConditionalScanOutcome().
+    private static final byte COND_SCAN_GUARDED = 2;
+    private static final byte COND_SCAN_NONE = 0;
+    private static final byte COND_SCAN_UNCONDITIONAL = 1;
     // Private sentinels for ObjStack (whose pop() treats null as empty): never escape their methods
     // or enter Misc.free(), and compare by identity only.
     private static final ExpressionNode PRUNED_SCAN_FILTER_EXPR = ExpressionNode.FACTORY.newInstance();
@@ -591,6 +596,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final MemoryCARW jitIRMem;
     private final CompiledFilterIRSerializer jitIRSerializer = new CompiledFilterIRSerializer();
     private final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+    // Target model and outcome of the conditional scan filter currently compiling for a join operand,
+    // scoped per generateJoins() operand so nested subqueries never leak into an outer join level.
+    private IQueryModel condScanTargetModel;
+    private ConditionalScanFilterRecordCursorFactory lastCondScanGuard;
+    private byte lastCondScanOutcome;
     // Output AST of the most recent compilePrunedScanFilter() call, read immediately by its caller.
     private ExpressionNode lastPrunedFilterExpr;
     // Set by generateTableQuery0() when the WHERE clause produced a scan-level access path
@@ -873,6 +883,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     @Override
     public void clear() {
+        condScanTargetModel = null;
+        lastCondScanGuard = null;
+        lastCondScanOutcome = COND_SCAN_NONE;
         lastPrunedFilterExpr = null;
         for (int i = 0, n = whereClauseParsers.size(); i < n; i++) {
             whereClauseParsers.getQuick(i).clear();
@@ -8112,7 +8125,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private RecordCursorFactory generateConditionalFilterOverFactory(
             RecordCursorFactory base,
             ExpressionNode fullCondExpr,
-            @Nullable IQueryModel model,
+            @NotNull IQueryModel model,
             SqlExecutionContext executionContext
     ) throws SqlException {
         final RecordMetadata baseMetadata = base.getMetadata();
@@ -8185,7 +8198,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
 
             final boolean enableParallelFilter = executionContext.isParallelFilterEnabled();
-            final boolean enablePreTouch = model != null && SqlHints.hasEnablePreTouchHint(model, model.getName());
+            final boolean enablePreTouch = SqlHints.hasEnablePreTouchHint(model, model.getName());
             if (enableParallelFilter
                     && base.supportsPageFrameCursor()
                     && !filter.isConstant()
@@ -8194,7 +8207,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 collectColumnIndexes(sqlNodeStack, baseMetadata, filterExpr, filterUsedColumnIndexes);
 
                 final boolean useJit = executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED
-                        && (model == null || !model.isUpdate() || executionContext.isWalApplication());
+                        && (!model.isUpdate() || executionContext.isWalApplication());
                 final boolean canCompile = base.supportsPageFrameCursor() && JitUtil.isJitSupported();
                 RecordCursorFactory asyncFactory = null;
                 if (useJit && canCompile) {
@@ -8307,6 +8320,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                 if (probeFilter == null) {
                     asyncFactoryToFree = null;
+                    recordConditionalScanOutcome(model, COND_SCAN_UNCONDITIONAL, null);
                     return asyncFactory;
                 }
                 final Function ownedProbe = probeFilter;
@@ -8314,12 +8328,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 probeFilter = null;
                 nullRecord = null;
                 asyncFactoryToFree = null;
-                return new ConditionalScanFilterRecordCursorFactory(asyncFactory, base, false, ownedProbe, ownedNullRecord);
+                final ConditionalScanFilterRecordCursorFactory condFactory =
+                        new ConditionalScanFilterRecordCursorFactory(asyncFactory, base, false, ownedProbe, ownedNullRecord);
+                recordConditionalScanOutcome(model, COND_SCAN_GUARDED, condFactory);
+                return condFactory;
             }
 
             if (probeFilter == null) {
                 baseToFree = null;
                 filterToFree = null;
+                recordConditionalScanOutcome(model, COND_SCAN_UNCONDITIONAL, null);
                 return new FilteredRecordCursorFactory(base, filter);
             }
             final Function ownedProbe = probeFilter;
@@ -8328,7 +8346,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             nullRecord = null;
             baseToFree = null;
             filterToFree = null;
-            return new ConditionalScanFilterRecordCursorFactory(base, filter, ownedProbe, ownedNullRecord);
+            final ConditionalScanFilterRecordCursorFactory condFactory =
+                    new ConditionalScanFilterRecordCursorFactory(base, filter, ownedProbe, ownedNullRecord);
+            recordConditionalScanOutcome(model, COND_SCAN_GUARDED, condFactory);
+            return condFactory;
         } catch (Throwable th) {
             Misc.freeObjList(perWorkerFilters, th);
             Misc.free(asyncFactoryToFree, th);
@@ -8437,6 +8458,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 unfiltered = Misc.free(unfiltered);
                 final RecordCursorFactory result = filtered;
                 filtered = null;
+                recordConditionalScanOutcome(model, COND_SCAN_UNCONDITIONAL, null);
                 return result;
             }
 
@@ -8448,7 +8470,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             unfiltered = null;
             probeFilter = null;
             nullRecord = null;
-            return new ConditionalScanFilterRecordCursorFactory(ownedFiltered, ownedUnfiltered, true, ownedProbe, ownedNullRecord);
+            final ConditionalScanFilterRecordCursorFactory condFactory =
+                    new ConditionalScanFilterRecordCursorFactory(ownedFiltered, ownedUnfiltered, true, ownedProbe, ownedNullRecord);
+            recordConditionalScanOutcome(model, COND_SCAN_GUARDED, condFactory);
+            return condFactory;
         } catch (Throwable th) {
             if (pushedHasInterval) {
                 executionContext.popHasInterval();
@@ -10365,6 +10390,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             final boolean isMasterReadByRowId = isHorizonJoinLevel
                     || joinModels.getQuick(ordered.getQuick(1)).getJoinType() == IQueryModel.JOIN_SPLICE;
             int lastNonDowngradedNullingExecPos = -1;
+            // Upstream conditional scan filters on operands 0..i-1 that survived compilation and remain
+            // owned by `master`. Reset whenever a branch frees `master` (e.g. const-false RIGHT JOIN ON).
+            boolean hasUnconditionalNullExt = false;
+            ObjList<ConditionalScanFilterRecordCursorFactory> activeCondScanGuards = null;
             for (int i = 0; i < n; i++) {
                 int index = ordered.getQuick(i);
                 IQueryModel slaveModel = joinModels.getQuick(index);
@@ -10400,6 +10429,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 ObjList<GroupByFunction> groupByFunctions = null;
                 boolean closeSlaveOnFailure = true;
                 boolean downgradedThisJoin = false;
+                byte slaveCondScanOutcome = COND_SCAN_NONE;
+                ConditionalScanFilterRecordCursorFactory slaveCondScanGuard = null;
                 // the INNER hash join of this slave and its slave key columns, see moveSlaveConditionsIntoHashJoin()
                 HashJoinLightRecordCursorFactory innerHashJoin = null;
                 IntList slaveKeyColumns = null;
@@ -10463,7 +10494,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         } else {
                             rowIdOrderByModel = null;
                         }
-                        slaveToFree = generateQuery(slaveModel, executionContext, index > 0);
+                        final IQueryModel previousCondScanTarget = condScanTargetModel;
+                        condScanTargetModel = slaveModel.getConditionalScanFilter() != null ? slaveModel : null;
+                        lastCondScanOutcome = COND_SCAN_NONE;
+                        lastCondScanGuard = null;
+                        try {
+                            slaveToFree = generateQuery(slaveModel, executionContext, index > 0);
+                            slaveCondScanOutcome = lastCondScanOutcome;
+                            slaveCondScanGuard = lastCondScanGuard;
+                        } finally {
+                            condScanTargetModel = previousCondScanTarget;
+                            lastCondScanOutcome = COND_SCAN_NONE;
+                            lastCondScanGuard = null;
+                        }
                         if (slaveModel.getJoinType() == IQueryModel.JOIN_HORIZON) {
                             // A filtered subquery may project away filter-only columns, or rename
                             // columns. Keep those columns available to the borrowed filter, and resolve
@@ -11124,6 +11167,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         }
 
                                         Misc.free(slaveToFree);
+                                        slaveCondScanOutcome = COND_SCAN_NONE;
+                                        slaveCondScanGuard = null;
                                         Misc.free(joinMetadata);
                                         Misc.free(joinFilter);
                                         Misc.free(windowLoFunc);
@@ -11679,6 +11724,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             throw th;
                                         }
                                         Misc.free(oldSlave);
+                                        slaveCondScanOutcome = COND_SCAN_NONE;
+                                        slaveCondScanGuard = null;
                                     } else if (joinType == IQueryModel.JOIN_INNER) {
                                         Misc.free(joinFilter);
                                         joinFilter = null;
@@ -11718,6 +11765,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         if (outerJoins != null) {
                                             outerJoins.clear();
                                             outerJoinIndexes.clear();
+                                        }
+                                        hasUnconditionalNullExt = false;
+                                        if (activeCondScanGuards != null) {
+                                            activeCondScanGuards.clear();
                                         }
                                         materializedOuterJoins = null;
                                         materializedOuterJoinMaxIndex = -1;
@@ -11897,6 +11948,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     executionContext.popTimestampRequiredFlag();
                 }
 
+                final OuterJoinRecordSource nullExtensionSource =
+                        i > 0 && !downgradedThisJoin && master instanceof OuterJoinRecordSource ojs ? ojs : null;
                 if (i > 0
                         && (isRightOrFullJoin(slaveModel.getJoinType()) || slaveModel.getJoinType() == IQueryModel.JOIN_SPLICE)
                         && !downgradedThisJoin) {
@@ -12002,14 +12055,26 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
                 }
 
-                final ExpressionNode condPostJoinExpr = slaveModel.getConditionalPostJoinFilter();
-                if (condPostJoinExpr != null) {
-                    slaveModel.setConditionalPostJoinFilter(null);
-                    if (!executionContext.isLiveViewCompile() && !model.isUpdate()) {
-                        final RecordCursorFactory masterBase = master;
-                        master = null;
-                        master = generateConditionalFilterOverFactory(masterBase, condPostJoinExpr, null, executionContext);
+                if (slaveModel.isConditionalNullExtensionMatched()) {
+                    slaveModel.setConditionalNullExtensionMatched(false);
+                    if (!executionContext.isLiveViewCompile() && !model.isUpdate() && nullExtensionSource != null) {
+                        if (hasUnconditionalNullExt) {
+                            master = new NullExtensionFilterRecordCursorFactory(master, nullExtensionSource, null);
+                        } else if (activeCondScanGuards != null && activeCondScanGuards.size() > 0) {
+                            final ObjList<ConditionalScanFilterRecordCursorFactory> guards = new ObjList<>(activeCondScanGuards.size());
+                            guards.addAll(activeCondScanGuards);
+                            master = new NullExtensionFilterRecordCursorFactory(master, nullExtensionSource, guards);
+                        }
                     }
+                }
+                if (slaveCondScanOutcome == COND_SCAN_UNCONDITIONAL) {
+                    hasUnconditionalNullExt = true;
+                } else if (slaveCondScanOutcome == COND_SCAN_GUARDED) {
+                    assert slaveCondScanGuard != null;
+                    if (activeCondScanGuards == null) {
+                        activeCondScanGuards = new ObjList<>();
+                    }
+                    activeCondScanGuards.add(slaveCondScanGuard);
                 }
             }
 
@@ -20274,6 +20339,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         listColumnFilterA.setPos(keptCount);
         listColumnFilterB.setPos(keptCount);
+    }
+
+    private void recordConditionalScanOutcome(
+            IQueryModel model,
+            byte outcome,
+            @Nullable ConditionalScanFilterRecordCursorFactory guard
+    ) {
+        if (model == condScanTargetModel) {
+            lastCondScanOutcome = outcome;
+            lastCondScanGuard = guard;
+        }
     }
 
     // Gives each model on the build input's chain the WHERE clause that snapshotHashJoinFilters() took before

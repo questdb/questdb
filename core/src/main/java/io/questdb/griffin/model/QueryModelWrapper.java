@@ -369,11 +369,6 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
-    public ExpressionNode getConditionalPostJoinFilter() {
-        return delegate.getConditionalPostJoinFilter();
-    }
-
-    @Override
     public ExpressionNode getConditionalScanFilter() {
         return delegate.getConditionalScanFilter();
     }
@@ -942,6 +937,11 @@ public class QueryModelWrapper implements IQueryModel {
         return delegate.isCacheable();
     }
 
+    @Override
+    public boolean isConditionalNullExtensionMatched() {
+        return delegate.isConditionalNullExtensionMatched();
+    }
+
     // A shared wrapper is read-only; LateralJoinRewriter decorrelates its delegate at the owning site.
     @Override
     public boolean isCorrelatedAtDepth(int depth) {
@@ -1220,7 +1220,7 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
-    public void setConditionalPostJoinFilter(ExpressionNode conditionalPostJoinFilter) {
+    public void setConditionalNullExtensionMatched(boolean conditionalNullExtensionMatched) {
         throw new UnsupportedOperationException();
     }
 

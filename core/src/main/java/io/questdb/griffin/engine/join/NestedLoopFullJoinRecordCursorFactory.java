@@ -51,9 +51,10 @@ import org.jetbrains.annotations.Nullable;
  * Iterates on master factory in outer loop and on slave factory in inner loop
  * and returns all row pairs matching filter plus all unmatched rows from master and slave factory.
  */
-public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory implements OuterJoinRecordSource {
     private NestedLoopFullRecordCursor cursor;
     private Function filter;
+    private boolean isCursorOpened;
 
     public NestedLoopFullJoinRecordCursorFactory(
             CairoConfiguration configuration,
@@ -105,6 +106,7 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
             slaveCursor = slaveFactory.getCursor(executionContext);
             slaveCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
             cursor.of(masterCursor, slaveCursor, executionContext);
+            isCursorOpened = true;
             return cursor;
         } catch (Throwable ex) {
             Misc.free(masterCursor);
@@ -114,6 +116,11 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
             Misc.free(cursor);
             throw ex;
         }
+    }
+
+    @Override
+    public @Nullable Record getOuterJoinRecord() {
+        return isCursorOpened && cursor != null ? cursor.getRecord() : null;
     }
 
     @Override
@@ -141,6 +148,7 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
 
     @Override
     protected void _close() {
+        isCursorOpened = false;
         final NestedLoopFullRecordCursor cursor = this.cursor;
         this.cursor = null;
         final Function filter = this.filter;
