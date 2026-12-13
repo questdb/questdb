@@ -32,14 +32,23 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public interface WorkStealingStrategy {
 
+    /**
+     * Returns true when {@link #onBeforeOwnerStep()} may hold the owner back until a worker claims
+     * a frame, so a dispatch cannot reserve a frame for the owner and must offer workers every
+     * unclaimed frame.
+     */
+    default boolean isOwnerDeferred() {
+        return false;
+    }
+
     WorkStealingStrategy of(AtomicInteger startedCounter);
 
     /**
-     * The query owner calls this before direct work-stealing attempts in an active dispatch.
-     * Cleanup drains bypass this callback so that cancellation cannot prevent queued work from
-     * completing.
+     * The query owner calls this before each step of an active dispatch: before it claims one of
+     * its own frames, and before each wait for frames that workers claimed. Cleanup drains bypass
+     * this callback so that cancellation cannot prevent claimed work from completing.
      */
-    default void onBeforeDirectSteal() {
+    default void onBeforeOwnerStep() {
     }
 
     /**
