@@ -90,6 +90,11 @@ public class ExpressionNode implements Mutable, Sinkable {
     // SqlOptimiser.wrapInAndOffset sets it on the and_offset wrappers it inserts during predicate
     // pushdown, which tells them from a hand-written and_offset call.
     public boolean isOptimiserAndOffset;
+    // SqlOptimiser sets this on a scan-filter copy (scanFilterCopyKind != SCAN_FILTER_COPY_NONE)
+    // when it omits an earlier WHERE conjunct or holds an earlier filter ahead of the table scan
+    // (for example an other-table, multi-table, unstable, coalesced-tag, or inner-subquery guard),
+    // so SqlCodeGenerator keeps only provably non-throwing predicates on the scan.
+    public boolean isScanFilterCopyGuarded;
     // SqlOptimiser.copyConjunctBeforeNullingJoin sets a non-zero kind on the copy of a WHERE conjunct
     // that filters a table before the master-nulling join that NULL-extends it. The post-join filter
     // of that join keeps the conjunct itself, so a plan may compile the table's scan without the copy.
@@ -364,6 +369,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         intrinsicValue = IntrinsicModel.UNDEFINED;
         isConstantExpression = false;
         isOptimiserAndOffset = false;
+        isScanFilterCopyGuarded = false;
         scanFilterCopyKind = SCAN_FILTER_COPY_NONE;
         scanFilterCopyId = 0;
         scanFilterOriginId = 0;
@@ -403,6 +409,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         this.tableFunctionView = other.tableFunctionView;
         this.isConstantExpression = other.isConstantExpression;
         this.isOptimiserAndOffset = other.isOptimiserAndOffset;
+        this.isScanFilterCopyGuarded = other.isScanFilterCopyGuarded;
         this.scanFilterCopyKind = other.scanFilterCopyKind;
         this.scanFilterCopyId = other.scanFilterCopyId;
         this.scanFilterOriginId = other.scanFilterOriginId;
@@ -1073,6 +1080,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         copy.tableFunctionView = node.tableFunctionView;
         copy.isConstantExpression = node.isConstantExpression;
         copy.isOptimiserAndOffset = node.isOptimiserAndOffset;
+        copy.isScanFilterCopyGuarded = node.isScanFilterCopyGuarded;
         copy.scanFilterCopyKind = node.scanFilterCopyKind;
         copy.scanFilterCopyId = node.scanFilterCopyId;
         copy.scanFilterOriginId = node.scanFilterOriginId;

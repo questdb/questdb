@@ -244,6 +244,88 @@ public class PGRightJoinWhereScanFilterTest extends BasePGTest {
     }
 
     @Test
+    public void testGuardedThrowingConjunctPreservesShortCircuitingPrepared() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE a_pg (id INT, s STRING, status VARCHAR, notional DECIMAL(12, 2), qty DECIMAL(12, 2), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                statement.execute("""
+                        INSERT INTO a_pg VALUES
+                        (1, '200', 'FILLED', 1000.00m, 5.00m, '2024-01-05T01:00:00.000000Z'),
+                        (2, 'bad', 'OPEN', 1000.00m, 0.00m, '2024-01-05T02:00:00.000000Z'),
+                        (3, NULL, NULL, NULL, NULL, '2024-01-05T03:00:00.000000Z')
+                        """);
+                statement.execute("CREATE TABLE b_pg (id INT, val INT)");
+                statement.execute("INSERT INTO b_pg VALUES (1, 10), (2, 20), (9, 90)");
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT count(*) FROM a_pg a RIGHT JOIN b_pg b ON a.id = b.id WHERE (a.s ~ '^[0-9]+$' OR a.id = ?) AND a.s = ?"
+            )) {
+                for (int i = 0; i < 2; i++) {
+                    statement.setInt(1, 999);
+                    statement.setInt(2, 200);
+                    assertCount(statement, 1);
+                    statement.setInt(1, 999);
+                    statement.setNull(2, Types.INTEGER);
+                    assertCount(statement, 0);
+                    // In QuestDB, NULL = NULL is true, so (NULL = NULL) AND (NULL = NULL) matches the
+                    // NULL-extended right row (b.id = 9) while short-circuiting row 2 ('bad').
+                    statement.setNull(1, Types.INTEGER);
+                    statement.setNull(2, Types.INTEGER);
+                    assertCount(statement, 1);
+                }
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT count(*) FROM a_pg a RIGHT JOIN b_pg b ON a.id = b.id WHERE (a.s ~ '^[0-9]+$' OR a.id = ?) AND a.s > 100"
+            )) {
+                for (int i = 0; i < 2; i++) {
+                    statement.setInt(1, 999);
+                    assertCount(statement, 1);
+                    statement.setNull(1, Types.INTEGER);
+                    assertCount(statement, 1);
+                }
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT count(*) FROM a_pg a FULL OUTER JOIN b_pg b ON a.id = b.id WHERE (lower(a.status) = 'filled' OR a.id = ?) AND a.notional / a.qty > 100m"
+            )) {
+                for (int i = 0; i < 2; i++) {
+                    statement.setInt(1, 999);
+                    assertCount(statement, 1);
+                    statement.setNull(1, Types.INTEGER);
+                    assertCount(statement, 1);
+                }
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT count(*) FROM a_pg a RIGHT JOIN b_pg b ON a.id = b.id WHERE a.s ~ '^[0-9]+$' AND a.ts >= ? AND a.s > 100"
+            )) {
+                for (int i = 0; i < 2; i++) {
+                    statement.setString(1, "2024-01-05T00:00:00.000000Z");
+                    assertCount(statement, 1);
+                    statement.setString(1, "2024-01-06T00:00:00.000000Z");
+                    assertCount(statement, 0);
+                }
+            }
+            if (mode != Mode.SIMPLE) {
+                try (PreparedStatement statement = connection.prepareStatement(
+                        "SELECT count(*) FROM a_pg a RIGHT JOIN b_pg b ON a.id = b.id WHERE a.s ~ '^never$' AND a.ts >= ?"
+                )) {
+                    for (int i = 0; i < 2; i++) {
+                        statement.setString(1, "not_a_timestamp");
+                        assertCount(statement, 0);
+                    }
+                }
+                try (PreparedStatement statement = connection.prepareStatement(
+                        "SELECT count(*) FROM a_pg a RIGHT JOIN b_pg b ON a.id = b.id WHERE a.s ~ '^never$' AND dateadd('h', 1, a.ts) >= ?"
+                )) {
+                    for (int i = 0; i < 2; i++) {
+                        statement.setString(1, "not_a_timestamp");
+                        assertCount(statement, 0);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testHalfOpenRangeBindVariables() throws Exception {
         // ts < ? is false on a NULL ts, and takes ts >= ? along: r1, r2 and r3 twice each for the day,
         // r2 and r3 twice each from 01:30, and nothing when ts >= NULL fails every real row
