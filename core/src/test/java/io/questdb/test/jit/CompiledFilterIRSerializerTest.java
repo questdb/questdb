@@ -39,7 +39,12 @@ import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.bind.CompiledFilterTickBoundBindVariable;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.jit.CompiledFilterIRSerializer;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
@@ -60,6 +65,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
@@ -1316,6 +1322,19 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testGeoHashTypedNullLiteral() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String name : List.of("ageobyte", "ageoshort", "ageoint", "ageolong")) {
+                final int type = metadata.getColumnType(metadata.getColumnIndex(name));
+                final int bits = ColumnType.sizeOf(type) * 8;
+                final ConstantExpression literal = new ConstantExpression().ofGeoHash(GeoHashes.NULL, type, 0).markLiteral();
+                serializeComparison(name + " = null", 1, input -> literal);
+                assertIR("(i" + bits + " -1L)(i" + bits + " " + name + ")(=)(ret)");
+            }
+        });
+    }
+
+    @Test
     public void testIPv4ArithmeticDeclinesJit() throws Exception {
         // IPv4 arithmetic is not i32 arithmetic: `ip - ip2` and `ip - '1.1.1.1'` answer a signed
         // LONG in the Java filter, LONG_NULL for a NULL operand, and `ip + 1` / `ip - 1` answer an
@@ -2476,6 +2495,26 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testNanoTimestampLiteralOutsideRange() throws Exception {
+        assertMemoryLeak(() -> {
+            // These microsecond instants lie one microsecond beyond the last convertible tick on each side.
+            final long outside = Long.MAX_VALUE / 1_000 + 1;
+            assertLiteralDeclined("atimestampns", new ConstantExpression().ofTimestamp(outside, ColumnType.TIMESTAMP_MICRO, 0)
+                    .withTimestampText("2262-04-11T23:47:16.854776Z"));
+            assertLiteralDeclined("atimestampns", new ConstantExpression().ofTimestamp(-outside, ColumnType.TIMESTAMP_MICRO, 0)
+                    .withTimestampText("1677-09-21T00:12:43.145224Z"));
+            serializeComparison("atimestampns = null", 1, input -> new ConstantExpression()
+                    .ofTimestamp(outside - 1, ColumnType.TIMESTAMP_MICRO, 0)
+                    .withTimestampText("2262-04-11T23:47:16.854775Z").markLiteral());
+            assertIR("(i64 9223372036854775000L)(i64 atimestampns)(=)(ret)");
+            serializeComparison("atimestampns = null", 1, input -> new ConstantExpression()
+                    .ofTimestamp(1 - outside, ColumnType.TIMESTAMP_MICRO, 0)
+                    .withTimestampText("1677-09-21T00:12:43.145225Z").markLiteral());
+            assertIR("(i64 -9223372036854775000L)(i64 atimestampns)(=)(ret)");
+        });
+    }
+
+    @Test
     public void testNarrowConstArithFoldHintIsConjunctOrderIndependent() throws Exception {
         // The fold removes a forceScalarMode write, and forceScalarMode is filter-wide, so it could
         // in principle have moved a filter's mode in one conjunct order only. It does not: the
@@ -3192,6 +3231,30 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testNonFiniteConstantArithmetic() throws Exception {
+        assertMemoryLeak(() -> {
+            assertSerializeDeclined("adouble = 1.0 / 0.0", 36, "non-finite constant arithmetic: /");
+            assertSerializeDeclined("afloat = 0.0f / 0.0f", 36, "non-finite constant arithmetic: /");
+            assertSerializeDeclined("adouble = 1e308 * 2.0", 38, "non-finite constant arithmetic: *");
+            assertSerializeDeclined("afloat = 3.4e38f * 2.0f", 39, "non-finite constant arithmetic: *");
+            serialize("adouble = 1.0 / 2.0");
+            assertIR("(f64 2.0D)(f64 1.0D)(/)(f64 adouble)(=)(ret)");
+        });
+    }
+
+    @Test
+    public void testNonFiniteLiteral() throws Exception {
+        assertMemoryLeak(() -> {
+            for (double value : new double[]{Double.NaN, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY}) {
+                assertLiteralDeclined("adouble", new ConstantExpression().ofDouble(value, 0));
+                assertLiteralDeclined("afloat", new ConstantExpression().ofFloat((float) value, 0));
+            }
+            serialize("afloat = 1.5f");
+            assertIR("(f32 1.5D)(f32 afloat)(=)(ret)");
+        });
+    }
+
+    @Test
     public void testNullConstantMixedFloatColumns() throws Exception {
         serialize("afloat + adouble <> null");
         assertIR("(f64 NaND)(f64 adouble)(f32 afloat)(+)(<>)(ret)");
@@ -3900,6 +3963,23 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     @Test
     public void testUnsupportedGeoHashConstantTooFewBits() throws Exception {
         assertSerializeDeclined("ageolong = ##10001", 33, "unexpected type for geo hash: 4");
+    }
+
+    @Test
+    public void testUnsupportedIntegerWidthColumnAgainstFloat() throws Exception {
+        assertMemoryLeak(() -> {
+            // These columns share the INT lane. SQL type checking normally rejects the pairing first.
+            for (String name : List.of("anipv4", "ageoint", "asymbol")) {
+                final SqlException ex = Assert.assertThrows(SqlException.class, () -> serializeComparison("anint = afloat", 0, input -> {
+                    final int index = input.getColumnIndexQuiet(name);
+                    return new ColumnExpression().of(input.getColumnId(index), input.getColumnType(index), 22);
+                }));
+                Assert.assertEquals(22, ex.getPosition());
+                TestUtils.assertEquals("unsupported int-width expression vs float operand: " + name, ex.getFlyweightMessage());
+            }
+            serialize("anint = 1");
+            assertIR("(i32 1L)(i32 anint)(=)(ret)");
+        });
     }
 
     @Test
@@ -4656,6 +4736,13 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         Assert.assertEquals("IR leaves an unbalanced value stack", 1, depth);
     }
 
+    private void assertLiteralDeclined(String column, ConstantExpression literal) {
+        final String comparison = column + " = null";
+        final SqlException ex = Assert.assertThrows(SqlException.class, () -> serializeComparison(comparison, 1, input -> literal.markLiteral()));
+        Assert.assertEquals("SELECT * FROM x WHERE ".length() + comparison.indexOf('='), ex.getPosition());
+        TestUtils.assertEquals("unsupported JIT filter expression", ex.getFlyweightMessage());
+    }
+
     private void assertOptionsDebug(int options, boolean expectedFlag) {
         int f = options & 1;
         Assert.assertEquals(expectedFlag ? 1 : 0, f);
@@ -4767,6 +4854,26 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
             final FilterPlan filter = JitFilterBinding.bind(compiler, sqlExecutionContext, "x", seq);
             serializer.of(irMemory, sqlExecutionContext, metadata, filter.getChild().getOutput(), symbolTableSource, bindVarFunctions)
                     .serialize(filter.getPredicate(), false, false, true);
+        }
+    }
+
+    // Use the serializer's bound-plan API for inputs SQL cannot spell as literals or the binder rejects.
+    private void serializeComparison(String sql, int index, java.util.function.Function<OutputSchema, BoundExpression> argument) throws SqlException {
+        irMemory.truncate();
+        serializer.clear();
+        bindVarFunctions.clear();
+        try (
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
+        ) {
+            final FilterPlan filter = JitFilterBinding.bind(compiler, sqlExecutionContext, "x", sql);
+            final OutputSchema input = filter.getChild().getOutput();
+            final FunctionExpression call = (FunctionExpression) filter.getPredicate();
+            final ObjList<BoundExpression> args = new ObjList<>(call.getArguments());
+            args.setQuick(index, argument.apply(input));
+            final FunctionExpression predicate = new FunctionExpression().of(call, args, call.getFunctionFlags());
+            serializer.of(irMemory, sqlExecutionContext, metadata, input, cursor, bindVarFunctions)
+                    .serialize(predicate, false, false, true);
         }
     }
 

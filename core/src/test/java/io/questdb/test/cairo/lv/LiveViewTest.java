@@ -46,6 +46,7 @@ import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.lv.LiveViewStateStore;
 import io.questdb.cairo.lv.WalSegmentPageFrameCursor;
 import io.questdb.cairo.pool.PoolListener;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.Record;
@@ -73,6 +74,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -516,6 +518,37 @@ public class LiveViewTest extends AbstractLiveViewTest {
             // IF NOT EXISTS should succeed when the view already exists.
             execute("CREATE LIVE VIEW IF NOT EXISTS lv FLUSH EVERY 1s START FROM NOW AS " +
                     "SELECT val, ts, count(*) OVER (PARTITION BY 0 ORDER BY ts ROWS BETWEEN 1000000 PRECEDING AND CURRENT ROW) AS rn FROM base");
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testCreateLiveViewLegacyRejectsDeniedBaseColumns() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (val INT, unused INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            final String sql = """
+                    CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS
+                    SELECT val, ts, count(*) OVER (PARTITION BY 0 ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS rn
+                    FROM base
+                    """;
+            try (SqlExecutionContext ctx = new SqlExecutionContextImpl(engine, 1).with(new AllowAllSecurityContext() {
+                @Override
+                public void authorizeSelect(TableToken table, @NotNull ObjList<CharSequence> columns) {
+                    throw CairoException.authorization().put("denied ").put(table.getTableName()).put(columns.toString());
+                }
+            })) {
+                try {
+                    engine.execute(sql, ctx);
+                    Assert.fail("CREATE LIVE VIEW must check the base columns before creating the view");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isAuthorizationError());
+                    TestUtils.assertEquals("denied base[val,ts]", e.getFlyweightMessage());
+                }
+                Assert.assertNull(engine.getTableTokenIfExists("lv"));
+            }
+            execute(sql);
+            Assert.assertTrue(engine.verifyTableName("lv").isLiveView());
             execute("DROP LIVE VIEW lv");
         });
     }

@@ -235,6 +235,22 @@ fn set_base_seq_txn(file: &mut File, parquet_file_size: u64, seq_txn: i64) -> Pa
     )
 }
 
+// The chain walk bounds both offsets by the mapping. Keep the size calculation checked
+// independently so a change to footer resolution cannot wrap a corrupt offset.
+fn resolved_footer_size(offset: u64, crc_offset: usize) -> ParquetResult<u64> {
+    offset
+        .checked_add(crc_offset as u64)
+        .and_then(|s| s.checked_add((FOOTER_CHECKSUM_SIZE + FOOTER_TRAILER_SIZE) as u64))
+        .ok_or_else(|| {
+            parquet_meta_err!(
+                ParquetMetaErrorKind::InvalidValue,
+                "resolved _pm size overflow [footer_offset={}, crc_offset={}]",
+                offset,
+                crc_offset
+            )
+        })
+}
+
 /// Appends a copy of the footer that describes `parquet_file_size`, changed by `update`, and commits
 /// it through the header. Appends nothing when `is_done` holds for that footer.
 fn append_footer(
@@ -257,17 +273,7 @@ fn append_footer(
     let committed_size = u64::from_le_bytes(mmap[off..off + 8].try_into().expect("8 bytes"));
     let (offset, footer) =
         ParquetMetaReader::find_footer_for_parquet_size(&mmap, committed_size, parquet_file_size)?;
-    let resolved_size = offset
-        .checked_add(footer.crc_offset() as u64)
-        .and_then(|s| s.checked_add((FOOTER_CHECKSUM_SIZE + FOOTER_TRAILER_SIZE) as u64))
-        .ok_or_else(|| {
-            parquet_meta_err!(
-                ParquetMetaErrorKind::InvalidValue,
-                "resolved _pm size overflow [footer_offset={}, crc_offset={}]",
-                offset,
-                footer.crc_offset()
-            )
-        })?;
+    let resolved_size = resolved_footer_size(offset, footer.crc_offset())?;
     let reader = ParquetMetaReader::from_file_size(&mmap[..], resolved_size)?;
     reader.verify_checksum()?;
 
@@ -805,6 +811,27 @@ mod tests {
         ParquetMetaReader::from_file_size(&bytes, size)
             .unwrap()
             .seq_txn()
+    }
+
+    #[test]
+    fn resolved_footer_size_checks_both_additions() {
+        use super::{resolved_footer_size, ParquetMetaErrorKind};
+        use crate::parquet::error::ParquetErrorReason;
+
+        // The checksum and trailer each occupy four bytes.
+        assert_eq!(resolved_footer_size(0, 0).unwrap(), 8);
+        assert_eq!(resolved_footer_size(u64::MAX - 24, 16).unwrap(), u64::MAX);
+        for offset in [u64::MAX - 23, u64::MAX - 15, u64::MAX] {
+            let err = resolved_footer_size(offset, 16).unwrap_err();
+            assert!(matches!(
+                err.reason(),
+                ParquetErrorReason::ParquetMeta(ParquetMetaErrorKind::InvalidValue)
+            ));
+            assert_eq!(
+                err.to_string(),
+                format!("resolved _pm size overflow [footer_offset={offset}, crc_offset=16]")
+            );
+        }
     }
 
     #[test]
