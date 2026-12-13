@@ -114,6 +114,11 @@ public class MultiPercentileDiscDoubleGroupByFunction extends ArrayFunction impl
     }
 
     @Override
+    public void cursorClosedShared() {
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public Function getArg() {
         return arg;
     }
@@ -190,6 +195,16 @@ public class MultiPercentileDiscDoubleGroupByFunction extends ArrayFunction impl
         super.init(symbolTableSource, sqlExecutionContext);
         arg.init(symbolTableSource, sqlExecutionContext);
         percentileFunc.init(symbolTableSource, sqlExecutionContext);
+    }
+
+    @Override
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        ((MultiPercentileDiscDoubleGroupByFunction) primary).percentileFunc.offerStateTo(percentileFunc);
+        percentileFunc.init(symbolTableSource, executionContext);
     }
 
     @Override

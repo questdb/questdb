@@ -102,6 +102,11 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements U
     }
 
     @Override
+    public void cursorClosedShared() {
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public Function getArg() {
         return arg;
     }
@@ -139,6 +144,16 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements U
         super.init(symbolTableSource, sqlExecutionContext);
         arg.init(symbolTableSource, sqlExecutionContext);
         percentileFunc.init(symbolTableSource, sqlExecutionContext);
+    }
+
+    @Override
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        ((PercentileDiscLongGroupByFunction) primary).percentileFunc.offerStateTo(percentileFunc);
+        percentileFunc.init(symbolTableSource, executionContext);
     }
 
     @Override

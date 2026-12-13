@@ -142,6 +142,15 @@ public class ApproxPercentileDoubleGroupByFunction extends DoubleFunction implem
     }
 
     @Override
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) {
+        this.percentile = ((ApproxPercentileDoubleGroupByFunction) primary).percentile;
+    }
+
+    @Override
     public void initSharedFrom(GroupByFunction primary) {
         this.valueIndex = primary.getValueIndex();
         this.histograms = ((ApproxPercentileDoubleGroupByFunction) primary).histograms;

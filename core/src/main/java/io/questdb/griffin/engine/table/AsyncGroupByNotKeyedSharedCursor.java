@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
@@ -34,7 +35,6 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.SharedCursorOwnership;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCursor {
@@ -67,11 +67,13 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
 
     @Override
     public void close() {
-        for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
-            groupByFunctions.getQuick(i).cursorClosed();
+        Throwable cleanupFailure;
+        try {
+            cleanupFailure = GroupByUtils.closeSharedFunctions(null, groupByFunctions);
+        } finally {
+            ownerHolder.release();
         }
-        Misc.clearObjList(groupByFunctions);
-        ownerHolder.release();
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     @Override

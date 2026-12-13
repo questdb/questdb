@@ -607,6 +607,32 @@ public class GroupByUtils {
         return keyColumnIndices;
     }
 
+    /**
+     * Releases cursor-scoped state and clears per-execution buffers for every function of a shared
+     * GROUP BY consumer in a single pass, folding any cleanup failure onto {@code cleanupFailure}
+     * so the remaining functions still clean up.
+     */
+    public static @Nullable Throwable closeSharedFunctions(
+            @Nullable Throwable cleanupFailure,
+            ObjList<Function> sharedFunctions
+    ) {
+        for (int i = 0, n = sharedFunctions.size(); i < n; i++) {
+            final Function function = sharedFunctions.getQuick(i);
+            assert function != null;
+            try {
+                if (function instanceof GroupByFunction gbf) {
+                    gbf.cursorClosedShared();
+                } else {
+                    function.cursorClosed();
+                }
+            } catch (Throwable th) {
+                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+            }
+            cleanupFailure = Misc.clearBestEffort(cleanupFailure, function);
+        }
+        return cleanupFailure;
+    }
+
     public static Function createColumnFunction(
             @Nullable RecordMetadata metadata,
             int keyColumnIndex,
@@ -930,17 +956,18 @@ public class GroupByUtils {
     }
 
     /**
-     * Donates owner state from {@code ownerFunctions} to the aligned {@code sharedFunctions} of a
-     * shared GROUP BY consumer and initializes every entry against {@code ownerSymbolTableSource}.
+     * Binds and initializes the aligned {@code sharedFunctions} of a shared GROUP BY consumer
+     * against {@code ownerFunctions} and {@code ownerSymbolTableSource}.
      * <p>
-     * A shared consumer reads the owner's map or value through its own copies of the record functions
-     * (see {@link #assembleGroupByFunctions}): key copies such as {@link MapSymbolColumn} bind to the
-     * owner's symbol tables, and {@link GroupByFunction} copies bind symbol tables, bind variables,
-     * and non-stateful fields (such as {@code percentile}) while inheriting donated stateful children
-     * via {@link Function#offerStateTo(Function)} so those children do not execute a second time.
+     * A shared consumer reads the owner's map or value through its own copies of the record
+     * functions (see {@link #assembleGroupByFunctions}): key copies such as
+     * {@link MapSymbolColumn} receive owner state via {@link Function#offerStateTo(Function)} and
+     * bind to {@code ownerSymbolTableSource}, while {@link GroupByFunction} copies run
+     * {@link GroupByFunction#initShared} to bind only the post-init state their getters read
+     * without initializing unused input argument expressions.
      * <p>
-     * Call on every execution after the owner's base cursor and {@code ownerFunctions} are open and
-     * initialized for that execution.
+     * Callers invoke this method on every execution after {@code openOwner} opens the owner's base
+     * cursor and initializes {@code ownerFunctions} for that execution.
      */
     public static void initSharedFunctions(
             ObjList<? extends Function> ownerFunctions,
@@ -956,13 +983,26 @@ public class GroupByUtils {
                 final Function ownerFunction = ownerFunctions.getQuick(i);
                 final Function sharedFunction = sharedFunctions.getQuick(i);
                 assert ownerFunction != null && sharedFunction != null;
-                ownerFunction.offerStateTo(sharedFunction);
                 initializedCount = i + 1;
-                sharedFunction.init(ownerSymbolTableSource, executionContext);
+                if (sharedFunction instanceof GroupByFunction sharedGbf) {
+                    sharedGbf.initShared((GroupByFunction) ownerFunction, ownerSymbolTableSource, executionContext);
+                } else {
+                    ownerFunction.offerStateTo(sharedFunction);
+                    sharedFunction.init(ownerSymbolTableSource, executionContext);
+                }
             }
         } catch (Throwable th) {
             for (int i = 0; i < initializedCount; i++) {
-                sharedFunctions.getQuick(i).cursorClosed();
+                try {
+                    final Function sharedFunction = sharedFunctions.getQuick(i);
+                    if (sharedFunction instanceof GroupByFunction sharedGbf) {
+                        sharedGbf.cursorClosedShared();
+                    } else {
+                        sharedFunction.cursorClosed();
+                    }
+                } catch (Throwable closeFailure) {
+                    Misc.foldCleanupFailure(th, closeFailure);
+                }
             }
             throw th;
         }

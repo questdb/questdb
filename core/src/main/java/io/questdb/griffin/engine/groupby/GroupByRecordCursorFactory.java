@@ -319,9 +319,14 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
-            super.close();
-            Misc.clearObjList(getFunctions());
-            ownerHolder.release();
+            Throwable cleanupFailure = Misc.freeBestEffort(null, baseCursor);
+            baseCursor = null;
+            try {
+                cleanupFailure = GroupByUtils.closeSharedFunctions(cleanupFailure, getFunctions());
+            } finally {
+                ownerHolder.release();
+            }
+            CairoException.rethrowCleanupFailure(cleanupFailure);
         }
 
         @Override

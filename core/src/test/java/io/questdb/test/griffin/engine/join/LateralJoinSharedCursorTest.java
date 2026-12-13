@@ -25,30 +25,44 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.SymbolMapReaderImpl;
+import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.DoubleFunction;
+import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
-import io.questdb.griffin.engine.functions.constants.BooleanConstant;
-import io.questdb.griffin.engine.functions.constants.DoubleConstant;
+import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.cast.CastToSymbolDictionary;
+import io.questdb.griffin.engine.functions.cast.CastToSymbolTable;
+import io.questdb.griffin.engine.functions.columns.SymbolColumn;
 import io.questdb.griffin.engine.functions.groupby.FirstSymbolGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.ModeSymbolGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.MultiApproxPercentileDoubleGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.MultiApproxPercentileDoublePackedGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.MultiApproxPercentileLongGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.MultiApproxPercentileLongPackedGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.MultiPercentileContDoubleGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.MultiPercentileDiscDoubleGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.PercentileContDoubleGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.PercentileDiscDoubleGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.PercentileDiscLongGroupByFunction;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.MutationStep;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -56,6 +70,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.io.Closeable;
 import java.util.Arrays;
 import java.util.Collection;
 
@@ -79,6 +94,41 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     public void setUp() {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, String.valueOf(enableParallelGroupBy));
         super.setUp();
+    }
+
+    @Test
+    public void testAsyncGroupByUnsharedThroughConstantTrueFilterOverLateral() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, 10.0, '2024-01-01T00:00:01.000000Z'),
+                    (2, 20.0, '2024-01-01T00:00:02.000000Z')
+                    """);
+            execute("CREATE TABLE u (x DOUBLE)");
+            execute("INSERT INTO u VALUES (5.0), (15.0)");
+
+            assertQuery("""
+                    SELECT o.k, o.s, lat.cnt
+                    FROM (
+                        SELECT k, s
+                        FROM (
+                            SELECT k, sum(v + 1) AS s FROM t GROUP BY k
+                        )
+                        WHERE abs(-1) = 1
+                    ) o
+                    JOIN LATERAL (
+                        SELECT count() AS cnt FROM u WHERE u.x < o.s
+                    ) lat ON true
+                    ORDER BY o.k
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            k\ts\tcnt
+                            1\t11.0\t1
+                            2\t21.0\t2
+                            """);
+        });
     }
 
     @Test
@@ -2484,63 +2534,489 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSharedGroupByOfferStateToIgnoresMismatchedFunction() {
-        final int[] offerCount = {0};
-        final SymbolFunction probeSymbol = new SymbolFunction() {
-            @Override
-            public int getInt(Record rec) {
-                return VALUE_IS_NULL;
+    public void testSharedGroupByLifecycleAndFailureUnwinding() throws Exception {
+        Assume.assumeFalse(enableParallelGroupBy);
+        assertMemoryLeak(() -> {
+            // 1. GroupByUtils.initSharedFunctions rollback invokes cursorClosedShared() on
+            // GroupByFunction entries and cursorClosed() on non-GroupByFunction entries, folding
+            // rollback close failures as suppressed exceptions without masking the init failure.
+            final int[] gbf0ClosedShared = {0};
+            final int[] gbf0ClosedNormal = {0};
+            final int[] nonGbf1Closed = {0};
+            final int[] nonGbf1Offered = {0};
+            final int[] gbf2ClosedShared = {0};
+            final boolean[] isGbf0ThrowOnClose = {false};
+
+            final GroupByFunction gbf0 = new ProbeGroupByFunction() {
+                @Override
+                public void cursorClosed() {
+                    gbf0ClosedNormal[0]++;
+                }
+
+                @Override
+                public void cursorClosedShared() {
+                    gbf0ClosedShared[0]++;
+                    if (isGbf0ThrowOnClose[0]) {
+                        throw new RuntimeException("rollback close boom");
+                    }
+                }
+            };
+            final Function nonGbf1Owner = new DoubleFunction() {
+                @Override
+                public double getDouble(Record rec) {
+                    return 0.0;
+                }
+
+                @Override
+                public void offerStateTo(Function that) {
+                    nonGbf1Offered[0]++;
+                }
+            };
+            final Function nonGbf1Shared = new DoubleFunction() {
+                @Override
+                public void cursorClosed() {
+                    nonGbf1Closed[0]++;
+                }
+
+                @Override
+                public double getDouble(Record rec) {
+                    return 0.0;
+                }
+            };
+            final GroupByFunction gbf2Failing = new ProbeGroupByFunction() {
+                @Override
+                public void cursorClosedShared() {
+                    gbf2ClosedShared[0]++;
+                }
+
+                @Override
+                public void initShared(GroupByFunction primary, SymbolTableSource source, SqlExecutionContext ctx) {
+                    throw CairoException.nonCritical().put("injected initShared failure");
+                }
+            };
+
+            final ObjList<Function> owners = new ObjList<>();
+            owners.add(gbf0);
+            owners.add(nonGbf1Owner);
+            owners.add(gbf2Failing);
+            final ObjList<Function> shareds = new ObjList<>();
+            shareds.add(gbf0);
+            shareds.add(nonGbf1Shared);
+            shareds.add(gbf2Failing);
+            final SymbolTableSource dummySource = new SymbolTableSource() {
+                @Override
+                public SymbolTable getSymbolTable(int columnIndex) {
+                    return null;
+                }
+
+                @Override
+                public SymbolTable newSymbolTable(int columnIndex) {
+                    return null;
+                }
+            };
+
+            isGbf0ThrowOnClose[0] = true;
+            try {
+                GroupByUtils.initSharedFunctions(owners, shareds, dummySource, sqlExecutionContext);
+                Assert.fail("expected initShared failure");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.getMessage().contains("injected initShared failure"));
+                Assert.assertEquals(1, e.getSuppressed().length);
+                Assert.assertEquals("rollback close boom", e.getSuppressed()[0].getMessage());
+            }
+            Assert.assertEquals(1, nonGbf1Offered[0]);
+            Assert.assertEquals(1, gbf0ClosedShared[0]);
+            Assert.assertEquals(0, gbf0ClosedNormal[0]);
+            Assert.assertEquals(1, nonGbf1Closed[0]);
+            Assert.assertEquals(1, gbf2ClosedShared[0]);
+
+            // 2. GroupByUtils.closeSharedFunctions runs cursorClosedShared/cursorClosed + clear
+            // in a single best-effort pass so a throwing entry cannot skip remaining entries.
+            final int[] clearCounts = {0, 0};
+            final ObjList<Function> closeList = new ObjList<>();
+            closeList.add(new ProbeGroupByFunction() {
+                @Override
+                public void clear() {
+                    clearCounts[0]++;
+                    throw new RuntimeException("clear boom 0");
+                }
+
+                @Override
+                public void cursorClosedShared() {
+                    throw new RuntimeException("close boom 0");
+                }
+            });
+            closeList.add(new DoubleFunction() {
+                @Override
+                public void clear() {
+                    clearCounts[1]++;
+                }
+
+                @Override
+                public void cursorClosed() {
+                    throw new RuntimeException("close boom 1");
+                }
+
+                @Override
+                public double getDouble(Record rec) {
+                    return 0.0;
+                }
+            });
+            final Throwable folded = GroupByUtils.closeSharedFunctions(null, closeList);
+            Assert.assertNotNull(folded);
+            Assert.assertEquals("close boom 0", folded.getMessage());
+            Assert.assertEquals(2, folded.getSuppressed().length);
+            Assert.assertEquals(1, clearCounts[0]);
+            Assert.assertEquals(1, clearCounts[1]);
+
+            // 3. FirstSymbolGroupByFunction & ModeSymbolGroupByFunction shared view lifecycle:
+            // reuse on CastToSymbolTable, view != effectiveArg guard, field cleared before
+            // throwing newSymbolTable(), and toTop() skipping uninitialized clone arg.
+            final int[] argToTopCalls = {0};
+            final int[] closeableViewCloseCalls = {0};
+            final int[] selfReturningSourceCloseCalls = {0};
+            final boolean[] isThrowNewView = {false};
+            final boolean[] isReturnCloseableView = {false};
+            final CastToSymbolDictionary castDict = new CastToSymbolDictionary(false);
+            final SymbolTable closeableView = new CloseableSymbolTable() {
+                @Override
+                public void close() {
+                    closeableViewCloseCalls[0]++;
+                }
+
+                @Override
+                public CharSequence valueBOf(int key) {
+                    return "B";
+                }
+
+                @Override
+                public CharSequence valueOf(int key) {
+                    return "A";
+                }
+            };
+            final SymbolFunction dynamicSource = new SymbolFunction() {
+                @Override
+                public int getInt(Record rec) {
+                    return 0;
+                }
+
+                @Override
+                public CharSequence getSymbol(Record rec) {
+                    return "X";
+                }
+
+                @Override
+                public CharSequence getSymbolB(Record rec) {
+                    return "X";
+                }
+
+                @Override
+                public boolean isSymbolTableStatic() {
+                    return false;
+                }
+
+                @Override
+                public SymbolTable newSymbolTable() {
+                    if (isThrowNewView[0]) {
+                        throw new RuntimeException("newSymbolTable boom");
+                    }
+                    return isReturnCloseableView[0] ? closeableView : new CastToSymbolTable(castDict);
+                }
+
+                @Override
+                public CharSequence valueBOf(int key) {
+                    return "X";
+                }
+
+                @Override
+                public CharSequence valueOf(int key) {
+                    return "X";
+                }
+            };
+            final SymbolFunction unusedCloneArg = new SymbolFunction() {
+                @Override
+                public int getInt(Record rec) {
+                    return VALUE_IS_NULL;
+                }
+
+                @Override
+                public CharSequence getSymbol(Record rec) {
+                    return null;
+                }
+
+                @Override
+                public CharSequence getSymbolB(Record rec) {
+                    return null;
+                }
+
+                @Override
+                public boolean isSymbolTableStatic() {
+                    return false;
+                }
+
+                @Override
+                public void toTop() {
+                    argToTopCalls[0]++;
+                }
+
+                @Override
+                public CharSequence valueBOf(int key) {
+                    return null;
+                }
+
+                @Override
+                public CharSequence valueOf(int key) {
+                    return null;
+                }
+            };
+            final SymbolFunction selfReturningSource = new SymbolFunction() {
+                @Override
+                public void close() {
+                    selfReturningSourceCloseCalls[0]++;
+                }
+
+                @Override
+                public int getInt(Record rec) {
+                    return 0;
+                }
+
+                @Override
+                public CharSequence getSymbol(Record rec) {
+                    return "SELF";
+                }
+
+                @Override
+                public CharSequence getSymbolB(Record rec) {
+                    return "SELF";
+                }
+
+                @Override
+                public boolean isSymbolTableStatic() {
+                    return false;
+                }
+
+                @Override
+                public SymbolTable newSymbolTable() {
+                    return this;
+                }
+
+                @Override
+                public CharSequence valueBOf(int key) {
+                    return "SELF";
+                }
+
+                @Override
+                public CharSequence valueOf(int key) {
+                    return "SELF";
+                }
+            };
+
+            try (FirstSymbolGroupByFunction firstPrimary = new FirstSymbolGroupByFunction(dynamicSource);
+                 FirstSymbolGroupByFunction firstShared = new FirstSymbolGroupByFunction(unusedCloneArg);
+                 ModeSymbolGroupByFunction modePrimary = new ModeSymbolGroupByFunction(configuration, dynamicSource);
+                 ModeSymbolGroupByFunction modeShared = new ModeSymbolGroupByFunction(configuration, unusedCloneArg)) {
+                firstShared.initSharedFrom(firstPrimary);
+                modeShared.initSharedFrom(modePrimary);
+
+                // Dynamic CastToSymbolTable view is reused across re-executions (0 new allocations).
+                firstShared.initShared(firstPrimary, dummySource, sqlExecutionContext);
+                final SymbolTable firstView1 = firstShared.getOwnSymbolTable();
+                Assert.assertTrue(firstView1 instanceof CastToSymbolTable);
+                firstShared.initShared(firstPrimary, dummySource, sqlExecutionContext);
+                Assert.assertSame(firstView1, firstShared.getOwnSymbolTable());
+
+                modeShared.initShared(modePrimary, dummySource, sqlExecutionContext);
+                final SymbolTable modeView1 = modeShared.getOwnSymbolTable();
+                Assert.assertTrue(modeView1 instanceof CastToSymbolTable);
+                modeShared.initShared(modePrimary, dummySource, sqlExecutionContext);
+                Assert.assertSame(modeView1, modeShared.getOwnSymbolTable());
+
+                // Shared toTop() does not touch unused clone arg.
+                firstShared.toTop();
+                modeShared.toTop();
+                Assert.assertEquals(0, argToTopCalls[0]);
+
+                // Non-shared primary toTop() does reach arg.
+                try (FirstSymbolGroupByFunction primaryWithToTop = new FirstSymbolGroupByFunction(unusedCloneArg);
+                     ModeSymbolGroupByFunction modePrimaryWithToTop = new ModeSymbolGroupByFunction(configuration, unusedCloneArg)) {
+                    primaryWithToTop.toTop();
+                    modePrimaryWithToTop.toTop();
+                    Assert.assertEquals(2, argToTopCalls[0]);
+                }
+
+                // Closeable view freed once even when subsequent newSymbolTable() throws.
+                isReturnCloseableView[0] = true;
+                firstShared.close();
+                firstShared.initShared(firstPrimary, dummySource, sqlExecutionContext);
+                Assert.assertSame(closeableView, firstShared.getOwnSymbolTable());
+                isThrowNewView[0] = true;
+                try {
+                    firstShared.initShared(firstPrimary, dummySource, sqlExecutionContext);
+                    Assert.fail("expected newSymbolTable failure");
+                } catch (RuntimeException e) {
+                    Assert.assertEquals("newSymbolTable boom", e.getMessage());
+                }
+                Assert.assertNull(firstShared.getOwnSymbolTable());
+                Assert.assertEquals(1, closeableViewCloseCalls[0]);
+                firstShared.close();
+                Assert.assertEquals(1, closeableViewCloseCalls[0]);
+                isThrowNewView[0] = false;
+                isReturnCloseableView[0] = false;
             }
 
-            @Override
-            public CharSequence getSymbol(Record rec) {
-                return null;
+            // SymbolColumn dynamic CastToSymbolTable reuse: null owner must not falsely match,
+            // same non-null owner reuses, and switching to a different owner refreshes the view.
+            final CastToSymbolDictionary castDict2 = new CastToSymbolDictionary(false);
+            final SymbolTable[] currentSourceOwner = {null};
+            final CastToSymbolDictionary[] currentSourceDict = {castDict};
+            final SymbolTableSource dynamicColumnSource = new SymbolTableSource() {
+                @Override
+                public SymbolTable getSymbolTable(int columnIndex) {
+                    return currentSourceOwner[0];
+                }
+
+                @Override
+                public SymbolTable newSymbolTable(int columnIndex) {
+                    return new CastToSymbolTable(currentSourceDict[0]);
+                }
+            };
+            final SymbolColumn dynCol = new SymbolColumn(0, false);
+            try (FirstSymbolGroupByFunction colPrimary = new FirstSymbolGroupByFunction(dynCol);
+                 FirstSymbolGroupByFunction colShared = new FirstSymbolGroupByFunction(unusedCloneArg)) {
+                colShared.initSharedFrom(colPrimary);
+                // Null source owner: never reuse even when returning CastToSymbolTable.
+                dynCol.init(dynamicColumnSource, sqlExecutionContext);
+                colShared.initShared(colPrimary, dynamicColumnSource, sqlExecutionContext);
+                final SymbolTable nullOwnerView1 = colShared.getOwnSymbolTable();
+                Assert.assertTrue(nullOwnerView1 instanceof CastToSymbolTable);
+                colShared.initShared(colPrimary, dynamicColumnSource, sqlExecutionContext);
+                Assert.assertNotSame(nullOwnerView1, colShared.getOwnSymbolTable());
+
+                // Non-null source owner: same owner reuses; different owner refreshes.
+                currentSourceOwner[0] = new CastToSymbolTable(castDict);
+                dynCol.init(dynamicColumnSource, sqlExecutionContext);
+                colShared.initShared(colPrimary, dynamicColumnSource, sqlExecutionContext);
+                final SymbolTable ownedView1 = colShared.getOwnSymbolTable();
+                colShared.initShared(colPrimary, dynamicColumnSource, sqlExecutionContext);
+                Assert.assertSame(ownedView1, colShared.getOwnSymbolTable());
+
+                currentSourceOwner[0] = new CastToSymbolTable(castDict2);
+                currentSourceDict[0] = castDict2;
+                dynCol.init(dynamicColumnSource, sqlExecutionContext);
+                colShared.initShared(colPrimary, dynamicColumnSource, sqlExecutionContext);
+                Assert.assertNotSame(ownedView1, colShared.getOwnSymbolTable());
             }
 
-            @Override
-            public CharSequence getSymbolB(Record rec) {
-                return null;
+            // view == effectiveArg must not alias symbolTable or close the primary's arg.
+            try (FirstSymbolGroupByFunction firstSelfPrimary = new FirstSymbolGroupByFunction(selfReturningSource);
+                 FirstSymbolGroupByFunction firstSelfShared = new FirstSymbolGroupByFunction(unusedCloneArg);
+                 ModeSymbolGroupByFunction modeSelfPrimary = new ModeSymbolGroupByFunction(configuration, selfReturningSource);
+                 ModeSymbolGroupByFunction modeSelfShared = new ModeSymbolGroupByFunction(configuration, unusedCloneArg)) {
+                firstSelfShared.initSharedFrom(firstSelfPrimary);
+                firstSelfShared.initShared(firstSelfPrimary, dummySource, sqlExecutionContext);
+                Assert.assertNull(firstSelfShared.getOwnSymbolTable());
+                Assert.assertEquals("SELF", firstSelfShared.valueOf(0));
+                Assert.assertEquals("SELF", firstSelfShared.valueBOf(0));
+
+                modeSelfShared.initSharedFrom(modeSelfPrimary);
+                modeSelfShared.initShared(modeSelfPrimary, dummySource, sqlExecutionContext);
+                Assert.assertNull(modeSelfShared.getOwnSymbolTable());
+                Assert.assertEquals("SELF", modeSelfShared.valueOf(0));
+                Assert.assertEquals("SELF", modeSelfShared.valueBOf(0));
+
+                firstSelfShared.close();
+                modeSelfShared.close();
+                Assert.assertEquals(0, selfReturningSourceCloseCalls[0]);
             }
 
-            @Override
-            public boolean isSymbolTableStatic() {
-                return false;
-            }
+            // 4. Percentile GroupByFunction offerStateTo() rejects mismatched UnaryFunction,
+            // donates both arg and percentileFunc to matching clones, cursorClosed() closes both,
+            // and cursorClosedShared() closes only percentileFunc.
+            final int[] argOffers = {0};
+            final int[] argClosed = {0};
+            final int[] pctOffers = {0};
+            final int[] pctClosed = {0};
+            final Function probeArg = new DoubleFunction() {
+                @Override
+                public void cursorClosed() {
+                    argClosed[0]++;
+                }
 
-            @Override
-            public void offerStateTo(Function that) {
-                offerCount[0]++;
-            }
+                @Override
+                public double getDouble(Record rec) {
+                    return 0.0;
+                }
 
-            @Override
-            public CharSequence valueBOf(int key) {
-                return null;
-            }
+                @Override
+                public void offerStateTo(Function that) {
+                    argOffers[0]++;
+                }
+            };
+            final Function probePct = new DoubleFunction() {
+                @Override
+                public void cursorClosed() {
+                    pctClosed[0]++;
+                }
 
-            @Override
-            public CharSequence valueOf(int key) {
-                return null;
+                @Override
+                public double getDouble(Record rec) {
+                    return 0.5;
+                }
+
+                @Override
+                public void offerStateTo(Function that) {
+                    pctOffers[0]++;
+                }
+            };
+            final UnaryFunction mismatchedUnary = new MismatchedUnaryProbe(probeArg);
+
+            final ObjList<GroupByFunction> parallelPercentiles = new ObjList<>();
+            parallelPercentiles.add(new PercentileDiscLongGroupByFunction(configuration, probeArg, probePct, 0));
+            parallelPercentiles.add(new PercentileDiscDoubleGroupByFunction(configuration, probeArg, probePct, 0));
+            parallelPercentiles.add(new PercentileContDoubleGroupByFunction(configuration, probeArg, probePct, 0));
+            parallelPercentiles.add(new MultiPercentileDiscDoubleGroupByFunction(configuration, probeArg, probePct, 0));
+            parallelPercentiles.add(new MultiPercentileContDoubleGroupByFunction(configuration, probeArg, probePct, 0));
+
+            final ObjList<GroupByFunction> nonParallelPercentiles = new ObjList<>();
+            nonParallelPercentiles.add(new MultiApproxPercentileLongGroupByFunction(probeArg, probePct, 1, 0));
+            nonParallelPercentiles.add(new MultiApproxPercentileDoubleGroupByFunction(probeArg, probePct, 1, 0));
+            nonParallelPercentiles.add(new MultiApproxPercentileLongPackedGroupByFunction(probeArg, probePct, 1, 0));
+            nonParallelPercentiles.add(new MultiApproxPercentileDoublePackedGroupByFunction(probeArg, probePct, 1, 0));
+
+            try {
+                for (int i = 0, n = parallelPercentiles.size(); i < n; i++) {
+                    final GroupByFunction fn = parallelPercentiles.getQuick(i);
+                    // Mismatched UnaryFunction must NOT receive state (fails if override is removed).
+                    fn.offerStateTo(mismatchedUnary);
+                }
+                Assert.assertEquals(0, argOffers[0]);
+                Assert.assertEquals(0, pctOffers[0]);
+
+                for (int i = 0, n = parallelPercentiles.size(); i < n; i++) {
+                    final GroupByFunction fn = parallelPercentiles.getQuick(i);
+                    fn.offerStateTo(fn);
+                    fn.cursorClosed();
+                    fn.cursorClosedShared();
+                }
+                Assert.assertEquals(parallelPercentiles.size(), argOffers[0]);
+                Assert.assertEquals(parallelPercentiles.size(), pctOffers[0]);
+                Assert.assertEquals(parallelPercentiles.size(), argClosed[0]);
+                Assert.assertEquals(parallelPercentiles.size() * 2, pctClosed[0]);
+
+                argClosed[0] = 0;
+                pctClosed[0] = 0;
+                for (int i = 0, n = nonParallelPercentiles.size(); i < n; i++) {
+                    final GroupByFunction fn = nonParallelPercentiles.getQuick(i);
+                    fn.cursorClosed();
+                    fn.cursorClosedShared();
+                }
+                Assert.assertEquals(nonParallelPercentiles.size(), argClosed[0]);
+                Assert.assertEquals(nonParallelPercentiles.size() * 2, pctClosed[0]);
+            } finally {
+                Misc.freeObjList(parallelPercentiles);
+                Misc.freeObjList(nonParallelPercentiles);
             }
-        };
-        final Function pConst = DoubleConstant.newInstance(0.5);
-        final ObjList<Function> funcs = new ObjList<>();
-        funcs.add(new FirstSymbolGroupByFunction(probeSymbol));
-        funcs.add(new ModeSymbolGroupByFunction(configuration, probeSymbol));
-        funcs.add(new PercentileDiscLongGroupByFunction(configuration, probeSymbol, pConst, 0));
-        funcs.add(new PercentileDiscDoubleGroupByFunction(configuration, probeSymbol, pConst, 0));
-        funcs.add(new MultiPercentileDiscDoubleGroupByFunction(configuration, probeSymbol, pConst, 0));
-        funcs.add(new MultiApproxPercentileLongGroupByFunction(probeSymbol, pConst, 1, 0));
-        funcs.add(new MultiApproxPercentileDoubleGroupByFunction(probeSymbol, pConst, 1, 0));
-        funcs.add(new MultiApproxPercentileLongPackedGroupByFunction(probeSymbol, pConst, 1, 0));
-        funcs.add(new MultiApproxPercentileDoublePackedGroupByFunction(probeSymbol, pConst, 1, 0));
-        try {
-            for (int i = 0, n = funcs.size(); i < n; i++) {
-                funcs.getQuick(i).offerStateTo(BooleanConstant.TRUE);
-            }
-            Assert.assertEquals(0, offerCount[0]);
-        } finally {
-            Misc.freeObjList(funcs);
-        }
+        });
     }
 
     @Test
@@ -2555,17 +3031,17 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ( 50.0, 'T50',  '2024-01-01T00:00:03.000000Z'),
                     (500.0, 'T500', '2024-01-01T00:00:04.000000Z')
                     """);
-            execute("CREATE TABLE orders_cross (grp INT, v_long LONG, v_double DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE orders_cross (grp INT, v_long LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO orders_cross VALUES
-                    (1,  1,     1.0, '2024-01-01T00:00:01.000000Z'),
-                    (1, 10,    10.0, '2024-01-01T00:00:02.000000Z'),
-                    (1, 10,    10.0, '2024-01-01T00:00:03.000000Z'),
-                    (1, 10,    10.0, '2024-01-01T00:00:04.000000Z'),
-                    (2, 10, 10.4375, '2024-01-01T00:01:01.000000Z'),
-                    (2, 15,    15.0, '2024-01-01T00:01:02.000000Z'),
-                    (2, 15,    15.0, '2024-01-01T00:01:03.000000Z'),
-                    (2, 15,    15.0, '2024-01-01T00:01:04.000000Z')
+                    (1,  1, '2024-01-01T00:00:01.000000Z'),
+                    (1, 10, '2024-01-01T00:00:02.000000Z'),
+                    (1, 10, '2024-01-01T00:00:03.000000Z'),
+                    (1, 10, '2024-01-01T00:00:04.000000Z'),
+                    (2, 10, '2024-01-01T00:01:01.000000Z'),
+                    (2, 15, '2024-01-01T00:01:02.000000Z'),
+                    (2, 15, '2024-01-01T00:01:03.000000Z'),
+                    (2, 15, '2024-01-01T00:01:04.000000Z')
                     """);
 
             assertQuery("""
@@ -2596,9 +3072,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             3\t10.0\t10.0\t10.0\t10.0\tnull\tnull\tnull\tnull\tnull
                             """);
 
-            // Verify high-precision approx_percentile under positional ORDER BY against an
-            // independent non-LATERAL reference join on the exact same GROUP BY results.
-            assertQuery("""
+            // Positional ORDER BY 3 over both default and high-precision packed approx_percentile
+            final String highPrecisionLateralSql = """
                     SELECT o.grp, o.p90_l, o.p90_d, l.op90_l, l.op90_d, l.qty
                     FROM (
                         SELECT grp,
@@ -2614,7 +3089,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                         ORDER BY 3
                     ) l
                     ORDER BY o.grp, l.qty
-                    """)
+                    """;
+            assertQuery(highPrecisionLateralSql)
                     .noLeakCheck()
                     .withPlanContaining("(Shared)")
                     .returns("""
@@ -2636,23 +3112,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     JOIN fills f ON f.order_id = o.grp
                     ORDER BY o.grp, f.qty
                     """,
-                    """
-                    SELECT o.grp, o.p90_l, o.p90_d, l.op90_l, l.op90_d, l.qty
-                    FROM (
-                        SELECT grp,
-                               approx_percentile(v_long, 0.9, 3) AS p90_l,
-                               approx_percentile(v_double, 0.9, 3) AS p90_d
-                        FROM orders
-                        GROUP BY grp
-                    ) o
-                    JOIN LATERAL (
-                        SELECT o.p90_l + 1.0 AS op90_l, o.p90_d + 1.0 AS op90_d, f.qty
-                        FROM fills f
-                        WHERE f.order_id = o.grp
-                        ORDER BY 3
-                    ) l
-                    ORDER BY o.grp, l.qty
-                    """
+                    highPrecisionLateralSql
             );
 
             // Cross-group check: p0(grp=2) == p90(grp=1); an uninitialized shared clone evaluates p0
@@ -2673,11 +3133,24 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             2\t15.0\t15.0\tT5
                             """);
 
-            // Cached factory re-execution with changing bind-variable percentile
+            // Cached factory re-execution with changing bind-variable percentile across both
+            // default (non-packed) and precision-3 (packed) approx_percentile variants.
             final String bindSql = """
-                    SELECT o.grp, o.p, l.qty, l.op
-                    FROM (SELECT grp, approx_percentile(v_long, $1) AS p FROM orders GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.p AS op FROM fills f WHERE f.order_id = o.grp) l
+                    SELECT o.grp, o.pl, o.pd, o.plp, o.pdp, l.qty, l.opl, l.opd, l.oplp, l.opdp
+                    FROM (
+                        SELECT grp,
+                               approx_percentile(v_long, $1) AS pl,
+                               approx_percentile(v_double, $1) AS pd,
+                               approx_percentile(v_long, $1, 3) AS plp,
+                               approx_percentile(v_double, $1, 3) AS pdp
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.pl AS opl, o.pd AS opd, o.plp AS oplp, o.pdp AS opdp
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                    ) l
                     ORDER BY o.grp, l.qty
                     """;
             bindVariableService.clear();
@@ -2687,23 +3160,68 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 new QueryAssertion(engine, factory)
                         .withContext(sqlExecutionContext)
                         .returns("""
-                                grp\tp\tqty\top
-                                1\t91.0\t50\t91.0
-                                1\t91.0\t200\t91.0
-                                2\t927.0\t100\t927.0
-                                3\t10.0\tnull\tnull
+                                grp\tpl\tpd\tplp\tpdp\tqty\topl\topd\toplp\topdp
+                                1\t91.0\t91.5\t90.0\t90.0546875\t50\t91.0\t91.5\t90.0\t90.0546875
+                                1\t91.0\t91.5\t90.0\t90.0546875\t200\t91.0\t91.5\t90.0\t90.0546875
+                                2\t927.0\t924.0\t900.0\t900.4375\t100\t927.0\t924.0\t900.0\t900.4375
+                                3\t10.0\t10.0\t10.0\t10.0\tnull\tnull\tnull\tnull\tnull
                                 """);
                 bindVariableService.setDouble(0, 0.1);
                 new QueryAssertion(engine, factory)
                         .withContext(sqlExecutionContext)
                         .returns("""
-                                grp\tp\tqty\top
-                                1\t10.0\t50\t10.0
-                                1\t10.0\t200\t10.0
-                                2\t103.0\t100\t103.0
-                                3\t10.0\tnull\tnull
+                                grp\tpl\tpd\tplp\tpdp\tqty\topl\topd\toplp\topdp
+                                1\t10.0\t10.0\t10.0\t10.0\t50\t10.0\t10.0\t10.0\t10.0
+                                1\t10.0\t10.0\t10.0\t10.0\t200\t10.0\t10.0\t10.0\t10.0
+                                2\t103.0\t100.0\t100.0\t100.0\t100\t103.0\t100.0\t100.0\t100.0
+                                3\t10.0\t10.0\t10.0\t10.0\tnull\tnull\tnull\tnull\tnull
                                 """);
+                assertSqlCursors(
+                        """
+                        SELECT o.grp, o.pl, o.pd, o.plp, o.pdp, f.qty,
+                               CASE WHEN f.qty IS NOT NULL THEN o.pl END AS opl,
+                               CASE WHEN f.qty IS NOT NULL THEN o.pd END AS opd,
+                               CASE WHEN f.qty IS NOT NULL THEN o.plp END AS oplp,
+                               CASE WHEN f.qty IS NOT NULL THEN o.pdp END AS opdp
+                        FROM (
+                            SELECT grp,
+                                   approx_percentile(v_long, $1) AS pl,
+                                   approx_percentile(v_double, $1) AS pd,
+                                   approx_percentile(v_long, $1, 3) AS plp,
+                                   approx_percentile(v_double, $1, 3) AS pdp
+                            FROM orders
+                            GROUP BY grp
+                        ) o
+                        LEFT JOIN fills f ON f.order_id = o.grp
+                        ORDER BY o.grp, f.qty
+                        """,
+                        bindSql
+                );
             }
+
+            // Empty input table on both keyed and non-keyed shared approx_percentile
+            assertQuery("""
+                    SELECT o.grp, l.qty, l.op
+                    FROM (SELECT grp, approx_percentile(v_long, 0.9) AS p FROM orders WHERE 1 = 0 GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.p AS op FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            grp\tqty\top
+                            """);
+            assertQuery("""
+                    SELECT o.p, l.qty, l.op
+                    FROM (SELECT approx_percentile(v_long, 0.9) AS p FROM orders WHERE grp = 999) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.p AS op FROM fills f WHERE f.qty = 50) l
+                    ORDER BY l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            p\tqty\top
+                            null\t50\tnull
+                            """);
         });
     }
 
@@ -2737,28 +3255,28 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """;
             assertQuery(sql).noLeakCheck().assertsPlanContaining("(Shared)");
             try (RecordCursorFactory factory = select(sql)) {
-                // Sweep failAfterInits until we hit the shared init path (owner init succeeds,
-                // offerStateTo fires, then shared init throws).
-                boolean hitSharedInitFailure = false;
-                for (int failAfter = 1; failAfter <= 8; failAfter++) {
+                int failureCount = 0;
+                for (int failAfter = 0; ; failAfter++) {
                     TestFaultFunctionFactory.armToFailAfterInits(failAfter);
                     try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                        // Did not fail at this count -> past all init calls
+                        // In serial mode only the owner initializes test_fault() (1 call total),
+                        // confirming shared sum() skips unused argument initialization.
+                        if (!enableParallelGroupBy) {
+                            Assert.assertEquals(1, failAfter);
+                        }
                         break;
                     } catch (CairoException e) {
                         Assert.assertTrue(e.getMessage().contains("test_fault: injected init failure"));
                         Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
-                        if (TestFaultFunctionFactory.offersFromInitProbe() > 0) {
-                            hitSharedInitFailure = true;
-                        }
+                        failureCount++;
                     } finally {
                         TestFaultFunctionFactory.disarm();
                     }
                     Assert.assertEquals(0, engine.getBusyReaderCount());
                 }
-                Assert.assertTrue("expected an injected failure after owner state donation", hitSharedInitFailure);
+                Assert.assertTrue(failureCount > 0);
 
-                // The cached factory must remain clean and reusable after the init failure.
+                // The cached factory must remain clean and reusable after the init failures.
                 new QueryAssertion(engine, factory)
                         .withContext(sqlExecutionContext)
                         .returns(expected);
@@ -2827,6 +3345,30 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             MSFT\tAAPL\t200\tMSFT_ok\tAAPL_m
                             """);
 
+            // Static SYMBOL on non-keyed GROUP BY (exercises AsyncGroupByNotKeyedRecordCursorFactory
+            // when parallel = true for both first(sym) and mode(sym))
+            assertQuery("""
+                    SELECT o.fs, o.ms, l.qty, l.ofs, l.oms
+                    FROM (
+                        SELECT first(sym) AS fs, mode(sym) AS ms
+                        FROM orders
+                        WHERE grp = 2
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.fs AS ofs, o.ms AS oms
+                        FROM fills f
+                        WHERE f.qty >= 100
+                    ) l
+                    ORDER BY l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)", enableParallelGroupBy ? "Async JIT Group By" : "GroupBy vectorized: false")
+                    .returns("""
+                            fs\tms\tqty\tofs\toms
+                            MSFT\tAAPL\t100\tMSFT\tAAPL
+                            MSFT\tAAPL\t200\tMSFT\tAAPL
+                            """);
+
             // Dynamic SYMBOL column from an inner subquery
             assertQuery("""
                     SELECT o.grp, l.qty, l.ofs, l.oms
@@ -2852,14 +3394,36 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             3\tnull\t\t
                             """);
 
-            // Constant SYMBOL (newSymbolTable() returns source itself) and list() (newSymbolTable() returns null;
-            // projected via concat() and STRING equality so both valueOf() and valueBOf() resolve through primary.arg).
+            // Constant SYMBOL alone (runs on AsyncGroupByRecordCursorFactory when parallel = true)
             assertQuery("""
-                    SELECT o.grp, l.qty, l.fc, l.mc, l.fl, l.ml, l.eq_fm, l.eq_mf
+                    SELECT o.grp, l.qty, l.fc, l.mc
+                    FROM (
+                        SELECT grp, first('CONST'::SYMBOL) AS fc, mode('CONST'::SYMBOL) AS mc
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.fc AS fc, o.mc AS mc
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)", enableParallelGroupBy ? "Async Group By" : "GroupBy vectorized: false")
+                    .returns("""
+                            grp\tqty\tfc\tmc
+                            1\t50\tCONST\tCONST
+                            1\t200\tCONST\tCONST
+                            2\t100\tCONST\tCONST
+                            3\tnull\t\t
+                            """);
+
+            // list() (newSymbolTable() returns null; valueOf/valueBOf resolve through effectiveArg)
+            assertQuery("""
+                    SELECT o.grp, l.qty, l.fl, l.ml, l.eq_fm, l.eq_mf
                     FROM (
                         SELECT grp,
-                               first('CONST'::SYMBOL) AS fc,
-                               mode('CONST'::SYMBOL) AS mc,
                                first(list('X', 'Y')) AS fl,
                                mode(list('Y', 'Y', 'X')) AS ml
                         FROM orders
@@ -2867,8 +3431,6 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ) o
                     LEFT JOIN LATERAL (
                         SELECT f.qty,
-                               o.fc AS fc,
-                               o.mc AS mc,
                                concat(o.fl, '_v') AS fl,
                                concat(o.ml, '_m') AS ml,
                                o.fl::STRING = o.ml::STRING AS eq_fm,
@@ -2881,11 +3443,11 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("(Shared)")
                     .returns("""
-                            grp\tqty\tfc\tmc\tfl\tml\teq_fm\teq_mf
-                            1\t50\tCONST\tCONST\tX_v\tY_m\tfalse\tfalse
-                            1\t200\tCONST\tCONST\tX_v\tY_m\tfalse\tfalse
-                            2\t100\tCONST\tCONST\tY_v\tY_m\ttrue\ttrue
-                            3\tnull\t\t\t\t\tfalse\tfalse
+                            grp\tqty\tfl\tml\teq_fm\teq_mf
+                            1\t50\tX_v\tY_m\tfalse\tfalse
+                            1\t200\tX_v\tY_m\tfalse\tfalse
+                            2\t100\tY_v\tY_m\ttrue\ttrue
+                            3\tnull\t\t\tfalse\tfalse
                             """);
         });
     }
@@ -2897,18 +3459,19 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             execute("CREATE TABLE params (p DOUBLE, v LONG)");
             execute("INSERT INTO params VALUES (0.9, 50)");
 
-            // Bind-variable percentile_disc re-execution on shared keyed GROUP BY
+            // Bind-variable percentile_disc and percentile_cont re-execution on shared keyed GROUP BY
             final String bindSql = """
-                    SELECT o.grp, o.pdl, o.pdd, l.qty, l.opdl, l.opdd
+                    SELECT o.grp, o.pdl, o.pdd, o.pcd, l.qty, l.opdl, l.opdd, l.opcd
                     FROM (
                         SELECT grp,
                                percentile_disc(v_long, $1) AS pdl,
-                               percentile_disc(v_double, $1) AS pdd
+                               percentile_disc(v_double, $1) AS pdd,
+                               percentile_cont(v_double, $1) AS pcd
                         FROM orders
                         GROUP BY grp
                     ) o
                     LEFT JOIN LATERAL (
-                        SELECT f.qty, o.pdl AS opdl, o.pdd AS opdd
+                        SELECT f.qty, o.pdl AS opdl, o.pdd AS opdd, o.pcd AS opcd
                         FROM fills f
                         WHERE f.order_id = o.grp
                     ) l
@@ -2921,163 +3484,195 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 new QueryAssertion(engine, factory)
                         .withContext(sqlExecutionContext)
                         .returns("""
-                                grp\tpdl\tpdd\tqty\topdl\topdd
-                                1\t90\t90.0\t50\t90\t90.0
-                                1\t90\t90.0\t200\t90\t90.0
-                                2\t900\t900.0\t100\t900\t900.0
-                                3\t10\t10.0\tnull\tnull\tnull
+                                grp\tpdl\tpdd\tpcd\tqty\topdl\topdd\topcd
+                                1\t90\t90.0\t91.0\t50\t90\t90.0\t91.0
+                                1\t90\t90.0\t91.0\t200\t90\t90.0\t91.0
+                                2\t900\t900.0\t910.0\t100\t900\t900.0\t910.0
+                                3\t10\t10.0\t10.0\tnull\tnull\tnull\tnull
                                 """);
                 bindVariableService.setDouble(0, 0.1);
                 new QueryAssertion(engine, factory)
                         .withContext(sqlExecutionContext)
                         .returns("""
-                                grp\tpdl\tpdd\tqty\topdl\topdd
-                                1\t10\t10.0\t50\t10\t10.0
-                                1\t10\t10.0\t200\t10\t10.0
-                                2\t100\t100.0\t100\t100\t100.0
-                                3\t10\t10.0\tnull\tnull\tnull
+                                grp\tpdl\tpdd\tpcd\tqty\topdl\topdd\topcd
+                                1\t10\t10.0\t19.0\t50\t10\t10.0\t19.0
+                                1\t10\t10.0\t19.0\t200\t10\t10.0\t19.0
+                                2\t100\t100.0\t190.0\t100\t100\t100.0\t190.0
+                                3\t10\t10.0\t10.0\tnull\tnull\tnull\tnull
                                 """);
             }
 
             // Scalar sub-queries in percentileFunc and aggregate args must execute once per query
-            // (donated to shared clones via offerStateTo()), not once per shared consumer.
-            final String[][] subQueryCases = new String[][]{
-                    {
-                            """
-                            SELECT o.grp, o.val, l.qty, l.oval
-                            FROM (SELECT grp, percentile_disc(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                            ORDER BY o.grp, l.qty
-                            """,
-                            """
-                            grp\tval\tqty\toval
-                            1\t90\t50\t90
-                            1\t90\t200\t90
-                            2\t900\t100\t900
-                            3\t10\tnull\tnull
-                            """
-                    },
-                    {
-                            """
-                            SELECT o.grp, o.val, l.qty, l.oval
-                            FROM (SELECT grp, percentile_disc(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                            ORDER BY o.grp, l.qty
-                            """,
-                            """
-                            grp\tval\tqty\toval
-                            1\t90.0\t50\t90.0
-                            1\t90.0\t200\t90.0
-                            2\t900.0\t100\t900.0
-                            3\t10.0\tnull\tnull
-                            """
-                    },
-                    {
-                            """
-                            SELECT o.grp, o.val, l.qty, l.oval
-                            FROM (SELECT grp, percentile_disc(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                            ORDER BY o.grp, l.qty
-                            """,
-                            """
-                            grp\tval\tqty\toval
-                            1\t[50.0,90.0]\t50\t[50.0,90.0]
-                            1\t[50.0,90.0]\t200\t[50.0,90.0]
-                            2\t[500.0,900.0]\t100\t[500.0,900.0]
-                            3\t[10.0,10.0]\tnull\tnull
-                            """
-                    },
-                    {
-                            """
-                            SELECT o.grp, o.val, l.qty, l.oval
-                            FROM (SELECT grp, approx_percentile(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                            ORDER BY o.grp, l.qty
-                            """,
-                            """
-                            grp\tval\tqty\toval
-                            1\t[51.0,91.0]\t50\t[51.0,91.0]
-                            1\t[51.0,91.0]\t200\t[51.0,91.0]
-                            2\t[511.0,927.0]\t100\t[511.0,927.0]
-                            3\t[10.0,10.0]\tnull\tnull
-                            """
-                    },
-                    {
-                            """
-                            SELECT o.grp, o.val, l.qty, l.oval
-                            FROM (SELECT grp, approx_percentile(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                            ORDER BY o.grp, l.qty
-                            """,
-                            """
-                            grp\tval\tqty\toval
-                            1\t[51.5,91.5]\t50\t[51.5,91.5]
-                            1\t[51.5,91.5]\t200\t[51.5,91.5]
-                            2\t[508.0,924.0]\t100\t[508.0,924.0]
-                            3\t[10.0,10.0]\tnull\tnull
-                            """
-                    },
-                    {
-                            """
-                            SELECT o.grp, o.val, l.qty, l.oval
-                            FROM (SELECT grp, approx_percentile(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END, 4) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                            ORDER BY o.grp, l.qty
-                            """,
-                            """
-                            grp\tval\tqty\toval
-                            1\t[50.0,90.0]\t50\t[50.0,90.0]
-                            1\t[50.0,90.0]\t200\t[50.0,90.0]
-                            2\t[500.0,900.0]\t100\t[500.0,900.0]
-                            3\t[10.0,10.0]\tnull\tnull
-                            """
-                    },
-                    {
-                            """
-                            SELECT o.grp, o.val, l.qty, l.oval
-                            FROM (SELECT grp, approx_percentile(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END, 4) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                            ORDER BY o.grp, l.qty
-                            """,
-                            """
-                            grp\tval\tqty\toval
-                            1\t[50.00146484375,90.00341796875]\t50\t[50.00146484375,90.00341796875]
-                            1\t[50.00146484375,90.00341796875]\t200\t[50.00146484375,90.00341796875]
-                            2\t[500.01171875,900.02734375]\t100\t[500.01171875,900.02734375]
-                            3\t[10.0,10.0]\tnull\tnull
-                            """
-                    },
-                    {
-                            """
-                            SELECT o.grp, o.val, l.qty, l.oval
-                            FROM (
-                                SELECT grp, sum(CASE WHEN v_long >= (SELECT max(v) FROM params WHERE test_latched_counter()) THEN v_long ELSE 0 END) AS val
-                                FROM orders
-                                GROUP BY grp
-                            ) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                            ORDER BY o.grp, l.qty
-                            """,
-                            """
-                            grp\tval\tqty\toval
-                            1\t450\t50\t450
-                            1\t450\t200\t450
-                            2\t5500\t100\t5500
-                            3\t0\tnull\tnull
-                            """
-                    }
-            };
-            for (String[] tc : subQueryCases) {
-                assertQuery(tc[0]).noLeakCheck().assertsPlanContaining("(Shared)");
-                try (RecordCursorFactory factory = select(tc[0])) {
+            // (donated to shared clones via initShared / skipped for unused aggregate args).
+            record SubQueryCase(String sql, String expected) {
+            }
+            final ObjList<SubQueryCase> subQueryCases = new ObjList<>();
+            subQueryCases.add(new SubQueryCase(
+                    """
+                    SELECT o.grp, o.val, l.qty, l.oval
+                    FROM (SELECT grp, percentile_disc(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """,
+                    """
+                    grp\tval\tqty\toval
+                    1\t90\t50\t90
+                    1\t90\t200\t90
+                    2\t900\t100\t900
+                    3\t10\tnull\tnull
+                    """
+            ));
+            subQueryCases.add(new SubQueryCase(
+                    """
+                    SELECT o.grp, o.val, l.qty, l.oval
+                    FROM (SELECT grp, percentile_disc(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """,
+                    """
+                    grp\tval\tqty\toval
+                    1\t90.0\t50\t90.0
+                    1\t90.0\t200\t90.0
+                    2\t900.0\t100\t900.0
+                    3\t10.0\tnull\tnull
+                    """
+            ));
+            subQueryCases.add(new SubQueryCase(
+                    """
+                    SELECT o.grp, o.val, l.qty, l.oval
+                    FROM (SELECT grp, percentile_cont(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """,
+                    """
+                    grp\tval\tqty\toval
+                    1\t91.0\t50\t91.0
+                    1\t91.0\t200\t91.0
+                    2\t910.0\t100\t910.0
+                    3\t10.0\tnull\tnull
+                    """
+            ));
+            subQueryCases.add(new SubQueryCase(
+                    """
+                    SELECT o.grp, o.val, l.qty, l.oval
+                    FROM (SELECT grp, percentile_disc(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """,
+                    """
+                    grp\tval\tqty\toval
+                    1\t[50.0,90.0]\t50\t[50.0,90.0]
+                    1\t[50.0,90.0]\t200\t[50.0,90.0]
+                    2\t[500.0,900.0]\t100\t[500.0,900.0]
+                    3\t[10.0,10.0]\tnull\tnull
+                    """
+            ));
+            subQueryCases.add(new SubQueryCase(
+                    """
+                    SELECT o.grp, o.val, l.qty, l.oval
+                    FROM (SELECT grp, percentile_cont(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """,
+                    """
+                    grp\tval\tqty\toval
+                    1\t[55.0,91.0]\t50\t[55.0,91.0]
+                    1\t[55.0,91.0]\t200\t[55.0,91.0]
+                    2\t[550.0,910.0]\t100\t[550.0,910.0]
+                    3\t[10.0,10.0]\tnull\tnull
+                    """
+            ));
+            subQueryCases.add(new SubQueryCase(
+                    """
+                    SELECT o.grp, o.val, l.qty, l.oval
+                    FROM (SELECT grp, approx_percentile(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """,
+                    """
+                    grp\tval\tqty\toval
+                    1\t[51.0,91.0]\t50\t[51.0,91.0]
+                    1\t[51.0,91.0]\t200\t[51.0,91.0]
+                    2\t[511.0,927.0]\t100\t[511.0,927.0]
+                    3\t[10.0,10.0]\tnull\tnull
+                    """
+            ));
+            subQueryCases.add(new SubQueryCase(
+                    """
+                    SELECT o.grp, o.val, l.qty, l.oval
+                    FROM (SELECT grp, approx_percentile(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """,
+                    """
+                    grp\tval\tqty\toval
+                    1\t[51.5,91.5]\t50\t[51.5,91.5]
+                    1\t[51.5,91.5]\t200\t[51.5,91.5]
+                    2\t[508.0,924.0]\t100\t[508.0,924.0]
+                    3\t[10.0,10.0]\tnull\tnull
+                    """
+            ));
+            subQueryCases.add(new SubQueryCase(
+                    """
+                    SELECT o.grp, o.val, l.qty, l.oval
+                    FROM (SELECT grp, approx_percentile(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END, 4) AS val FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """,
+                    """
+                    grp\tval\tqty\toval
+                    1\t[50.0,90.0]\t50\t[50.0,90.0]
+                    1\t[50.0,90.0]\t200\t[50.0,90.0]
+                    2\t[500.0,900.0]\t100\t[500.0,900.0]
+                    3\t[10.0,10.0]\tnull\tnull
+                    """
+            ));
+            subQueryCases.add(new SubQueryCase(
+                    """
+                    SELECT o.grp, o.val, l.qty, l.oval
+                    FROM (SELECT grp, approx_percentile(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END, 4) AS val FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """,
+                    """
+                    grp\tval\tqty\toval
+                    1\t[50.00146484375,90.00341796875]\t50\t[50.00146484375,90.00341796875]
+                    1\t[50.00146484375,90.00341796875]\t200\t[50.00146484375,90.00341796875]
+                    2\t[500.01171875,900.02734375]\t100\t[500.01171875,900.02734375]
+                    3\t[10.0,10.0]\tnull\tnull
+                    """
+            ));
+            subQueryCases.add(new SubQueryCase(
+                    """
+                    SELECT o.grp, o.val, l.qty, l.oval
+                    FROM (
+                        SELECT grp, sum(CASE WHEN v_long >= (SELECT max(v) FROM params WHERE test_latched_counter()) THEN v_long ELSE 0 END) AS val
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """,
+                    """
+                    grp\tval\tqty\toval
+                    1\t450\t50\t450
+                    1\t450\t200\t450
+                    2\t5500\t100\t5500
+                    3\t0\tnull\tnull
+                    """
+            ));
+            for (int i = 0, n = subQueryCases.size(); i < n; i++) {
+                final SubQueryCase tc = subQueryCases.getQuick(i);
+                assertQuery(tc.sql()).noLeakCheck().assertsPlanContaining("(Shared)");
+                try (RecordCursorFactory factory = select(tc.sql())) {
                     TestLatchedCounterFunctionFactory.reset(null);
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        assertCursor(tc[1], cursor, factory.getMetadata(), true);
+                        assertCursor(tc.expected(), cursor, factory.getMetadata(), true);
                     }
-                    Assert.assertEquals("scalar sub-query must execute once: " + tc[0], 1, TestLatchedCounterFunctionFactory.getCount());
+                    Assert.assertEquals("scalar sub-query must execute once: " + tc.sql(), 1, TestLatchedCounterFunctionFactory.getCount());
                     new QueryAssertion(engine, factory)
                             .withContext(sqlExecutionContext)
-                            .returns(tc[1]);
+                            .returns(tc.expected());
                 }
             }
 
@@ -3159,6 +3754,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (SELECT f.qty, o.fs AS ofs, o.ms AS oms FROM fills f WHERE f.order_id = o.grp) l
                     ORDER BY o.grp, l.qty
                     """;
+            assertQuery(staticSql).noLeakCheck().assertsPlanContaining("(Shared)");
+            assertQuery(dynamicSql).noLeakCheck().assertsPlanContaining("(Shared)");
             try (RecordCursorFactory staticFactory = select(staticSql);
                  RecordCursorFactory dynamicFactory = select(dynamicSql)) {
                 final String expected1 = """
@@ -3189,6 +3786,64 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                         """;
                 new QueryAssertion(engine, staticFactory).withContext(sqlExecutionContext).returns(expected3);
                 new QueryAssertion(engine, dynamicFactory).withContext(sqlExecutionContext).returns(expected3);
+            }
+
+            // Direct static view identity and flyweight-isolation check across same reader vs new reader after truncate.
+            try (RecordCursorFactory baseFactory = select("orders")) {
+                try (RecordCursor cursor1 = baseFactory.getCursor(sqlExecutionContext);
+                     FirstSymbolGroupByFunction firstPrimary = new FirstSymbolGroupByFunction(new SymbolColumn(1, true));
+                     FirstSymbolGroupByFunction firstShared = new FirstSymbolGroupByFunction(new SymbolColumn(1, true));
+                     FirstSymbolGroupByFunction firstShared2 = new FirstSymbolGroupByFunction(new SymbolColumn(1, true));
+                     ModeSymbolGroupByFunction modePrimary = new ModeSymbolGroupByFunction(configuration, new SymbolColumn(1, true));
+                     ModeSymbolGroupByFunction modeShared = new ModeSymbolGroupByFunction(configuration, new SymbolColumn(1, true))) {
+                    firstShared.initSharedFrom(firstPrimary);
+                    firstShared2.initSharedFrom(firstPrimary);
+                    modeShared.initSharedFrom(modePrimary);
+                    firstPrimary.init(cursor1, sqlExecutionContext);
+                    modePrimary.init(cursor1, sqlExecutionContext);
+                    firstShared.initShared(firstPrimary, cursor1, sqlExecutionContext);
+                    firstShared2.initShared(firstPrimary, cursor1, sqlExecutionContext);
+                    modeShared.initShared(modePrimary, cursor1, sqlExecutionContext);
+
+                    final SymbolTable firstView1 = firstShared.getOwnSymbolTable();
+                    final SymbolTable modeView1 = modeShared.getOwnSymbolTable();
+                    Assert.assertTrue(SymbolMapReaderImpl.isViewOfSameReader(firstView1, firstPrimary.getStaticSymbolTable()));
+                    Assert.assertTrue(SymbolMapReaderImpl.isViewOfSameReader(modeView1, modePrimary.getStaticSymbolTable()));
+
+                    // Independent views prevent flyweight clobbering in BOTH FirstSymbol and ModeSymbol
+                    // (reverting view allocation in either class alone overwrites the first flyweight).
+                    final CharSequence firstSharedVal1 = firstShared.valueOf(0);
+                    final CharSequence firstSharedVal2 = firstShared2.valueOf(1);
+                    Assert.assertEquals("NVDA", firstSharedVal1.toString());
+                    Assert.assertEquals("AMD", firstSharedVal2.toString());
+                    final CharSequence modePrimaryVal = modePrimary.valueOf(0);
+                    final CharSequence modeSharedVal = modeShared.valueOf(1);
+                    Assert.assertEquals("NVDA", modePrimaryVal.toString());
+                    Assert.assertEquals("AMD", modeSharedVal.toString());
+
+                    // Re-init against the same reader reuses the exact view instance.
+                    firstShared.initShared(firstPrimary, cursor1, sqlExecutionContext);
+                    modeShared.initShared(modePrimary, cursor1, sqlExecutionContext);
+                    Assert.assertSame(firstView1, firstShared.getOwnSymbolTable());
+                    Assert.assertSame(modeView1, modeShared.getOwnSymbolTable());
+                    cursor1.close();
+
+                    // Truncate + release readers replaces the reader, forcing fresh views.
+                    execute("TRUNCATE TABLE orders");
+                    engine.releaseAllReaders();
+                    execute("INSERT INTO orders VALUES (1, 'INTC', 'INTC', '2024-01-03T00:00:01.000000Z')");
+                    try (RecordCursor cursor2 = baseFactory.getCursor(sqlExecutionContext)) {
+                        firstPrimary.init(cursor2, sqlExecutionContext);
+                        modePrimary.init(cursor2, sqlExecutionContext);
+                        firstShared.initShared(firstPrimary, cursor2, sqlExecutionContext);
+                        firstShared2.initShared(firstPrimary, cursor2, sqlExecutionContext);
+                        modeShared.initShared(modePrimary, cursor2, sqlExecutionContext);
+                        Assert.assertNotSame(firstView1, firstShared.getOwnSymbolTable());
+                        Assert.assertNotSame(modeView1, modeShared.getOwnSymbolTable());
+                        Assert.assertEquals("INTC", firstShared.valueOf(0).toString());
+                        Assert.assertEquals("INTC", modeShared.valueOf(0).toString());
+                    }
+                }
             }
         });
     }
@@ -3236,7 +3891,48 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             3\tnull\t\t\t\t\t
                             """);
 
-            // Positional ORDER BY 1 and ORDER BY 2 over keyed GROUP BY with SYMBOL aggregates
+            // Matched LATERAL row with NULL shared SYMBOL aggregates (first_not_null/last_not_null/mode on all-NULL group)
+            // and empty-table non-keyed shared SYMBOL aggregates.
+            assertQuery("""
+                    SELECT o.grp, l.qty, l.ofnn, l.olnn, l.omsn
+                    FROM (
+                        SELECT grp,
+                               first_not_null(sym_null) AS fnn,
+                               last_not_null(sym_null) AS lnn,
+                               mode(sym_null) AS msn
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    JOIN LATERAL (
+                        SELECT f.qty, o.fnn AS ofnn, o.lnn AS olnn, o.msn AS omsn
+                        FROM fills f
+                        WHERE f.order_id = 1 OR (o.grp = 3 AND f.qty = 50)
+                    ) l
+                    WHERE o.grp = 3
+                    ORDER BY l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .expectSize()
+                    .returns("""
+                            grp\tqty\tofnn\tolnn\tomsn
+                            3\t50\t\t\t
+                            3\t200\t\t\t
+                            """);
+            assertQuery("""
+                    SELECT o.fs, o.ms, l.qty, l.ofs, l.oms
+                    FROM (SELECT first(sym) AS fs, mode(sym) AS ms FROM orders WHERE grp = 999) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.fs AS ofs, o.ms AS oms FROM fills f WHERE f.qty = 50) l
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            fs\tms\tqty\tofs\toms
+                            \t\t50\t\t
+                            """);
+
+            // Positional ORDER BY 3 and ORDER BY 1 over keyed GROUP BY with SYMBOL aggregates
             assertQuery("""
                     SELECT o.grp, l.ofs, l.oms, l.qty
                     FROM (SELECT grp, first(sym) AS fs, mode(sym) AS ms FROM orders GROUP BY grp) o
@@ -3256,37 +3952,68 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             1\tAAPL_f\tMSFT_m\t200
                             2\tMSFT_f\tAAPL_m\t100
                             """);
-
-            // Two sibling LEFT JOIN LATERAL consumers sharing one keyed GROUP BY CTE, exercising
-            // independent views and A/B flyweights (nullif / equality across primary and shared).
             assertQuery("""
-                    WITH o AS (
-                        SELECT grp, first(sym) AS fs, mode(sym) AS ms FROM orders GROUP BY grp
-                    )
-                    SELECT o.grp, o.fs, l1.qty, l1.ofs, l2.oms,
-                           nullif(l1.ofs, l2.oms) AS diff_sym,
-                           l1.inner_eq_fm,
-                           l1.inner_eq_mf
-                    FROM o
-                    LEFT JOIN LATERAL (
-                        SELECT f.qty, o.fs AS ofs, o.ms::STRING = o.fs::STRING AS inner_eq_mf, o.fs::STRING = o.ms::STRING AS inner_eq_fm
-                        FROM fills f WHERE f.order_id = o.grp
-                    ) l1
-                    LEFT JOIN LATERAL (
-                        SELECT f.qty, o.ms AS oms FROM fills f WHERE f.order_id = o.grp
-                    ) l2
-                    ORDER BY o.grp, l1.qty, l2.oms
+                    SELECT o.grp, l.ofs, l.oms, l.qty
+                    FROM (SELECT grp, first(sym) AS fs, mode(sym) AS ms FROM orders GROUP BY grp) o
+                    JOIN LATERAL (
+                        SELECT concat(o.fs, '_f') AS ofs, concat(o.ms, '_m') AS oms, f.qty
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                        ORDER BY 1, 3
+                    ) l
+                    ORDER BY o.grp, l.qty
                     """)
                     .noLeakCheck()
                     .withPlanContaining("(Shared)")
                     .returns("""
-                            grp\tfs\tqty\tofs\toms\tdiff_sym\tinner_eq_fm\tinner_eq_mf
-                            1\tAAPL\t50\tAAPL\tMSFT\tAAPL\tfalse\tfalse
-                            1\tAAPL\t50\tAAPL\tMSFT\tAAPL\tfalse\tfalse
-                            1\tAAPL\t200\tAAPL\tMSFT\tAAPL\tfalse\tfalse
-                            1\tAAPL\t200\tAAPL\tMSFT\tAAPL\tfalse\tfalse
-                            2\tMSFT\t100\tMSFT\tAAPL\tMSFT\tfalse\tfalse
-                            3\tNVDA\tnull\t\t\t\tfalse\tfalse
+                            grp\tofs\toms\tqty
+                            1\tAAPL_f\tMSFT_m\t50
+                            1\tAAPL_f\tMSFT_m\t200
+                            2\tMSFT_f\tAAPL_m\t100
+                            """);
+
+            // Two sibling LEFT JOIN LATERAL consumers sharing one keyed GROUP BY CTE across
+            // first/last and mode aggregates (including nullif across sibling shared views).
+            assertQuery("""
+                    WITH o AS (
+                        SELECT grp,
+                               first(sym) AS fs,
+                               last(sym) AS ls,
+                               mode(sym) AS ms1,
+                               mode(sym_null) AS ms2
+                        FROM orders
+                        GROUP BY grp
+                    )
+                    SELECT o.grp, o.fs, l1.qty,
+                           nullif(l1.ofs, l2.ols) AS diff_fl,
+                           nullif(l1.oms1, l2.oms2) AS diff_mm,
+                           l1.inner_eq_fl,
+                           l1.inner_eq_mm
+                    FROM o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty,
+                               o.fs AS ofs,
+                               o.ms1 AS oms1,
+                               o.fs::STRING = o.ls::STRING AS inner_eq_fl,
+                               o.ms1::STRING = o.ms2::STRING AS inner_eq_mm
+                        FROM fills f WHERE f.order_id = o.grp
+                    ) l1
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.ls AS ols, o.ms2 AS oms2
+                        FROM fills f WHERE f.order_id = o.grp
+                    ) l2
+                    ORDER BY o.grp, l1.qty, l2.ols
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            grp\tfs\tqty\tdiff_fl\tdiff_mm\tinner_eq_fl\tinner_eq_mm
+                            1\tAAPL\t50\tAAPL\t\tfalse\ttrue
+                            1\tAAPL\t50\tAAPL\t\tfalse\ttrue
+                            1\tAAPL\t200\tAAPL\t\tfalse\ttrue
+                            1\tAAPL\t200\tAAPL\t\tfalse\ttrue
+                            2\tMSFT\t100\tMSFT\t\tfalse\ttrue
+                            3\tNVDA\tnull\t\t\tfalse\tfalse
                             """);
 
             // Non-equality lateral filter referencing outer SYMBOL aggregates
@@ -3597,5 +4324,60 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
         execute("INSERT INTO orders VALUES (1, 'AAPL', '2024-01-01T00:00:01Z'), (2, 'MSFT', '2024-01-01T00:00:02Z'), (3, 'AAPL', '2024-01-01T00:00:03Z')");
         execute("INSERT INTO fills VALUES (1, 100, '2024-01-01T00:00:04Z'), (1, 50, '2024-01-01T00:00:05Z'), (3, 10, '2024-01-01T00:00:06Z')");
         execute("INSERT INTO quotes VALUES ('AAPL', 10.0, '2024-01-01T00:00:01Z'), ('MSFT', 20.0, '2024-01-01T00:00:02Z'), ('IBM', 30.0, '2024-01-01T00:00:03Z')");
+    }
+
+    private interface CloseableSymbolTable extends SymbolTable, Closeable {
+        @Override
+        void close();
+    }
+
+    private static final class MismatchedUnaryProbe extends DoubleFunction implements UnaryFunction {
+        private final Function arg;
+
+        private MismatchedUnaryProbe(Function arg) {
+            this.arg = arg;
+        }
+
+        @Override
+        public Function getArg() {
+            return arg;
+        }
+
+        @Override
+        public double getDouble(Record rec) {
+            return 0.0;
+        }
+    }
+
+    private static abstract class ProbeGroupByFunction extends DoubleFunction implements GroupByFunction {
+        @Override
+        public void computeFirst(MapValue mapValue, Record record, long rowId) {
+        }
+
+        @Override
+        public void computeNext(MapValue mapValue, Record record, long rowId) {
+        }
+
+        @Override
+        public double getDouble(Record rec) {
+            return 0.0;
+        }
+
+        @Override
+        public int getValueIndex() {
+            return 0;
+        }
+
+        @Override
+        public void initValueIndex(int valueIndex) {
+        }
+
+        @Override
+        public void initValueTypes(ArrayColumnTypes columnTypes) {
+        }
+
+        @Override
+        public void setNull(MapValue mapValue) {
+        }
     }
 }

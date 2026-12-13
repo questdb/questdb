@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.ShardedMapCursor;
 import io.questdb.cairo.sql.Function;
@@ -63,12 +64,14 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
 
     @Override
     public void close() {
-        mapCursor = Misc.free(mapCursor);
-        for (int i = 0, n = recordFunctions.size(); i < n; i++) {
-            recordFunctions.getQuick(i).cursorClosed();
+        Throwable cleanupFailure = Misc.freeBestEffort(null, mapCursor);
+        mapCursor = null;
+        try {
+            cleanupFailure = GroupByUtils.closeSharedFunctions(cleanupFailure, recordFunctions);
+        } finally {
+            ownerHolder.release();
         }
-        Misc.clearObjList(recordFunctions);
-        ownerHolder.release();
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     @Override

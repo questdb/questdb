@@ -116,6 +116,11 @@ public class MultiApproxPercentileLongPackedGroupByFunction extends ArrayFunctio
     }
 
     @Override
+    public void cursorClosedShared() {
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public Function getArg() {
         return exprFunc;
     }
@@ -176,6 +181,16 @@ public class MultiApproxPercentileLongPackedGroupByFunction extends ArrayFunctio
     }
 
     @Override
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        ((MultiApproxPercentileLongPackedGroupByFunction) primary).percentileFunc.offerStateTo(percentileFunc);
+        percentileFunc.init(symbolTableSource, executionContext);
+    }
+
+    @Override
     public void initSharedFrom(GroupByFunction primary) {
         this.valueIndex = primary.getValueIndex();
         this.histograms = ((MultiApproxPercentileLongPackedGroupByFunction) primary).histograms;
@@ -201,14 +216,6 @@ public class MultiApproxPercentileLongPackedGroupByFunction extends ArrayFunctio
     @Override
     public boolean isThreadSafe() {
         return false;
-    }
-
-    @Override
-    public void offerStateTo(Function that) {
-        if (that instanceof MultiApproxPercentileLongPackedGroupByFunction other) {
-            exprFunc.offerStateTo(other.exprFunc);
-            percentileFunc.offerStateTo(other.percentileFunc);
-        }
     }
 
     @Override

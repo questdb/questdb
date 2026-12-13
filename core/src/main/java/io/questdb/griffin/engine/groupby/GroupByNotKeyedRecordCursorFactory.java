@@ -289,11 +289,13 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public void close() {
-            for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
-                groupByFunctions.getQuick(i).cursorClosed();
+            Throwable cleanupFailure;
+            try {
+                cleanupFailure = GroupByUtils.closeSharedFunctions(null, groupByFunctions);
+            } finally {
+                ownerHolder.release();
             }
-            Misc.clearObjList(groupByFunctions);
-            ownerHolder.release();
+            CairoException.rethrowCleanupFailure(cleanupFailure);
         }
 
         @Override
