@@ -1291,7 +1291,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             target.sync();
             success = true;
         } catch (Throwable th) {
-            isSkipTrimOnFailure = CairoException.isDataSyncFailure(th);
+            isSkipTrimOnFailure = tableWriter.getEngine().isDataSyncFailureFatal(th);
             throw th;
         } finally {
             if (cacheEntry != null) {
