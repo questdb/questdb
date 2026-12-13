@@ -114,7 +114,6 @@ public interface FrameColumn extends Closeable {
      * @param isTrimUnused first give back what the plan reserved and did not write, as {@link #setTrimOnClose}
      *                     would on close; only while the sizes still describe the files, right after the commit
      *                     that ran the plan
-     * @return true when no trim was needed or every file trim succeeded; false when any file trim was refused
      */
     default void resetReservation(boolean isTrimUnused) {
     }
