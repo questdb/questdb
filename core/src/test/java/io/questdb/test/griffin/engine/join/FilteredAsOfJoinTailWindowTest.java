@@ -381,6 +381,178 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEmptyGapBeforePassNoMatchInBackwardSearch() throws Exception {
+        assertMemoryLeak(() -> {
+            // Regression test: Phase 1 records emptyGap=((0,0),(1,2)) while dropping m2 via a post-join
+            // filter/INNER JOIN/UNNEST. Phase 2 replays m1 (setting passNoMatch=(1,1)), skips m2, and
+            // replays m3 which steps back from (2,0) into (1,1) inside emptyGap. searchBackwardsFrom()
+            // must stop on emptyAfter < passNoMatch instead of jumping backward below passNoMatchFrameIndex.
+            execute("CREATE TABLE s (id INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO s VALUES
+                      (0, 0, '2021-01-01T00:00:00.000000Z'),
+                      (1, 0, '2021-01-02T07:00:00.000000Z'),
+                      (2, 0, '2021-01-02T08:00:00.000000Z'),
+                      (3, 0, '2021-01-02T09:00:00.000000Z'),
+                      (4, 0, '2021-01-03T01:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE m (id INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO m VALUES
+                      (1, ARRAY[1.0],          '2021-01-02T07:30:00.000000Z'),
+                      (2, ARRAY[]::DOUBLE[],   '2021-01-02T08:30:00.000000Z'),
+                      (3, ARRAY[3.0],          '2021-01-03T01:30:00.000000Z')
+                    """);
+            execute("CREATE TABLE t (id INT)");
+            execute("INSERT INTO t VALUES (1), (3)");
+
+            final String expectedNullRows = """
+                    id\tid1\tv
+                    1\tnull\tnull
+                    3\tnull\tnull
+                    """;
+
+            // 1. Cross-table post-join WHERE (BYPASS WAL).
+            assertQuery(
+                    "SELECT m.id, s.id, s.v FROM m ASOF JOIN (SELECT * FROM s WHERE v = 999) s TOLERANCE 17h "
+                            + "WHERE coalesce(s.v, m.id) != 2 LIMIT -2"
+            )
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Filtered AsOf Join Fast")
+                    .withPlanContaining("tail-window: true")
+                    .returns(expectedNullRows);
+
+            // 2. INNER JOIN above ASOF JOIN (BYPASS WAL).
+            assertQuery(
+                    "SELECT m.id, s.id, s.v FROM m ASOF JOIN (SELECT * FROM s WHERE v = 999) s TOLERANCE 17h "
+                            + "JOIN t ON m.id = t.id LIMIT -2"
+            )
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Filtered AsOf Join Fast")
+                    .withPlanContaining("tail-window: true")
+                    .returns(expectedNullRows);
+
+            // 3. UNNEST dropping middle row m2 (BYPASS WAL).
+            assertQuery(
+                    "SELECT m.id, s.id, s.v FROM m ASOF JOIN (SELECT * FROM s WHERE v = 999) s TOLERANCE 17h "
+                            + "CROSS JOIN UNNEST(m.arr) u(x) LIMIT -2"
+            )
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Filtered AsOf Join Fast")
+                    .withPlanContaining("tail-window: true")
+                    .returns(expectedNullRows);
+
+            // 4. WAL tables.
+            execute("CREATE TABLE s_wal (id INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO s_wal VALUES
+                      (0, 0, '2021-01-01T00:00:00.000000Z'),
+                      (1, 0, '2021-01-02T07:00:00.000000Z'),
+                      (2, 0, '2021-01-02T08:00:00.000000Z'),
+                      (3, 0, '2021-01-02T09:00:00.000000Z'),
+                      (4, 0, '2021-01-03T01:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE m_wal (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO m_wal VALUES
+                      (1, '2021-01-02T07:30:00.000000Z'),
+                      (2, '2021-01-02T08:30:00.000000Z'),
+                      (3, '2021-01-03T01:30:00.000000Z')
+                    """);
+            drainWalQueue();
+            assertTailWindowMatchesOracle(
+                    "SELECT m.id, s.id, s.v FROM m_wal m ASOF JOIN (SELECT * FROM s_wal WHERE v = 999) s TOLERANCE 17h "
+                            + "WHERE coalesce(s.v, m.id) != 2 LIMIT -2"
+            );
+
+            // 5. Parquet slave with unprunable filter expression.
+            execute("CREATE TABLE s_pq (id INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO s_pq VALUES
+                      (0, 0, '2021-01-01T00:00:00.000000Z'),
+                      (1, 0, '2021-01-02T07:00:00.000000Z'),
+                      (2, 0, '2021-01-02T08:00:00.000000Z'),
+                      (3, 0, '2021-01-02T09:00:00.000000Z'),
+                      (4, 0, '2021-01-03T01:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE s_pq CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            assertTailWindowMatchesOracle(
+                    "SELECT m.id, s.id, s.v FROM m ASOF JOIN (SELECT * FROM s_pq WHERE (v + 0) = 999) s TOLERANCE 17h "
+                            + "JOIN t ON m.id = t.id LIMIT -2"
+            );
+
+            // 6. TOLERANCE > partition duration (25h > 1 day) on contiguous daily partitions.
+            execute("CREATE TABLE s_gt (id INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO s_gt VALUES
+                      (0, 0, '2021-01-01T00:00:00.000000Z'),
+                      (1, 0, '2021-01-02T07:00:00.000000Z'),
+                      (2, 0, '2021-01-02T08:00:00.000000Z'),
+                      (3, 0, '2021-01-02T09:00:00.000000Z'),
+                      (4, 0, '2021-01-03T09:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE m_gt (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO m_gt VALUES
+                      (1, '2021-01-02T07:30:00.000000Z'),
+                      (2, '2021-01-02T08:30:00.000000Z'),
+                      (3, '2021-01-03T09:30:00.000000Z')
+                    """);
+            assertTailWindowMatchesOracle(
+                    "SELECT m.id, s.id, s.v FROM m_gt m ASOF JOIN (SELECT * FROM s_gt WHERE v = 999) s TOLERANCE 25h "
+                            + "WHERE coalesce(s.v, m.id) != 2 LIMIT -2"
+            );
+
+            // 7. Same-frame (PARTITION BY NONE) slave where emptyAfter < passNoMatch inside searchBackwardsFrom().
+            execute("CREATE TABLE s_none (id INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY NONE");
+            execute("""
+                    INSERT INTO s_none VALUES
+                      (0, 0, '2021-01-01T00:00:00.000000Z'),
+                      (1, 0, '2021-01-02T07:00:00.000000Z'),
+                      (2, 0, '2021-01-02T08:00:00.000000Z'),
+                      (3, 0, '2021-01-02T09:00:00.000000Z'),
+                      (4, 0, '2021-01-03T01:00:00.000000Z')
+                    """);
+            assertTailWindowMatchesOracle(
+                    "SELECT m.id, s.id, s.v FROM m ASOF JOIN (SELECT * FROM s_none WHERE v = 999) s TOLERANCE 17h "
+                            + "JOIN t ON m.id = t.id LIMIT -2"
+            );
+
+            // 8. Control (false branch of guard): m1 matches (0,0) so passNoMatch stays (0,0) == emptyAfter;
+            //    m3 still takes the cross-frame emptyGap jump to (0,0) and checks tolerance/filter accurately.
+            execute("CREATE TABLE s_match (id INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO s_match VALUES
+                      (0, 999, '2021-01-01T15:00:00.000000Z'),
+                      (1, 0,   '2021-01-02T07:00:00.000000Z'),
+                      (2, 0,   '2021-01-02T08:00:00.000000Z'),
+                      (3, 0,   '2021-01-02T09:00:00.000000Z'),
+                      (4, 0,   '2021-01-03T01:00:00.000000Z')
+                    """);
+            assertQuery(
+                    "SELECT m.id, s.id, s.v FROM m ASOF JOIN (SELECT * FROM s_match WHERE v = 999) s TOLERANCE 17h "
+                            + "JOIN t ON m.id = t.id LIMIT -2"
+            )
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Filtered AsOf Join Fast")
+                    .withPlanContaining("tail-window: true")
+                    .returns("""
+                            id\tid1\tv
+                            1\t0\t999
+                            3\tnull\tnull
+                            """);
+        });
+    }
+
+    @Test
     public void testExecutionModesWalParquetSerialAndJit() throws Exception {
         assertMemoryLeak(() -> {
             final long sStep = (12L * DAY_MICROS) / 2_400L;

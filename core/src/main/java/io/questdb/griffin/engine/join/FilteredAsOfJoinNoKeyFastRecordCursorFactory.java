@@ -481,6 +481,12 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
                     assert emptyUntilFrameIndex >= 0
                             && isPosLess(filteredFrameIndex, filteredRowId, emptyUntilFrameIndex, emptyUntilRowId)
                             && isPosLess(emptyAfterFrameIndex, emptyAfterRowId, filteredFrameIndex, filteredRowId);
+                    if (isPosLess(emptyAfterFrameIndex, emptyAfterRowId, passNoMatchFrameIndex, passNoMatchRowId)) {
+                        record.hasSlave(false);
+                        setPassNoMatch(initialFilteredFrameIndex, initialFilteredRowId + 1);
+                        recordEmptyGap(emptyAfterFrameIndex, emptyAfterRowId, initialFilteredFrameIndex, initialFilteredRowId + 1);
+                        return true;
+                    }
                     if (filteredFrameIndex != emptyAfterFrameIndex) {
                         slaveTimeFrameCursor.jumpTo(emptyAfterFrameIndex);
                         slaveTimeFrameCursor.open();
