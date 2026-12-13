@@ -3726,6 +3726,48 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                 10\t200\t10
                                 """);
             }
+
+            // Shared array_agg(DOUBLE) and sparkline(D)/(Dddi) across cached re-executions
+            // (exercises AbstractArrayAggDoubleGroupByFunction.cursorClosedShared() and confirms
+            // sparkline constant-bound rendering stays intact across shared cursor closes).
+            final String arrayAggReexecSql = """
+                    SELECT o.grp, o.sp1, o.sp4, o.arr, l.qty, l.osp1, l.osp4, l.oarr
+                    FROM (
+                        SELECT grp,
+                               sparkline(v_double) AS sp1,
+                               sparkline(v_double, 0.0, 100.0, 2) AS sp4,
+                               array_agg(v_double) AS arr
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT f.qty, o.sp1 AS osp1, o.sp4 AS osp4, o.arr AS oarr
+                        FROM fills f
+                        WHERE f.order_id = o.grp
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """;
+            assertQuery(arrayAggReexecSql).noLeakCheck().assertsPlanContaining("(Shared)");
+            try (RecordCursorFactory factory = select(arrayAggReexecSql)) {
+                final String expected = """
+                        grp\tsp1\tsp4\tarr\tqty\tosp1\tosp4\toarr
+                        1\t▁▁▂▃▄▄▅▆▇█\t▃▆\t[10.0,20.0,30.0,40.0,50.0,60.0,70.0,80.0,90.0,100.0]\t50\t▁▁▂▃▄▄▅▆▇█\t▃▆\t[10.0,20.0,30.0,40.0,50.0,60.0,70.0,80.0,90.0,100.0]
+                        1\t▁▁▂▃▄▄▅▆▇█\t▃▆\t[10.0,20.0,30.0,40.0,50.0,60.0,70.0,80.0,90.0,100.0]\t200\t▁▁▂▃▄▄▅▆▇█\t▃▆\t[10.0,20.0,30.0,40.0,50.0,60.0,70.0,80.0,90.0,100.0]
+                        2\t▁▁▂▃▄▄▅▆▇█\t██\t[100.0,200.0,300.0,400.0,500.0,600.0,700.0,800.0,900.0,1000.0]\t100\t▁▁▂▃▄▄▅▆▇█\t██\t[100.0,200.0,300.0,400.0,500.0,600.0,700.0,800.0,900.0,1000.0]
+                        3\t█\t▁\t[10.0]\tnull\t\t\tnull
+                        """;
+                new QueryAssertion(engine, factory).withContext(sqlExecutionContext).returns(expected);
+                execute("INSERT INTO orders VALUES (3, 'NVDA', NULL, 'NVDA', 100, 100.0, '2024-01-01T00:02:02.000000Z')");
+                new QueryAssertion(engine, factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("""
+                                grp\tsp1\tsp4\tarr\tqty\tosp1\tosp4\toarr
+                                1\t▁▁▂▃▄▄▅▆▇█\t▃▆\t[10.0,20.0,30.0,40.0,50.0,60.0,70.0,80.0,90.0,100.0]\t50\t▁▁▂▃▄▄▅▆▇█\t▃▆\t[10.0,20.0,30.0,40.0,50.0,60.0,70.0,80.0,90.0,100.0]
+                                1\t▁▁▂▃▄▄▅▆▇█\t▃▆\t[10.0,20.0,30.0,40.0,50.0,60.0,70.0,80.0,90.0,100.0]\t200\t▁▁▂▃▄▄▅▆▇█\t▃▆\t[10.0,20.0,30.0,40.0,50.0,60.0,70.0,80.0,90.0,100.0]
+                                2\t▁▁▂▃▄▄▅▆▇█\t██\t[100.0,200.0,300.0,400.0,500.0,600.0,700.0,800.0,900.0,1000.0]\t100\t▁▁▂▃▄▄▅▆▇█\t██\t[100.0,200.0,300.0,400.0,500.0,600.0,700.0,800.0,900.0,1000.0]
+                                3\t▁█\t▁█\t[10.0,100.0]\tnull\t\t\tnull
+                                """);
+            }
         });
     }
 
