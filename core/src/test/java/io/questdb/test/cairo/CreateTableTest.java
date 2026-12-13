@@ -27,6 +27,7 @@ package io.questdb.test.cairo;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
@@ -34,6 +35,7 @@ import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TxReader;
+import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
@@ -59,7 +61,9 @@ import org.junit.Assume;
 import org.junit.Test;
 
 import java.io.File;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -475,6 +479,18 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateTableAsSelectWaitsForNonWalDropOfSameName() throws Exception {
+        assertCreateWaitsForNonWalDropOfSameName(
+                "CREATE TABLE t AS (SELECT 7 x, 'ctas'::SYMBOL s FROM long_sequence(1))",
+                """
+                        x\ts
+                        7\tctas
+                        1\tnew
+                        """
+        );
+    }
+
+    @Test
     public void testCreateTableAsSelectWithCastAndIndexOnTheSameColumn() throws Exception {
         execute("create table old(s string,l long, ts timestamp)");
         execute("create table new as (select * from old), cast(s as symbol), index(s)");
@@ -635,6 +651,11 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateTableFailsAsBusyWhileNonWalDropHoldsPools() throws Exception {
+        assertCreateFailsAsBusyWhileNonWalDropHoldsPools("CREATE TABLE t (x INT)", 13);
+    }
+
+    @Test
     public void testCreateTableFromLikeTableWithIndex() throws Exception {
         execute("create table tab (s symbol), index(s)");
         execute("create table x (like tab)");
@@ -789,6 +810,23 @@ public class CreateTableTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .expectSize()
                 .returns("s2\n");
+    }
+
+    @Test
+    public void testCreateTableIfNotExistsFailsAsBusyWhileNonWalDropHoldsPools() throws Exception {
+        // not a success without a table
+        assertCreateFailsAsBusyWhileNonWalDropHoldsPools("CREATE TABLE IF NOT EXISTS t (x INT)", 27);
+    }
+
+    @Test
+    public void testCreateTableIfNotExistsWaitsForNonWalDropOfSameName() throws Exception {
+        assertCreateWaitsForNonWalDropOfSameName(
+                "CREATE TABLE IF NOT EXISTS t (x INT, s SYMBOL)",
+                """
+                        x\ts
+                        1\tnew
+                        """
+        );
     }
 
     @Test
@@ -989,6 +1027,17 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateTableLikeWaitsForNonWalDropOfSameName() throws Exception {
+        assertCreateWaitsForNonWalDropOfSameName(
+                "CREATE TABLE t (LIKE src)",
+                """
+                        x\ts
+                        1\tnew
+                        """
+        );
+    }
+
+    @Test
     public void testCreateTableNoSyncSkipsPerSymbolColumnMsync() throws Exception {
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         final AtomicInteger msyncs = new AtomicInteger();
@@ -1174,6 +1223,59 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateTableRacingCreateOfSameNameFailsAsExisting() throws Exception {
+        // a create in progress holds the name: the error says that the table exists, not that it is busy
+        assertMemoryLeak(() -> {
+            final long firstThreadId = Thread.currentThread().threadId();
+            final AtomicBoolean isSecondCreateRun = new AtomicBoolean();
+            final AtomicReference<Throwable> secondCreateError = new AtomicReference<>();
+            final PoolListener previousListener = engine.getPoolListener();
+            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                if (previousListener != null) {
+                    previousListener.onEvent(factoryType, thread, tableToken, event, segment, position);
+                }
+                if (thread == firstThreadId
+                        && factoryType == PoolListener.SRC_TABLE_METADATA
+                        && event == PoolListener.EV_LOCK_SUCCESS
+                        && tableToken != null
+                        && "t".equals(tableToken.getTableName())
+                        && isSecondCreateRun.compareAndSet(false, true)) {
+                    // the first create holds the name while it locks the pools of the table directory
+                    final Thread second = new Thread(() -> {
+                        try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine)) {
+                            execute("CREATE TABLE t (y LONG)", context);
+                        } catch (Throwable th) {
+                            secondCreateError.set(th);
+                        } finally {
+                            Path.clearThreadLocals();
+                        }
+                    }, "second-create");
+                    second.start();
+                    try {
+                        second.join();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+            try {
+                execute("CREATE TABLE t (x INT)");
+            } finally {
+                engine.setPoolListener(previousListener);
+            }
+            assertTrue("the second create did not run", isSecondCreateRun.get());
+            final Throwable e = secondCreateError.get();
+            assertTrue("expected the name to be taken, got: " + e, e instanceof SqlException);
+            TestUtils.assertEquals("table already exists", ((SqlException) e).getFlyweightMessage());
+            assertEquals(13, ((SqlException) e).getPosition());
+            assertQuery("SELECT * FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("x\n");
+        });
+    }
+
+    @Test
     public void testCreateTableSyncMsyncsEverySymbolColumn() throws Exception {
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         final AtomicInteger msyncs = new AtomicInteger();
@@ -1191,6 +1293,17 @@ public class CreateTableTest extends AbstractCairoTest {
                 "CREATE TABLE tab (s SYMBOL INDEX TYPE FOOBAR, ts TIMESTAMP) TIMESTAMP(ts)",
                 38,
                 "unknown index type"
+        );
+    }
+
+    @Test
+    public void testCreateTableWaitsForNonWalDropOfSameName() throws Exception {
+        assertCreateWaitsForNonWalDropOfSameName(
+                "CREATE TABLE t (x INT, s SYMBOL)",
+                """
+                        x\ts
+                        1\tnew
+                        """
         );
     }
 
@@ -1725,6 +1838,80 @@ public class CreateTableTest extends AbstractCairoTest {
         return msyncs.get();
     }
 
+    /**
+     * Drops the non-WAL table t, and runs createSql on another thread at the moment the DROP has
+     * given the name back and still holds the pools of the table directory, which the next non-WAL
+     * table of the name reuses. The DROP releases the pools once the create met them busy or, with
+     * isDropHeldUntilCreateEnds, once the create ended. Counts the attempts of the create that met
+     * the busy pools, and returns the error of the create, or null.
+     */
+    private static Throwable createWhileNonWalDropHoldsPools(
+            String createSql,
+            boolean isDropHeldUntilCreateEnds,
+            AtomicInteger busyAttemptCount
+    ) throws Exception {
+        final TableToken droppedToken = engine.verifyTableName("t");
+        assertFalse(droppedToken.isWal());
+        final long dropThreadId = Thread.currentThread().threadId();
+        final CountDownLatch nameReleasedLatch = new CountDownLatch(1);
+        final CountDownLatch dropResumeLatch = new CountDownLatch(1);
+        final AtomicBoolean isDropPaused = new AtomicBoolean();
+        final AtomicBoolean isDropResumedInTime = new AtomicBoolean();
+        final AtomicReference<Throwable> createError = new AtomicReference<>();
+        final Thread creator = new Thread(() -> {
+            try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine)) {
+                assertTrue("the DROP did not give the name back", nameReleasedLatch.await(30, TimeUnit.SECONDS));
+                execute(createSql, context);
+            } catch (Throwable th) {
+                createError.set(th);
+            } finally {
+                dropResumeLatch.countDown();
+                Path.clearThreadLocals();
+            }
+        }, "creator");
+        final long creatorThreadId = creator.threadId();
+        final PoolListener previousListener = engine.getPoolListener();
+        engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+            if (previousListener != null) {
+                previousListener.onEvent(factoryType, thread, tableToken, event, segment, position);
+            }
+            if (tableToken == null || !droppedToken.getDirName().equals(tableToken.getDirName())) {
+                return;
+            }
+            if (thread == creatorThreadId && event == PoolListener.EV_LOCK_BUSY) {
+                busyAttemptCount.incrementAndGet();
+                if (!isDropHeldUntilCreateEnds) {
+                    dropResumeLatch.countDown();
+                }
+            } else if (thread == dropThreadId
+                    && factoryType == PoolListener.SRC_READER
+                    && event == PoolListener.EV_UNLOCKED
+                    && engine.getTableTokenIfExists("t") == null
+                    && isDropPaused.compareAndSet(false, true)) {
+                // The DROP releases the reader pool first and the table metadata pool, which a
+                // create locks first, last: pause it in between.
+                nameReleasedLatch.countDown();
+                try {
+                    isDropResumedInTime.set(dropResumeLatch.await(30, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        creator.start();
+        try {
+            execute("DROP TABLE t");
+        } finally {
+            engine.setPoolListener(previousListener);
+            // the create must not wait for a DROP that failed before it gave the name back
+            nameReleasedLatch.countDown();
+            creator.join();
+        }
+        assertTrue("the DROP did not pause after it gave the name back", isDropPaused.get());
+        assertTrue("the create neither met the busy pools nor ended", isDropResumedInTime.get());
+        return createError.get();
+    }
+
     private static int getTablesInRegistrySize() {
         ObjHashSet<TableToken> bucket = new ObjHashSet<>();
         engine.getTableTokens(bucket, true);
@@ -1775,6 +1962,58 @@ public class CreateTableTest extends AbstractCairoTest {
                     }
                 }
             }
+        });
+    }
+
+    // While a non-WAL DROP of the same name holds the pools of the table directory, the create tries
+    // again for the spin lock timeout at most, sleeping between attempts, then fails as busy at the
+    // name of the table, which it gives back.
+    private void assertCreateFailsAsBusyWhileNonWalDropHoldsPools(String createSql, int tableNamePosition) throws Exception {
+        // the create gives up after 100 ms instead of the 5 s of the test configuration
+        spinLockTimeout = 100;
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT)");
+            final AtomicInteger busyAttemptCount = new AtomicInteger();
+            final Throwable createError = createWhileNonWalDropHoldsPools(createSql, true, busyAttemptCount);
+            assertTrue("expected a busy error, got: " + createError, createError instanceof EntryUnavailableException);
+            final CairoException e = (CairoException) createError;
+            TestUtils.assertEquals("table busy [reason=busyTableReaderMetaPool]", e.getFlyweightMessage());
+            assertEquals(tableNamePosition, e.getPosition());
+            // Each failed attempt logs an error, so the create sleeps between attempts, 1 ms first and
+            // twice as long each time up to 32 ms: about 9 attempts in 100 ms, where a spin makes thousands.
+            final int attemptCount = busyAttemptCount.get();
+            assertTrue("attempts: " + attemptCount, attemptCount > 1 && attemptCount <= 20);
+            assertNull(engine.getTableTokenIfExists("t"));
+
+            execute(createSql);
+            assertQuery("SELECT * FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("x\n");
+        });
+    }
+
+    // A create of a non-WAL table that races a non-WAL DROP of the same name waits for the DROP to
+    // release the pools of the table directory, then creates the table.
+    private void assertCreateWaitsForNonWalDropOfSameName(String createSql, String expectedRows) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src (x INT, s SYMBOL)");
+            execute("CREATE TABLE t (x INT, s SYMBOL)");
+            execute("INSERT INTO t VALUES (42, 'dropped')");
+            final AtomicInteger busyAttemptCount = new AtomicInteger();
+            final Throwable createError = createWhileNonWalDropHoldsPools(createSql, false, busyAttemptCount);
+            if (createError != null) {
+                throw new AssertionError("the create failed", createError);
+            }
+            assertTrue("the create did not meet the pools of the DROP", busyAttemptCount.get() > 0);
+            assertFalse(engine.verifyTableName("t").isWal());
+
+            // a new table, without the rows of the dropped one
+            execute("INSERT INTO t VALUES (1, 'new')");
+            assertQuery("SELECT * FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedRows);
         });
     }
 

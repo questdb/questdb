@@ -7179,7 +7179,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         }
                         createTableOp.updateOperationFutureTableToken(tableToken);
                     } catch (EntryUnavailableException e) {
-                        throw SqlException.$(createTableOp.getTableNamePosition(), "table already exists");
+                        //noinspection StringEquality
+                        if (e.getReason() == CairoEngine.REASON_TABLE_EXISTS) {
+                            throw SqlException.$(createTableOp.getTableNamePosition(), "table already exists");
+                        }
+                        // Other threads held the pools of the table directory for the spin lock timeout
+                        // that CairoEngine retried to lock them: no table has the name, and the error
+                        // reports the table busy, which the outer catch positions at its name.
+                        throw e;
                     } catch (CairoException e) {
                         if (e.isAuthorizationError() || e.isCancellation()) {
                             // No point printing stack trace for authorization or cancellation errors
