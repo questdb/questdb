@@ -84,6 +84,9 @@ public class AlterWalTableLineTcpReceiverTest extends AbstractLineTcpReceiverTes
 
     @Test
     public void testPendingDeltaSwitchDoesNotStallOtherTableOverIlpTcp() throws Exception {
+        // Keep the cached WalTableUpdateDetails alive well past the commit interval so the cached-writer
+        // deferral paths (LineTcpMeasurementScheduler:356+ and LineTcpConnectionContext:119/142/165) run.
+        commitIntervalDefault = 200;
         runInContext((_) -> {
             node1.setProperty(PropertyKey.CAIRO_WRITER_ALTER_MAX_WAIT_TIMEOUT, 5_000);
             execute("CREATE TABLE converting (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -93,10 +96,12 @@ public class AlterWalTableLineTcpReceiverTest extends AbstractLineTcpReceiverTes
 
             try (Socket cachedSocket = newSocket(); Socket freshSocket = newSocket()) {
                 // Warm one connection with a cached WalTableUpdateDetails before the switch starts.
+                // Commit interval (100 ms) commits the row while the 60 s idle timeout keeps the TUD cached.
                 sendToSocket(cachedSocket, "converting x=0i 1577836800000000000\n");
                 TestUtils.assertEventually(() -> Assert.assertTrue(
                         engine.getTableSequencerAPI().getTxnTracker(converting).getSeqTxn() >= 1
                 ));
+                Assert.assertEquals("cached WAL writer must remain open before switch starts", 1, engine.getBusyWalWriterCount());
 
                 final long switchTxn = engine.getTableSequencerAPI().beginDeltaTableSwitch(
                         converting,
@@ -108,7 +113,8 @@ public class AlterWalTableLineTcpReceiverTest extends AbstractLineTcpReceiverTes
                 // on this 1-worker ILP/TCP server. Neither may starve unrelated tables or hold the global lock.
                 sendToSocket(cachedSocket, "converting x=1i 1577836800000000000\n");
                 sendToSocket(freshSocket, "converting x=2i 1577836800000000000\n");
-                Os.sleep(50);
+                // Wait past commitInterval (100 ms) so commitWalTables() runs with the cached writer open.
+                Os.sleep(150);
 
                 final long start = System.nanoTime();
                 try (Socket otherSocket = newSocket()) {
@@ -125,7 +131,7 @@ public class AlterWalTableLineTcpReceiverTest extends AbstractLineTcpReceiverTes
 
             drainWalQueue();
             assertTable("x\tts\n7\t2020-01-01T00:00:00.000000Z\n", "other");
-        });
+        }, false, 60_000);
     }
 
     @Test

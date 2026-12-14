@@ -86,7 +86,7 @@ public class TableSequencerImpl implements TableSequencer {
     private long deltaReservedTxn;
     private boolean distressed = false;
     private volatile boolean isDeltaTableSwitchPending;
-    private long lastNonStructuralTxn;
+    private volatile long lastNonStructuralTxn;
     private TableToken tableToken;
 
     TableSequencerImpl(
@@ -158,7 +158,7 @@ public class TableSequencerImpl implements TableSequencer {
             // For a newly created table and an existing one alike.
             seqTxnTracker.setStructureVersion(metadata.getMetadataVersion());
             readDeltaTableSwitch();
-            lastNonStructuralTxn = tableTransactionLog.lastTxn();
+            lastNonStructuralTxn = tableTransactionLog.lastTxn() == 0 ? 0 : -1;
         } catch (CairoException ex) {
             closeLocked();
             if (ex.isTableDropped()) {
@@ -663,7 +663,7 @@ public class TableSequencerImpl implements TableSequencer {
             seqTxnTracker.setStructureVersion(metadata.getMetadataVersion());
             readDeltaTableSwitch();
             long lastTxn = tableTransactionLog.lastTxn();
-            lastNonStructuralTxn = lastTxn;
+            lastNonStructuralTxn = lastTxn == 0 ? 0 : -1;
             LOG.info()
                     .$("reloaded table sequencer [table=").$(tableToken)
                     .$(", lastTxn=").$(lastTxn)
@@ -1090,7 +1090,7 @@ public class TableSequencerImpl implements TableSequencer {
             return 0;
         }
         checkHardSuspended();
-        if (metadata.getMetadataVersion() != validatedMetadataVersion || lastNonStructuralTxn > validatedSeqTxn) {
+        if (metadata.getMetadataVersion() != validatedMetadataVersion || resolveLastNonStructuralTxn(validatedSeqTxn) > validatedSeqTxn) {
             return TableSequencerAPI.DELTA_SWITCH_SCHEMA_PENDING;
         }
         final long previousTxn = lastTxn();
@@ -1155,7 +1155,34 @@ public class TableSequencerImpl implements TableSequencer {
     }
 
     long getLastNonStructuralTxn() {
-        return lastNonStructuralTxn;
+        return resolveLastNonStructuralTxn(seqTxnTracker.getWriterTxn());
+    }
+
+    private long resolveLastNonStructuralTxn(long appliedFloor) {
+        final long cached = lastNonStructuralTxn;
+        if (cached >= 0) {
+            return cached;
+        }
+        final long startTxn = Math.max(0, appliedFloor);
+        long found = startTxn;
+        if (startTxn < tableTransactionLog.lastTxn()) {
+            try (TransactionLogCursor cursor = tableTransactionLog.getCursor(startTxn)) {
+                if (cursor.getVersion() == WalUtils.WAL_SEQUENCER_FORMAT_VERSION_V1) {
+                    // Legacy V1 logs do not record per-transaction row counts; treat the tail conservatively.
+                    found = tableTransactionLog.lastTxn();
+                } else {
+                    while (cursor.hasNext()) {
+                        if (cursor.getTxnRowCount() == 0) {
+                            found = cursor.getTxn();
+                        }
+                    }
+                }
+            }
+        }
+        if (appliedFloor <= 0 || found > startTxn) {
+            lastNonStructuralTxn = found;
+        }
+        return found;
     }
 
     long getPackStartTxn() {

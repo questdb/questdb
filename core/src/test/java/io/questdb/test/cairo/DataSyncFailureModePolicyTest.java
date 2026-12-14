@@ -271,7 +271,7 @@ public class DataSyncFailureModePolicyTest extends AbstractCairoTest {
                         + "RecoveryCoordinator.java, SequencerMetadata.java, SettingsStore.java, SqlCompilerImpl.java, "
                         + "TableConverter.java, TableSequencerAPI.java, TableSequencerImpl.java, TableSnapshotRestore.java, TableTransactionLog.java, "
                         + "TableTransactionLogV1.java, TableTransactionLogV2.java, TableUtils.java, TableWriter.java, TxWriter.java, ViewWalWriter.java, "
-                        + "WalEventAppender.java, WalEventWriter.java, WalPurgeJob.java, WalUtils.java, WalWriter.java, WalWriterBase.java]"
+                        + "WalEventWriter.java, WalPurgeJob.java, WalUtils.java, WalWriter.java, WalWriterBase.java]"
                         + (hasEnterpriseSources() ?
                         "+[ColdStorageTaskJob.java, DeltaEventLog.java, DeltaTransactionEvent.java, EntCairoEngine.java, "
                         + "EntPropServerConfiguration.java, PrimaryRoleState.java, StoragePolicyWriterCommand.java, "

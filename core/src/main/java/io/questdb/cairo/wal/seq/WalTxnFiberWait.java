@@ -83,7 +83,7 @@ public final class WalTxnFiberWait {
                 throw CairoException.tableDoesNotExist(token.getTableName());
             }
             if (tracker.isSuspended()) {
-                throw CairoException.nonCritical().put("Delta table switch is suspended [table=").put(token)
+                throw CairoException.tableModeTransition().put("Delta table switch is suspended [table=").put(token)
                         .put(", error=").put(tracker.getErrorMessage()).put(']');
             }
             throw EntryUnavailableException.instance("Delta table switch in progress");
@@ -201,12 +201,12 @@ public final class WalTxnFiberWait {
             throw CairoException.tableDoesNotExist(token.getTableName());
         }
         if (tracker.isSuspended()) {
-            throw CairoException.nonCritical().put("Delta table switch is suspended [table=").put(token)
+            throw CairoException.tableModeTransition().put("Delta table switch is suspended [table=").put(token)
                     .put(", error=").put(tracker.getErrorMessage()).put(']');
         }
         final long remainingNanos = deadline - System.nanoTime();
         if (remainingNanos <= 0) {
-            throw CairoException.nonCritical().put("timed out waiting for Delta table switch [table=").put(token).put(']');
+            throw CairoException.tableModeTransition().put("timed out waiting for Delta table switch [table=").put(token).put(']');
         }
         final long remainingMs = Math.max(1L, (remainingNanos + 999_999L) / 1_000_000L);
         if (!park(engine, tracker, switchTxn, remainingMs)) {

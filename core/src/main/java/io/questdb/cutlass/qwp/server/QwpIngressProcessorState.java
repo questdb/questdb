@@ -2619,7 +2619,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     // rejectCairoError(CairoException) with errorText for the exception's own message.
     private void rejectCairoError(CairoException e, CharSequence errorText) {
-        if (e.isReadOnlyAccessRefusal() && !isStaticReadOnlyInstance()) {
+        if ((e.isReadOnlyAccessRefusal() && !isStaticReadOnlyInstance()) || e.isTableModeTransition()) {
             roleChangeClosePending = true;
             reject(Status.NOT_ACCEPTING_WRITES, errorText, fd);
             return;

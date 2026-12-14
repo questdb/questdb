@@ -484,6 +484,11 @@ public class TableSequencerAPI implements QuietCloseable {
         return seqTxnTracker.initTxns(writerTxn, seqTxn, isSuspended(tableToken));
     }
 
+    @TestOnly
+    public boolean isClosed() {
+        return closed;
+    }
+
     // Writer close/tick can run under the sequencer write lock (e.g. RESUME WAL).
     public boolean isDeltaTableSwitchPending(TableToken tableToken) {
         return getPendingDeltaTableSwitch(tableToken) > 0;

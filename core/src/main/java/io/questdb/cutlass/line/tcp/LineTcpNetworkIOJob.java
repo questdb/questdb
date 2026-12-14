@@ -61,6 +61,7 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
     // Context blocked on LineTcpMeasurementScheduler queue
     private LineTcpConnectionContext busyContext = null;
     private final IORequestProcessor<LineTcpConnectionContext> onRequest = this::onRequest;
+    private long deferredCloseRetryAfterMillis;
     private long maintenanceJobDeadline;
 
     LineTcpNetworkIOJob(
@@ -173,6 +174,10 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
         }
 
         final long millis = millisecondClock.getTicks();
+        if (scheduler.hasDeferredClosingWalTuds() && millis >= deferredCloseRetryAfterMillis) {
+            busy = scheduler.drainDeferredClosingWalTuds() || busy;
+            deferredCloseRetryAfterMillis = millis + TABLE_BUSY_RETRY_DELAY_MS;
+        }
         if (millis > maintenanceJobDeadline) {
             busy = scheduler.doMaintenance(tableUpdateDetailsUtf8, workerId, millis) || busy;
             if (!busy) {

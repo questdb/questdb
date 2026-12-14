@@ -244,6 +244,28 @@ public class DeltaTableSwitchAdmissionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSequencerReloadDoesNotMistakeDataBacklogForPendingSchemaChanges() throws Exception {
+        assertMemoryLeak(() -> {
+            // V2 transaction logs record per-transaction row counts so reload distinguishes data backlogs
+            // from unapplied non-structural alters.
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 100);
+            TableToken token = createWalTable();
+            execute("INSERT INTO " + token.getTableName() + " VALUES ('a', 100)");
+            drainWalQueue();
+            // Queue data-only transactions without applying them, then force a sequencer reload.
+            execute("INSERT INTO " + token.getTableName() + " VALUES ('b', 200)");
+            execute("INSERT INTO " + token.getTableName() + " VALUES ('c', 300)");
+            TableSequencerAPI api = engine.getTableSequencerAPI();
+            Assert.assertTrue(api.releaseAll());
+            Assert.assertTrue("data backlog must not raise lastNonStructuralTxn past applied seqTxn",
+                    api.getLastNonStructuralTxn(token) <= 1);
+            // Switch must be accepted instead of returning DELTA_SWITCH_SCHEMA_PENDING.
+            long switchTxn = api.beginDeltaTableSwitch(token, TestUtils.getSequencerMetadataVersion(engine, token), 1);
+            Assert.assertEquals(4, switchTxn);
+        });
+    }
+
+    @Test
     public void testSetTypeBypassWalRefusedWhileDeltaSwitchPending() throws Exception {
         assertMemoryLeak(() -> {
             TableToken token = createWalTable();

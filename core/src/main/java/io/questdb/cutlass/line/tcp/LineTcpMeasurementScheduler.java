@@ -85,7 +85,11 @@ public class LineTcpMeasurementScheduler implements Closeable {
     private final LineTcpReceiverConfiguration configuration;
     private final MemoryMARW ddlMem = Vm.getCMARWInstance();
     private final DefaultColumnTypes defaultColumnTypes;
+    private final Object deferredClosingLock = new Object();
+    private final ObjList<TableUpdateDetails> deferredClosingWalTuds = new ObjList<>();
     private final CairoEngine engine;
+    private volatile boolean closed;
+    private volatile int deferredClosingCount;
     private final LowerCaseCharSequenceObjHashMap<TableUpdateDetails> idleTableUpdateDetailsUtf16;
     private final long[] loadByWriterThread;
     private final ObjList<NetworkIOJob> netIoJobs;
@@ -477,6 +481,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
             }
         }
 
+        failure = closeDeferredClosingWalTuds(failure);
         failure = Misc.freeBestEffort(failure, path);
         failure = Misc.freeBestEffort(failure, ddlMem);
         if (assignedTables != null) {
@@ -654,12 +659,96 @@ public class LineTcpMeasurementScheduler implements Closeable {
         return tud;
     }
 
+    boolean deferClosingWalTableUpdateDetails(TableUpdateDetails tud) {
+        synchronized (deferredClosingLock) {
+            if (closed) {
+                return false;
+            }
+            deferredClosingWalTuds.add(tud);
+            deferredClosingCount = deferredClosingWalTuds.size();
+            return true;
+        }
+    }
+
+    boolean drainDeferredClosingWalTuds() {
+        if (deferredClosingCount == 0) {
+            return false;
+        }
+        ObjList<TableUpdateDetails> ready = null;
+        synchronized (deferredClosingLock) {
+            for (int i = deferredClosingWalTuds.size() - 1; i >= 0; i--) {
+                final TableUpdateDetails tud = deferredClosingWalTuds.getQuick(i);
+                if (!isDeltaTableSwitchPendingOrSuspended(tud.getTableToken())) {
+                    deferredClosingWalTuds.remove(i);
+                    if (ready == null) {
+                        ready = new ObjList<>();
+                    }
+                    ready.add(tud);
+                }
+            }
+            deferredClosingCount = deferredClosingWalTuds.size();
+        }
+        if (ready == null) {
+            return false;
+        }
+        for (int i = 0, n = ready.size(); i < n; i++) {
+            final TableUpdateDetails tud = ready.getQuick(i);
+            try {
+                tud.close();
+            } catch (Throwable th) {
+                LOG.error().$("could not close deferred WAL table writer [table=").$(tud.getTableToken())
+                        .$(", ex=").$(th).I$();
+            }
+        }
+        return true;
+    }
+
+    boolean hasDeferredClosingWalTuds() {
+        return deferredClosingCount > 0;
+    }
+
     boolean isDeltaTableSwitchPending(TableToken tableToken) {
         if (tableToken == null || !engine.getTableSequencerAPI().isDeltaTableSwitchPendingIfOpen(tableToken)) {
             return false;
         }
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken);
         return tracker == null || (!tracker.isDropped() && !tracker.isSuspended());
+    }
+
+    boolean isDeltaTableSwitchPendingOrSuspended(TableToken tableToken) {
+        if (tableToken == null || !engine.getTableSequencerAPI().isDeltaTableSwitchPendingIfOpen(tableToken)) {
+            return false;
+        }
+        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken);
+        return tracker == null || !tracker.isDropped();
+    }
+
+    private Throwable closeDeferredClosingWalTuds(Throwable failure) {
+        final ObjList<TableUpdateDetails> toClose;
+        synchronized (deferredClosingLock) {
+            closed = true;
+            if (deferredClosingWalTuds.size() == 0) {
+                deferredClosingCount = 0;
+                return failure;
+            }
+            toClose = new ObjList<>(deferredClosingWalTuds.size());
+            toClose.addAll(deferredClosingWalTuds);
+            deferredClosingWalTuds.clear();
+            deferredClosingCount = 0;
+        }
+        for (int i = 0, n = toClose.size(); i < n; i++) {
+            final TableUpdateDetails tud = toClose.getQuick(i);
+            try {
+                if (tud.getWriter() != null && !tud.isWriterInError() && isDeltaTableSwitchPendingOrSuspended(tud.getTableToken())) {
+                    // During shutdown, the apply job may already be halted; release without waiting.
+                    tud.releaseWriter(false);
+                }
+                tud.close();
+            } catch (Throwable th) {
+                failure = chainFailure(failure, th);
+            }
+        }
+        return failure;
     }
 
     private boolean isOpen() {

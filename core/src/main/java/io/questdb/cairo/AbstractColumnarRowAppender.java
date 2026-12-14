@@ -500,121 +500,126 @@ public abstract class AbstractColumnarRowAppender implements ColumnarRowAppender
         checkInColumnarWrite();
 
         MemoryA dataMem = getDataColumn(columnIndex);
-        int columnType = getMetadata().getColumnType(columnIndex);
-
         if (nullBitmapAddress == 0) {
-            // Fast path: no nulls, direct memory copy
+            // Fast path: no nulls, direct memory copy. Keep this method small so C2 inlines it.
             dataMem.putBlockOfBytes(valuesAddress, (long) valueCount * valueSize);
         } else {
-            // Expand sparse to dense, inserting null sentinels
-            int valueIdx = 0;
-            switch (ColumnType.tagOf(columnType)) {
-                case ColumnType.BYTE -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putByte((byte) 0);
-                        } else {
-                            dataMem.putByte(Unsafe.getByte(valuesAddress + valueIdx));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.SHORT, ColumnType.CHAR -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putShort((short) 0);
-                        } else {
-                            dataMem.putShort(Unsafe.getShort(valuesAddress + (long) valueIdx * 2));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.INT -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putInt(Numbers.INT_NULL);
-                        } else {
-                            dataMem.putInt(Unsafe.getInt(valuesAddress + (long) valueIdx * 4));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.IPv4 -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putInt(Numbers.IPv4_NULL);
-                        } else {
-                            dataMem.putInt(Unsafe.getInt(valuesAddress + (long) valueIdx * 4));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.FLOAT -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putFloat(Float.NaN);
-                        } else {
-                            dataMem.putFloat(Unsafe.getFloat(valuesAddress + (long) valueIdx * 4));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putLong(Numbers.LONG_NULL);
-                        } else {
-                            dataMem.putLong(Unsafe.getLong(valuesAddress + (long) valueIdx * 8));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.DOUBLE -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putDouble(Double.NaN);
-                        } else {
-                            dataMem.putDouble(Unsafe.getDouble(valuesAddress + (long) valueIdx * 8));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.UUID, ColumnType.LONG128 -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putLong128(Numbers.LONG_NULL, Numbers.LONG_NULL);
-                        } else {
-                            long addr = valuesAddress + (long) valueIdx * 16;
-                            dataMem.putLong128(
-                                    Unsafe.getLong(addr),
-                                    Unsafe.getLong(addr + 8)
-                            );
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.LONG256 -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putLong256(Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL);
-                        } else {
-                            long addr = valuesAddress + (long) valueIdx * 32;
-                            dataMem.putLong256(
-                                    Unsafe.getLong(addr),
-                                    Unsafe.getLong(addr + 8),
-                                    Unsafe.getLong(addr + 16),
-                                    Unsafe.getLong(addr + 24)
-                            );
-                            valueIdx++;
-                        }
-                    }
-                }
-                default -> throw CairoException.nonCritical()
-                        .put("unsupported column type for direct copy: ").put(ColumnType.nameOf(columnType));
-            }
+            putFixedColumnWithNulls(dataMem, columnIndex, valuesAddress, nullBitmapAddress, rowCount);
         }
 
         setRowValueNotNullColumnar(columnIndex, startRowId + rowCount - 1);
+    }
+
+    private void putFixedColumnWithNulls(
+            MemoryA dataMem, int columnIndex, long valuesAddress, long nullBitmapAddress, int rowCount
+    ) {
+        int columnType = getMetadata().getColumnType(columnIndex);
+        // Expand sparse to dense, inserting null sentinels
+        int valueIdx = 0;
+        switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.BYTE -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putByte((byte) 0);
+                    } else {
+                        dataMem.putByte(Unsafe.getByte(valuesAddress + valueIdx));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.SHORT, ColumnType.CHAR -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putShort((short) 0);
+                    } else {
+                        dataMem.putShort(Unsafe.getShort(valuesAddress + (long) valueIdx * 2));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.INT -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putInt(Numbers.INT_NULL);
+                    } else {
+                        dataMem.putInt(Unsafe.getInt(valuesAddress + (long) valueIdx * 4));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.IPv4 -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putInt(Numbers.IPv4_NULL);
+                    } else {
+                        dataMem.putInt(Unsafe.getInt(valuesAddress + (long) valueIdx * 4));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.FLOAT -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putFloat(Float.NaN);
+                    } else {
+                        dataMem.putFloat(Unsafe.getFloat(valuesAddress + (long) valueIdx * 4));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putLong(Numbers.LONG_NULL);
+                    } else {
+                        dataMem.putLong(Unsafe.getLong(valuesAddress + (long) valueIdx * 8));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.DOUBLE -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putDouble(Double.NaN);
+                    } else {
+                        dataMem.putDouble(Unsafe.getDouble(valuesAddress + (long) valueIdx * 8));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.UUID, ColumnType.LONG128 -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putLong128(Numbers.LONG_NULL, Numbers.LONG_NULL);
+                    } else {
+                        long addr = valuesAddress + (long) valueIdx * 16;
+                        dataMem.putLong128(
+                                Unsafe.getLong(addr),
+                                Unsafe.getLong(addr + 8)
+                        );
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.LONG256 -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putLong256(Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL);
+                    } else {
+                        long addr = valuesAddress + (long) valueIdx * 32;
+                        dataMem.putLong256(
+                                Unsafe.getLong(addr),
+                                Unsafe.getLong(addr + 8),
+                                Unsafe.getLong(addr + 16),
+                                Unsafe.getLong(addr + 24)
+                        );
+                        valueIdx++;
+                    }
+                }
+            }
+            default -> throw CairoException.nonCritical()
+                    .put("unsupported column type for direct copy: ").put(ColumnType.nameOf(columnType));
+        }
     }
 
     @Override
