@@ -2898,6 +2898,60 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullOperandEmptyArrayKey() throws Exception {
+        // A NULL operand reads its keys as the type of the first non-NULL one, and '=' types an
+        // ARRAY[] key as a DOUBLE array of its own dimensionality, whichever key comes first
+        assertMemoryLeak(() -> {
+            assertQuery("""
+                    SELECT
+                        CASE NULL WHEN ARRAY[] THEN 'empty' WHEN ARRAY[1.0] THEN 'one' ELSE 'other' END a,
+                        CASE NULL WHEN ARRAY[1.0] THEN 'one' WHEN ARRAY[] THEN 'empty' ELSE 'other' END b,
+                        CASE NULL WHEN ARRAY[] THEN 'empty' WHEN NULL THEN 'null' WHEN ARRAY[1.0] THEN 'one' END c
+                    FROM long_sequence(1)""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc
+                            other\tother\tnull
+                            """);
+            final String sql = "SELECT CASE NULL WHEN ARRAY[] THEN 'empty' WHEN 1.0 THEN 'one' ELSE 'other' END";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .fails(sql.indexOf("1.0"), "type mismatch [expected=DOUBLE[], actual=DOUBLE]");
+        });
+    }
+
+    @Test
+    public void testNullOperandKeyConvertsToNull() throws Exception {
+        // A NULL operand read as a UUID, LONG256 or GEOHASH matches the first key that '=' finds
+        // equal to the NULL of that type, such as NULL::CHAR or ''
+        assertMemoryLeak(() -> {
+            assertQuery("""
+                    SELECT
+                        CASE NULL WHEN '11111111-1111-1111-1111-111111111111'::UUID THEN 'a' WHEN 'b' THEN 'b'
+                            WHEN NULL::CHAR THEN 'null' ELSE 'other' END u,
+                        NULL::UUID = NULL::CHAR eq_u,
+                        CASE NULL WHEN 0x01 THEN 'a' WHEN NULL::CHAR THEN 'null' ELSE 'other' END l256,
+                        NULL::LONG256 = NULL::CHAR eq_l256,
+                        CASE NULL WHEN #sp0 THEN 'a' WHEN NULL::CHAR THEN 'null' ELSE 'other' END g_char,
+                        CASE NULL WHEN #sp0 THEN 'a' WHEN '' THEN 'null' WHEN NULL THEN 'second' ELSE 'other' END g_empty,
+                        NULL::GEOHASH(3c) = '' eq_g
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            u\teq_u\tl256\teq_l256\tg_char\tg_empty\teq_g
+                            null\ttrue\tnull\ttrue\tnull\tnull\ttrue
+                            """);
+            // the NULL operand rejects a key that a GEOHASH(3c) operand and '=' reject
+            final String sql = "SELECT CASE NULL WHEN #sp0 THEN 'a' WHEN 'x' THEN 'b' ELSE 'c' END";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .fails(sql.indexOf("'x'"), "string is too short to cast to chosen GEOHASH precision [len=1, precision=15]");
+        });
+    }
+
+    @Test
     public void testShort() throws Exception {
         assertQuery("""
                 select\s

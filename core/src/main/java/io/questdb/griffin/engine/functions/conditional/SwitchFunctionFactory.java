@@ -125,15 +125,16 @@ public class SwitchFunctionFactory implements FunctionFactory {
             if (!keyFunc.isConstant()) {
                 throw SqlException.$(argPositions.getQuick(i), "constant expected");
             }
-            if (nullKeyIndex < 0 && keyFunc.isNullConstant()) {
-                nullKeyIndex = i;
-            }
-
             if (isEqualityKeyed ? !isEqualityKey(keyFunc, keyType) : !ColumnType.isConvertibleFrom(keyArgType, keyType)) {
                 throw SqlException.position(argPositions.getQuick(i))
                         .put("type mismatch [expected=").put(ColumnType.nameOf(keyType))
                         .put(", actual=").put(ColumnType.nameOf(keyArgType))
                         .put(']');
+            }
+            if (isNullOperand && nullKeyIndex < 0 && (isEqualityKeyed
+                    ? isNullKey(keyFunc, argPositions.getQuick(i), keyType, sqlExecutionContext)
+                    : keyFunc.isNullConstant())) {
+                nullKeyIndex = i;
             }
             // getEqualityKeyedFunction() converts such a key as '=' does: a cast would reject a key
             // that the operand's type cannot hold, which '=' finds unequal to every value
@@ -249,12 +250,13 @@ public class SwitchFunctionFactory implements FunctionFactory {
         }
     }
 
-    // '=' types the ARRAY[] literal as a DOUBLE array of its own dimensionality
     private static void assignDoubleArrayType(Function array, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        array.assignType(
-                ColumnType.encodeArrayType(ColumnType.DOUBLE, ColumnType.decodeArrayDimensionality(array.getType())),
-                sqlExecutionContext.getBindVariableService()
-        );
+        array.assignType(doubleArrayTypeOf(array), sqlExecutionContext.getBindVariableService());
+    }
+
+    // '=' types the ARRAY[] literal as a DOUBLE array of its own dimensionality
+    private static int doubleArrayTypeOf(Function array) {
+        return ColumnType.encodeArrayType(ColumnType.DOUBLE, ColumnType.decodeArrayDimensionality(array.getType()));
     }
 
     private static byte getByte(Function function, Record record) {
@@ -324,6 +326,24 @@ public class SwitchFunctionFactory implements FunctionFactory {
         };
     }
 
+    /**
+     * Returns true when '=' finds the key equal to the NULL of the operand's type: the key is NULL,
+     * or converts to NULL as NULL::char does for a UUID and '' for a GEOHASH.
+     */
+    private static boolean isNullKey(
+            Function key,
+            int keyPosition,
+            int operandType,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        final Function operandKey = toOperandKey(key, keyPosition, operandType, sqlExecutionContext);
+        final boolean isNull = operandKey != null && operandKey.isNullConstant();
+        if (operandKey != key) {
+            Misc.free(operandKey);
+        }
+        return isNull;
+    }
+
     // the key types that '=' reads as text for a UUID, LONG256 or GEOHASH
     private static boolean isStringKey(int keyType) {
         return switch (ColumnType.tagOf(keyType)) {
@@ -336,7 +356,8 @@ public class SwitchFunctionFactory implements FunctionFactory {
     private static int keyTypeOf(ObjList<Function> args, int n) {
         int type = args.getQuick(0).getType();
         for (int i = 1; i < n && ColumnType.isNull(type); i += 2) {
-            type = args.getQuick(i).getType();
+            final Function key = args.getQuick(i);
+            type = ArrayConstant.isUntypedEmpty(key) ? doubleArrayTypeOf(key) : key.getType();
         }
         return type;
     }
