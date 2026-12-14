@@ -24,12 +24,35 @@
 
 package io.questdb.test.griffin.engine.functions.conditional;
 
+import io.questdb.PropertyKey;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.arr.DirectArray;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.vm.api.MemoryA;
+import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.model.QueryModel;
+import io.questdb.mp.WorkerPool;
+import io.questdb.std.Chars;
 import io.questdb.std.DoubleList;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 
 public class SwitchFunctionFactoryTest extends AbstractCairoTest {
 
@@ -95,6 +118,160 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns(nullRows);
+        });
+    }
+
+    @Test
+    public void testArrayKeyEmptyArray() throws Exception {
+        // '=' types the ARRAY[] literal as a DOUBLE array of its own dimensionality, so it equals
+        // every empty DOUBLE[], whether ARRAY[], a text cast or a slice made it, and no DOUBLE[][]
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, a DOUBLE[], m DOUBLE[][])");
+            execute("""
+                    INSERT INTO t VALUES
+                      (1, ARRAY[], '{}'::double[][]),
+                      (2, '{}'::double[], ARRAY[[1.0]]),
+                      (3, ARRAY[]::double[], NULL),
+                      (4, ARRAY[1.0, 2.0][2:2], '{}'::double[][]),
+                      (5, ARRAY[1.0], ARRAY[[1.0]]),
+                      (6, NULL, NULL)""");
+            assertQuery("""
+                    SELECT x,
+                        CASE a WHEN ARRAY[] THEN 'empty' WHEN ARRAY[1.0] THEN 'one' WHEN NULL THEN 'null' ELSE 'other' END ka,
+                        a = ARRAY[] eq_a,
+                        CASE m WHEN ARRAY[] THEN 'flat' WHEN '{}'::double[][] THEN 'empty' WHEN NULL THEN 'null' ELSE 'other' END km,
+                        m = ARRAY[] eq_m_flat, m = '{}'::double[][] eq_m
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tka\teq_a\tkm\teq_m_flat\teq_m
+                            1\tempty\ttrue\tempty\tfalse\ttrue
+                            2\tempty\ttrue\tother\tfalse\tfalse
+                            3\tempty\ttrue\tnull\tfalse\tfalse
+                            4\tempty\ttrue\tempty\tfalse\ttrue
+                            5\tone\tfalse\tother\tfalse\tfalse
+                            6\tnull\tfalse\tnull\tfalse\tfalse
+                            """);
+            for (String key : new String[]{"ARRAY[]", "'{}'::double[]", "ARRAY[]::double[]", "ARRAY[1.0, 2.0][2:2]"}) {
+                assertQuery("SELECT x FROM t WHERE CASE a WHEN " + key + " THEN true ELSE false END")
+                        .noLeakCheck()
+                        .returns("""
+                                x
+                                1
+                                2
+                                3
+                                4
+                                """);
+            }
+            // an ARRAY[] operand takes the DOUBLE[] type too
+            assertQuery("SELECT CASE ARRAY[] WHEN ARRAY[1.0] THEN 'one' WHEN ARRAY[] THEN 'empty' END k, ARRAY[] = ARRAY[] eq")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\teq
+                            empty\ttrue
+                            """);
+        });
+    }
+
+    @Test
+    public void testArrayKeyIsClosedOnError() throws Exception {
+        // An array key holds native memory, and switch() frees the keys it converted when the CASE
+        // of their branches' type fails
+        assertQuery("SELECT CASE ARRAY[1.0] WHEN ARRAY[1.0] THEN today() END")
+                .fails(7, "unsupported CASE value type 'INTERVAL'");
+    }
+
+    @Test
+    public void testArrayKeyMatchesAsEquals() throws Exception {
+        // '=' compares DOUBLE arrays element by element within the DOUBLE tolerance, so the first key
+        // equal to the value picks the branch. An array of other dimensions equals no value.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, a DOUBLE[])");
+            execute("INSERT INTO t VALUES (1, ARRAY[1.0, 2.0]), (2, ARRAY[1.00000000001, 2.0]), (3, ARRAY[3.0]), (4, ARRAY[4.0]), (5, NULL)");
+            assertQuery("""
+                    SELECT x, CASE a WHEN ARRAY[[1.0, 2.0]] THEN 'matrix' WHEN ARRAY[1.0, 2.0] THEN 'one two'
+                        WHEN ARRAY[3.0] THEN 'three' WHEN NULL THEN 'null' ELSE 'other' END k,
+                        a = ARRAY[1.0, 2.0] eq
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tk\teq
+                            1\tone two\ttrue
+                            2\tone two\ttrue
+                            3\tthree\tfalse
+                            4\tother\tfalse
+                            5\tnull\tfalse
+                            """);
+        });
+    }
+
+    @Test
+    public void testArrayKeyWeakDimensions() throws Exception {
+        // An undefined $1 leaves 'a + $1' without dimensionality until it is bound, so switch()
+        // keeps the keys of every dimensionality and compares them at run time, as '=' does
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, a DOUBLE[])");
+            execute("INSERT INTO t VALUES (1, ARRAY[1.0, 2.0]), (2, ARRAY[5.0, 5.0]), (3, NULL)");
+            bindVariableService.clear();
+            try (
+                    RecordCursorFactory factory = select("""
+                            SELECT x,
+                                CASE a + $1 WHEN ARRAY[[2.0, 4.0]] THEN 'matrix' WHEN ARRAY[] THEN 'empty'
+                                    WHEN ARRAY[2.0, 4.0] THEN 'match' ELSE 'other' END k,
+                                a + $1 = ARRAY[2.0, 4.0] eq
+                            FROM t""");
+                    DirectArray first = doubleArray(1.0, 2.0);
+                    DirectArray second = doubleArray(-3.0, -1.0)
+            ) {
+                bindVariableService.setArray(0, first);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("""
+                            x\tk\teq
+                            1\tmatch\ttrue
+                            2\tother\tfalse
+                            3\tother\tfalse
+                            """, cursor, factory.getMetadata(), true);
+                }
+                bindVariableService.setArray(0, second);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("""
+                            x\tk\teq
+                            1\tother\tfalse
+                            2\tmatch\ttrue
+                            3\tother\tfalse
+                            """, cursor, factory.getMetadata(), true);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBinaryKeyMatchesAsEquals() throws Exception {
+        // A BINARY key matches a value of the same bytes, as with '=': row 2 differs from the first
+        // key in its last byte only, and row 3 is a prefix of it
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x, from_base64(CASE x WHEN 1 THEN 'AQI=' WHEN 2 THEN 'AQM=' WHEN 3 THEN 'AQ==' END) b
+                        FROM long_sequence(4)
+                    )""");
+            assertQuery("""
+                    SELECT x, CASE b WHEN from_base64('AQI=') THEN '1,2' WHEN from_base64('AQM=') THEN '1,3'
+                        WHEN NULL THEN 'null' ELSE 'other' END k,
+                        b = from_base64('AQI=') eq, b = NULL eq_null
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tk\teq\teq_null
+                            1\t1,2\ttrue\tfalse
+                            2\t1,3\tfalse\tfalse
+                            3\tother\tfalse\tfalse
+                            4\tnull\tfalse\ttrue
+                            """);
         });
     }
 
@@ -825,12 +1002,404 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDecimalSwitchKeyRejected() throws Exception {
-        // CaseCommon routes decimal targets to DecimalUtil.getImplicitCastFunction, which
-        // has no CHAR arm; 'switch' then rejects the decimal key type itself.
-        assertQuery("SELECT CASE d WHEN 'a' THEN 1 ELSE 2 END FROM test")
-                .ddl("CREATE TABLE test (d DECIMAL(10,2))")
-                .fails(12, "type DECIMAL(10,2) is not supported in 'switch' type of 'case' statement");
+    public void testDecimalKeyBeyondPrecision() throws Exception {
+        // A key with more digits than the column's precision equals no value, as with '=', though
+        // its bits fit the column's storage: the switch leaves it out, and two such keys that are
+        // equal make no duplicate branch.
+        assertMemoryLeak(() -> {
+            // the column's type, its largest value, a key just over it, the same key spelled
+            // otherwise, and how '=' lists that key in the plan
+            final String[][] typeMaxAndOver = {
+                    {"DECIMAL(1,0)", "9", "10", "10L", "10"},
+                    {"DECIMAL(19,0)", "9999999999999999999m", "10000000000000000000m", "10000000000000000000.0m", "10000000000000000000"},
+                    {"DECIMAL(20,2)", "999999999999999999.99m", "1000000000000000000", "1000000000000000000.0m", "1000000000000000000.00"},
+                    {"DECIMAL(39,0)", "9".repeat(39) + "m", "1" + "0".repeat(39) + "m", "1" + "0".repeat(39) + ".0m", "1" + "0".repeat(39)}
+            };
+            for (String[] row : typeMaxAndOver) {
+                final String max = row[1];
+                final String over = row[2];
+                execute("CREATE TABLE t AS (SELECT x, CASE x WHEN 1 THEN " + max + " WHEN 2 THEN -" + max + " END::" + row[0] + " d FROM long_sequence(3))");
+                assertQuery("SELECT x, CASE d WHEN " + max + " THEN 'max' WHEN " + over + " THEN 'over' WHEN -" + over + " THEN '-over'"
+                        + " WHEN " + row[3] + " THEN 'over again' WHEN -" + max + " THEN 'min' ELSE 'other' END k, d = " + over + " eq FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlan("""
+                                VirtualRecord
+                                  functions: [x,case(['max','min','other',switch(d,#max,'max',-#max,'min','other')]),d=#over]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                                """
+                                .replace("#max", max.replace("m", ""))
+                                .replace("#over", row[4]))
+                        .returns("""
+                                x\tk\teq
+                                1\tmax\tfalse
+                                2\tmin\tfalse
+                                3\tother\tfalse
+                                """);
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalKeyDiffersInOneWord() throws Exception {
+        // Keys that differ in one 64-bit word of a DECIMAL128 or DECIMAL256 are different keys: the
+        // DECIMAL128 values share their low word, the DECIMAL256 ones their highest and lowest words
+        assertMemoryLeak(() -> {
+            final String[][] typeAndValues = {
+                    {"DECIMAL(38,0)", "18446744073709551617m", "36893488147419103233m", "55340232221128654849m"},
+                    {"DECIMAL(76,0)", "1m", "18446744073709551617m", "340282366920938463463374607431768211457m"}
+            };
+            for (String[] row : typeAndValues) {
+                execute("CREATE TABLE t AS (SELECT x, CASE x WHEN 1 THEN " + row[1] + " WHEN 2 THEN " + row[2] + " WHEN 3 THEN " + row[3]
+                        + " END::" + row[0] + " d FROM long_sequence(4))");
+                assertQuery("SELECT x, CASE d WHEN " + row[1] + " THEN 'a' WHEN " + row[2] + " THEN 'b' WHEN " + row[3] + " THEN 'c' ELSE 'other' END k FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                x\tk
+                                1\ta
+                                2\tb
+                                3\tc
+                                4\tother
+                                """);
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalKeyDuplicateBranch() throws Exception {
+        // a key that '=' finds equal to an earlier one could never match, at any scale or type
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d64 DECIMAL(18,1), d128 DECIMAL(38,3), d256 DECIMAL(76,4))");
+            for (String column : new String[]{"d64", "d128", "d256"}) {
+                final String[] cases = {
+                        "CASE " + column + " WHEN 1.5m THEN 1 WHEN 1.50m THEN 2 END",
+                        "CASE " + column + " WHEN 2 THEN 1 WHEN 2.0m THEN 2 END",
+                        "CASE " + column + " WHEN 3.0m THEN 1 WHEN 3L THEN 2 END",
+                        "CASE " + column + " WHEN NULL THEN 1 WHEN 1 THEN 2 WHEN NULL THEN 3 END",
+                        "CASE " + column + " WHEN NULL::int THEN 1 WHEN NULL THEN 2 END"
+                };
+                for (String caseExpr : cases) {
+                    final String sql = "SELECT " + caseExpr + " FROM t";
+                    assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf("WHEN") + 5, "duplicate branch");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalKeyEveryWidth() throws Exception {
+        // A DECIMAL key matches as '=' does, at every width: a key of another scale or of an
+        // integer type matches the equal value, and NULL matches NULL. A key whose fractional
+        // digits beyond the column's scale are not all zero matches nothing.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t (
+                        x INT, d8 DECIMAL(2,1), d16 DECIMAL(4,1), d32 DECIMAL(9,2), d64 DECIMAL(18,1),
+                        d128 DECIMAL(38,3), d256 DECIMAL(76,4)
+                    )""");
+            execute("""
+                    INSERT INTO t SELECT x, v, v, v, v, v, v FROM (
+                        SELECT x::int x, CASE x
+                            WHEN 1 THEN 1.5m WHEN 2 THEN -1.5m WHEN 3 THEN 0.0m WHEN 4 THEN 2.0m WHEN 5 THEN NULL
+                            WHEN 6 THEN 9.9m WHEN 7 THEN 3.0m WHEN 8 THEN -3.0m WHEN 9 THEN 4.0m
+                        END v
+                        FROM long_sequence(9)
+                    )""");
+            for (String column : new String[]{"d8", "d16", "d32", "d64", "d128", "d256"}) {
+                assertQuery(("""
+                        SELECT
+                            x,
+                            CASE #c
+                                WHEN 1.5m THEN 'a' WHEN -1.50m THEN 'b' WHEN 2 THEN 'int' WHEN 3L THEN 'long'
+                                WHEN (-3)::short THEN 'short' WHEN 4::byte THEN 'byte' WHEN 1.00001m THEN 'never'
+                                WHEN NULL THEN 'null' ELSE 'other'
+                            END simple,
+                            CASE
+                                WHEN #c = 1.5m THEN 'a' WHEN #c = -1.50m THEN 'b' WHEN #c = 2 THEN 'int' WHEN #c = 3L THEN 'long'
+                                WHEN #c = (-3)::short THEN 'short' WHEN #c = 4::byte THEN 'byte' WHEN #c = 1.00001m THEN 'never'
+                                WHEN #c IS NULL THEN 'null' ELSE 'other'
+                            END searched
+                        FROM t
+                        """).replace("#c", column))
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                x\tsimple\tsearched
+                                1\ta\ta
+                                2\tb\tb
+                                3\tother\tother
+                                4\tint\tint
+                                5\tnull\tnull
+                                6\tother\tother
+                                7\tlong\tlong
+                                8\tshort\tshort
+                                9\tbyte\tbyte
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalKeyInFilterWithBindVariables() throws Exception {
+        // The query fuzzer's shape: with bind variables the filter keeps the CASE, which the parser
+        // turns into switch() over the DECIMAL column, where the literal form folds it away.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, CASE WHEN x % 2 = 0 THEN x::DECIMAL(18,1) END d FROM long_sequence(4))");
+            final String filter = "(CASE WHEN d IS NULL THEN NULL END)::LONG > x OR CASE WHEN d IS NULL THEN 'n' END IS NOT NULL";
+            for (boolean isTrue : new boolean[]{true, false}) {
+                bindVariableService.clear();
+                bindVariableService.setBoolean(0, isTrue);
+                bindVariableService.setBoolean(1, true);
+                assertQuery("SELECT x FROM t WHERE $1 = $2 AND (" + filter + ")")
+                        .noLeakCheck()
+                        .returns(isTrue ? "x\n1\n3\n" : "x\n");
+                assertQuery("SELECT x FROM t WHERE " + isTrue + " = true AND (" + filter + ")")
+                        .noLeakCheck()
+                        .returns(isTrue ? "x\n1\n3\n" : "x\n");
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalKeyMatchesAsEquals() throws Exception {
+        // The reference spells each key as 'NOT (d != k)', which the parser does not turn into
+        // switch(). Keys carry up to one more fractional digit than the column, come as decimals
+        // and integers, and outnumber what the hash maps hold before they grow.
+        assertMemoryLeak(() -> {
+            final int[][] precisionScales = {{2, 1}, {4, 1}, {9, 2}, {18, 1}, {38, 3}, {76, 4}};
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            final ObjList<BigDecimal> keys = new ObjList<>();
+            final StringBuilder sql = new StringBuilder();
+            for (int[] precisionScale : precisionScales) {
+                final int precision = precisionScale[0];
+                final int scale = precisionScale[1];
+                execute("CREATE TABLE t (d DECIMAL(" + precision + "," + scale + "))");
+                final long bound = (long) Math.pow(10, Math.min(precision, 15));
+                for (int iteration = 0; iteration < 5; iteration++) {
+                    keys.clear();
+                    for (int i = 0, n = 1 + rnd.nextInt(40); i < n; i++) {
+                        final long unscaled = rnd.nextLong() % bound;
+                        final BigDecimal key = switch (rnd.nextInt(3)) {
+                            case 0 -> BigDecimal.valueOf(unscaled, scale);
+                            case 1 -> BigDecimal.valueOf(unscaled, scale + 1);
+                            default -> BigDecimal.valueOf(unscaled % (bound / (long) Math.pow(10, scale)));
+                        };
+                        boolean isDuplicate = false;
+                        for (int j = 0, m = keys.size(); j < m; j++) {
+                            isDuplicate |= keys.getQuick(j).compareTo(key) == 0;
+                        }
+                        if (!isDuplicate) {
+                            keys.add(key);
+                        }
+                    }
+                    sql.setLength(0);
+                    sql.append("INSERT INTO t VALUES (NULL), (").append(BigDecimal.valueOf(rnd.nextLong() % bound, scale)).append("m)");
+                    for (int i = 0, n = keys.size(); i < n; i++) {
+                        final BigDecimal key = keys.getQuick(i);
+                        if (key.stripTrailingZeros().scale() <= scale && key.precision() - key.scale() <= precision - scale) {
+                            sql.append(", (").append(key.setScale(scale, RoundingMode.UNNECESSARY).toPlainString()).append("m)");
+                        }
+                    }
+                    execute(sql);
+                    final boolean hasNullKey = rnd.nextBoolean();
+                    sql.setLength(0);
+                    sql.append("SELECT d, CASE d");
+                    for (int i = 0, n = keys.size(); i < n; i++) {
+                        sql.append(" WHEN ").append(decimalKeyLiteral(keys.getQuick(i))).append(" THEN ").append(i);
+                    }
+                    if (hasNullKey) {
+                        sql.append(" WHEN NULL THEN -1");
+                    }
+                    final String actual = sql.append(" ELSE -2 END r FROM t").toString();
+                    sql.setLength(0);
+                    sql.append("SELECT d, CASE");
+                    for (int i = 0, n = keys.size(); i < n; i++) {
+                        sql.append(" WHEN NOT (d != ").append(decimalKeyLiteral(keys.getQuick(i))).append(") THEN ").append(i);
+                    }
+                    if (hasNullKey) {
+                        sql.append(" WHEN NOT (d != NULL) THEN -1");
+                    }
+                    assertSqlCursors(sql.append(" ELSE -2 END r FROM t"), actual);
+                    execute("TRUNCATE TABLE t");
+                }
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalKeyNoValueEquals() throws Exception {
+        // A key that no value of the column's type equals matches nothing, as with '=': one with
+        // more fractional digits than the column, one wider than the column's storage, one whose
+        // rescaled digits overflow every decimal, and one that has the bits of the column's NULL.
+        assertMemoryLeak(() -> {
+            final String[][] typeSentinelWide = {
+                    {"DECIMAL(2,1)", "-12.8m", "12.8m"},
+                    {"DECIMAL(4,1)", "-3276.8m", "3276.8m"},
+                    {"DECIMAL(9,0)", "-2147483648m", "2147483648m"},
+                    {"DECIMAL(18,0)", "-9223372036854775808m", "9223372036854775808m"},
+                    {"DECIMAL(38,0)", "-170141183460469231731687303715884105728m", "170141183460469231731687303715884105728m"}
+            };
+            for (String[] row : typeSentinelWide) {
+                final String type = row[0];
+                final String sentinel = row[1];
+                final String wide = row[2];
+                final String table = "(SELECT x, CASE x WHEN 1 THEN 1.0m WHEN 2 THEN -1.0m END::" + type + " d FROM long_sequence(3))";
+                assertQuery("SELECT x, CASE d WHEN " + sentinel + " THEN 'sentinel' WHEN " + wide + " THEN 'wide'"
+                        + " WHEN 1.01m THEN 'fraction' WHEN 1.00m THEN 'one' ELSE 'other' END k,"
+                        + " d = " + sentinel + " eq_sentinel FROM " + table)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                x\tk\teq_sentinel
+                                1\tone\tfalse
+                                2\tother\tfalse
+                                3\tother\tfalse
+                                """);
+                assertQuery("SELECT x, CASE d WHEN " + sentinel + " THEN 'sentinel' WHEN NULL THEN 'null' ELSE 'other' END k FROM " + table)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                x\tk
+                                1\tother
+                                2\tother
+                                3\tnull
+                                """);
+            }
+            final String wideKey = "1" + "0".repeat(70) + "m";
+            final String rowKey = "1" + "0".repeat(65) + "m";
+            assertQuery("SELECT x, CASE d WHEN " + wideKey + " THEN 'overflow' WHEN " + rowKey + " THEN '10^65' ELSE 'other' END k,"
+                    + " d = " + wideKey + " eq_overflow"
+                    + " FROM (SELECT x, CASE x WHEN 1 THEN " + rowKey + " END::DECIMAL(76,10) d FROM long_sequence(2))")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tk\teq_overflow
+                            1\t10^65\tfalse
+                            2\tother\tfalse
+                            """);
+            // a NULL operand has no type to read the keys at, and matches only the NULL key
+            assertQuery("SELECT CASE NULL WHEN 1.5m THEN 'a' WHEN 100.25m THEN 'b' WHEN NULL THEN 'null' END k FROM long_sequence(1)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("k\nnull\n");
+        });
+    }
+
+    @Test
+    public void testDecimalKeyParallel() throws Exception {
+        // Four workers share the tasks of the parallel filter and GROUP BY, page frames of 100 rows
+        // apart. A DECIMAL128 or DECIMAL256 switch reads the operand into decimals of its own, so
+        // each worker compiles its own copy of it.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.execute(pool, (engine, compiler, context) -> {
+                engine.execute("""
+                        CREATE TABLE p AS (
+                            SELECT (x * 1_000_000)::timestamp ts,
+                                CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::DECIMAL(18,1) END d64,
+                                CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::DECIMAL(38,3) END d128,
+                                CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::DECIMAL(76,4) END d256
+                            FROM long_sequence(20_000)
+                        ) TIMESTAMP(ts) PARTITION BY HOUR""", context);
+                final StringSink plan = new StringSink();
+                for (boolean isParallel : new boolean[]{true, false}) {
+                    context.setParallelFilterEnabled(isParallel);
+                    context.setParallelGroupByEnabled(isParallel);
+                    for (String column : new String[]{"d64", "d128", "d256"}) {
+                        final String simple = "CASE #c WHEN 1 THEN 'one' WHEN 2.5m THEN 'never' WHEN 3.0m THEN 'three' WHEN NULL THEN 'null' ELSE 'other' END"
+                                .replace("#c", column);
+                        final String searched = """
+                                CASE WHEN NOT (#c != 1) THEN 'one' WHEN NOT (#c != 2.5m) THEN 'never' WHEN NOT (#c != 3.0m) THEN 'three'
+                                WHEN #c IS NULL THEN 'null' ELSE 'other' END""".replace("#c", column);
+                        final String filter = "SELECT ts, " + column + " FROM p WHERE " + simple + " IN ('one', 'null')";
+                        final String groupBy = "SELECT " + simple + " k, count() c FROM p";
+                        TestUtils.printSql(compiler, context, "EXPLAIN " + filter, plan);
+                        Assert.assertEquals(plan.toString(), isParallel, Chars.contains(plan, "Async Filter workers: 4"));
+                        TestUtils.printSql(compiler, context, "EXPLAIN " + groupBy, plan);
+                        Assert.assertEquals(plan.toString(), isParallel, Chars.contains(plan, "Async Group By workers: 4"));
+                        TestUtils.assertSqlCursors(
+                                compiler,
+                                context,
+                                "SELECT ts, " + column + " FROM p WHERE " + searched + " IN ('one', 'null')",
+                                filter,
+                                LOG
+                        );
+                        TestUtils.assertSqlCursors(
+                                compiler,
+                                context,
+                                "SELECT k, c FROM (SELECT " + searched + " k, count() c FROM p) ORDER BY k",
+                                "SELECT k, c FROM (" + groupBy + ") ORDER BY k",
+                                LOG
+                        );
+                    }
+                }
+            }, configuration, LOG);
+        });
+    }
+
+    @Test
+    public void testDecimalKeyPlan() throws Exception {
+        // A DECIMAL switch lists its keys read at the column's scale, without the key that no value
+        // equals and its branch.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (d64 DECIMAL(18,1), d128 DECIMAL(38,3), d256 DECIMAL(76,4))");
+            final String withNull = " WHEN 1.5m THEN 'a' WHEN 2 THEN 'b' WHEN 1.00001m THEN 'c' WHEN NULL THEN 'n' ELSE 'e' END";
+            final String withoutNull = " WHEN 1.5m THEN 'a' WHEN 2 THEN 'b' WHEN 1.00001m THEN 'c' ELSE 'e' END";
+            final String[][] columnWhensAndFunction = {
+                    {"d64", withNull, "case(['a','b','n','e',switch(d64,1.5,'a',2.0,'b',null,'n','e')])"},
+                    {"d128", withNull, "case(['a','b','n','e',switch(d128,1.500,'a',2.000,'b',null,'n','e')])"},
+                    {"d256", withNull, "case(['a','b','n','e',switch(d256,1.5000,'a',2.0000,'b',null,'n','e')])"},
+                    {"d128", withoutNull, "case(['a','b','e',switch(d128,1.500,'a',2.000,'b','e')])"},
+                    {"d256", withoutNull, "case(['a','b','e',switch(d256,1.5000,'a',2.0000,'b','e')])"}
+            };
+            for (String[] row : columnWhensAndFunction) {
+                assertQuery("SELECT CASE " + row[0] + row[1] + " FROM t")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                VirtualRecord
+                                  functions: [#f]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                                """.replace("#f", row[2]));
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalKeyTypeMismatch() throws Exception {
+        // '=' compares a DECIMAL only with a DECIMAL, an integer or NULL
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE test (d DECIMAL(10,2), d256 DECIMAL(76,4))");
+            final String[][] keyAndType = {
+                    {"'a'", "CHAR"},
+                    {"1.5", "DOUBLE"},
+                    {"1.5f", "FLOAT"},
+                    {"'1.5'::string", "STRING"},
+                    {"'1.5'::varchar", "VARCHAR"},
+                    {"true", "BOOLEAN"},
+                    {"'1970-01-01'::timestamp", "TIMESTAMP"},
+                    {"'1970-01-01'::date", "DATE"}
+            };
+            for (String[] row : keyAndType) {
+                for (String column : new String[]{"d", "d256"}) {
+                    final String sql = "SELECT CASE " + column + " WHEN 1 THEN 1 WHEN " + row[0] + " THEN 2 ELSE 3 END FROM test";
+                    // a cast reports the position of its '::'
+                    final int castPosition = row[0].indexOf("::");
+                    assertQuery(sql).noLeakCheck().fails(
+                            sql.indexOf(row[0]) + Math.max(castPosition, 0),
+                            "type mismatch [expected=" + (column.equals("d") ? "DECIMAL(10,2)" : "DECIMAL(76,4)") + ", actual=" + row[1] + "]"
+                    );
+                }
+            }
+        });
     }
 
     @Test
@@ -1185,6 +1754,321 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEqualityKeyConstantOperand() throws Exception {
+        // The keys are constants, so a CASE over a constant operand folds to the branch it picks,
+        // and a filter that it makes false to an empty table, as a CASE over an INT does
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT)");
+            execute("INSERT INTO t VALUES (1), (2)");
+            final String[][] operandAndKey = {
+                    {"1.5m", "1.50m"},
+                    {"1.5::DECIMAL(38,3)", "1.5m"},
+                    {"'11111111-1111-1111-1111-111111111111'::uuid", "'11111111-1111-1111-1111-111111111111'"},
+                    {"0x01", "'0x01'"},
+                    {"to_long128(1, 2)", "to_long128(1, 2)"},
+                    {"#sp", "'sp'"},
+                    {"interval(1::timestamp, 2::timestamp)", "interval(1::timestamp, 2::timestamp)"},
+                    {"ARRAY[1.0]", "ARRAY[1.0]"},
+                    {"ARRAY[]", "'{}'::double[]"}
+            };
+            for (String[] row : operandAndKey) {
+                assertQuery("SELECT x, CASE " + row[0] + " WHEN NULL THEN 'null' WHEN " + row[1] + " THEN 'match' ELSE 'other' END k FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlan("""
+                                VirtualRecord
+                                  functions: [x,'match']
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                                """)
+                        .returns("""
+                                x\tk
+                                1\tmatch
+                                2\tmatch
+                                """);
+                assertQuery("SELECT x FROM t WHERE CASE " + row[0] + " WHEN " + row[1] + " THEN false ELSE true END")
+                        .noLeakCheck()
+                        .withPlan("Empty table\n")
+                        .returns("x\n");
+            }
+        });
+    }
+
+    @Test
+    public void testEqualityKeyDuplicateBranch() throws Exception {
+        // a key that '=' finds equal to an earlier key could never match
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (u UUID, l LONG256, g GEOHASH(3c), a DOUBLE[], b BINARY)");
+            // the operand, two keys, and where in the second key the error points: a cast at its
+            // '::', an array at its '['
+            final String[][] operandKeysAndOffset = {
+                    {"u", "'11111111-1111-1111-1111-111111111111'", "'11111111-1111-1111-1111-111111111111'::varchar", "38"},
+                    {"l", "0x01", "'0x01'", "0"},
+                    {"g", "#spx", "'spxz'", "0"},
+                    {"a", "ARRAY[1.0]", "ARRAY[1.00000000001]", "5"},
+                    {"a", "ARRAY[]", "'{}'::double[]", "4"},
+                    {"b", "NULL", "NULL", "0"},
+                    {"b", "from_base64('AQI=')", "from_base64('AQI=')", "0"},
+                    {"to_long128(1, 0)", "to_long128(1, 0)", "to_long128(1, 0)", "0"},
+                    {"interval(1::timestamp, 2::timestamp)", "interval(1::timestamp, 2::timestamp)", "interval(1::timestamp, 2::timestamp)", "0"}
+            };
+            for (String[] row : operandKeysAndOffset) {
+                final String sql = "SELECT CASE " + row[0] + " WHEN " + row[1] + " THEN 1 WHEN " + row[2] + " THEN 2 END FROM t";
+                assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf(" WHEN ") + 6 + Integer.parseInt(row[3]), "duplicate branch");
+            }
+        });
+    }
+
+    @Test
+    public void testEqualityKeyPlan() throws Exception {
+        // the switch lists the keys it matches, converted to the operand's type, and the CASE the
+        // branches it picks, without the keys that no value equals and their branches
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (u UUID, l LONG256, g GEOHASH(2c), a DOUBLE[])");
+            final String[][] caseAndFunction = {
+                    {
+                            "CASE u WHEN '11111111-1111-1111-1111-111111111111' THEN 'a' WHEN 'x' THEN 'b' WHEN NULL THEN 'n' ELSE 'e' END",
+                            "case(['a','n','e',switch(u,11111111-1111-1111-1111-111111111111,'a',null,'n','e')])"
+                    },
+                    {
+                            "CASE l WHEN '0x01' THEN 'a' ELSE 'e' END",
+                            "case(['a','e',switch(l,0x01,'a','e')])"
+                    },
+                    {
+                            "CASE g WHEN 'sp' THEN 'a' WHEN #s THEN 'b' ELSE 'e' END",
+                            // a geohash lists its bits: s is 11000, p is 10101
+                            "case(['a','e',switch(g,\"1100010101\",'a','e')])"
+                    },
+                    {
+                            "CASE a WHEN ARRAY[1.0] THEN 'a' WHEN ARRAY[[1.0]] THEN 'b' ELSE 'e' END",
+                            "case(['a','e',switch(a,ARRAY[1.0],'a','e')])"
+                    }
+            };
+            for (String[] row : caseAndFunction) {
+                assertQuery("SELECT " + row[0] + " FROM t")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                VirtualRecord
+                                  functions: [#f]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                                """.replace("#f", row[1]));
+            }
+        });
+    }
+
+    @Test
+    public void testEqualityKeyRuntimeConstantOperand() throws Exception {
+        // A CASE over a runtime constant operand is a runtime constant: a filter on it runs once per
+        // execution, as with an INT operand, and each execution reads the bind variable it binds
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT)");
+            execute("INSERT INTO t VALUES (1), (2)");
+            final String sql = "SELECT x FROM t WHERE CASE $1::uuid WHEN '11111111-1111-1111-1111-111111111111' THEN true ELSE false END";
+            final String plan = """
+                    Filter filter: case([true,false,switch($0::string::uuid,11111111-1111-1111-1111-111111111111,true,false)])
+                        PageFrame
+                            Row forward scan
+                            Frame forward scan on: t
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "11111111-1111-1111-1111-111111111111");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan(plan)
+                    .returns("""
+                            x
+                            1
+                            2
+                            """);
+            try (RecordCursorFactory factory = select(sql)) {
+                final String[][] bindValueAndRows = {
+                        {"22222222-2222-2222-2222-222222222222", "x\n"},
+                        {"11111111-1111-1111-1111-111111111111", "x\n1\n2\n"},
+                        {"not a uuid", "x\n"}
+                };
+                for (String[] row : bindValueAndRows) {
+                    bindVariableService.setStr(0, row[0]);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursor(row[1], cursor, factory.getMetadata(), true);
+                    }
+                }
+            }
+            assertQuery("SELECT x FROM t WHERE CASE now()::long::DECIMAL(18,0) WHEN 1 THEN true ELSE false END")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Filter filter: case([true,false,switch(now()::long::DECIMAL(18,0),1,true,false)])
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t
+                            """)
+                    .returns("x\n");
+        });
+    }
+
+    @Test
+    public void testEqualityKeyThreadSafety() throws Exception {
+        // A switch is thread safe when both its operand and the way it finds the key are. Up to
+        // DECIMAL64 switch() reads the operand as a long, while a DECIMAL128 or DECIMAL256 switch
+        // reads it into a decimal of its own, which workers sharing the CASE would race on, as
+        // they would on the buffer that from_base64(s), array_cum_sum(a) or a + a fills.
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            metadata.add(new TableColumnMetadata("d2", ColumnType.getDecimalType(2, 1)));
+            metadata.add(new TableColumnMetadata("d18", ColumnType.getDecimalType(18, 1)));
+            metadata.add(new TableColumnMetadata("d38", ColumnType.getDecimalType(38, 3)));
+            metadata.add(new TableColumnMetadata("d76", ColumnType.getDecimalType(76, 4)));
+            metadata.add(new TableColumnMetadata("s", ColumnType.STRING));
+            metadata.add(new TableColumnMetadata("a", ColumnType.encodeArrayType(ColumnType.DOUBLE, 1)));
+            // the operand, a key, and whether the operand and the CASE are thread safe
+            final Object[][] operandKeyAndThreadSafety = {
+                    {"d2", "1", true, true},
+                    {"d18", "1", true, true},
+                    {"d38", "1", true, false},
+                    {"d76", "1", true, false},
+                    {"d2 + d2", "1", false, false},
+                    {"from_base64(s)", "from_base64('AQ==')", false, false},
+                    {"a", "ARRAY[1.0]", true, true},
+                    {"array_cum_sum(a)", "ARRAY[1.0]", false, false},
+                    {"a + a", "ARRAY[2.0]", false, false}
+            };
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (Object[] row : operandKeyAndThreadSafety) {
+                    final String operandExpr = (String) row[0];
+                    try (
+                            Function operand = parseFunction(compiler, operandExpr, metadata);
+                            Function caseFunction = parseFunction(compiler, "CASE " + operandExpr + " WHEN " + row[1] + " THEN 1 ELSE 0 END", metadata)
+                    ) {
+                        Assert.assertEquals(operandExpr, row[2], operand.isThreadSafe());
+                        Assert.assertEquals(operandExpr, row[3], caseFunction.isThreadSafe());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testEqualityKeyThreadUnsafeOperandParallel() throws Exception {
+        // Workers sharing a CASE over from_base64(s), array_cum_sum(a) or a + a would race on the
+        // buffer the operand fills, so each compiles its own copy of the CASE. The CASE over the
+        // column a is thread safe, and they share it.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.execute(pool, (engine, compiler, context) -> {
+                // x % 3 is 0 in 13,333 rows, 1 in 13,334 and 2 in 13,333
+                engine.execute("""
+                        CREATE TABLE p AS (
+                            SELECT (x * 1_000_000)::timestamp ts, CASE x % 3 WHEN 0 THEN 'AA==' WHEN 1 THEN 'AQ==' END s,
+                                ARRAY[(x % 3)::double, 1.0] a
+                            FROM long_sequence(40_000)
+                        ) TIMESTAMP(ts) PARTITION BY HOUR""", context);
+                // the operand, and its keys for x % 3 = 0 and x % 3 = 1
+                final String[][] operandAndKeys = {
+                        {"from_base64(s)", "from_base64('AA==')", "from_base64('AQ==')"},
+                        {"a", "ARRAY[0.0, 1.0]", "ARRAY[1.0, 1.0]"},
+                        {"array_cum_sum(a)", "ARRAY[0.0, 1.0]", "ARRAY[1.0, 2.0]"},
+                        {"a + a", "ARRAY[0.0, 2.0]", "ARRAY[2.0, 2.0]"}
+                };
+                final StringSink result = new StringSink();
+                for (String[] row : operandAndKeys) {
+                    final String caseExpr = "CASE " + row[0] + " WHEN " + row[1] + " THEN 'zero' WHEN " + row[2] + " THEN 'one' ELSE 'other' END";
+                    final String filter = "SELECT count() FROM p WHERE " + caseExpr + " = 'one'";
+                    final String groupBy = "SELECT " + caseExpr + " k, count() c FROM p ORDER BY k";
+                    TestUtils.printSql(compiler, context, "EXPLAIN " + filter, result);
+                    Assert.assertTrue(result.toString(), Chars.contains(result, "Async Filter workers: 4"));
+                    TestUtils.printSql(compiler, context, filter, result);
+                    TestUtils.assertEquals(row[0], "count\n13334\n", result);
+                    TestUtils.printSql(compiler, context, "EXPLAIN " + groupBy, result);
+                    Assert.assertTrue(result.toString(), Chars.contains(result, "Async Group By workers: 4"));
+                    TestUtils.printSql(compiler, context, groupBy, result);
+                    TestUtils.assertEquals(row[0], """
+                            k\tc
+                            one\t13334
+                            other\t13333
+                            zero\t13333
+                            """, result);
+                }
+            }, configuration, LOG);
+        });
+    }
+
+    @Test
+    public void testEqualityKeyTypeMismatch() throws Exception {
+        // '=' does not compare these keys with the operand as values of the operand's type
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (u UUID, l LONG256, g GEOHASH(3c), a DOUBLE[], m DOUBLE[][], b BINARY)");
+            final String[][] operandKeyAndMessage = {
+                    {"u", "1", "type mismatch [expected=UUID, actual=INT]"},
+                    {"l", "1.5", "type mismatch [expected=LONG256, actual=DOUBLE]"},
+                    {"g", "1", "type mismatch [expected=GEOHASH(3c), actual=INT]"},
+                    {"a", "1.0", "type mismatch [expected=DOUBLE[], actual=DOUBLE]"},
+                    // '=' types only the ARRAY[] literal, and finds no operator for an untyped ARRAY[[]]
+                    {"a", "ARRAY[[]]", "type mismatch [expected=DOUBLE[], actual=unknown]"},
+                    {"m", "ARRAY[[]]", "type mismatch [expected=DOUBLE[][], actual=unknown]"},
+                    {"b", "'x'", "type mismatch [expected=BINARY, actual=CHAR]"},
+                    {"to_long128(1, 0)", "1", "type mismatch [expected=LONG128, actual=INT]"},
+                    {"interval(1::timestamp, 2::timestamp)", "1", "type mismatch [expected=INTERVAL, actual=INT]"}
+            };
+            for (String[] row : operandKeyAndMessage) {
+                final String sql = "SELECT CASE " + row[0] + " WHEN " + row[1] + " THEN 1 END FROM t";
+                // an array key reports the position of its '['
+                assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf(" WHEN ") + 6 + Math.max(row[1].indexOf('['), 0), row[2]);
+            }
+            assertQuery("SELECT m = ARRAY[[]] FROM t").noLeakCheck().fails(9, "there is no matching operator `=` with the argument types: DOUBLE[][] = unknown");
+            // text too short for the operand's precision fails as it does with '='
+            final String sql = "SELECT CASE g WHEN 'sp' THEN 1 END FROM t";
+            assertQuery(sql).noLeakCheck().fails(sql.indexOf("'sp'"), "string is too short to cast to chosen GEOHASH precision [len=2, precision=15]");
+        });
+    }
+
+    @Test
+    public void testEqualityKeyUnreachableBranch() throws Exception {
+        // The CASE leaves out the branch of a key that no value equals: that branch neither keeps it
+        // from folding nor a GROUP BY from running in parallel, and its sub-query does not run
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, d DECIMAL(10,2), s STRING, sym SYMBOL)");
+            execute("INSERT INTO t VALUES (1, 1.00m, 'a', 'a'), (2, 2.00m, 'b', 'b')");
+            assertQuery("SELECT x FROM t WHERE CASE 1.0m WHEN 1.23m THEN x > 0 ELSE false END")
+                    .noLeakCheck()
+                    .withPlan("Empty table\n")
+                    .returns("x\n");
+            assertQuery("SELECT CASE d WHEN 1.234m THEN concat(s, '')::symbol ELSE sym END k, count() c FROM t ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort light
+                              keys: [k]
+                                Async Group By workers: 1
+                                  keys: [k]
+                                  keyFunctions: [case([sym,switch(d,sym)])]
+                                  values: [count(*)]
+                                  filter: null
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                            """)
+                    .returns("""
+                            k\tc
+                            a\t1
+                            b\t1
+                            """);
+            assertQuery("SELECT x, CASE d WHEN 1.234m THEN x = (SELECT x::int FROM long_sequence(2)) ELSE x = 1 END k FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tk
+                            1\ttrue
+                            2\tfalse
+                            """);
+        });
+    }
+
+    @Test
     public void testFloat() throws Exception {
         assertQuery("""
                 select\s
@@ -1372,6 +2256,39 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         0.0\t410717394\t-2144581835\t1978144263\t4
                         -0.0\t-1418341054\t-1162267908\t2031014705\t4
                         """);
+    }
+
+    @Test
+    public void testGeoHashKeyMatchesAsEquals() throws Exception {
+        // At every geohash width: a geohash of the operand's precision, or text that '=' casts to
+        // one, matches; a geohash of another precision equals no value unless both are NULL, not
+        // even one whose bits the value has, as '0sp' has those of #sp.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, g1 GEOHASH(1c), g3 GEOHASH(3c), g6 GEOHASH(6c), g8 GEOHASH(8c))");
+            execute("""
+                    INSERT INTO t VALUES
+                      (1, 's', 'spx', 'spxyz0', 'spxyz012'),
+                      (2, 't', 'tpx', 'tpxyz0', 'tpxyz012'),
+                      (3, NULL, NULL, NULL, NULL),
+                      (4, 'u', '0sp', 'upxyz0', 'upxyz012')""");
+            assertQuery("""
+                    SELECT x,
+                        CASE g1 WHEN #s THEN 'geohash' WHEN 't' THEN 'char' WHEN #sp THEN 'wider' WHEN NULL THEN 'null' ELSE 'other' END k1,
+                        CASE g3 WHEN #spx THEN 'geohash' WHEN 'tpxz' THEN 'longer text' WHEN #sp THEN 'narrower' WHEN '' THEN 'empty' ELSE 'other' END k3,
+                        CASE g6 WHEN #spxyz0 THEN 'geohash' WHEN 'tpxyz0' THEN 'text' WHEN NULL::GEOHASH(1c) THEN 'null 1c' ELSE 'other' END k6,
+                        CASE g8 WHEN #spxyz012 THEN 'geohash' WHEN 'tpxyz012'::varchar THEN 'varchar' WHEN NULL THEN 'null' ELSE 'other' END k8,
+                        g3 = #sp eq_narrower, g3 = '' eq_empty
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tk1\tk3\tk6\tk8\teq_narrower\teq_empty
+                            1\tgeohash\tgeohash\tgeohash\tgeohash\tfalse\tfalse
+                            2\tchar\tlonger text\ttext\tvarchar\tfalse\tfalse
+                            3\tnull\tempty\tnull 1c\tnull\tfalse\ttrue
+                            4\tother\tother\tother\tother\tfalse\tfalse
+                            """);
+        });
     }
 
     @Test
@@ -1622,6 +2539,39 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntervalKeyMatchesAsEquals() throws Exception {
+        // The second key shares its start with the first and its end with the third. An interval of
+        // another timestamp type equals no value, as with '=', and a NULL interval matches NULL.
+        assertMemoryLeak(() -> {
+            assertQuery("""
+                    SELECT x, CASE interval((x % 2)::timestamp, (x / 2 + 2)::timestamp) WHEN interval(1::timestamp, 2::timestamp) THEN '1-2'
+                        WHEN interval(1::timestamp, 3::timestamp) THEN '1-3' WHEN interval(0::timestamp, 3::timestamp) THEN '0-3'
+                        WHEN interval(0::timestamp_ns, 4::timestamp_ns) THEN 'nano' ELSE 'other' END k,
+                        interval((x % 2)::timestamp, (x / 2 + 2)::timestamp) = interval(0::timestamp_ns, 4::timestamp_ns) eq
+                    FROM long_sequence(4)""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tk\teq
+                            1\t1-2\tfalse
+                            2\t0-3\tfalse
+                            3\t1-3\tfalse
+                            4\tother\tfalse
+                            """);
+            assertQuery("""
+                    SELECT CASE interval(NULL::timestamp, NULL::timestamp) WHEN interval(1::timestamp, 2::timestamp) THEN '1-2'
+                        WHEN NULL THEN 'null' ELSE 'other' END k,
+                        interval(NULL::timestamp, NULL::timestamp) = interval(NULL::timestamp, NULL::timestamp) eq""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\teq
+                            null\ttrue
+                            """);
+        });
+    }
+
+    @Test
     public void testLong() throws Exception {
         assertQuery("""
                 select\s
@@ -1669,6 +2619,69 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLong128KeyMatchesAsEquals() throws Exception {
+        // to_long128() takes the low long first: the keys and values differ in either long
+        assertQuery("""
+                SELECT x, CASE (CASE WHEN x < 5 THEN to_long128(x % 2, x / 2) END) WHEN to_long128(1, 0) THEN 'one'
+                    WHEN to_long128(0, 1) THEN 'two' WHEN to_long128(1, 1) THEN 'three' WHEN NULL THEN 'null' ELSE 'other' END k
+                FROM long_sequence(5)""")
+                .expectSize()
+                .returns("""
+                        x\tk
+                        1\tone
+                        2\ttwo
+                        3\tthree
+                        4\tother
+                        5\tnull
+                        """);
+    }
+
+    @Test
+    public void testLong256KeyMatchesAsEquals() throws Exception {
+        // '=' reads text as the hex digits after a two-character prefix, so 'zz' reads as 0. The
+        // keys 'long1' to 'long3' differ from 0x01 in that long only, and so does row 8 from 'long1'.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, l LONG256)");
+            execute("""
+                    INSERT INTO t VALUES (1, 0x01), (2, 0x02), (3, 0x00), (4, NULL),
+                      (5, 0x010000000000000001), (6, 0x0100000000000000000000000000000001),
+                      (7, 0x01000000000000000000000000000000000000000000000001), (8, 0x020000000000000001)""");
+            assertQuery("""
+                    SELECT x, CASE l WHEN 0x01 THEN 'long256' WHEN '0x02' THEN 'text' WHEN 'zz' THEN 'no digits'
+                        WHEN 0x010000000000000001 THEN 'long1' WHEN '0x0100000000000000000000000000000001' THEN 'long2'
+                        WHEN 0x01000000000000000000000000000000000000000000000001 THEN 'long3'
+                        WHEN NULL THEN 'null' ELSE 'other' END k,
+                        l = 'zz' eq
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tk\teq
+                            1\tlong256\tfalse
+                            2\ttext\tfalse
+                            3\tno digits\ttrue
+                            4\tnull\tfalse
+                            5\tlong1\tfalse
+                            6\tlong2\tfalse
+                            7\tlong3\tfalse
+                            8\tother\tfalse
+                            """);
+            // a NULL of a text type matches NULL, as with '='
+            for (String key : new String[]{"NULL::string", "NULL::varchar", "NULL::char", "NULL::symbol"}) {
+                assertQuery("SELECT x, CASE l WHEN 0x01 THEN 'one' WHEN " + key + " THEN 'null' ELSE 'other' END k, l = " + key + " eq FROM t WHERE x < 5")
+                        .noLeakCheck()
+                        .returns("""
+                                x\tk\teq
+                                1\tone\tfalse
+                                2\tother\tfalse
+                                3\tother\tfalse
+                                4\tnull\ttrue
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testLong256OrElse() throws Exception {
         assertQuery("""
                 select\s
@@ -1677,20 +2690,31 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     b,
                     c,
                     case x
-                        when cast('0x00' as long256) then a
-                        when cast('0x00' as long256) then c
-                        when cast('0x00' as long256) then 350
+                        when cast('0x01' as long256) then a
+                        when '0x02' then c
+                        when 0x03 then 350
                         else b
                     end k
                 from tanc""")
                 .ddl("create table tanc as (" +
-                        "select rnd_long256() x," +
-                        " rnd_int() a," +
-                        " rnd_int() b," +
-                        " rnd_int() c" +
-                        " from long_sequence(20)" +
+                        "select (x % 4)::long256 x," +
+                        " x::int a," +
+                        " (x * 10)::int b," +
+                        " (x * 100)::int c" +
+                        " from long_sequence(8)" +
                         ")")
-                .fails(45, "type LONG256 is not supported in 'switch' type of 'case' statement");
+                .expectSize()
+                .returns("""
+                        x\ta\tb\tc\tk
+                        0x01\t1\t10\t100\t1
+                        0x02\t2\t20\t200\t200
+                        0x03\t3\t30\t300\t350
+                        0x00\t4\t40\t400\t40
+                        0x01\t5\t50\t500\t5
+                        0x02\t6\t60\t600\t600
+                        0x03\t7\t70\t700\t350
+                        0x00\t8\t80\t800\t80
+                        """);
     }
 
     @Test
@@ -1853,9 +2877,6 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         1\tother\tnull\tother\t2\t2\tmiss\tn\te\te\te\tn\tn
                         2\tother\tnull\tother\t2\t2\tmiss\tn\te\te\te\tn\tn
                         """);
-        // without a key there is no type to read the NULL as
-        assertQuery("SELECT switch(null) FROM long_sequence(1)")
-                .fails(14, "type NULL is not supported in 'switch' type of 'case' statement");
     }
 
     @Test
@@ -1874,6 +2895,60 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         a\tb\tc
                         3\t3\t2
                         """);
+    }
+
+    @Test
+    public void testNullOperandEmptyArrayKey() throws Exception {
+        // A NULL operand reads its keys as the type of the first non-NULL one, and '=' types an
+        // ARRAY[] key as a DOUBLE array of its own dimensionality, whichever key comes first
+        assertMemoryLeak(() -> {
+            assertQuery("""
+                    SELECT
+                        CASE NULL WHEN ARRAY[] THEN 'empty' WHEN ARRAY[1.0] THEN 'one' ELSE 'other' END a,
+                        CASE NULL WHEN ARRAY[1.0] THEN 'one' WHEN ARRAY[] THEN 'empty' ELSE 'other' END b,
+                        CASE NULL WHEN ARRAY[] THEN 'empty' WHEN NULL THEN 'null' WHEN ARRAY[1.0] THEN 'one' END c
+                    FROM long_sequence(1)""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb\tc
+                            other\tother\tnull
+                            """);
+            final String sql = "SELECT CASE NULL WHEN ARRAY[] THEN 'empty' WHEN 1.0 THEN 'one' ELSE 'other' END";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .fails(sql.indexOf("1.0"), "type mismatch [expected=DOUBLE[], actual=DOUBLE]");
+        });
+    }
+
+    @Test
+    public void testNullOperandKeyConvertsToNull() throws Exception {
+        // A NULL operand read as a UUID, LONG256 or GEOHASH matches the first key that '=' finds
+        // equal to the NULL of that type, such as NULL::CHAR or ''
+        assertMemoryLeak(() -> {
+            assertQuery("""
+                    SELECT
+                        CASE NULL WHEN '11111111-1111-1111-1111-111111111111'::UUID THEN 'a' WHEN 'b' THEN 'b'
+                            WHEN NULL::CHAR THEN 'null' ELSE 'other' END u,
+                        NULL::UUID = NULL::CHAR eq_u,
+                        CASE NULL WHEN 0x01 THEN 'a' WHEN NULL::CHAR THEN 'null' ELSE 'other' END l256,
+                        NULL::LONG256 = NULL::CHAR eq_l256,
+                        CASE NULL WHEN #sp0 THEN 'a' WHEN NULL::CHAR THEN 'null' ELSE 'other' END g_char,
+                        CASE NULL WHEN #sp0 THEN 'a' WHEN '' THEN 'null' WHEN NULL THEN 'second' ELSE 'other' END g_empty,
+                        NULL::GEOHASH(3c) = '' eq_g
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            u\teq_u\tl256\teq_l256\tg_char\tg_empty\teq_g
+                            null\ttrue\tnull\ttrue\tnull\tnull\ttrue
+                            """);
+            // the NULL operand rejects a key that a GEOHASH(3c) operand and '=' reject
+            final String sql = "SELECT CASE NULL WHEN #sp0 THEN 'a' WHEN 'x' THEN 'b' ELSE 'c' END";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .fails(sql.indexOf("'x'"), "string is too short to cast to chosen GEOHASH precision [len=1, precision=15]");
+        });
     }
 
     @Test
@@ -2770,5 +3845,108 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         1970-01-01T00:00:01.800000Z\tB\tE\tO\tE
                         1970-01-01T00:00:01.900000Z\tU\tO\tJ\tZ
                         """);
+    }
+
+    @Test
+    public void testTooFewArguments() throws Exception {
+        // switch() takes the operand and then a key and its value, or the ELSE value. CASE requires
+        // a WHEN, but a direct call can leave it out.
+        assertMemoryLeak(() -> {
+            for (String args : new String[]{"", "x", "null"}) {
+                assertQuery("SELECT switch(" + args + ") FROM long_sequence(1)")
+                        .noLeakCheck()
+                        .fails(7, "switch requires at least 2 arguments");
+            }
+            assertQuery("SELECT switch(x, 5) FROM long_sequence(1)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            switch
+                            5
+                            """);
+        });
+    }
+
+    @Test
+    public void testUuidKeyMatchesAsEquals() throws Exception {
+        // A UUID, or text that '=' parses as one; text that is no UUID equals no value, as with '='.
+        // Row 5 differs from the first key in the high long only.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, u UUID)");
+            execute("""
+                    INSERT INTO t VALUES
+                      (1, '11111111-1111-1111-1111-111111111111'),
+                      (2, '22222222-2222-2222-2222-222222222222'),
+                      (3, '33333333-3333-3333-3333-333333333333'),
+                      (4, NULL),
+                      (5, '44444444-4444-4444-1111-111111111111')""");
+            assertQuery("""
+                    SELECT x, CASE u WHEN '11111111-1111-1111-1111-111111111111'::uuid THEN 'uuid'
+                        WHEN '22222222-2222-2222-2222-222222222222' THEN 'string'
+                        WHEN '33333333-3333-3333-3333-333333333333'::varchar THEN 'varchar'
+                        WHEN 'not a uuid' THEN 'invalid' WHEN 'a' THEN 'char' WHEN NULL THEN 'null' ELSE 'other' END k,
+                        u = 'not a uuid' eq
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tk\teq
+                            1\tuuid\tfalse
+                            2\tstring\tfalse
+                            3\tvarchar\tfalse
+                            4\tnull\tfalse
+                            5\tother\tfalse
+                            """);
+            // the searched form of CASE turns into switch() too
+            assertQuery("""
+                    SELECT x, CASE WHEN u = '11111111-1111-1111-1111-111111111111' THEN 'one'
+                        WHEN u = 'not a uuid' THEN 'invalid' ELSE 'other' END k
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tk
+                            1\tone
+                            2\tother
+                            3\tother
+                            4\tother
+                            5\tother
+                            """);
+            // a NULL of a text type matches NULL, as with '='
+            for (String key : new String[]{"NULL::string", "NULL::varchar", "NULL::char", "NULL::symbol"}) {
+                assertQuery("SELECT x, CASE u WHEN '11111111-1111-1111-1111-111111111111' THEN 'one' WHEN " + key + " THEN 'null' ELSE 'other' END k,"
+                        + " u = " + key + " eq FROM t WHERE x < 5")
+                        .noLeakCheck()
+                        .returns("""
+                                x\tk\teq
+                                1\tone\tfalse
+                                2\tother\tfalse
+                                3\tother\tfalse
+                                4\tnull\ttrue
+                                """);
+            }
+        });
+    }
+
+    // an integer key as an INT or LONG literal, a fractional one as a DECIMAL literal
+    private static String decimalKeyLiteral(BigDecimal key) {
+        return key.scale() == 0 ? key.toPlainString() : key.toPlainString() + "m";
+    }
+
+    private static DirectArray doubleArray(double... values) {
+        final DirectArray array = new DirectArray();
+        array.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1));
+        array.setDimLen(0, values.length);
+        array.applyShape();
+        final MemoryA mem = array.startMemoryA();
+        for (double value : values) {
+            mem.putDouble(value);
+        }
+        return array;
+    }
+
+    private static Function parseFunction(SqlCompiler compiler, String expression, RecordMetadata metadata) throws SqlException {
+        return new FunctionParser(configuration, engine.getFunctionFactoryCache())
+                .parseFunction(compiler.testParseExpression(expression, QueryModel.FACTORY.newInstance()), metadata, sqlExecutionContext);
     }
 }

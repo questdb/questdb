@@ -36,10 +36,14 @@ import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.expr.FuzzExpr;
 import io.questdb.test.griffin.fuzz.types.BooleanType;
 import io.questdb.test.griffin.fuzz.types.DateType;
+import io.questdb.test.griffin.fuzz.types.DecimalType;
+import io.questdb.test.griffin.fuzz.types.DoubleArrayType;
 import io.questdb.test.griffin.fuzz.types.DoubleType;
 import io.questdb.test.griffin.fuzz.types.IntType;
+import io.questdb.test.griffin.fuzz.types.Long256Type;
 import io.questdb.test.griffin.fuzz.types.LongType;
 import io.questdb.test.griffin.fuzz.types.TimestampType;
+import io.questdb.test.griffin.fuzz.types.UuidType;
 import io.questdb.test.griffin.fuzz.types.VarcharType;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -54,9 +58,10 @@ import java.util.regex.Pattern;
  * The shapes are the ones the parser once rejected inside a CASE: FROM in
  * {@code extract(day FROM ts)} and the multi-word type of {@code cast(x AS DOUBLE PRECISION)}
  * taken for column names, and the function-call operand of {@code CASE abs(x) WHEN ...} taken
- * for the searched form. The rest are the operands and keys switch() once matched wrongly or
- * slowly: negative keys, a NULL operand, DOUBLE operands that can be -0.0, and more DOUBLE keys
- * than switch() compares one by one.
+ * for the searched form. The rest are the operands and keys switch() once matched wrongly,
+ * slowly or not at all: negative keys, a NULL operand, DOUBLE operands that can be -0.0, more
+ * DOUBLE keys than switch() compares one by one, and DECIMAL, UUID, LONG256 and DOUBLE[] operands
+ * with the keys that switch() converts as '=' does.
  */
 public class CaseShapeCoverageTest extends AbstractCairoTest {
     private static final int CORPUS_SIZE = 20_000;
@@ -72,6 +77,20 @@ public class CaseShapeCoverageTest extends AbstractCairoTest {
             Pattern.compile("CASE (\\S*c_double|\\(round\\(.*\\) \\* -1\\.0\\))( WHEN -?[0-9]+ THEN [^W]*){5}"),
             Pattern.compile("CASE .*cast\\(.* AS DOUBLE PRECISION\\)"),
             Pattern.compile("CASE .*cast\\(.* AS TIMESTAMP WITH TIME ZONE\\)"),
+            Pattern.compile("CASE \\S*c_decimal WHEN "),
+            Pattern.compile("(::DECIMAL\\(\\d+, \\d+\\)| AS DECIMAL\\(\\d+, \\d+\\)\\)) WHEN "),
+            Pattern.compile(" WHEN -?\\d+\\.5m THEN "),
+            Pattern.compile("CASE \\S*c_uuid WHEN '[0-9a-f-]{36}' THEN "),
+            // a column cast to its own type, which the plain spelling compares with '='
+            Pattern.compile("CASE (\\(\\S*c_uuid\\)::UUID|cast\\(\\S*c_uuid AS UUID\\)) WHEN "),
+            // the remainder that keeps a cast to DECIMAL in the type's range
+            Pattern.compile(" % 1(0)*\\)+(::DECIMAL\\(\\d+, \\d+\\)| AS DECIMAL\\(\\d+, \\d+\\)\\)) WHEN "),
+            Pattern.compile("CASE \\S*c_long256 WHEN '?0x[0-9a-f]{2}'? THEN "),
+            Pattern.compile("(::LONG256| AS LONG256\\)) WHEN '?0x[0-9a-f]{2}'? THEN "),
+            Pattern.compile("CASE \\S*c_array WHEN ARRAY\\["),
+            Pattern.compile(" WHEN ARRAY\\[\\] THEN "),
+            // a key of other dimensionality than the DOUBLE[] operand
+            Pattern.compile(" WHEN ARRAY\\[ARRAY\\["),
     };
 
     @Test
@@ -80,7 +99,8 @@ public class CaseShapeCoverageTest extends AbstractCairoTest {
             execute("""
                     CREATE TABLE t (
                         c_int INT, c_long LONG, c_double DOUBLE, c_varchar VARCHAR,
-                        c_bool BOOLEAN, c_date DATE, ts TIMESTAMP
+                        c_bool BOOLEAN, c_date DATE, c_decimal DECIMAL(18, 2), c_uuid UUID,
+                        c_long256 LONG256, c_array DOUBLE[], ts TIMESTAMP
                     ) TIMESTAMP(ts) PARTITION BY DAY
                     """);
             final ObjList<FuzzColumn> columns = new ObjList<>();
@@ -90,6 +110,10 @@ public class CaseShapeCoverageTest extends AbstractCairoTest {
             columns.add(new FuzzColumn("c_varchar", VarcharType.INSTANCE));
             columns.add(new FuzzColumn("c_bool", BooleanType.INSTANCE));
             columns.add(new FuzzColumn("c_date", DateType.INSTANCE));
+            columns.add(new FuzzColumn("c_decimal", new DecimalType(18, 2)));
+            columns.add(new FuzzColumn("c_uuid", UuidType.INSTANCE));
+            columns.add(new FuzzColumn("c_long256", Long256Type.INSTANCE));
+            columns.add(new FuzzColumn("c_array", new DoubleArrayType(1)));
             columns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
 
             final Rnd rnd = TestUtils.generateRandom(LOG);
