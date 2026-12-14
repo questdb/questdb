@@ -624,8 +624,22 @@ public final class PostingIndexChainWriter {
      * without truncating the .pk.
      */
     public long peekRegionLimit(MemoryR keyMem) {
-        if (!PostingIndexChainHeader.readUnderSeqlock(keyMem, headerScratch)) {
+        final long regionLimit = peekRegionLimitOrUnreadable(keyMem);
+        if (regionLimit == PostingIndexUtils.READ_FAILURE) {
             throw CairoException.critical(0).put("posting index header unreadable");
+        }
+        return regionLimit;
+    }
+
+    /**
+     * Same as {@link #peekRegionLimit(MemoryR)}, except that it returns
+     * {@link PostingIndexUtils#READ_FAILURE} when neither header page presents
+     * a stable seqlock snapshot. Format-version and region-bound violations
+     * still throw {@link CairoException} immediately.
+     */
+    long peekRegionLimitOrUnreadable(MemoryR keyMem) {
+        if (!PostingIndexChainHeader.readUnderSeqlock(keyMem, headerScratch)) {
+            return PostingIndexUtils.READ_FAILURE;
         }
         if (!PostingIndexUtils.isSupportedFormatVersion(headerScratch.formatVersion)) {
             throw CairoException.critical(0)

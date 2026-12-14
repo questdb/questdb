@@ -26,6 +26,7 @@ package io.questdb.cairo;
 
 import io.questdb.MessageBus;
 import io.questdb.cairo.idx.IndexWriter;
+import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.AbstractQueueConsumerJob;
@@ -974,8 +975,18 @@ public class O3CopyJob extends AbstractQueueConsumerJob<O3CopyTask> {
     }
 
     private static void updateIndex(long dstFixAddr, long dstFixSize, IndexWriter w, long row, long rowAdjust) {
-        w.rollbackConditionally(row + rowAdjust);
         final long count = dstFixSize / Integer.BYTES;
+        assert count > 0;
+        if (row == 0
+                && w instanceof PostingIndexWriter pw
+                && pw.hasIndexedRowsAtOrAbove(rowAdjust)) {
+            // Rewriting from the column top of a partition that still has chain entries at or above
+            // rowAdjust: rotate sealTxn via discardForRebuild() so concurrent readers and recovery
+            // keep the previous chain head instead of rollbackConditionally() truncating .pk in place.
+            pw.discardForRebuild();
+        } else {
+            w.rollbackConditionally(row + rowAdjust);
+        }
         for (; row < count; row++) {
             w.add(TableUtils.toIndexKey(Unsafe.getInt(dstFixAddr + row * Integer.BYTES)), row + rowAdjust);
         }

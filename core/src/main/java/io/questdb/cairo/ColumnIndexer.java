@@ -99,6 +99,24 @@ public interface ColumnIndexer extends QuietCloseable {
         configureFollowerAndWriter(path, name, columnNameTxn, columnMem, columnTop, partitionTimestamp, partitionNameTxn);
     }
 
+    /**
+     * Same as {@link #configureFollowerAndWriter(Path, CharSequence, long, MemoryMA, long, long, long)},
+     * but opens the underlying writer via {@link IndexWriter#openOrInit(Path, CharSequence, long, long, long)}
+     * so deferred frame-copy paths can initialize an absent key file or recover an uninitialised
+     * partial-init leftover with no matching value files.
+     */
+    default void configureFollowerAndWriterOrInit(
+            Path path,
+            CharSequence name,
+            long columnNameTxn,
+            MemoryMA columnMem,
+            long columnTop,
+            long partitionTimestamp,
+            long partitionNameTxn
+    ) {
+        configureFollowerAndWriter(path, name, columnNameTxn, columnMem, columnTop, partitionTimestamp, partitionNameTxn);
+    }
+
     void configureWriter(
             Path path,
             CharSequence name,

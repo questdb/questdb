@@ -320,6 +320,7 @@ public class PostingIndexWriter implements IndexWriter {
     private boolean isLastSealSnapshotDeferred;
     private boolean isLastSealStreaming;
     private boolean isLastSidecarInfoHeaderWritten;
+    private boolean isO3CtxExistingPartition;
     private boolean isPoisoned;
     // Asked before a seal waits for a value or cover file; see setNextTxnAtSeal(long, BooleanSupplier).
     private BooleanSupplier isSealCoveredBySavePoint = SEAL_NOT_COVERED;
@@ -1540,14 +1541,22 @@ public class PostingIndexWriter implements IndexWriter {
     public void of(Path path, CharSequence name, long columnNameTxn, long partitionTimestamp, long partitionNameTxn, boolean allowFreshIfMissing) {
         this.partitionTimestamp = partitionTimestamp;
         this.partitionNameTxn = partitionNameTxn;
-        of(path, name, columnNameTxn, false, allowFreshIfMissing, false);
+        of(path, name, columnNameTxn, false, allowFreshIfMissing, false, false);
     }
 
     public void of(Path path, CharSequence name, long columnNameTxn, boolean isInit) {
-        of(path, name, columnNameTxn, isInit, false, false);
+        of(path, name, columnNameTxn, isInit, false, false, false);
     }
 
-    private void of(Path path, CharSequence name, long columnNameTxn, boolean isInit, boolean allowFreshIfMissing, boolean hasNoFiles) {
+    private void of(
+            Path path,
+            CharSequence name,
+            long columnNameTxn,
+            boolean isInit,
+            boolean allowFreshIfMissing,
+            boolean isInitIfUninitialised,
+            boolean hasNoFiles
+    ) {
         // close() releases resources but does NOT flush pending add() calls,
         // so the caller must have already committed or sealed. On the
         // TableWriter path this is guaranteed by commit() in switchPartition
@@ -1561,24 +1570,20 @@ public class PostingIndexWriter implements IndexWriter {
         this.sealTxn = 0;
         final int plen = path.size();
         boolean kFdUnassigned = true;
+        boolean isKeyFileCreated = false;
+        boolean isKeyHeaderInitialised = false;
 
         try {
-            // With the files of the instance just removed, nothing is left to start past: sealTxn 0
-            if (isInit && !hasNoFiles) {
-                this.sealTxn = PostingIndexUtils.newChainSealTxn(ff, path, plen, name, columnNameTxn, replacedSealTxns);
-            }
             LPSZ keyFile = PostingIndexUtils.keyFileName(path.trimTo(plen), name, columnNameTxn);
+            boolean isEffectiveInit = isInit;
+            if (!isEffectiveInit && isInitIfUninitialised && !ff.exists(keyFile)) {
+                isEffectiveInit = true;
+            }
 
-            if (isInit) {
-                // A new index: never truncate a file an older partition version may share through a hard link
-                TableUtils.removeExistingOrFail(ff, keyFile);
-                keyMem.of(ff, keyFile, configuration.getDataIndexKeyAppendPageSize(), 0L, MemoryTag.MMAP_INDEX_WRITER);
-                this.blockCapacity = BLOCK_CAPACITY;
-                initKeyMemory(keyMem, sealTxn);
-            } else {
+            if (!isEffectiveInit) {
                 // allowFreshIfMissing skips this exists() pre-check rather than falling back to a fresh, empty index:
                 // the caller has independently established this column had no data before the writer session now.
-                if (!allowFreshIfMissing && !ff.exists(keyFile)) {
+                if (!allowFreshIfMissing && !isInitIfUninitialised && !ff.exists(keyFile)) {
                     throw CairoException.critical(0).put("index does not exist [path=").put(path).put(']');
                 }
 
@@ -1595,19 +1600,57 @@ public class PostingIndexWriter implements IndexWriter {
                 final long appendPageSize = configuration.getDataIndexKeyAppendPageSize();
                 final long keyFileSize = ff.length(keyFile);
                 if (keyFileSize < KEY_FILE_RESERVED) {
-                    throw CairoException.critical(0)
-                            .put("Index file too short [expected>=").put(KEY_FILE_RESERVED)
-                            .put(", actual=").put(keyFileSize).put(']');
+                    // Require keyFileSize >= 0 so a transient stat failure (-1) never triggers recovery.
+                    if (isInitIfUninitialised
+                            && keyFileSize >= 0
+                            && !PostingIndexUtils.hasSealedValueFiles(ff, path, plen, indexName, columnNameTxn)) {
+                        keyFile = PostingIndexUtils.keyFileName(path.trimTo(plen), indexName, columnNameTxn);
+                        isEffectiveInit = true;
+                    } else {
+                        throw CairoException.critical(0)
+                                .put("Index file too short [expected>=").put(KEY_FILE_RESERVED)
+                                .put(", actual=").put(keyFileSize).put(']');
+                    }
+                } else {
+                    keyMem.of(ff, keyFile, appendPageSize, keyFileSize, MemoryTag.MMAP_INDEX_WRITER);
+                    final long regionLimit = chain.peekRegionLimitOrUnreadable(keyMem);
+                    if (regionLimit == PostingIndexUtils.READ_FAILURE) {
+                        if (isInitIfUninitialised && PostingIndexChainHeader.isUninitialised(keyMem)) {
+                            // Unmap and close without truncating or modifying bytes before unlinking,
+                            // for Windows compatibility and hard-link safety.
+                            keyMem.close(false);
+                            if (!PostingIndexUtils.hasSealedValueFiles(ff, path, plen, indexName, columnNameTxn)) {
+                                keyFile = PostingIndexUtils.keyFileName(path.trimTo(plen), indexName, columnNameTxn);
+                                isEffectiveInit = true;
+                            } else {
+                                throw CairoException.critical(0).put("posting index header unreadable");
+                            }
+                        } else {
+                            throw CairoException.critical(0).put("posting index header unreadable");
+                        }
+                    } else if (regionLimit > keyFileSize) {
+                        keyMem.jumpTo(regionLimit);
+                    }
                 }
-                keyMem.of(ff, keyFile, appendPageSize, keyFileSize, MemoryTag.MMAP_INDEX_WRITER);
-                final long regionLimit = chain.peekRegionLimit(keyMem);
-                if (regionLimit > keyFileSize) {
-                    keyMem.jumpTo(regionLimit);
+            }
+
+            if (isEffectiveInit) {
+                // With the files of the instance just removed, nothing is left to start past: sealTxn 0.
+                if (!hasNoFiles) {
+                    this.sealTxn = PostingIndexUtils.newChainSealTxn(ff, path, plen, indexName, columnNameTxn, replacedSealTxns);
+                    keyFile = PostingIndexUtils.keyFileName(path.trimTo(plen), indexName, columnNameTxn);
                 }
+                // A new index: never truncate a file an older partition version may share through a hard link
+                TableUtils.removeExistingOrFail(ff, keyFile);
+                isKeyFileCreated = true;
+                keyMem.of(ff, keyFile, configuration.getDataIndexKeyAppendPageSize(), 0L, MemoryTag.MMAP_INDEX_WRITER);
+                this.blockCapacity = BLOCK_CAPACITY;
+                initKeyMemory(keyMem, sealTxn);
+                isKeyHeaderInitialised = true;
             }
             kFdUnassigned = false;
 
-            if (isInit) {
+            if (isEffectiveInit) {
                 chain.resetState();
                 chain.openExisting(keyMem);
                 this.maxValue = -1L;
@@ -1635,7 +1678,7 @@ public class PostingIndexWriter implements IndexWriter {
                 }
             }
 
-            if (!isInit && valueMemSize > 0) {
+            if (!isEffectiveInit && valueMemSize > 0) {
                 LPSZ pvName = PostingIndexUtils.valueFileName(path.trimTo(plen), name, postingColumnNameTxn, this.sealTxn);
                 long pvActual = ff.length(pvName);
                 if (valueMemSize > pvActual) {
@@ -1645,18 +1688,18 @@ public class PostingIndexWriter implements IndexWriter {
                 }
             }
             final LPSZ valueFile = PostingIndexUtils.valueFileName(path.trimTo(plen), name, postingColumnNameTxn, this.sealTxn);
-            if (isInit) {
+            if (isEffectiveInit) {
                 TableUtils.removeExistingOrFail(ff, valueFile);
             }
             valueMem.of(
                     ff,
                     valueFile,
                     configuration.getDataIndexValueAppendPageSize(),
-                    isInit ? 0 : valueMemSize,
+                    isEffectiveInit ? 0 : valueMemSize,
                     MemoryTag.MMAP_INDEX_WRITER
             );
 
-            if (!isInit && valueMemSize > 0) {
+            if (!isEffectiveInit && valueMemSize > 0) {
                 valueMem.jumpTo(valueMemSize);
             }
 
@@ -1682,11 +1725,31 @@ public class PostingIndexWriter implements IndexWriter {
             } finally {
                 close();
             }
+            if (isKeyFileCreated && !isKeyHeaderInitialised) {
+                // Remove a half-initialised .pk that this open created so retries do not
+                // trip over a 0-byte or zero-filled leftover. Run after close() so the fd
+                // and mapping are released on Windows, and use `name` + `path` (close()
+                // clears indexName and partitionPath, while preserving o3CtxName).
+                try {
+                    final LPSZ failedKeyFile = PostingIndexUtils.keyFileName(path.trimTo(plen), name, columnNameTxn);
+                    if (!ff.removeQuiet(failedKeyFile)) {
+                        LOG.critical()
+                                .$("could not remove uninitialised posting index key file [path=").$(failedKeyFile)
+                                .$(", errno=").$(ff.errno())
+                                .I$();
+                    }
+                } catch (Throwable ignore) {
+                }
+            }
             if (kFdUnassigned) {
                 LOG.error().$("could not open posting index [path=").$(path).$(']').$();
             }
             throw e;
         } finally {
+            // Enforce the single-shot setCurrentTableTxn contract even when isEffectiveInit skips
+            // runRecoveryWalkIfRequested or an open throws before reaching it, so an older txn never
+            // leaks onto a subsequent reopen of another partition.
+            this.currentTableTxn = -1L;
             path.trimTo(plen);
         }
     }
@@ -1707,9 +1770,19 @@ public class PostingIndexWriter implements IndexWriter {
         // of() internally calls close(), which resets o3CtxUpcomingTxn to -1.
         // The other o3Ctx fields survive close() because of() reads `name` from
         // o3CtxName mid-call; this method clears them after of() returns.
-        long upcomingTxn = o3CtxUpcomingTxn;
+        final long upcomingTxn = o3CtxUpcomingTxn;
+        final boolean hasNoFiles = hasO3CtxNoFiles;
+        final boolean isExistingPartition = isO3CtxExistingPartition;
         try {
-            of(p, o3CtxName, o3CtxColumnNameTxn, isInit, false, hasO3CtxNoFiles);
+            if (isInit && isExistingPartition) {
+                // On an existing partition whose row count shrank back to (or stayed at) columnTop,
+                // an earlier write may already have published a .pk chain and pending seal purges.
+                // Reopen any initialised .pk so sealTxn stays monotonic, while still recovering an
+                // absent or uninitialised partial-init .pk leftover when no .pv files exist.
+                of(p, o3CtxName, o3CtxColumnNameTxn, false, false, true, hasNoFiles);
+            } else {
+                of(p, o3CtxName, o3CtxColumnNameTxn, isInit, false, false, hasNoFiles);
+            }
             if (upcomingTxn >= 0) {
                 setNextTxnAtSeal(upcomingTxn);
             }
@@ -1718,7 +1791,27 @@ public class PostingIndexWriter implements IndexWriter {
             o3CtxPartitionPath.clear();
             o3CtxColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
             hasO3CtxNoFiles = false;
+            isO3CtxExistingPartition = false;
         }
+    }
+
+    /**
+     * Opens an existing posting index key file to preserve its monotonic {@code sealTxn}
+     * chain, or creates a fresh index when the key file is absent or holds only an
+     * uninitialised partial-init leftover with no matching {@code .pv} value files.
+     * Transient I/O errors, corrupt headers, unsupported format versions, and broken
+     * key files paired with existing {@code .pv} files propagate as {@link CairoException}
+     * without modifying the file on disk.
+     */
+    public void openOrInit(Path path, CharSequence name, long columnNameTxn) {
+        of(path, name, columnNameTxn, false, false, true, false);
+    }
+
+    @Override
+    public void openOrInit(Path path, CharSequence name, long columnNameTxn, long partitionTimestamp, long partitionNameTxn) {
+        this.partitionTimestamp = partitionTimestamp;
+        this.partitionNameTxn = partitionNameTxn;
+        of(path, name, columnNameTxn, false, false, true, false);
     }
 
     /**
@@ -2329,7 +2422,14 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     @Override
-    public void setO3PathContext(Path path, CharSequence name, long columnNameTxn, long upcomingTxn, boolean hasNoFiles) {
+    public void setO3PathContext(
+            Path path,
+            CharSequence name,
+            long columnNameTxn,
+            long upcomingTxn,
+            boolean hasNoFiles,
+            boolean isExistingPartition
+    ) {
         assert !keyMem.isOpen();
         o3CtxPartitionPath.clear();
         o3CtxPartitionPath.put(path);
@@ -2338,6 +2438,7 @@ public class PostingIndexWriter implements IndexWriter {
         o3CtxColumnNameTxn = columnNameTxn;
         o3CtxUpcomingTxn = upcomingTxn;
         hasO3CtxNoFiles = hasNoFiles;
+        isO3CtxExistingPartition = isExistingPartition;
     }
 
     @Override
@@ -5233,23 +5334,21 @@ public class PostingIndexWriter implements IndexWriter {
             // (TableWriter x2, IndexBuilder, TableSnapshotRestore),
             // ContiguousFileIndexedFrameColumn.ofRW, the direct of() calls in
             // TableSnapshotRestore and O3PartitionJob.updateParquetIndexes, and
-            // O3CopyJob's openFromO3Context. Three of those do NOT arm before
-            // the first call on that writer that can publish, and remain open:
+            // O3CopyJob's openFromO3Context. Two of those do NOT arm before
+            // the first call on that writer that can publish, and remain open
+            // (O3PartitionJob.updateParquetIndexes now arms getTxn()+1L before
+            // its add() loop):
             //   - TableWriter.changeSymbolCapacity, which is harmless: its
             //     skipForPosting guard is exactly "indexed AND posting", so only
             //     a legacy BITMAP index reaches the configureFollowerAndWriter
             //     branch there, and BitmapIndexWriter inherits IndexWriter's
             //     no-op setter.
-            //   - the parquet index rebuilds in O3PartitionJob
-            //     .updateParquetIndexes and TableSnapshotRestore
-            //     .rebuildParquetPartitionIndexes. Both run the whole
-            //     indexWriter.add() loop and call setNextTxnAtSeal only after
-            //     it, and add() is publish-capable once the loop crosses the
-            //     indexer spill budget (spillKey -> compactIfOverBudget ->
-            //     flushAllPending -> publishToChain), so those two can still tag
-            //     an entry 0. Behaviour there is unchanged from before this
-            //     work; the arming above narrows the fallback's reach rather
-            //     than eliminating it.
+            //   - TableSnapshotRestore.rebuildParquetPartitionIndexes, which
+            //     runs the whole indexWriter.add() loop and calls
+            //     setNextTxnAtSeal only after it. Because add() publishes once
+            //     it crosses the indexer spill budget (spillKey ->
+            //     compactIfOverBudget -> flushAllPending -> publishToChain),
+            //     that site can still tag an entry 0.
             // The remaining of() sites -- SymbolMapWriter's and SymbolMapUtil's
             // -- hold a BitmapIndexWriter, not this class. closeNoTruncate()
             // presets 0 explicitly, but nothing under core/src/main calls THIS

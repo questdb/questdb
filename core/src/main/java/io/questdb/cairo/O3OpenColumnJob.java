@@ -1893,7 +1893,8 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
                             columnName,
                             columnNameTxn,
                             tableWriter.getTxn() + 1L,
-                            false
+                            false,
+                            true
                     );
                 } else {
                     dstKFd = openRW(ff, IndexFactory.keyFileName(indexType, pathToNewPartition.trimTo(pNewLen), columnName, columnNameTxn), LOG, tableWriter.getConfiguration().getWriterFileOpenOpts());
@@ -2222,12 +2223,13 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
                 if (indexBlockCapacity > -1 && !indexWriter.isOpen()) {
                     byte indexType = indexWriter.getIndexType();
                     if (IndexType.isPosting(indexType)) {
+                        removeStalePostingIndexFiles(ff, pathToNewPartition, pNewLen, columnName, columnNameTxn);
                         indexWriter.setO3PathContext(
                                 pathToNewPartition.trimTo(pNewLen),
                                 columnName,
                                 columnNameTxn,
                                 tableWriter.getTxn() + 1L,
-                                false
+                                true
                         );
                     } else {
                         dstKFd = openRW(ff, IndexFactory.keyFileName(indexType, pathToNewPartition.trimTo(pNewLen), columnName, columnNameTxn), LOG, tableWriter.getConfiguration().getWriterFileOpenOpts());
