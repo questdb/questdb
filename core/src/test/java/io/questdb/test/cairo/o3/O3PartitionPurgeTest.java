@@ -443,8 +443,9 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
 
     @Test
     public void testAdaptivePurgeKeepsSavePointCopiesOutOfQueryMemory() throws Exception {
-        // A purge task runs beside queries on the shared pool, whose memory budget reads the query memory tags: the
-        // save point copies it reads must not count there.
+        // The purge job tags the save point copies it reads NATIVE_O3, as it does its other memory, so that memory
+        // metrics count them as O3 work. NATIVE_DEFAULT would count them with query memory, and so would the test
+        // harness, whose factory memory (FACTORY_TAGS) a test checks while a purge task may run beside its query.
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
         setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_INTERVAL, 0);
         final AtomicLong queryMemoryBefore = new AtomicLong(-1);

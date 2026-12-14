@@ -1980,9 +1980,8 @@ public class CairoEngine implements Closeable, WriterSource {
             // concurrent reader that resolves the name will get
             // "table does not exist" until commitDeferredTableNameAndRelease
             // runs, so it cannot see a half-built LV. A null return signals
-            // that no deferred handoff happened: IF NOT EXISTS hit the
-            // pre-existing token path, or lockAll lost the race to a concurrent
-            // CREATE. Either way the caller has nothing left to finalise.
+            // that no deferred handoff happened: IF NOT EXISTS found the name
+            // taken, so the caller has nothing left to finalise.
             final TableToken liveViewToken = createTableOrViewOrMatViewUnsecure(
                     executionContext.getSecurityContext(),
                     mem,

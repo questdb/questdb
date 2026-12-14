@@ -44,8 +44,8 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.CreateTableOperationFuture;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
-import io.questdb.std.Files;
 import io.questdb.std.Chars;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjHashSet;
@@ -409,16 +409,6 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCreateTableArrayWithMismatchedBrackets() throws Exception {
-        assertMemoryLeak(() -> {
-            assertException("create table x (arr double[);", 26, "syntax error at column type definition, expected array type: 'DOUBLE[]...', but found: 'double[)'");
-            assertException("create table x (arr double[][);", 28, "syntax error at column type definition, expected array type: 'DOUBLE[][]...', but found: 'double[][)'");
-            assertException("create table x (arr double]);", 16, "arr has an unmatched `]` - were you trying to define an array?");
-            assertException("create table x (arr double[]]);", 16, "arr has an unmatched `]` - were you trying to define an array?");
-        });
-    }
-
-    @Test
     public void testCreateTableAfterDropBusyWhenPoolsStayHeld() throws Exception {
         // the CREATE waits for the pools of the dropped table's directory until the spin lock timeout
         // has passed, then fails as busy, not as a table that exists, and leaves the name free
@@ -567,6 +557,16 @@ public class CreateTableTest extends AbstractCairoTest {
                         .returns("count\n" + (create.contains("long_sequence(3)") ? 3 : 0) + "\n");
                 execute("DROP TABLE t");
             }
+        });
+    }
+
+    @Test
+    public void testCreateTableArrayWithMismatchedBrackets() throws Exception {
+        assertMemoryLeak(() -> {
+            assertException("create table x (arr double[);", 26, "syntax error at column type definition, expected array type: 'DOUBLE[]...', but found: 'double[)'");
+            assertException("create table x (arr double[][);", 28, "syntax error at column type definition, expected array type: 'DOUBLE[][]...', but found: 'double[][)'");
+            assertException("create table x (arr double]);", 16, "arr has an unmatched `]` - were you trying to define an array?");
+            assertException("create table x (arr double[]]);", 16, "arr has an unmatched `]` - were you trying to define an array?");
         });
     }
 
@@ -1014,40 +1014,6 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCreateTableLosingNameRaceFailsAsExisting() throws Exception {
-        // the CREATE checked the name before another session made the table
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (x INT)");
-            try (
-                    SqlExecutionContextImpl staleContext = new SqlExecutionContextImpl(engine, 1) {
-                        @Override
-                        public int getTableStatus(Path path, CharSequence tableName) {
-                            return TableUtils.TABLE_DOES_NOT_EXIST;
-                        }
-                    }.with(sqlExecutionContext.getSecurityContext(), bindVariableService)
-            ) {
-                for (String create : new String[]{"CREATE TABLE t (x INT)", "CREATE TABLE t AS (SELECT x::INT x FROM long_sequence(3))"}) {
-                    try {
-                        execute(create, staleContext);
-                        fail("expected to fail: " + create);
-                    } catch (SqlException e) {
-                        assertEquals(13, e.getPosition());
-                        TestUtils.assertEquals("table already exists", e.getFlyweightMessage());
-                    }
-                }
-            }
-            assertQuery("SELECT count() FROM t")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("""
-                            count
-                            0
-                            """);
-        });
-    }
-
-    @Test
     public void testCreateTableLikeTableAllColumnTypes() throws Exception {
         String[][] columnTypes = new String[][]{
                 {"a", "INT"},
@@ -1184,6 +1150,40 @@ public class CreateTableTest extends AbstractCairoTest {
     @Test
     public void testCreateTableLikeTableWithWALEnabled() throws Exception {
         createTableLike(true);
+    }
+
+    @Test
+    public void testCreateTableLosingNameRaceFailsAsExisting() throws Exception {
+        // the CREATE checked the name before another session made the table
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT)");
+            try (
+                    SqlExecutionContextImpl staleContext = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public int getTableStatus(Path path, CharSequence tableName) {
+                            return TableUtils.TABLE_DOES_NOT_EXIST;
+                        }
+                    }.with(sqlExecutionContext.getSecurityContext(), bindVariableService)
+            ) {
+                for (String create : new String[]{"CREATE TABLE t (x INT)", "CREATE TABLE t AS (SELECT x::INT x FROM long_sequence(3))"}) {
+                    try {
+                        execute(create, staleContext);
+                        fail("expected to fail: " + create);
+                    } catch (SqlException e) {
+                        assertEquals(13, e.getPosition());
+                        TestUtils.assertEquals("table already exists", e.getFlyweightMessage());
+                    }
+                }
+            }
+            assertQuery("SELECT count() FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+        });
     }
 
     @Test
