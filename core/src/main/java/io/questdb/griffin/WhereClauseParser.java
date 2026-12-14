@@ -503,7 +503,6 @@ public final class WhereClauseParser implements Mutable {
         final int originExecPos = target.scanFilterOriginExecPos;
         final boolean isNullExt = target.isNullExtensionFilter;
         final boolean isGuarded = target.isScanFilterCopyGuarded;
-        final byte nullExtGuard = target.nullExtProbeGuard;
         target.copyFrom(source);
         target.scanFilterCopyKind = copyKind;
         target.scanFilterCopyId = copyId;
@@ -511,7 +510,6 @@ public final class WhereClauseParser implements Mutable {
         target.scanFilterOriginExecPos = originExecPos;
         target.isNullExtensionFilter = isNullExt;
         target.isScanFilterCopyGuarded = isGuarded;
-        target.nullExtProbeGuard = nullExtGuard;
     }
 
     // Returns the token of the first column literal in the tree, or null when the tree has none.

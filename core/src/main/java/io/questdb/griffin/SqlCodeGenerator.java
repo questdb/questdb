@@ -568,8 +568,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private static final ExpressionNode PRUNED_SCAN_FILTER_EXPR = ExpressionNode.FACTORY.newInstance();
     private static final Function PRUNED_SCAN_FILTER_FUNC = new IntConstant(0);
     private static final int PRUNED_SCAN_DROPPED_ANY = 1;
-    private static final int PRUNED_SCAN_DROPPED_NULL_EXT_LATER_ON = 8;
-    private static final int PRUNED_SCAN_DROPPED_NULL_EXT_WHERE = 2;
+    private static final int PRUNED_SCAN_DROPPED_GUARDED_THROWING = 2;
     private static final int PRUNED_SCAN_HAS_ELIGIBLE_NULL_EXT = 4;
     private static final byte REMOVE_ANY_SCAN_FILTER_COPY = -1;
     // Per-node own-complexity cutoff for dropping a DIRECT scan-filter copy (see
@@ -613,7 +612,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private ExpressionNode lastCondScanProbeExpr;
     private RecordMetadata lastCondScanProbeMeta;
     private boolean lastCondScanThrowingOnly;
-    private boolean lastNullExtProbeHadLaterOnThrowing;
+    private boolean lastNullExtProbeHadGuardedThrowing;
     private boolean lastNullExtProbeNonThrowing;
     // Output AST and pruning classification of the most recent compilePrunedScanFilter() call.
     private ExpressionNode lastPrunedFilterExpr;
@@ -907,7 +906,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         lastCondScanProbeExpr = null;
         lastCondScanProbeMeta = null;
         lastCondScanThrowingOnly = false;
-        lastNullExtProbeHadLaterOnThrowing = false;
+        lastNullExtProbeHadGuardedThrowing = false;
         lastNullExtProbeNonThrowing = false;
         lastPrunedFilterExpr = null;
         lastPrunedScanFlags = 0;
@@ -4326,11 +4325,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
-    private byte maxNullExtGuard(ExpressionNode node) {
+    private boolean hasGuardedScanFilterLeaf(ExpressionNode node) {
         assert node != null;
-        byte maxGuard = node.nullExtProbeGuard;
-        if (maxGuard == ExpressionNode.NULL_EXT_GUARD_WHERE || !isSplittableDirectScanAnd(node)) {
-            return maxGuard;
+        if (node.isScanFilterCopyGuarded) {
+            return true;
+        }
+        if (!isSplittableDirectScanAnd(node)) {
+            return false;
         }
         boolean hasUsedStack = false;
         try {
@@ -4339,14 +4340,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 assert isSplittableDirectScanAnd(cur) && cur.lhs != null && cur.rhs != null;
                 final ExpressionNode lhs = cur.lhs;
                 final ExpressionNode rhs = cur.rhs;
-                if (lhs.nullExtProbeGuard > maxGuard) {
-                    maxGuard = lhs.nullExtProbeGuard;
-                }
-                if (rhs.nullExtProbeGuard > maxGuard) {
-                    maxGuard = rhs.nullExtProbeGuard;
-                }
-                if (maxGuard == ExpressionNode.NULL_EXT_GUARD_WHERE) {
-                    return maxGuard;
+                if (lhs.isScanFilterCopyGuarded || rhs.isScanFilterCopyGuarded) {
+                    return true;
                 }
                 final boolean isWalkLhs = isSplittableDirectScanAnd(lhs);
                 final boolean isWalkRhs = isSplittableDirectScanAnd(rhs);
@@ -4369,7 +4364,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
                 cur = hasUsedStack ? scanFilterNodeStack.pop() : null;
             }
-            return maxGuard;
+            return false;
         } finally {
             if (hasUsedStack) {
                 clearScanFilterNodeStack();
@@ -4671,14 +4666,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             Misc.free(filter);
             lastPrunedFilterExpr = null;
-            final byte nullExtGuard = node.nullExtProbeGuard;
-            if (nullExtGuard == ExpressionNode.NULL_EXT_GUARD_WHERE) {
-                lastPrunedScanLeafFlags = PRUNED_SCAN_DROPPED_ANY | PRUNED_SCAN_DROPPED_NULL_EXT_WHERE;
-            } else if (nullExtGuard == ExpressionNode.NULL_EXT_GUARD_LATER_ON) {
-                lastPrunedScanLeafFlags = PRUNED_SCAN_DROPPED_ANY | PRUNED_SCAN_DROPPED_NULL_EXT_LATER_ON;
-            } else {
-                lastPrunedScanLeafFlags = PRUNED_SCAN_DROPPED_ANY | PRUNED_SCAN_HAS_ELIGIBLE_NULL_EXT;
-            }
+            lastPrunedScanLeafFlags = PRUNED_SCAN_DROPPED_ANY
+                    | (node.isScanFilterCopyGuarded ? PRUNED_SCAN_DROPPED_GUARDED_THROWING : PRUNED_SCAN_HAS_ELIGIBLE_NULL_EXT);
             return null;
         }
         if (copyKind == ExpressionNode.SCAN_FILTER_COPY_DIRECT
@@ -4695,7 +4684,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             markSeenScanFilterCopyId(node.scanFilterCopyId);
         }
         lastPrunedFilterExpr = node;
-        lastPrunedScanLeafFlags = PRUNED_SCAN_HAS_ELIGIBLE_NULL_EXT;
+        lastPrunedScanLeafFlags = filter.isRuntimeConstant() || (filter.isConstant() && filter.getBool(null))
+                ? 0
+                : PRUNED_SCAN_HAS_ELIGIBLE_NULL_EXT;
         return filter;
     }
 
@@ -4741,10 +4732,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             SqlExecutionContext executionContext,
             boolean isThrowingOnlyMode
     ) throws SqlException {
-        lastNullExtProbeHadLaterOnThrowing = false;
-        final byte maxGuard = maxNullExtGuard(expr);
-        if (maxGuard == ExpressionNode.NULL_EXT_GUARD_NONE
-                || (isThrowingOnlyMode && maxGuard == ExpressionNode.NULL_EXT_GUARD_LATER_ON)) {
+        lastNullExtProbeHadGuardedThrowing = false;
+        if (isThrowingOnlyMode || !hasGuardedScanFilterLeaf(expr)) {
             final Function probe = compileProbeFilter(expr, metadata, executionContext);
             lastNullExtProbeNonThrowing = functionParser.isLastFunctionNonThrowing();
             return probe;
@@ -4755,11 +4744,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (!isSplittableDirectScanAnd(expr)) {
                 final Function probe = compileBooleanFilter(expr, nonStaticProbeMetadata, executionContext, true);
                 final boolean isNonThrowing = functionParser.isLastFunctionNonThrowing();
-                if (!isNonThrowing && (expr.nullExtProbeGuard == ExpressionNode.NULL_EXT_GUARD_WHERE
-                        || (!isThrowingOnlyMode && expr.nullExtProbeGuard == ExpressionNode.NULL_EXT_GUARD_LATER_ON))) {
+                if (!isNonThrowing && expr.isScanFilterCopyGuarded) {
                     Misc.free(probe);
                     lastNullExtProbeNonThrowing = true;
-                    lastNullExtProbeHadLaterOnThrowing = expr.nullExtProbeGuard == ExpressionNode.NULL_EXT_GUARD_LATER_ON;
+                    lastNullExtProbeHadGuardedThrowing = true;
                     return null;
                 }
                 lastNullExtProbeNonThrowing = isNonThrowing;
@@ -4772,9 +4760,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             compileScanFilterFuncStack.setBottom(compileScanFilterFuncStack.sizeRaw());
             Function lhsFunc = null;
             Function rhsFunc = null;
-            byte droppedGuardLevel = ExpressionNode.NULL_EXT_GUARD_NONE;
+            boolean hasDroppedGuardedThrowing = false;
             boolean allNonThrowing = true;
-            boolean hadLaterOnThrowing = false;
             int survivingRootPos = expr.position;
             try {
                 compileScanFilterNodeStack.push(expr);
@@ -4792,16 +4779,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         } else {
                             compileScanFilterNodeStack.pop();
                             compileScanFilterStateStack.setPos(stateIdx);
-                            final byte leafGuard = cur.nullExtProbeGuard > droppedGuardLevel ? cur.nullExtProbeGuard : droppedGuardLevel;
+                            final boolean leafGuarded = hasDroppedGuardedThrowing || cur.isScanFilterCopyGuarded;
                             final Function leafFunc = compileScanFilterLeaf(cur, nonStaticProbeMetadata, executionContext, true, true);
                             final boolean leafNonThrowing = functionParser.isLastFunctionNonThrowing();
-                            if (!leafNonThrowing && (leafGuard == ExpressionNode.NULL_EXT_GUARD_WHERE
-                                    || (!isThrowingOnlyMode && leafGuard == ExpressionNode.NULL_EXT_GUARD_LATER_ON))) {
+                            if (!leafNonThrowing && leafGuarded) {
                                 Misc.free(leafFunc);
-                                droppedGuardLevel = leafGuard;
-                                if (leafGuard == ExpressionNode.NULL_EXT_GUARD_LATER_ON) {
-                                    hadLaterOnThrowing = true;
-                                }
+                                hasDroppedGuardedThrowing = true;
                                 compileScanFilterFuncStack.push(PRUNED_SCAN_FILTER_FUNC);
                             } else {
                                 if (!leafNonThrowing) {
@@ -4847,7 +4830,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 final Function rawResult = compileScanFilterFuncStack.pop();
                 assert compileScanFilterFuncStack.size() == 0;
                 lastNullExtProbeNonThrowing = allNonThrowing;
-                lastNullExtProbeHadLaterOnThrowing = hadLaterOnThrowing;
+                lastNullExtProbeHadGuardedThrowing = hasDroppedGuardedThrowing;
                 if (rawResult == PRUNED_SCAN_FILTER_FUNC) {
                     return null;
                 }
@@ -8408,10 +8391,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         final boolean hasEligibleNullExt = (prunedScanFlags & PRUNED_SCAN_HAS_ELIGIBLE_NULL_EXT) != 0;
         final boolean droppedAnyLeaf = (prunedScanFlags & PRUNED_SCAN_DROPPED_ANY) != 0;
+        final boolean droppedGuardedThrowing = (prunedScanFlags & PRUNED_SCAN_DROPPED_GUARDED_THROWING) != 0;
         if (filter == null) {
             if (hasEligibleNullExt) {
                 recordConditionalScanPruned(model, unprunedProbeExpr, base, false);
-            } else if ((prunedScanFlags & PRUNED_SCAN_DROPPED_NULL_EXT_LATER_ON) != 0) {
+            } else if (droppedGuardedThrowing) {
                 recordConditionalScanPruned(model, unprunedProbeExpr, base, true);
             }
             return base;
@@ -8423,7 +8407,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(filter);
             if (droppedAnyLeaf && hasEligibleNullExt) {
                 recordConditionalScanPruned(model, unprunedProbeExpr, base, false);
-            } else if (maxNullExtGuard(unprunedProbeExpr) < ExpressionNode.NULL_EXT_GUARD_WHERE) {
+            } else {
                 recordConditionalScanPruned(model, unprunedProbeExpr, base, true);
             }
             return base;
@@ -8432,6 +8416,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(filter);
             if (droppedAnyLeaf && hasEligibleNullExt) {
                 recordConditionalScanPruned(model, unprunedProbeExpr, base, false);
+            } else if (droppedGuardedThrowing) {
+                recordConditionalScanPruned(model, unprunedProbeExpr, base, true);
             }
             return base;
         }
@@ -8483,7 +8469,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
 
-            final boolean needsNullExtPrune = (prunedScanFlags & (PRUNED_SCAN_DROPPED_NULL_EXT_WHERE | PRUNED_SCAN_DROPPED_NULL_EXT_LATER_ON)) != 0;
+            final boolean needsNullExtPrune = droppedGuardedThrowing;
 
             final boolean enableParallelFilter = executionContext.isParallelFilterEnabled();
             final boolean enablePreTouch = SqlHints.hasEnablePreTouchHint(model, model.getName());
@@ -8771,7 +8757,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             nullRecord = null;
             final ConditionalScanFilterRecordCursorFactory condFactory =
                     new ConditionalScanFilterRecordCursorFactory(ownedFiltered, ownedUnfiltered, true, ownedProbe, ownedNullRecord, isProbeNonThrowing);
-            final boolean needsNullExtPrune = !isProbeNonThrowing && maxNullExtGuard(unprunedProbeExpr) != ExpressionNode.NULL_EXT_GUARD_NONE;
+            final boolean needsNullExtPrune = condScanTargetModel == model
+                    && !isProbeNonThrowing
+                    && hasGuardedScanFilterLeaf(unprunedProbeExpr);
             final boolean retainExpr = !isProbeNonThrowing || needsNullExtPrune;
             recordConditionalScanGuard(model, condFactory, retainExpr ? unprunedProbeExpr : null, retainExpr ? probeMeta : null, needsNullExtPrune);
             return condFactory;
@@ -10696,7 +10684,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // filters stay deferred in `pendingPrunedCond*` until a marked intermediate join needs them,
             // and potentially-throwing predicates are retained in `levelThrowing*` so a const-false
             // RIGHT JOIN that frees `oldMaster` still defers upstream errors.
+            boolean hasMarkedNullExtJoin = false;
+            for (int k = 1; k < n; k++) {
+                if (joinModels.getQuick(ordered.getQuick(k)).isConditionalNullExtensionMatched()) {
+                    hasMarkedNullExtJoin = true;
+                    break;
+                }
+            }
             int minUnconditionalMaxWhereOrder = Integer.MAX_VALUE;
+            int maxActivatorWhereOrder = -1;
             boolean hasConstThrowingCondScan = false;
             NullExtensionProbeState nullExtProbeState = null;
             NullExtensionFilterRecordCursorFactory lastNullExtFilter = null;
@@ -10829,7 +10825,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         final RecordCursorFactory previousCondScanPlanFactory = lastCondScanPlanFactory;
                         final boolean previousCondScanNeedsNullExtPrune = lastCondScanNeedsNullExtPrune;
                         final boolean previousCondScanThrowingOnly = lastCondScanThrowingOnly;
-                        condScanTargetModel = slaveModel.getConditionalScanFilter() != null ? slaveModel : null;
+                        condScanTargetModel = hasMarkedNullExtJoin && slaveModel.getConditionalScanFilter() != null ? slaveModel : null;
                         lastCondScanOutcome = COND_SCAN_NONE;
                         lastCondScanGuard = null;
                         lastCondScanProbeExpr = null;
@@ -12138,6 +12134,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             outerJoinIndexes.clear();
                                         }
                                         minUnconditionalMaxWhereOrder = Integer.MAX_VALUE;
+                                        maxActivatorWhereOrder = -1;
                                         nullExtProbeState = null;
                                         lastNullExtFilter = null;
                                         pendingPrunedFilterCandidates = 0;
@@ -12502,11 +12499,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         restoreWhereClause(prunedExpr);
                                         final Function prunedProbe = compileNullExtProbeFilter(prunedExpr, prunedMeta, executionContext, false);
                                         final boolean isNonThrowing = lastNullExtProbeNonThrowing;
-                                        final boolean hadLaterOnThrowing = lastNullExtProbeHadLaterOnThrowing;
-                                        if (prunedProbe == null || (isNonThrowing && prunedProbe.isConstant() && prunedProbe.getBool(null))) {
+                                        final boolean hadGuardedThrowing = lastNullExtProbeHadGuardedThrowing;
+                                        if (prunedProbe == null
+                                                || prunedProbe.isRuntimeConstant()
+                                                || (isNonThrowing && prunedProbe.isConstant() && prunedProbe.getBool(null))) {
                                             Misc.free(prunedProbe);
-                                            if ((prunedGuard != null && !prunedGuard.isProbeNonThrowing())
-                                                    || hadLaterOnThrowing) {
+                                            if (!isNonThrowing
+                                                    || (prunedGuard != null && !prunedGuard.isProbeNonThrowing())
+                                                    || hadGuardedThrowing) {
                                                 pendingPrunedCondExprs.setQuick(kept, prunedExpr);
                                                 pendingPrunedCondMetas.setQuick(kept, prunedMeta);
                                                 pendingPrunedCondPlanFactories.setQuick(kept, null);
@@ -12553,6 +12553,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                     maxOrder
                                             );
                                         }
+                                        maxActivatorWhereOrder = Math.max(maxActivatorWhereOrder, maxOrder);
                                         if (!entryNonThrowing) {
                                             if (levelThrowingExprs == null) {
                                                 levelThrowingExprs = new ObjList<>();
@@ -12565,7 +12566,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             levelThrowingMinOrders.add(minOrder);
                                             levelThrowingMaxOrders.add(maxOrder);
                                         }
-                                        if (prunedGuard == null && hadLaterOnThrowing) {
+                                        if (prunedGuard == null && hadGuardedThrowing) {
                                             pendingPrunedCondExprs.setQuick(kept, prunedExpr);
                                             pendingPrunedCondMetas.setQuick(kept, prunedMeta);
                                             pendingPrunedCondPlanFactories.setQuick(kept, null);
@@ -12642,11 +12643,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         restoreWhereClause(prunedExpr);
                                         final Function prunedProbe = compileNullExtProbeFilter(prunedExpr, prunedMeta, executionContext, wasThrowingOnly);
                                         final boolean isNonThrowing = lastNullExtProbeNonThrowing;
-                                        final boolean hadLaterOnThrowing = lastNullExtProbeHadLaterOnThrowing;
-                                        if (prunedProbe == null
+                                        final boolean hadGuardedThrowing = lastNullExtProbeHadGuardedThrowing;
+                                        final boolean skipFilterProbe = prunedProbe == null
+                                                || (!wasThrowingOnly && prunedProbe.isRuntimeConstant())
                                                 || (isNonThrowing && (wasThrowingOnly
                                                 || (prunedProbe.isConstant() && prunedProbe.getBool(null))
-                                                || minUnconditionalMaxWhereOrder <= maxOrder + 1))) {
+                                                || minUnconditionalMaxWhereOrder <= maxOrder + 1));
+                                        if (skipFilterProbe) {
                                             Misc.free(prunedProbe);
                                             if (prunedGuard != null && !prunedGuard.isProbeNonThrowing()) {
                                                 if (nullExtProbeState == null) {
@@ -12709,6 +12712,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                         maxOrder
                                                 );
                                             }
+                                            if (!wasThrowingOnly) {
+                                                maxActivatorWhereOrder = Math.max(maxActivatorWhereOrder, maxOrder);
+                                            }
                                             if (!entryNonThrowing) {
                                                 if (levelThrowingExprs == null) {
                                                     levelThrowingExprs = new ObjList<>();
@@ -12722,7 +12728,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 levelThrowingMaxOrders.add(maxOrder);
                                             }
                                         }
-                                        if (prunedGuard == null && !wasThrowingOnly && hadLaterOnThrowing) {
+                                        if (prunedGuard == null && !wasThrowingOnly && (hadGuardedThrowing || (skipFilterProbe && !isNonThrowing))) {
                                             restoreWhereClause(prunedExpr);
                                             final Function throwingProbe = compileNullExtProbeFilter(prunedExpr, prunedMeta, executionContext, true);
                                             if (throwingProbe != null && !lastNullExtProbeNonThrowing) {
@@ -12790,6 +12796,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         final boolean hasFilterActivator = hasUnconditionalNullExt
                                 || (nullExtProbeState != null && nullExtProbeState.hasFilterEntry(entryCount));
                         if (hasFilterActivator) {
+                            if (hasUnconditionalNullExt) {
+                                maxActivatorWhereOrder = Math.max(maxActivatorWhereOrder, minUnconditionalMaxWhereOrder);
+                            }
                             final boolean advanceImpliedKeyJoins = impliedKeyJoins != null && impliedKeyJoinsMaster == master;
                             final boolean needsProbeState = !hasUnconditionalNullExt
                                     || ownedTo > ownedFrom
@@ -12846,6 +12855,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             nullExtProbeState = new NullExtensionProbeState();
                         }
                         nullExtProbeState.addGuard(slaveCondScanGuard, slaveCondScanMinWhereOrder, slaveCondScanMaxWhereOrder);
+                        maxActivatorWhereOrder = Math.max(maxActivatorWhereOrder, slaveCondScanMaxWhereOrder);
                         if (!slaveCondScanGuard.isProbeNonThrowing()) {
                             assert slaveCondScanProbeExpr != null && slaveCondScanProbeMeta != null;
                             if (levelThrowingExprs == null) {
@@ -12902,6 +12912,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         final ConditionalScanFilterRecordCursorFactory prunedGuard = pendingPrunedCondGuards.getQuick(k);
                         final int minOrder = pendingPrunedCondMinOrders.getQuick(k);
                         final int maxOrder = pendingPrunedCondMaxOrders.getQuick(k);
+                        if (minOrder > maxActivatorWhereOrder
+                                && (prunedGuard == null || !nullExtProbeState.hasPotentiallyThrowingEntry())) {
+                            continue;
+                        }
                         if (prunedGuard != null) {
                             if (!prunedGuard.isProbeNonThrowing()) {
                                 nullExtProbeState.addGuardWithFilterProbe(

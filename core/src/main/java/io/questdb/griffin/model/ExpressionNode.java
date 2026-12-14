@@ -78,9 +78,6 @@ public class ExpressionNode implements Mutable, Sinkable {
     public static final byte SCAN_FILTER_COPY_NONE = 0;
     public static final byte SCAN_FILTER_COPY_RESCANNED = 1;
     public static final byte SCAN_FILTER_COPY_DIRECT = 2;
-    public static final byte NULL_EXT_GUARD_LATER_ON = 1;
-    public static final byte NULL_EXT_GUARD_NONE = 0;
-    public static final byte NULL_EXT_GUARD_WHERE = 2;
     public static final byte SCAN_FILTER_COPY_AMPLIFIED = 3;
     public static final ExpressionNodeFactory FACTORY = new ExpressionNodeFactory();
     public static final int UNKNOWN = 0;
@@ -98,11 +95,6 @@ public class ExpressionNode implements Mutable, Sinkable {
     // (for example an other-table, multi-table, unstable, coalesced-tag, or inner-subquery guard),
     // so SqlCodeGenerator keeps only provably non-throwing predicates on the scan.
     public boolean isScanFilterCopyGuarded;
-    // Null-extension probe guard level for conditional scan-filter copies (NULL_EXT_GUARD_*):
-    // distinguishes earlier WHERE guards (NULL_EXT_GUARD_WHERE: drop throwing leaves completely)
-    // from later join ON guards (NULL_EXT_GUARD_LATER_ON: throwing-only) and ON guards that
-    // already executed before the intermediate NullExtensionFilter (NULL_EXT_GUARD_NONE).
-    public byte nullExtProbeGuard;
     // SqlOptimiser.copyConjunctBeforeNullingJoin sets a non-zero kind on the copy of a WHERE conjunct
     // that filters a table before the master-nulling join that NULL-extends it. The post-join filter
     // of that join keeps the conjunct itself, so a plan may compile the table's scan without the copy.
@@ -378,7 +370,6 @@ public class ExpressionNode implements Mutable, Sinkable {
         isConstantExpression = false;
         isOptimiserAndOffset = false;
         isScanFilterCopyGuarded = false;
-        nullExtProbeGuard = NULL_EXT_GUARD_NONE;
         scanFilterCopyKind = SCAN_FILTER_COPY_NONE;
         scanFilterCopyId = 0;
         scanFilterOriginId = 0;
@@ -419,7 +410,6 @@ public class ExpressionNode implements Mutable, Sinkable {
         this.isConstantExpression = other.isConstantExpression;
         this.isOptimiserAndOffset = other.isOptimiserAndOffset;
         this.isScanFilterCopyGuarded = other.isScanFilterCopyGuarded;
-        this.nullExtProbeGuard = other.nullExtProbeGuard;
         this.scanFilterCopyKind = other.scanFilterCopyKind;
         this.scanFilterCopyId = other.scanFilterCopyId;
         this.scanFilterOriginId = other.scanFilterOriginId;
@@ -1091,7 +1081,6 @@ public class ExpressionNode implements Mutable, Sinkable {
         copy.isConstantExpression = node.isConstantExpression;
         copy.isOptimiserAndOffset = node.isOptimiserAndOffset;
         copy.isScanFilterCopyGuarded = node.isScanFilterCopyGuarded;
-        copy.nullExtProbeGuard = node.nullExtProbeGuard;
         copy.scanFilterCopyKind = node.scanFilterCopyKind;
         copy.scanFilterCopyId = node.scanFilterCopyId;
         copy.scanFilterOriginId = node.scanFilterOriginId;

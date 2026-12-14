@@ -322,12 +322,6 @@ public final class NullExtensionProbeState {
         }
         if (firstFilterEntryIdx >= from) {
             firstFilterEntryIdx = Integer.MAX_VALUE;
-            for (int i = 0; i < from; i++) {
-                if ((entryFlags.getQuick(i) & FLAG_THROWING_ONLY) == 0) {
-                    firstFilterEntryIdx = i;
-                    break;
-                }
-            }
         }
         return failure;
     }
