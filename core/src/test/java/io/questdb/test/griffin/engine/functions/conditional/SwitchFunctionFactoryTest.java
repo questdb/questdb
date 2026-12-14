@@ -2050,14 +2050,16 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     @Test
     public void testGeoHashKeyMatchesAsEquals() throws Exception {
         // At every geohash width: a geohash of the operand's precision, or text that '=' casts to
-        // one, matches; a geohash of another precision equals no value unless both are NULL.
+        // one, matches; a geohash of another precision equals no value unless both are NULL, not
+        // even one whose bits the value has, as '0sp' has those of #sp.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (x INT, g1 GEOHASH(1c), g3 GEOHASH(3c), g6 GEOHASH(6c), g8 GEOHASH(8c))");
             execute("""
                     INSERT INTO t VALUES
                       (1, 's', 'spx', 'spxyz0', 'spxyz012'),
                       (2, 't', 'tpx', 'tpxyz0', 'tpxyz012'),
-                      (3, NULL, NULL, NULL, NULL)""");
+                      (3, NULL, NULL, NULL, NULL),
+                      (4, 'u', '0sp', 'upxyz0', 'upxyz012')""");
             assertQuery("""
                     SELECT x,
                         CASE g1 WHEN #s THEN 'geohash' WHEN 't' THEN 'char' WHEN #sp THEN 'wider' WHEN NULL THEN 'null' ELSE 'other' END k1,
@@ -2072,6 +2074,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             1\tgeohash\tgeohash\tgeohash\tgeohash\tfalse\tfalse
                             2\tchar\tlonger text\ttext\tvarchar\tfalse\tfalse
                             3\tnull\tempty\tnull 1c\tnull\tfalse\ttrue
+                            4\tother\tother\tother\tother\tfalse\tfalse
                             """);
         });
     }
@@ -2389,27 +2392,35 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testLong128KeyMatchesAsEquals() throws Exception {
+        // to_long128() takes the low long first: the keys and values differ in either long
         assertQuery("""
-                SELECT x, CASE to_long128(x, 0) WHEN to_long128(1, 0) THEN 'one' WHEN to_long128(2, 0) THEN 'two'
-                    WHEN NULL THEN 'null' ELSE 'other' END k
-                FROM long_sequence(3)""")
+                SELECT x, CASE to_long128(x % 2, x / 2) WHEN to_long128(1, 0) THEN 'one' WHEN to_long128(0, 1) THEN 'two'
+                    WHEN to_long128(1, 1) THEN 'three' WHEN NULL THEN 'null' ELSE 'other' END k
+                FROM long_sequence(4)""")
                 .expectSize()
                 .returns("""
                         x\tk
                         1\tone
                         2\ttwo
-                        3\tother
+                        3\tthree
+                        4\tother
                         """);
     }
 
     @Test
     public void testLong256KeyMatchesAsEquals() throws Exception {
-        // '=' reads text as the hex digits after a two-character prefix, so 'zz' reads as 0
+        // '=' reads text as the hex digits after a two-character prefix, so 'zz' reads as 0. The
+        // keys 'long1' to 'long3' differ from 0x01 in that long only, and so does row 8 from 'long1'.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (x INT, l LONG256)");
-            execute("INSERT INTO t VALUES (1, 0x01), (2, 0x02), (3, 0x00), (4, NULL)");
+            execute("""
+                    INSERT INTO t VALUES (1, 0x01), (2, 0x02), (3, 0x00), (4, NULL),
+                      (5, 0x010000000000000001), (6, 0x0100000000000000000000000000000001),
+                      (7, 0x01000000000000000000000000000000000000000000000001), (8, 0x020000000000000001)""");
             assertQuery("""
                     SELECT x, CASE l WHEN 0x01 THEN 'long256' WHEN '0x02' THEN 'text' WHEN 'zz' THEN 'no digits'
+                        WHEN 0x010000000000000001 THEN 'long1' WHEN '0x0100000000000000000000000000000001' THEN 'long2'
+                        WHEN 0x01000000000000000000000000000000000000000000000001 THEN 'long3'
                         WHEN NULL THEN 'null' ELSE 'other' END k,
                         l = 'zz' eq
                     FROM t""")
@@ -2420,6 +2431,10 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             2\ttext\tfalse
                             3\tno digits\ttrue
                             4\tnull\tfalse
+                            5\tlong1\tfalse
+                            6\tlong2\tfalse
+                            7\tlong3\tfalse
+                            8\tother\tfalse
                             """);
         });
     }
@@ -3532,7 +3547,8 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     // an integer key as an INT or LONG literal, a fractional one as a DECIMAL literal
     @Test
     public void testUuidKeyMatchesAsEquals() throws Exception {
-        // a UUID, or text that '=' parses as one; text that is no UUID equals no value, as with '='
+        // A UUID, or text that '=' parses as one; text that is no UUID equals no value, as with '='.
+        // Row 5 differs from the first key in the high long only.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (x INT, u UUID)");
             execute("""
@@ -3540,7 +3556,8 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                       (1, '11111111-1111-1111-1111-111111111111'),
                       (2, '22222222-2222-2222-2222-222222222222'),
                       (3, '33333333-3333-3333-3333-333333333333'),
-                      (4, NULL)""");
+                      (4, NULL),
+                      (5, '44444444-4444-4444-1111-111111111111')""");
             assertQuery("""
                     SELECT x, CASE u WHEN '11111111-1111-1111-1111-111111111111'::uuid THEN 'uuid'
                         WHEN '22222222-2222-2222-2222-222222222222' THEN 'string'
@@ -3555,6 +3572,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             2\tstring\tfalse
                             3\tvarchar\tfalse
                             4\tnull\tfalse
+                            5\tother\tfalse
                             """);
             // the searched form of CASE turns into switch() too
             assertQuery("""
@@ -3568,6 +3586,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             2\tother
                             3\tother
                             4\tother
+                            5\tother
                             """);
         });
     }
