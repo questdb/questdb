@@ -5165,14 +5165,16 @@ public class CairoEngine implements Closeable, WriterSource {
      * <p>
      * Another thread can hold the pools of the new table's directory while no
      * object has the name. A non-WAL table directory carries no table id, so
-     * the next non-WAL table of the name reuses it, and a non-WAL DROP or
-     * RENAME gives the name back before it releases the pools of the
-     * directory. A query or view compile that resolved the name before such a
-     * DROP can also take them for a moment. The create then gives the name
-     * back and tries again, for at most the spin lock timeout, sleeping
-     * between attempts with a growing delay because each failed pool lock
-     * logs an error. After that it throws {@link EntryUnavailableException}
-     * with the reason of the busy pool: the table is busy, not taken.
+     * the next non-WAL table of the name reuses it, and a non-WAL DROP gives
+     * the name back before it releases the pools of the directory. A query or
+     * view compile that resolved the name before a DROP or RENAME can also
+     * take them for a moment. The create then gives the name back and tries
+     * again, for at most the spin lock timeout, sleeping between attempts with
+     * a growing delay because each failed pool lock logs an error. After that
+     * it throws {@link EntryUnavailableException} with the reason of the busy
+     * pool: the table is busy, not taken. It throws so at once when a role
+     * switch waits for the role-switch read lock that the execution holds, see
+     * {@link #isRoleSwitchWaitingForCurrentReadHold()}.
      */
     private TableToken createTableOrViewOrMatViewUnsecure(
             SecurityContext securityContext,
@@ -5311,7 +5313,12 @@ public class CairoEngine implements Closeable, WriterSource {
                 } else {
                     // The name was free, so the pools belong to an object that gave the name up, see
                     // createTableOrViewOrMatViewUnsecure(). Try again once the finally below gave the
-                    // name back.
+                    // name back, unless a role switch waits for the role-switch read lock that this
+                    // execution holds, as pg-wire and HTTP run DDL: the switch, and every fenced commit
+                    // that waits behind it, would wait for the attempts too.
+                    if (isRoleSwitchWaitingForCurrentReadHold()) {
+                        throw EntryUnavailableException.instance(lockedReason);
+                    }
                     final long now = configuration.getMillisecondClock().getTicks();
                     if (lockAllDeadline == Numbers.LONG_NULL) {
                         lockAllDeadline = now + configuration.getSpinLockTimeout();

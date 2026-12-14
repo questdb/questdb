@@ -67,6 +67,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 
 import static org.junit.Assert.*;
 
@@ -652,7 +653,12 @@ public class CreateTableTest extends AbstractCairoTest {
 
     @Test
     public void testCreateTableFailsAsBusyWhileNonWalDropHoldsPools() throws Exception {
-        assertCreateFailsAsBusyWhileNonWalDropHoldsPools("CREATE TABLE t (x INT)", 13);
+        assertCreateFailsAsBusyWhileNonWalDropHoldsPools("CREATE TABLE t (x INT)", 13, false);
+    }
+
+    @Test
+    public void testCreateTableFailsAsBusyWhileRoleSwitchWaits() throws Exception {
+        assertCreateFailsAsBusyWhileNonWalDropHoldsPools("CREATE TABLE t (x INT)", 13, true);
     }
 
     @Test
@@ -815,7 +821,7 @@ public class CreateTableTest extends AbstractCairoTest {
     @Test
     public void testCreateTableIfNotExistsFailsAsBusyWhileNonWalDropHoldsPools() throws Exception {
         // not a success without a table
-        assertCreateFailsAsBusyWhileNonWalDropHoldsPools("CREATE TABLE IF NOT EXISTS t (x INT)", 27);
+        assertCreateFailsAsBusyWhileNonWalDropHoldsPools("CREATE TABLE IF NOT EXISTS t (x INT)", 27, false);
     }
 
     @Test
@@ -1841,27 +1847,43 @@ public class CreateTableTest extends AbstractCairoTest {
     /**
      * Drops the non-WAL table t, and runs createSql on another thread at the moment the DROP has
      * given the name back and still holds the pools of the table directory, which the next non-WAL
-     * table of the name reuses. The DROP releases the pools once the create met them busy or, with
-     * isDropHeldUntilCreateEnds, once the create ended. Counts the attempts of the create that met
-     * the busy pools, and returns the error of the create, or null.
+     * table of the name reuses. The DROP releases the pools once the create met them busy
+     * dropResumeBusyAttemptCount times or, with 0, once the create ended. With isCreateFenced, the
+     * create holds the role-switch read lock, as pg-wire and HTTP run DDL, and a role switch asks
+     * for the write lock once the create met the busy pools: the switch must get it. Counts the
+     * attempts of the create that met the busy pools, and returns the error of the create, or null.
      */
     private static Throwable createWhileNonWalDropHoldsPools(
             String createSql,
-            boolean isDropHeldUntilCreateEnds,
+            int dropResumeBusyAttemptCount,
+            boolean isCreateFenced,
             AtomicInteger busyAttemptCount
     ) throws Exception {
         final TableToken droppedToken = engine.verifyTableName("t");
         assertFalse(droppedToken.isWal());
         final long dropThreadId = Thread.currentThread().threadId();
         final CountDownLatch nameReleasedLatch = new CountDownLatch(1);
+        final CountDownLatch createBusyLatch = new CountDownLatch(1);
         final CountDownLatch dropResumeLatch = new CountDownLatch(1);
         final AtomicBoolean isDropPaused = new AtomicBoolean();
         final AtomicBoolean isDropResumedInTime = new AtomicBoolean();
+        final AtomicBoolean isRoleSwitchLocked = new AtomicBoolean();
         final AtomicReference<Throwable> createError = new AtomicReference<>();
+        final AtomicReference<Throwable> roleSwitchError = new AtomicReference<>();
         final Thread creator = new Thread(() -> {
             try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine)) {
                 assertTrue("the DROP did not give the name back", nameReleasedLatch.await(30, TimeUnit.SECONDS));
-                execute(createSql, context);
+                if (isCreateFenced) {
+                    final Lock readLock = engine.getRoleSwitchReadLock();
+                    readLock.lock();
+                    try {
+                        execute(createSql, context);
+                    } finally {
+                        readLock.unlock();
+                    }
+                } else {
+                    execute(createSql, context);
+                }
             } catch (Throwable th) {
                 createError.set(th);
             } finally {
@@ -1869,6 +1891,21 @@ public class CreateTableTest extends AbstractCairoTest {
                 Path.clearThreadLocals();
             }
         }, "creator");
+        // the role switch, such as a demote, waits for the read lock of the fenced create
+        final Thread roleSwitch = isCreateFenced ? new Thread(() -> {
+            try {
+                assertTrue("the create did not meet the busy pools", createBusyLatch.await(30, TimeUnit.SECONDS));
+                final Lock writeLock = engine.getRoleSwitchWriteLock();
+                // shorter than the wait of the DROP for the create, so that a create that keeps
+                // trying fails on the role switch
+                if (writeLock.tryLock(10, TimeUnit.SECONDS)) {
+                    isRoleSwitchLocked.set(true);
+                    writeLock.unlock();
+                }
+            } catch (Throwable th) {
+                roleSwitchError.set(th);
+            }
+        }, "role-switch") : null;
         final long creatorThreadId = creator.threadId();
         final PoolListener previousListener = engine.getPoolListener();
         engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
@@ -1879,8 +1916,11 @@ public class CreateTableTest extends AbstractCairoTest {
                 return;
             }
             if (thread == creatorThreadId && event == PoolListener.EV_LOCK_BUSY) {
-                busyAttemptCount.incrementAndGet();
-                if (!isDropHeldUntilCreateEnds) {
+                final int attemptCount = busyAttemptCount.incrementAndGet();
+                if (attemptCount == 1) {
+                    createBusyLatch.countDown();
+                }
+                if (attemptCount == dropResumeBusyAttemptCount) {
                     dropResumeLatch.countDown();
                 }
             } else if (thread == dropThreadId
@@ -1899,6 +1939,9 @@ public class CreateTableTest extends AbstractCairoTest {
             }
         });
         creator.start();
+        if (roleSwitch != null) {
+            roleSwitch.start();
+        }
         try {
             execute("DROP TABLE t");
         } finally {
@@ -1906,8 +1949,20 @@ public class CreateTableTest extends AbstractCairoTest {
             // the create must not wait for a DROP that failed before it gave the name back
             nameReleasedLatch.countDown();
             creator.join();
+            if (roleSwitch != null) {
+                // the role switch must not wait for a create that never met the busy pools
+                createBusyLatch.countDown();
+                roleSwitch.join();
+            }
         }
         assertTrue("the DROP did not pause after it gave the name back", isDropPaused.get());
+        if (roleSwitch != null) {
+            if (roleSwitchError.get() != null) {
+                throw new AssertionError("the role switch failed", roleSwitchError.get());
+            }
+            assertTrue("the role switch did not get the write lock", isRoleSwitchLocked.get());
+            assertEquals(0, engine.getRoleSwitchReadLockCount());
+        }
         assertTrue("the create neither met the busy pools nor ended", isDropResumedInTime.get());
         return createError.get();
     }
@@ -1966,23 +2021,35 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     // While a non-WAL DROP of the same name holds the pools of the table directory, the create tries
-    // again for the spin lock timeout at most, sleeping between attempts, then fails as busy at the
-    // name of the table, which it gives back.
-    private void assertCreateFailsAsBusyWhileNonWalDropHoldsPools(String createSql, int tableNamePosition) throws Exception {
-        // the create gives up after 100 ms instead of the 5 s of the test configuration
-        spinLockTimeout = 100;
+    // again until its spin lock timeout, sleeping between attempts, then fails as busy at the name of
+    // the table, which it gives back. A fenced create, which holds the role-switch read lock, gives up
+    // as soon as a role switch waits for the write lock instead.
+    private void assertCreateFailsAsBusyWhileNonWalDropHoldsPools(
+            String createSql,
+            int tableNamePosition,
+            boolean isCreateFenced
+    ) throws Exception {
+        // The create gives up after 100 ms instead of the 5 s of the test configuration. A fenced
+        // create would try for a minute: only the role switch ends its attempts in time.
+        spinLockTimeout = isCreateFenced ? 60_000 : 100;
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (x INT)");
             final AtomicInteger busyAttemptCount = new AtomicInteger();
-            final Throwable createError = createWhileNonWalDropHoldsPools(createSql, true, busyAttemptCount);
+            final long startMillis = configuration.getMillisecondClock().getTicks();
+            final Throwable createError = createWhileNonWalDropHoldsPools(createSql, 0, isCreateFenced, busyAttemptCount);
             assertTrue("expected a busy error, got: " + createError, createError instanceof EntryUnavailableException);
             final CairoException e = (CairoException) createError;
             TestUtils.assertEquals("table busy [reason=busyTableReaderMetaPool]", e.getFlyweightMessage());
             assertEquals(tableNamePosition, e.getPosition());
-            // Each failed attempt logs an error, so the create sleeps between attempts, 1 ms first and
-            // twice as long each time up to 32 ms: about 9 attempts in 100 ms, where a spin makes thousands.
-            final int attemptCount = busyAttemptCount.get();
-            assertTrue("attempts: " + attemptCount, attemptCount > 1 && attemptCount <= 20);
+            if (!isCreateFenced) {
+                // the create tried again until the spin lock timeout passed on the clock of the engine
+                final long waitMillis = configuration.getMillisecondClock().getTicks() - startMillis;
+                assertTrue("the create gave up after " + waitMillis + " ms", waitMillis >= spinLockTimeout);
+                // Each failed attempt logs an error, so the create sleeps between attempts, 1 ms first and
+                // twice as long each time up to 32 ms: about 9 attempts in 100 ms, where a spin makes thousands.
+                final int attemptCount = busyAttemptCount.get();
+                assertTrue("attempts: " + attemptCount, attemptCount > 1 && attemptCount <= 20);
+            }
             assertNull(engine.getTableTokenIfExists("t"));
 
             execute(createSql);
@@ -2001,11 +2068,13 @@ public class CreateTableTest extends AbstractCairoTest {
             execute("CREATE TABLE t (x INT, s SYMBOL)");
             execute("INSERT INTO t VALUES (42, 'dropped')");
             final AtomicInteger busyAttemptCount = new AtomicInteger();
-            final Throwable createError = createWhileNonWalDropHoldsPools(createSql, false, busyAttemptCount);
+            // The DROP releases the pools at the 5th attempt of the create, some 15 ms in: a create
+            // that gives up before its spin lock timeout fails.
+            final Throwable createError = createWhileNonWalDropHoldsPools(createSql, 5, false, busyAttemptCount);
             if (createError != null) {
                 throw new AssertionError("the create failed", createError);
             }
-            assertTrue("the create did not meet the pools of the DROP", busyAttemptCount.get() > 0);
+            assertTrue("busy attempts: " + busyAttemptCount.get(), busyAttemptCount.get() >= 5);
             assertFalse(engine.verifyTableName("t").isWal());
 
             // a new table, without the rows of the dropped one
