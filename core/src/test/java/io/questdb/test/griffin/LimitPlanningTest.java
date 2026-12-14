@@ -241,6 +241,43 @@ public class LimitPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOuterLimitAppliesOverRuntimeConstantFilterOfNestedLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows();
+            final String[][] cases = {
+                    {
+                            "SELECT x FROM (SELECT x FROM long_sequence(55) LIMIT 30) WHERE $1::DOUBLE IS NULL LIMIT 5",
+                            "x\n1\n2\n3\n4\n5\n"
+                    },
+                    {
+                            "SELECT x FROM (SELECT x FROM long_sequence(55) LIMIT 30) WHERE $1::DOUBLE IS NULL ORDER BY x LIMIT 5",
+                            "x\n1\n2\n3\n4\n5\n"
+                    },
+                    {
+                            "SELECT x FROM (SELECT x FROM long_sequence(55) LIMIT 30) WHERE $1::DOUBLE IS NULL ORDER BY x DESC LIMIT 5",
+                            "x\n30\n29\n28\n27\n26\n"
+                    },
+                    {
+                            "SELECT id FROM (SELECT id FROM lp_limit LIMIT 3) WHERE $1::DOUBLE IS NULL LIMIT 2",
+                            "id\n1\n2\n"
+                    },
+                    {
+                            "SELECT id FROM (SELECT id, ts FROM lp_limit LIMIT 3) WHERE $1::DOUBLE IS NULL ORDER BY ts DESC LIMIT 2",
+                            "id\n3\n2\n"
+                    },
+            };
+            for (String[] c : cases) {
+                bindVariableService.clear();
+                bindVariableService.setStr(0, null);
+                assertRowsOnly(c[0], c[1]);
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "-727033");
+                assertRowsOnly(c[0], c[1].substring(0, c[1].indexOf('\n') + 1));
+            }
+        });
+    }
+
+    @Test
     public void testRepeatedCursorUsesCurrentSignedBounds() throws Exception {
         assertMemoryLeak(() -> {
             createRows();

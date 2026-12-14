@@ -290,8 +290,8 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                     final ConstantExpression constant = text == null
                             ? new ConstantExpression().ofNullOfType(textType, 0)
                             : textType == ColumnType.STRING
-                            ? new ConstantExpression().ofString(text, 0)
-                            : new ConstantExpression().ofVarchar(new Utf8String(text), 0);
+                              ? new ConstantExpression().ofString(text, 0)
+                              : new ConstantExpression().ofVarchar(new Utf8String(text), 0);
                     final int nullAddressValue = (int) subnet[isStrict ? 1 : 2];
                     for (int kind = 0; kind < SUBNET_KINDS.length; kind++) {
                         for (boolean isNullAddress : new boolean[]{true, false}) {

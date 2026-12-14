@@ -448,10 +448,12 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * True when the factory of the plan applies the LIMIT over it: the filter under any projections, whether fused
-     * into a table scan or standalone in parallel over page frames, reads only the rows the LIMIT keeps.
+     * into a table scan or standalone in parallel over page frames, reads only the rows the LIMIT keeps. A gate or a
+     * filter folded to true reports the capability of its input, which applies a LIMIT of its own, not this one.
      */
     static boolean isInputLimit(LogicalPlan plan) {
-        return LogicalPlans.skipProjects(plan) instanceof FilterPlan
+        return LogicalPlans.skipProjects(plan) instanceof FilterPlan filter
+                && (PlanToFactoryRules.isFusedFilter(filter) || filter.getAlgorithm() == FilterPlan.Algorithm.PARALLEL)
                 && PhysicalProperties.implementsLimit(plan) == PhysicalProperties.Capability.YES;
     }
 

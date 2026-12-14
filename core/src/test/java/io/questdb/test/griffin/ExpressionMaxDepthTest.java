@@ -664,10 +664,10 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                     "6", "b0 OR b1 OR b2 OR b3 OR b0 OR b1 OR b2 OR b3 OR b0 OR b1 OR b2 OR b3"
                     + " OR ((b0 AND b1) OR b2 OR b3 OR b0 OR b1 OR b2 OR b3)",
                     "(((((b0@0 or@3 b1@6) or@9 (b2@12 or@15 b3@18))"
-                    + " or@21 ((b0@24 or@27 b1@30) or@33 (b2@36 or@39 b3@42)))"
-                    + " or@45 ((b0@48 or@51 b1@54) or@57 (b2@60 or@63 b3@66)))"
-                    + " or@69 ((((b0@74 and@77 b1@81) or@85 b2@88) or@91 (b3@94 or@97 b0@100))"
-                    + " or@103 ((b1@106 or@109 b2@112) or@115 b3@118)))",
+                            + " or@21 ((b0@24 or@27 b1@30) or@33 (b2@36 or@39 b3@42)))"
+                            + " or@45 ((b0@48 or@51 b1@54) or@57 (b2@60 or@63 b3@66)))"
+                            + " or@69 ((((b0@74 and@77 b1@81) or@85 b2@88) or@91 (b3@94 or@97 b0@100))"
+                            + " or@103 ((b1@106 or@109 b2@112) or@115 b3@118)))",
             };
             final StringSink actual = new StringSink();
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
