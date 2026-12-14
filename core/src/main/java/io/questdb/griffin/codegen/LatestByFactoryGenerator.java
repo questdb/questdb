@@ -315,8 +315,9 @@ final class LatestByFactoryGenerator {
                 yield generateLatestBySingleKey(frame, mark, table, queryMetadata, frames, keyIndex, keys.getQuick(0), filter,
                         columnIndexes, columnSizeShifts, scan);
             }
-            case LATEST_BY_VALUES -> generateLatestByKeyList(frame, mark, table, queryMetadata, frames, keyIndex, keys, excludedKeys,
-                    filter, columnIndexes, columnSizeShifts, scan);
+            case LATEST_BY_VALUES ->
+                    generateLatestByKeyList(frame, mark, table, queryMetadata, frames, keyIndex, keys, excludedKeys,
+                            filter, columnIndexes, columnSizeShifts, scan);
             case LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL, LATEST_BY_SYMBOLS, LATEST_BY_ALL -> {
                 assert keys.size() == 0 && excludedKeys.size() == 0;
                 CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(Misc.freeObjListBestEffort(null, keys), excludedKeys));
@@ -331,8 +332,9 @@ final class LatestByFactoryGenerator {
                         yield new LatestByDeferredListValuesFilteredRecordCursorFactory(
                                 configuration, queryMetadata, frames, keyIndex, filter, columnIndexes, columnSizeShifts);
                     }
-                    default -> generateLatestByAll(frame, mark, queryMetadata, frames, columnIndexes, columnSizeShifts, filter,
-                            scan.getLatestKeyValueCounts(), accessPath == ScanPlan.AccessPath.LATEST_BY_SYMBOLS);
+                    default ->
+                            generateLatestByAll(frame, mark, queryMetadata, frames, columnIndexes, columnSizeShifts, filter,
+                                    scan.getLatestKeyValueCounts(), accessPath == ScanPlan.AccessPath.LATEST_BY_SYMBOLS);
                 };
             }
             default -> throw new IllegalStateException("scan access path is not a LATEST BY scan");

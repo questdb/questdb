@@ -372,7 +372,8 @@ public final class NullValue {
             };
             case ColumnType.TIMESTAMP -> switch (constantTag) {
                 case ColumnType.BOOLEAN, ColumnType.INT, ColumnType.LONG, ColumnType.DATE, ColumnType.STRING,
-                     ColumnType.SYMBOL, ColumnType.VARCHAR -> constant.getTimestamp() == Numbers.LONG_NULL ? NULL : NOT_NULL;
+                     ColumnType.SYMBOL, ColumnType.VARCHAR ->
+                        constant.getTimestamp() == Numbers.LONG_NULL ? NULL : NOT_NULL;
                 default -> UNKNOWN;
             };
             case ColumnType.IPv4 -> ColumnType.isSymbolOrStringOrVarchar(constantTag)
@@ -390,8 +391,10 @@ public final class NullValue {
                      ColumnType.SYMBOL, ColumnType.VARCHAR -> ofDouble(constant.getDouble());
                 default -> UNKNOWN;
             };
-            case ColumnType.UUID -> ColumnType.isSymbolOrStringOrVarchar(constantTag) ? ofUuid(constant.getStr()) : UNMODELLED;
-            case ColumnType.LONG256 -> ColumnType.isSymbolOrStringOrVarchar(constantTag) ? ofLong256(constant) : UNMODELLED;
+            case ColumnType.UUID ->
+                    ColumnType.isSymbolOrStringOrVarchar(constantTag) ? ofUuid(constant.getStr()) : UNMODELLED;
+            case ColumnType.LONG256 ->
+                    ColumnType.isSymbolOrStringOrVarchar(constantTag) ? ofLong256(constant) : UNMODELLED;
             default -> UNMODELLED;
         };
     }

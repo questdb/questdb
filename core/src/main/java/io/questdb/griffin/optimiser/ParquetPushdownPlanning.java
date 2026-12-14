@@ -108,7 +108,8 @@ final class ParquetPushdownPlanning {
     static boolean isNullOpPushable(int columnType, int opType) {
         return switch (ColumnType.tagOf(columnType)) {
             case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT -> false;
-            case ColumnType.CHAR, ColumnType.FLOAT, ColumnType.DOUBLE -> opType == PushdownFilterCondition.OP_IS_NOT_NULL;
+            case ColumnType.CHAR, ColumnType.FLOAT, ColumnType.DOUBLE ->
+                    opType == PushdownFilterCondition.OP_IS_NOT_NULL;
             default -> true;
         };
     }

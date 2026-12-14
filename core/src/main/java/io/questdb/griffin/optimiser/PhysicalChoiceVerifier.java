@@ -317,8 +317,8 @@ final class PhysicalChoiceVerifier {
         return columnType != ColumnType.LONG256 && switch (operation) {
             case PushdownFilterCondition.OP_EQ -> valueCount > 0;
             case PushdownFilterCondition.OP_BETWEEN -> valueCount == 2;
-            case PushdownFilterCondition.OP_LT, PushdownFilterCondition.OP_LE, PushdownFilterCondition.OP_GT, PushdownFilterCondition.OP_GE ->
-                    valueCount == 1;
+            case PushdownFilterCondition.OP_LT, PushdownFilterCondition.OP_LE, PushdownFilterCondition.OP_GT,
+                 PushdownFilterCondition.OP_GE -> valueCount == 1;
             default -> false;
         };
     }
