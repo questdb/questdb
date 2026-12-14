@@ -23878,10 +23878,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // as the batched path ends with syncfs(). Otherwise recovery could restore an epoch whose rows never
         // reached the disk. The per-commit apply path stays lazy.
         final boolean isSyncfsWide = ff.isSyncfsFileSystemWide();
-        if (compositeFrameCache != null) {
+        if (!isSyncfsWide && compositeFrameCache != null) {
             // Cached merge-append index writers already flushed buffered native state via commit() during
-            // the commit, so only OS mmap dirty pages remain. Sync them explicitly on every platform,
-            // matching denseIndexers above, so durable epochs always flush index files directly.
+            // the commit, so only OS mmap dirty pages remain. On Linux (isSyncfsWide), syncfs() below
+            // flushes all dirty mmap pages filesystem-wide in one batched barrier; non-syncfs platforms
+            // need explicit msync(MS_SYNC) because fsyncAttachedPartitionFiles does not guarantee live
+            // mmap dirty pages are flushed.
             try {
                 compositeFrameCache.syncIndexWriters();
             } catch (CairoException e) {
