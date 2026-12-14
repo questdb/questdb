@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.PerWorkerLockOwner;
@@ -93,21 +94,21 @@ public class AsyncHorizonJoinProjectionAtom implements StatefulAtom, PerWorkerLo
         // take, and close() frees whatever it took, whichever allocation below fails.
         final ObjList<Function> perWorkerFilters = resources.getPerWorkerFilters();
         this.masterFilter = new AsyncFilter(resources, workerCount);
-        assert perWorkerFilters == null || perWorkerFilters.size() == workerCount;
-
-        this.slaveStates = slaveStates;
-        this.slaveCount = slaveStates.size();
-        this.offsetCount = offsets.length;
-        this.slotsPerRow = (long) offsetCount * slaveCount;
-        this.masterTimestampIndex = masterTimestampIndex;
-        this.maxTaskRows = maxTaskRows;
-        this.workerCount = workerCount;
-        this.outputSlaveTimeFrameCursors = new ObjList<>(slaveCount);
-        this.ownerSlaveTimeFrameCursors = new ObjList<>(slaveCount);
-        this.perWorkerHorizonIterators = new ObjList<>(workerCount);
-        this.perWorkerMatchers = new ObjList<>(workerCount);
-        this.perWorkerSlaveTimeFrameCursors = new ObjList<>(workerCount * slaveCount);
         try {
+            assert perWorkerFilters == null || perWorkerFilters.size() == workerCount;
+            assert GenerationFault.HORIZON_JOIN_ATOM.isClear();
+            this.slaveStates = slaveStates;
+            this.slaveCount = slaveStates.size();
+            this.offsetCount = offsets.length;
+            this.slotsPerRow = (long) offsetCount * slaveCount;
+            this.masterTimestampIndex = masterTimestampIndex;
+            this.maxTaskRows = maxTaskRows;
+            this.workerCount = workerCount;
+            this.outputSlaveTimeFrameCursors = new ObjList<>(slaveCount);
+            this.ownerSlaveTimeFrameCursors = new ObjList<>(slaveCount);
+            this.perWorkerHorizonIterators = new ObjList<>(workerCount);
+            this.perWorkerMatchers = new ObjList<>(workerCount);
+            this.perWorkerSlaveTimeFrameCursors = new ObjList<>(workerCount * slaveCount);
             this.perWorkerLocks = new PerWorkerLocks(configuration, workerCount);
             this.ownerHorizonIterator = new AsyncHorizonTimestampIterator(offsets);
             this.ownerMatcher = new HorizonJoinMatcher(configuration, slaveStates, -1);

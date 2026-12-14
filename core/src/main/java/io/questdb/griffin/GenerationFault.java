@@ -35,6 +35,7 @@ public enum GenerationFault {
     FILTER_STATS,
     GROUP_BY_BATCH,
     HASH_JOIN_GATE,
+    HORIZON_JOIN_ATOM,
     KEYED_ATOM,
     NOT_KEYED_ATOM,
     SUBQUERY,

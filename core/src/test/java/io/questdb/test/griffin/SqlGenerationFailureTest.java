@@ -123,6 +123,48 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsyncHorizonJoinProjectionAtom() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO trades VALUES ('2024-01-01T00:00:01', 'A', 10), ('2024-01-01T00:00:02', 'B', 20)");
+            execute("INSERT INTO quotes VALUES ('2024-01-01T00:00:00', 'A', 1.5), ('2024-01-01T00:00:00', 'B', 2.5)");
+            drainWalQueue();
+            final boolean wasParallel = sqlExecutionContext.isParallelHorizonJoinEnabled();
+            sqlExecutionContext.setParallelHorizonJoinEnabled(true);
+            final String sql = """
+                    SELECT t.ts, t.sym, h.offset, q.bid
+                    FROM trades t HORIZON JOIN quotes q ON (sym) LIST (0s) AS h
+                    WHERE owned_long(t.v) > 0
+                    """;
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                assertQuery(sql)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Async Horizon Join Projection workers:");
+                fixture.assertAllClosedOnce();
+                fixture.reset();
+                assertFailure(compiler, sql, GenerationFault.HORIZON_JOIN_ATOM);
+                Assert.assertTrue("expected the master filter", fixture.longCount() > 0);
+                fixture.assertAllClosedOnce();
+                assertQuery(sql)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tsym\toffset\tbid
+                                2024-01-01T00:00:01.000000Z\tA\t0\t1.5
+                                2024-01-01T00:00:02.000000Z\tB\t0\t2.5
+                                """);
+            } finally {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(wasParallel);
+            }
+        });
+    }
+
+    @Test
     public void testBooleanSubqueryWrapper() throws Exception {
         assertOwnedFailure(GenerationFault.SUBQUERY, "SELECT v FROM t WHERE (SELECT owned_long(v) > 0 FROM t LIMIT 1)");
     }
