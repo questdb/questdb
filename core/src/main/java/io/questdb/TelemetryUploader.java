@@ -45,6 +45,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8Sequence;
@@ -83,6 +84,7 @@ public class TelemetryUploader implements QuietCloseable {
     private final JsonLexer jsonLexer;
     private final int maxRequestBodyBytes;
     private final int maxResponseBodyBytes;
+    private final DirectUtf8Sink pendingHour;
     private final int port;
     private final Reply reply;
     private final int requestTimeoutMillis;
@@ -90,12 +92,16 @@ public class TelemetryUploader implements QuietCloseable {
     private final int tlsTimeoutMillis;
     private final TelemetryReader.UsageRowSink usageRowSink = this::appendUsageRow;
     private final String userAgent;
+    private long batchEndMicros = Long.MIN_VALUE;
+    private boolean hasMoreUsage;
     private boolean hasParsedCursor;
-    private boolean isAddBodyOverflowed;
+    private boolean isAddBodyReady;
     private boolean isClosed;
-    private int lastPreparedRowCount;
     private long lastRetryAfterMillis = -1L;
+    private int maxDatasetEnd;
     private long parsedCursorMicros = Long.MIN_VALUE;
+    private long pendingHourMicros;
+    private int usageRowCount;
 
     public TelemetryUploader(
             @NotNull TelemetryEndpoint endpoint,
@@ -172,17 +178,21 @@ public class TelemetryUploader implements QuietCloseable {
         };
 
         DirectUtf8Sink localBodySink = null;
+        DirectUtf8Sink localPendingHour = null;
         DirectUtf8Sink localReplyBody = null;
         JsonLexer localJsonLexer = null;
         HttpClient localHttpClient = null;
         try {
-            localBodySink = new DirectUtf8Sink(Math.min(4096, Math.max(256, maxRequestBodyBytes)));
+            final int initialCapacity = Math.min(4096, Math.max(256, maxRequestBodyBytes));
+            localBodySink = new DirectUtf8Sink(initialCapacity);
+            localPendingHour = new DirectUtf8Sink(initialCapacity);
             localReplyBody = new DirectUtf8Sink(Math.min(1024, Math.max(64, maxResponseBodyBytes)));
             localJsonLexer = new JsonLexer(0, 0);
             localHttpClient = endpoint.isHttps()
                     ? HttpClientFactory.newTlsInstance(httpClientConfiguration, ClientTlsConfiguration.DEFAULT)
                     : HttpClientFactory.newPlainTextInstance(httpClientConfiguration);
             this.bodySink = localBodySink;
+            this.pendingHour = localPendingHour;
             this.reply = new Reply(localReplyBody);
             this.jsonLexer = localJsonLexer;
             this.httpClient = localHttpClient;
@@ -190,6 +200,7 @@ public class TelemetryUploader implements QuietCloseable {
             Misc.free(localHttpClient, th);
             Misc.free(localJsonLexer, th);
             Misc.free(localReplyBody, th);
+            Misc.free(localPendingHour, th);
             Misc.free(localBodySink, th);
             throw th;
         }
@@ -199,11 +210,19 @@ public class TelemetryUploader implements QuietCloseable {
      * Starts the /add body. The caller then streams the usage rows through
      * {@link #getUsageRowSink()} and closes its cursors before {@link #sendPreparedAdd()}.
      */
-    public void beginAddBody() {
+    public void beginAddBody(@NotNull TelemetryReader.InstanceRow row) {
+        // Reserve the exact UTF-8 size of the escaped metadata before accepting any rows.
+        bodySink.clear();
+        putAddTrailer(row);
+        maxDatasetEnd = maxRequestBodyBytes - bodySink.size();
         bodySink.clear();
         bodySink.putAscii(ADD_BODY_PREFIX);
-        lastPreparedRowCount = 0;
-        isAddBodyOverflowed = false;
+        pendingHour.clear();
+        pendingHourMicros = Long.MIN_VALUE;
+        batchEndMicros = Long.MIN_VALUE;
+        usageRowCount = 0;
+        hasMoreUsage = false;
+        isAddBodyReady = false;
     }
 
     @Override
@@ -215,6 +234,7 @@ public class TelemetryUploader implements QuietCloseable {
         Throwable err = Misc.freeBestEffort(null, httpClient);
         err = Misc.freeBestEffort(err, jsonLexer);
         err = Misc.freeBestEffort(err, reply.body);
+        err = Misc.freeBestEffort(err, pendingHour);
         err = Misc.freeBestEffort(err, bodySink);
         CairoException.rethrowCleanupFailure(err);
     }
@@ -226,26 +246,22 @@ public class TelemetryUploader implements QuietCloseable {
     }
 
     /**
-     * Completes the /add body. Returns false when the body exceeds the request body cap.
+     * Returns false if even the oldest hour does not fit. Never publish a partial hour.
      */
     public boolean finishAddBody(@NotNull TelemetryReader.InstanceRow row) {
-        if (isAddBodyOverflowed) {
+        if (!hasMoreUsage) {
+            commitPendingHour();
+        }
+        if (batchEndMicros == Long.MIN_VALUE) {
             return false;
         }
-        bodySink.putAscii("],\"id\":\"");
-        Numbers.appendLong256(row.id, bodySink);
-        bodySink.putAscii("\",\"version\":");
-        putNullableString(bodySink, row.getVersion());
-        bodySink.putAscii(",\"os\":");
-        putNullableString(bodySink, row.getOs());
-        bodySink.putAscii(",\"package\":");
-        putNullableString(bodySink, row.getPackageName());
-        bodySink.putAscii(",\"sender\":\"server\"}");
-        if (bodySink.size() > maxRequestBodyBytes) {
-            isAddBodyOverflowed = true;
-            return false;
-        }
+        putAddTrailer(row);
+        isAddBodyReady = true;
         return true;
+    }
+
+    public long getBatchEndMicros() {
+        return batchEndMicros;
     }
 
     public long getLastRetryAfterMillis() {
@@ -258,6 +274,10 @@ public class TelemetryUploader implements QuietCloseable {
 
     public @NotNull TelemetryReader.UsageRowSink getUsageRowSink() {
         return usageRowSink;
+    }
+
+    public boolean hasMoreUsage() {
+        return hasMoreUsage;
     }
 
     public boolean hasParsedCursor() {
@@ -294,10 +314,11 @@ public class TelemetryUploader implements QuietCloseable {
     }
 
     public SendResult sendPreparedAdd() {
-        if (isAddBodyOverflowed || lastPreparedRowCount == 0) {
+        if (!isAddBodyReady) {
             lastRetryAfterMillis = -1L;
             return SendResult.FAILED;
         }
+        isAddBodyReady = false;
         return sendRequest(addPath);
     }
 
@@ -510,18 +531,30 @@ public class TelemetryUploader implements QuietCloseable {
         return (int) Math.min(Integer.MAX_VALUE, (remainingNanos + 999_999L) / 1_000_000L);
     }
 
-    // the reader stops calling once this returns false
+    // Buffer only the current hour: the first row over either cap invalidates that entire hour.
     private boolean appendUsageRow(long createdMicros, short code, short value) {
-        if (lastPreparedRowCount > 0) {
-            bodySink.putAscii(',');
+        final long hour = Micros.floorHH(createdMicros);
+        if (hour != pendingHourMicros) {
+            commitPendingHour();
+            pendingHourMicros = hour;
         }
-        bodySink.putAscii("[\"").put(createdMicros).putAscii("\",").put((int) code).putAscii(',').put((int) value).putAscii(']');
-        lastPreparedRowCount++;
-        if (bodySink.size() > maxRequestBodyBytes) {
-            isAddBodyOverflowed = true;
+        if (usageRowCount > 0) {
+            pendingHour.putAscii(',');
+        }
+        pendingHour.putAscii("[\"").put(createdMicros).putAscii("\",").put((int) code).putAscii(',').put((int) value).putAscii(']');
+        if (++usageRowCount > TelemetryReader.MAX_USAGE_ROWS || bodySink.size() + pendingHour.size() > maxDatasetEnd) {
+            hasMoreUsage = true;
             return false;
         }
         return true;
+    }
+
+    private void commitPendingHour() {
+        if (pendingHour.size() > 0) {
+            bodySink.put(pendingHour);
+            pendingHour.clear();
+            batchEndMicros = pendingHourMicros + Micros.HOUR_MICROS;
+        }
     }
 
     private void failRequest(@NotNull CharSequence path, @NotNull CharSequence reason, @NotNull Reply reply) {
@@ -530,6 +563,18 @@ public class TelemetryUploader implements QuietCloseable {
         reply.statusCode = -1;
         reply.retryAfterMillis = -1L;
         LOG.debug().$("telemetry request failed [path=").$(path).$(", reason=").$safe(reason).I$();
+    }
+
+    private void putAddTrailer(TelemetryReader.InstanceRow row) {
+        bodySink.putAscii("],\"id\":\"");
+        Numbers.appendLong256(row.id, bodySink);
+        bodySink.putAscii("\",\"version\":");
+        putNullableString(bodySink, row.getVersion());
+        bodySink.putAscii(",\"os\":");
+        putNullableString(bodySink, row.getOs());
+        bodySink.putAscii(",\"package\":");
+        putNullableString(bodySink, row.getPackageName());
+        bodySink.putAscii(",\"sender\":\"server\"}");
     }
 
     private SendResult sendBody(String path) {

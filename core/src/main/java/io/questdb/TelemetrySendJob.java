@@ -237,7 +237,7 @@ public class TelemetrySendJob extends SynchronizedJob implements QuietCloseable 
             }
 
             final long upperBoundMicros = Micros.floorHH(nowMicros);
-            uploader.beginAddBody();
+            uploader.beginAddBody(currentInstanceRow);
             final long bindCursor = cycleHasCursor ? cycleCursorMicros : Long.MIN_VALUE + 1L;
             final TelemetryReader.ReadStatus usageStatus = reader.readUsageRows(bindCursor, upperBoundMicros, uploader.getUsageRowSink());
             if (usageStatus == TelemetryReader.ReadStatus.EMPTY) {
@@ -252,7 +252,7 @@ public class TelemetrySendJob extends SynchronizedJob implements QuietCloseable 
             }
 
             if (!uploader.finishAddBody(currentInstanceRow)) {
-                LOG.debug().$("telemetry /add body exceeds the request cap").$();
+                LOG.debug().$("oldest telemetry hour exceeds the row or request body cap").$();
                 failCycle(-1L);
                 return;
             }
@@ -261,9 +261,9 @@ public class TelemetrySendJob extends SynchronizedJob implements QuietCloseable 
                 return;
             }
             hasCursor = true;
-            cursorMicros = upperBoundMicros;
+            cursorMicros = uploader.getBatchEndMicros();
             lastDeliveryAtLastSync = deliveryAtCycleStart;
-            succeedCycle();
+            succeedCycle(uploader.hasMoreUsage() ? Micros.MINUTE_MICROS : nextNormalIntervalMicros());
         } finally {
             reader.closeCursors();
             uploader.disconnect();
@@ -275,8 +275,12 @@ public class TelemetrySendJob extends SynchronizedJob implements QuietCloseable 
     }
 
     private void succeedCycle() {
+        succeedCycle(nextNormalIntervalMicros());
+    }
+
+    private void succeedCycle(long delayMicros) {
         consecutiveFailures = 0;
         hasPreviousCycleFailed = false;
-        nextRunNanos = monotonicNanos.getAsLong() + microsToNanos(nextNormalIntervalMicros());
+        nextRunNanos = monotonicNanos.getAsLong() + microsToNanos(delayMicros);
     }
 }
