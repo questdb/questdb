@@ -1504,7 +1504,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return rowCount;
     }
 
-    // the name of the new table is taken, or the pools of its directory stayed busy
+    // the name of the new table is taken, or a table that the DDL listener of the create writes to is busy
     private static SqlException createTableUnavailableError(CreateTableOperation createTableOp, EntryUnavailableException e) {
         if (CairoEngine.REASON_TABLE_EXISTS.equals(e.getReason())) {
             return SqlException.$(createTableOp.getTableNamePosition(), "table already exists");

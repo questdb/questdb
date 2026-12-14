@@ -5167,8 +5167,10 @@ public class CairoEngine implements Closeable, WriterSource {
      * that resolved the table before the DROP can take a pool slot after it,
      * until opening the table fails. It retries such a busy lock with nothing
      * held and a growing sleep, because every failed pool lock logs, for at
-     * most the spin lock timeout, then throws {@link EntryUnavailableException}
-     * with the busy reason.
+     * most the spin lock timeout, then fails with a non-critical
+     * {@link CairoException} that carries the busy reason. Not with an
+     * {@link EntryUnavailableException}: that tells callers to retry a busy
+     * table, and this wait was the retry.
      */
     private TableToken createTableOrViewOrMatViewUnsecure(
             SecurityContext securityContext,
@@ -5307,7 +5309,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     if (lockAllDeadline == Long.MIN_VALUE) {
                         lockAllDeadline = now + configuration.getSpinLockTimeout();
                     } else if (now > lockAllDeadline) {
-                        throw EntryUnavailableException.instance(lockedReason);
+                        throw CairoException.nonCritical().put("table busy [reason=").put(lockedReason).put(']');
                     }
                     isLockAllRetry = true;
                 }
