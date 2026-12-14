@@ -374,6 +374,16 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public int getConditionalScanMaxWhereOrder() {
+        return delegate.getConditionalScanMaxWhereOrder();
+    }
+
+    @Override
+    public int getConditionalScanMinWhereOrder() {
+        return delegate.getConditionalScanMinWhereOrder();
+    }
+
+    @Override
     public ExpressionNode getConstWhereClause() {
         return delegate.getConstWhereClause();
     }
@@ -1226,6 +1236,11 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public void setConditionalScanFilter(ExpressionNode conditionalScanFilter) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setConditionalScanWhereOrder(int minWhereOrder, int maxWhereOrder) {
         throw new UnsupportedOperationException();
     }
 

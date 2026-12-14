@@ -242,6 +242,8 @@ public class EncodedSortLimitedLightRecordCursorFactory extends AbstractRecordCu
         this.cursor = null;
         Throwable failure = Misc.freeBestEffort(null, base);
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, loFunction);
+        failure = Misc.freeBestEffort(failure, hiFunction);
         CairoException.rethrowCleanupFailure(failure);
     }
 }

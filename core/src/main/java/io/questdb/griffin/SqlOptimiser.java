@@ -617,6 +617,8 @@ public class SqlOptimiser implements Mutable {
     private ObjIntHashMap<QueryColumn> computedUnionColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
     // Smallest execution position already processed by markConditionalNullExtensionJoins() in the current level.
     private int conditionalNullExtMinMarkedExecPos = Integer.MAX_VALUE;
+    // Monotonic counter recording postJoinWhereClause evaluation order for conditional scan filters.
+    private int conditionalScanWhereOrderSeq;
     // Tables of the current level whose single-table WHERE conjuncts depend on a bind variable or runtime
     // constant so null-rejection is decided once per execution; see addScanFilterCopyCandidate().
     private IntHashSet conditionalScanFilteredTables = new IntHashSet(SCAN_FILTER_COPY_SCRATCH_CAPACITY);
@@ -1012,6 +1014,7 @@ public class SqlOptimiser implements Mutable {
         pivotInValueRecorder = null;
         pivotInValueSource = null;
         conditionalNullExtMinMarkedExecPos = Integer.MAX_VALUE;
+        conditionalScanWhereOrderSeq = 0;
         nullExtensionMatchedAnchorPos = -1;
         nullExtensionMinRefByExecPos.clear();
         nullingAnchorByExecPos.clear();
@@ -3400,6 +3403,11 @@ public class SqlOptimiser implements Mutable {
     }
 
     private void addConditionalScanFilter(IQueryModel model, ExpressionNode node) {
+        final int whereOrder = conditionalScanWhereOrderSeq++;
+        model.setConditionalScanWhereOrder(
+                Math.min(model.getConditionalScanMinWhereOrder(), whereOrder),
+                Math.max(model.getConditionalScanMaxWhereOrder(), whereOrder)
+        );
         model.setConditionalScanFilter(concatFilters(configuration.getCairoSqlLegacyOperatorPrecedence(), expressionNodePool, model.getConditionalScanFilter(), node));
     }
 
@@ -7395,6 +7403,7 @@ public class SqlOptimiser implements Mutable {
         to.setTimestamp(from.getTimestamp());
         to.setWhereClause(from.getWhereClause());
         to.setConditionalScanFilter(from.getConditionalScanFilter());
+        to.setConditionalScanWhereOrder(from.getConditionalScanMinWhereOrder(), from.getConditionalScanMaxWhereOrder());
         to.copyColumnsFrom(from, queryColumnPool, expressionNodePool);
     }
 

@@ -600,12 +600,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final CompiledFilterIRSerializer jitIRSerializer = new CompiledFilterIRSerializer();
     private final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
     // Target model and outcome of the conditional scan filter currently compiling for a join operand,
-    // scoped per generateJoins() operand so nested subqueries never leak into an outer join level.
+    // saved and restored per generateJoins() operand so nested subqueries never clobber an outer level.
     private IQueryModel condScanTargetModel;
     private ConditionalScanFilterRecordCursorFactory lastCondScanGuard;
     private byte lastCondScanOutcome;
-    private ExpressionNode lastCondScanPrunedExpr;
-    private RecordMetadata lastCondScanPrunedMeta;
+    private RecordCursorFactory lastCondScanPlanFactory;
+    private ExpressionNode lastCondScanProbeExpr;
+    private RecordMetadata lastCondScanProbeMeta;
     // Output AST of the most recent compilePrunedScanFilter() call, read immediately by its caller.
     private ExpressionNode lastPrunedFilterExpr;
     // Set by generateTableQuery0() when the WHERE clause produced a scan-level access path
@@ -891,8 +892,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         condScanTargetModel = null;
         lastCondScanGuard = null;
         lastCondScanOutcome = COND_SCAN_NONE;
-        lastCondScanPrunedExpr = null;
-        lastCondScanPrunedMeta = null;
+        lastCondScanPlanFactory = null;
+        lastCondScanProbeExpr = null;
+        lastCondScanProbeMeta = null;
         lastPrunedFilterExpr = null;
         for (int i = 0, n = whereClauseParsers.size(); i < n; i++) {
             whereClauseParsers.getQuick(i).clear();
@@ -8154,7 +8156,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             throw th;
         }
         if (filter == null) {
-            recordConditionalScanPruned(model, unprunedProbeExpr, baseMetadata);
+            recordConditionalScanPruned(model, unprunedProbeExpr, base);
             return base;
         }
         if (filter.isRuntimeConstant()) {
@@ -8162,7 +8164,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // The kept post-join filter already gates the outer join via RuntimeConstGateRecordCursorFactory,
             // so wrapping the scan adds no selectivity.
             Misc.free(filter);
-            recordConditionalScanPruned(model, unprunedProbeExpr, baseMetadata);
+            recordConditionalScanPruned(model, unprunedProbeExpr, base);
             return base;
         }
 
@@ -8186,18 +8188,30 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     passesNull = true;
                     constProbeThrew = true;
                 }
-                probeFilter = Misc.free(probeFilter);
-                if (nullRecord instanceof Closeable closeable) {
-                    Misc.free(closeable);
-                }
-                nullRecord = null;
                 if (passesNull) {
+                    probeFilter = Misc.free(probeFilter);
+                    if (nullRecord instanceof Closeable closeable) {
+                        Misc.free(closeable);
+                    }
+                    nullRecord = null;
                     filterToFree = Misc.free(filterToFree);
                     baseToFree = null;
                     if (constProbeThrew) {
                         recordConditionalScanOutcome(model, COND_SCAN_CONST_THROWS, null);
                     }
                     return base;
+                }
+                if (filter.isConstant() && !filter.getBool(null)) {
+                    // Only collapse to an unconditional scan filter when the scan filter itself
+                    // folds to constant FALSE (so post-join WHERE also folds to FALSE and never
+                    // throws). Non-constant filters whose probe folds to FALSE stay wrapped in
+                    // ConditionalScanFilterRecordCursorFactory so an earlier throwing WHERE
+                    // predicate can still disable this scan on abort.
+                    probeFilter = Misc.free(probeFilter);
+                    if (nullRecord instanceof Closeable closeable) {
+                        Misc.free(closeable);
+                    }
+                    nullRecord = null;
                 }
             }
 
@@ -8209,9 +8223,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
                 nullRecord = null;
                 baseToFree = null;
-                if (!isProbeNonThrowing) {
-                    recordConditionalScanPruned(model, unprunedProbeExpr, baseMetadata);
-                }
+                recordConditionalScanPruned(model, unprunedProbeExpr, base);
                 return base;
             }
 
@@ -8336,11 +8348,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     asyncFactoryToFree = asyncFactory;
                 }
 
-                if (probeFilter == null) {
-                    asyncFactoryToFree = null;
-                    recordConditionalScanOutcome(model, COND_SCAN_UNCONDITIONAL, null);
-                    return asyncFactory;
-                }
+                assert probeFilter != null;
                 final Function ownedProbe = probeFilter;
                 final Record ownedNullRecord = nullRecord;
                 probeFilter = null;
@@ -8348,7 +8356,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 asyncFactoryToFree = null;
                 final ConditionalScanFilterRecordCursorFactory condFactory =
                         new ConditionalScanFilterRecordCursorFactory(asyncFactory, base, false, ownedProbe, ownedNullRecord, isProbeNonThrowing);
-                recordConditionalScanOutcome(model, COND_SCAN_GUARDED, condFactory);
+                recordConditionalScanGuard(model, condFactory, isProbeNonThrowing ? null : unprunedProbeExpr, isProbeNonThrowing ? null : baseMetadata);
                 return condFactory;
             }
 
@@ -8366,7 +8374,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             filterToFree = null;
             final ConditionalScanFilterRecordCursorFactory condFactory =
                     new ConditionalScanFilterRecordCursorFactory(base, filter, ownedProbe, ownedNullRecord, isProbeNonThrowing);
-            recordConditionalScanOutcome(model, COND_SCAN_GUARDED, condFactory);
+            recordConditionalScanGuard(model, condFactory, isProbeNonThrowing ? null : unprunedProbeExpr, isProbeNonThrowing ? null : baseMetadata);
             return condFactory;
         } catch (Throwable th) {
             Misc.freeObjList(perWorkerFilters, th);
@@ -8465,12 +8473,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     passesNull = true;
                     constProbeThrew = true;
                 }
-                probeFilter = Misc.free(probeFilter);
-                if (nullRecord instanceof Closeable closeable) {
-                    Misc.free(closeable);
-                }
-                nullRecord = null;
                 if (passesNull) {
+                    probeFilter = Misc.free(probeFilter);
+                    if (nullRecord instanceof Closeable closeable) {
+                        Misc.free(closeable);
+                    }
+                    nullRecord = null;
                     filtered = Misc.free(filtered);
                     final RecordCursorFactory result = unfiltered;
                     unfiltered = null;
@@ -8479,11 +8487,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
                     return result;
                 }
-                unfiltered = Misc.free(unfiltered);
-                final RecordCursorFactory result = filtered;
-                filtered = null;
-                recordConditionalScanOutcome(model, COND_SCAN_UNCONDITIONAL, null);
-                return result;
+                if (filtered instanceof EmptyTableRecordCursorFactory) {
+                    probeFilter = Misc.free(probeFilter);
+                    if (nullRecord instanceof Closeable closeable) {
+                        Misc.free(closeable);
+                    }
+                    nullRecord = null;
+                    unfiltered = Misc.free(unfiltered);
+                    final RecordCursorFactory result = filtered;
+                    filtered = null;
+                    recordConditionalScanOutcome(model, COND_SCAN_UNCONDITIONAL, null);
+                    return result;
+                }
             }
 
             final RecordCursorFactory ownedFiltered = filtered;
@@ -8496,7 +8511,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             nullRecord = null;
             final ConditionalScanFilterRecordCursorFactory condFactory =
                     new ConditionalScanFilterRecordCursorFactory(ownedFiltered, ownedUnfiltered, true, ownedProbe, ownedNullRecord, isProbeNonThrowing);
-            recordConditionalScanOutcome(model, COND_SCAN_GUARDED, condFactory);
+            recordConditionalScanGuard(model, condFactory, isProbeNonThrowing ? null : unprunedProbeExpr, isProbeNonThrowing ? null : probeMeta);
             return condFactory;
         } catch (Throwable th) {
             if (pushedHasInterval) {
@@ -10414,13 +10429,25 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             final boolean isMasterReadByRowId = isHorizonJoinLevel
                     || joinModels.getQuick(ordered.getQuick(1)).getJoinType() == IQueryModel.JOIN_SPLICE;
             int lastNonDowngradedNullingExecPos = -1;
-            // Upstream conditional scan filters on operands 0..i-1 that survived compilation and remain
-            // owned by `master`. Reset whenever a branch frees `master` (e.g. const-false RIGHT JOIN ON).
+            // Upstream conditional scan filters on operands 0..i-1 tracked across the join level.
+            // Surviving guards live in `nullExtProbeState` (owned by `master`). Pruned conditional
+            // filters stay deferred in `pendingPrunedCond*` until a marked intermediate join needs them,
+            // and potentially-throwing predicates are retained in `levelThrowing*` so a const-false
+            // RIGHT JOIN that frees `oldMaster` still defers upstream errors.
             boolean hasUnconditionalNullExt = false;
             boolean hasConstThrowingCondScan = false;
             NullExtensionProbeState nullExtProbeState = null;
+            NullExtensionFilterRecordCursorFactory lastNullExtFilter = null;
             ObjList<ExpressionNode> pendingPrunedCondExprs = null;
             ObjList<RecordMetadata> pendingPrunedCondMetas = null;
+            ObjList<RecordCursorFactory> pendingPrunedCondPlanFactories = null;
+            IntList pendingPrunedCondMinOrders = null;
+            IntList pendingPrunedCondMaxOrders = null;
+            IntList pendingPrunedCondThrowingOnly = null;
+            ObjList<ExpressionNode> levelThrowingExprs = null;
+            ObjList<RecordMetadata> levelThrowingMetas = null;
+            IntList levelThrowingMinOrders = null;
+            IntList levelThrowingMaxOrders = null;
             for (int i = 0; i < n; i++) {
                 int index = ordered.getQuick(i);
                 IQueryModel slaveModel = joinModels.getQuick(index);
@@ -10458,8 +10485,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 boolean downgradedThisJoin = false;
                 byte slaveCondScanOutcome = COND_SCAN_NONE;
                 ConditionalScanFilterRecordCursorFactory slaveCondScanGuard = null;
-                ExpressionNode slaveCondScanPrunedExpr = null;
-                RecordMetadata slaveCondScanPrunedMeta = null;
+                ExpressionNode slaveCondScanProbeExpr = null;
+                RecordMetadata slaveCondScanProbeMeta = null;
+                RecordCursorFactory slaveCondScanPlanFactory = null;
+                int slaveCondScanMinWhereOrder = Integer.MAX_VALUE;
+                int slaveCondScanMaxWhereOrder = -1;
                 // the INNER hash join of this slave and its slave key columns, see moveSlaveConditionsIntoHashJoin()
                 HashJoinLightRecordCursorFactory innerHashJoin = null;
                 IntList slaveKeyColumns = null;
@@ -10523,24 +10553,34 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         } else {
                             rowIdOrderByModel = null;
                         }
+                        slaveCondScanMinWhereOrder = slaveModel.getConditionalScanMinWhereOrder();
+                        slaveCondScanMaxWhereOrder = slaveModel.getConditionalScanMaxWhereOrder();
                         final IQueryModel previousCondScanTarget = condScanTargetModel;
+                        final byte previousCondScanOutcome = lastCondScanOutcome;
+                        final ConditionalScanFilterRecordCursorFactory previousCondScanGuard = lastCondScanGuard;
+                        final ExpressionNode previousCondScanProbeExpr = lastCondScanProbeExpr;
+                        final RecordMetadata previousCondScanProbeMeta = lastCondScanProbeMeta;
+                        final RecordCursorFactory previousCondScanPlanFactory = lastCondScanPlanFactory;
                         condScanTargetModel = slaveModel.getConditionalScanFilter() != null ? slaveModel : null;
                         lastCondScanOutcome = COND_SCAN_NONE;
                         lastCondScanGuard = null;
-                        lastCondScanPrunedExpr = null;
-                        lastCondScanPrunedMeta = null;
+                        lastCondScanProbeExpr = null;
+                        lastCondScanProbeMeta = null;
+                        lastCondScanPlanFactory = null;
                         try {
                             slaveToFree = generateQuery(slaveModel, executionContext, index > 0);
                             slaveCondScanOutcome = lastCondScanOutcome;
                             slaveCondScanGuard = lastCondScanGuard;
-                            slaveCondScanPrunedExpr = lastCondScanPrunedExpr;
-                            slaveCondScanPrunedMeta = lastCondScanPrunedMeta;
+                            slaveCondScanProbeExpr = lastCondScanProbeExpr;
+                            slaveCondScanProbeMeta = lastCondScanProbeMeta;
+                            slaveCondScanPlanFactory = lastCondScanPlanFactory;
                         } finally {
                             condScanTargetModel = previousCondScanTarget;
-                            lastCondScanOutcome = COND_SCAN_NONE;
-                            lastCondScanGuard = null;
-                            lastCondScanPrunedExpr = null;
-                            lastCondScanPrunedMeta = null;
+                            lastCondScanOutcome = previousCondScanOutcome;
+                            lastCondScanGuard = previousCondScanGuard;
+                            lastCondScanProbeExpr = previousCondScanProbeExpr;
+                            lastCondScanProbeMeta = previousCondScanProbeMeta;
+                            lastCondScanPlanFactory = previousCondScanPlanFactory;
                         }
                         if (slaveModel.getJoinType() == IQueryModel.JOIN_HORIZON) {
                             // A filtered subquery may project away filter-only columns, or rename
@@ -11204,8 +11244,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         Misc.free(slaveToFree);
                                         slaveCondScanOutcome = COND_SCAN_NONE;
                                         slaveCondScanGuard = null;
-                                        slaveCondScanPrunedExpr = null;
-                                        slaveCondScanPrunedMeta = null;
+                                        slaveCondScanProbeExpr = null;
+                                        slaveCondScanProbeMeta = null;
+                                        slaveCondScanPlanFactory = null;
                                         Misc.free(joinMetadata);
                                         Misc.free(joinFilter);
                                         Misc.free(windowLoFunc);
@@ -11763,8 +11804,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         Misc.free(oldSlave);
                                         slaveCondScanOutcome = COND_SCAN_NONE;
                                         slaveCondScanGuard = null;
-                                        slaveCondScanPrunedExpr = null;
-                                        slaveCondScanPrunedMeta = null;
+                                        slaveCondScanProbeExpr = null;
+                                        slaveCondScanProbeMeta = null;
+                                        slaveCondScanPlanFactory = null;
                                     } else if (joinType == IQueryModel.JOIN_INNER) {
                                         Misc.free(joinFilter);
                                         joinFilter = null;
@@ -11775,6 +11817,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         if (downgradedThisJoin) {
                                             Misc.free(joinFilter);
                                             joinFilter = null;
+                                        }
+                                        // Snapshot any Closeable metadata (e.g., JoinRecordMetadata) before freeing
+                                        // oldMaster so retained throwing-only probes never reference freed metadata.
+                                        if (pendingPrunedCondMetas != null) {
+                                            for (int k = 0, m = pendingPrunedCondMetas.size(); k < m; k++) {
+                                                final RecordMetadata meta = pendingPrunedCondMetas.getQuick(k);
+                                                if (meta instanceof Closeable) {
+                                                    pendingPrunedCondMetas.setQuick(k, GenericRecordMetadata.copyOf(meta));
+                                                }
+                                            }
+                                        }
+                                        if (levelThrowingMetas != null) {
+                                            for (int k = 0, m = levelThrowingMetas.size(); k < m; k++) {
+                                                final RecordMetadata meta = levelThrowingMetas.getQuick(k);
+                                                if (meta instanceof Closeable) {
+                                                    levelThrowingMetas.setQuick(k, GenericRecordMetadata.copyOf(meta));
+                                                }
+                                            }
                                         }
                                         final RecordCursorFactory oldMaster = master;
                                         if (masterMetadata instanceof JoinRecordMetadata that) {
@@ -11806,11 +11866,38 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             outerJoinIndexes.clear();
                                         }
                                         hasUnconditionalNullExt = false;
-                                        hasConstThrowingCondScan = false;
                                         nullExtProbeState = null;
+                                        lastNullExtFilter = null;
+                                        // Keep upstream potentially-throwing predicates alive as throwing-only probes
+                                        // (with no references to the freed oldMaster), because their WHERE conjuncts
+                                        // remain in the anchor join's postJoinWhereClause.
                                         if (pendingPrunedCondExprs != null) {
-                                            pendingPrunedCondExprs.clear();
-                                            pendingPrunedCondMetas.clear();
+                                            for (int k = 0, m = pendingPrunedCondExprs.size(); k < m; k++) {
+                                                pendingPrunedCondPlanFactories.setQuick(k, null);
+                                                pendingPrunedCondThrowingOnly.setQuick(k, 1);
+                                            }
+                                        }
+                                        if (levelThrowingExprs != null && levelThrowingExprs.size() > 0) {
+                                            if (pendingPrunedCondExprs == null) {
+                                                pendingPrunedCondExprs = new ObjList<>();
+                                                pendingPrunedCondMetas = new ObjList<>();
+                                                pendingPrunedCondPlanFactories = new ObjList<>();
+                                                pendingPrunedCondMinOrders = new IntList();
+                                                pendingPrunedCondMaxOrders = new IntList();
+                                                pendingPrunedCondThrowingOnly = new IntList();
+                                            }
+                                            for (int k = 0, m = levelThrowingExprs.size(); k < m; k++) {
+                                                pendingPrunedCondExprs.add(levelThrowingExprs.getQuick(k));
+                                                pendingPrunedCondMetas.add(levelThrowingMetas.getQuick(k));
+                                                pendingPrunedCondPlanFactories.add(null);
+                                                pendingPrunedCondMinOrders.add(levelThrowingMinOrders.getQuick(k));
+                                                pendingPrunedCondMaxOrders.add(levelThrowingMaxOrders.getQuick(k));
+                                                pendingPrunedCondThrowingOnly.add(1);
+                                            }
+                                            levelThrowingExprs.clear();
+                                            levelThrowingMetas.clear();
+                                            levelThrowingMinOrders.clear();
+                                            levelThrowingMaxOrders.clear();
                                         }
                                         materializedOuterJoins = null;
                                         materializedOuterJoinMaxIndex = -1;
@@ -12099,25 +12186,43 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                 if (slaveModel.isConditionalNullExtensionMatched()) {
                     slaveModel.setConditionalNullExtensionMatched(false);
+                    boolean hasPendingFilterCandidate = false;
+                    if (pendingPrunedCondThrowingOnly != null) {
+                        for (int k = 0, m = pendingPrunedCondThrowingOnly.size(); k < m; k++) {
+                            if (pendingPrunedCondThrowingOnly.getQuick(k) == 0) {
+                                hasPendingFilterCandidate = true;
+                                break;
+                            }
+                        }
+                    }
                     if (!executionContext.isLiveViewCompile()
                             && !model.isUpdate()
                             && !hasConstThrowingCondScan
                             && nullExtensionSource != null
-                            && (hasUnconditionalNullExt || (nullExtProbeState != null && nullExtProbeState.getGuardCount() > 0))) {
-                        int ownedPrunedFrom = 0;
-                        int ownedPrunedTo = 0;
+                            && (hasUnconditionalNullExt
+                            || (nullExtProbeState != null && nullExtProbeState.hasFilterEntry(nullExtProbeState.getEntryCount()))
+                            || hasPendingFilterCandidate)) {
+                        int ownedFrom = nullExtProbeState != null ? nullExtProbeState.getEntryCount() : 0;
+                        int ownedTo = ownedFrom;
+                        int pendingThrowingStart = 0;
                         if (pendingPrunedCondExprs != null && pendingPrunedCondExprs.size() > 0) {
                             if (nullExtProbeState == null) {
                                 nullExtProbeState = new NullExtensionProbeState();
                             }
-                            ownedPrunedFrom = nullExtProbeState.getPrunedProbeCount();
+                            ownedFrom = nullExtProbeState.getEntryCount();
+                            pendingThrowingStart = levelThrowingExprs != null ? levelThrowingExprs.size() : 0;
                             try {
                                 for (int k = 0, m = pendingPrunedCondExprs.size(); k < m; k++) {
                                     final ExpressionNode prunedExpr = pendingPrunedCondExprs.getQuick(k);
                                     final RecordMetadata prunedMeta = pendingPrunedCondMetas.getQuick(k);
+                                    final RecordCursorFactory prunedPlanFactory = pendingPrunedCondPlanFactories.getQuick(k);
+                                    final int minOrder = pendingPrunedCondMinOrders.getQuick(k);
+                                    final int maxOrder = pendingPrunedCondMaxOrders.getQuick(k);
+                                    final boolean wasThrowingOnly = pendingPrunedCondThrowingOnly.getQuick(k) != 0;
                                     restoreWhereClause(prunedExpr);
                                     final Function prunedProbe = compileProbeFilter(prunedExpr, prunedMeta, executionContext);
-                                    if (functionParser.isLastFunctionNonThrowing()) {
+                                    final boolean isNonThrowing = functionParser.isLastFunctionNonThrowing();
+                                    if (isNonThrowing && (wasThrowingOnly || (prunedProbe.isConstant() && prunedProbe.getBool(null)))) {
                                         Misc.free(prunedProbe);
                                         continue;
                                     }
@@ -12128,43 +12233,95 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         Misc.free(prunedProbe, th);
                                         throw th;
                                     }
-                                    nullExtProbeState.addPrunedThrowingProbe(prunedProbe, prunedNull);
+                                    nullExtProbeState.addPrunedProbe(
+                                            prunedProbe,
+                                            prunedNull,
+                                            wasThrowingOnly ? null : prunedPlanFactory,
+                                            isNonThrowing,
+                                            wasThrowingOnly,
+                                            minOrder,
+                                            maxOrder
+                                    );
+                                    if (!isNonThrowing) {
+                                        if (levelThrowingExprs == null) {
+                                            levelThrowingExprs = new ObjList<>();
+                                            levelThrowingMetas = new ObjList<>();
+                                            levelThrowingMinOrders = new IntList();
+                                            levelThrowingMaxOrders = new IntList();
+                                        }
+                                        levelThrowingExprs.add(prunedExpr);
+                                        levelThrowingMetas.add(prunedMeta);
+                                        levelThrowingMinOrders.add(minOrder);
+                                        levelThrowingMaxOrders.add(maxOrder);
+                                    }
                                 }
                                 pendingPrunedCondExprs.clear();
                                 pendingPrunedCondMetas.clear();
-                                ownedPrunedTo = nullExtProbeState.getPrunedProbeCount();
+                                pendingPrunedCondPlanFactories.clear();
+                                pendingPrunedCondMinOrders.clear();
+                                pendingPrunedCondMaxOrders.clear();
+                                pendingPrunedCondThrowingOnly.clear();
+                                ownedTo = nullExtProbeState.getEntryCount();
                             } catch (Throwable th) {
                                 pendingPrunedCondExprs.clear();
                                 pendingPrunedCondMetas.clear();
-                                nullExtProbeState.truncatePrunedProbes(th, ownedPrunedFrom);
+                                pendingPrunedCondPlanFactories.clear();
+                                pendingPrunedCondMinOrders.clear();
+                                pendingPrunedCondMaxOrders.clear();
+                                pendingPrunedCondThrowingOnly.clear();
+                                nullExtProbeState.truncateEntries(th, ownedFrom);
                                 throw th;
                             }
                         }
-                        final boolean advanceImpliedKeyJoins = impliedKeyJoins != null && impliedKeyJoinsMaster == master;
-                        final int guardCount = nullExtProbeState != null ? nullExtProbeState.getGuardCount() : 0;
-                        final int prunedCount = nullExtProbeState != null ? nullExtProbeState.getPrunedProbeCount() : 0;
-                        final boolean needsProbeState = !hasUnconditionalNullExt
-                                || prunedCount > 0
-                                || (nullExtProbeState != null && nullExtProbeState.hasPotentiallyThrowingGuard(guardCount));
-                        try {
-                            master = new NullExtensionFilterRecordCursorFactory(
-                                    master,
-                                    nullExtensionSource,
-                                    needsProbeState ? nullExtProbeState : null,
-                                    needsProbeState ? guardCount : 0,
-                                    needsProbeState ? prunedCount : 0,
-                                    hasUnconditionalNullExt,
-                                    ownedPrunedFrom,
-                                    ownedPrunedTo
-                            );
-                        } catch (Throwable th) {
-                            if (nullExtProbeState != null && ownedPrunedTo > ownedPrunedFrom) {
-                                nullExtProbeState.truncatePrunedProbes(th, ownedPrunedFrom);
+                        final int entryCount = nullExtProbeState != null ? nullExtProbeState.getEntryCount() : 0;
+                        final boolean hasFilterActivator = hasUnconditionalNullExt
+                                || (nullExtProbeState != null && nullExtProbeState.hasFilterEntry(entryCount));
+                        if (!hasFilterActivator) {
+                            // All pending candidates resolved to guarded throwing-only probes; free compiled
+                            // probes and retain them as pending throwing-only for any later activator.
+                            if (levelThrowingExprs != null && levelThrowingExprs.size() > pendingThrowingStart) {
+                                for (int k = pendingThrowingStart, m = levelThrowingExprs.size(); k < m; k++) {
+                                    pendingPrunedCondExprs.add(levelThrowingExprs.getQuick(k));
+                                    pendingPrunedCondMetas.add(levelThrowingMetas.getQuick(k));
+                                    pendingPrunedCondPlanFactories.add(null);
+                                    pendingPrunedCondMinOrders.add(levelThrowingMinOrders.getQuick(k));
+                                    pendingPrunedCondMaxOrders.add(levelThrowingMaxOrders.getQuick(k));
+                                    pendingPrunedCondThrowingOnly.add(1);
+                                }
+                                levelThrowingExprs.setPos(pendingThrowingStart);
+                                levelThrowingMetas.setPos(pendingThrowingStart);
+                                levelThrowingMinOrders.setPos(pendingThrowingStart);
+                                levelThrowingMaxOrders.setPos(pendingThrowingStart);
                             }
-                            throw th;
-                        }
-                        if (advanceImpliedKeyJoins) {
-                            impliedKeyJoinsMaster = master;
+                            if (nullExtProbeState != null && ownedTo > ownedFrom) {
+                                CairoException.rethrowCleanupFailure(nullExtProbeState.truncateEntries(null, ownedFrom));
+                            }
+                        } else {
+                            final boolean advanceImpliedKeyJoins = impliedKeyJoins != null && impliedKeyJoinsMaster == master;
+                            final boolean needsProbeState = !hasUnconditionalNullExt
+                                    || ownedTo > ownedFrom
+                                    || (nullExtProbeState != null && nullExtProbeState.hasPotentiallyThrowingEntry());
+                            try {
+                                final NullExtensionFilterRecordCursorFactory nullExtFilter = new NullExtensionFilterRecordCursorFactory(
+                                        master,
+                                        nullExtensionSource,
+                                        needsProbeState ? nullExtProbeState : null,
+                                        needsProbeState ? entryCount : 0,
+                                        hasUnconditionalNullExt,
+                                        needsProbeState ? ownedFrom : 0,
+                                        needsProbeState ? ownedTo : 0
+                                );
+                                master = nullExtFilter;
+                                lastNullExtFilter = nullExtFilter;
+                            } catch (Throwable th) {
+                                if (nullExtProbeState != null && ownedTo > ownedFrom) {
+                                    nullExtProbeState.truncateEntries(th, ownedFrom);
+                                }
+                                throw th;
+                            }
+                            if (advanceImpliedKeyJoins) {
+                                impliedKeyJoinsMaster = master;
+                            }
                         }
                     }
                 }
@@ -12175,17 +12332,93 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     if (nullExtProbeState == null) {
                         nullExtProbeState = new NullExtensionProbeState();
                     }
-                    nullExtProbeState.addGuard(slaveCondScanGuard);
+                    nullExtProbeState.addGuard(slaveCondScanGuard, slaveCondScanMinWhereOrder, slaveCondScanMaxWhereOrder);
+                    if (!slaveCondScanGuard.isProbeNonThrowing()) {
+                        assert slaveCondScanProbeExpr != null && slaveCondScanProbeMeta != null;
+                        if (levelThrowingExprs == null) {
+                            levelThrowingExprs = new ObjList<>();
+                            levelThrowingMetas = new ObjList<>();
+                            levelThrowingMinOrders = new IntList();
+                            levelThrowingMaxOrders = new IntList();
+                        }
+                        levelThrowingExprs.add(slaveCondScanProbeExpr);
+                        levelThrowingMetas.add(slaveCondScanProbeMeta);
+                        levelThrowingMinOrders.add(slaveCondScanMinWhereOrder);
+                        levelThrowingMaxOrders.add(slaveCondScanMaxWhereOrder);
+                    }
                 } else if (slaveCondScanOutcome == COND_SCAN_PRUNED) {
-                    assert slaveCondScanPrunedExpr != null && slaveCondScanPrunedMeta != null;
+                    assert slaveCondScanProbeExpr != null && slaveCondScanProbeMeta != null;
                     if (pendingPrunedCondExprs == null) {
                         pendingPrunedCondExprs = new ObjList<>();
                         pendingPrunedCondMetas = new ObjList<>();
+                        pendingPrunedCondPlanFactories = new ObjList<>();
+                        pendingPrunedCondMinOrders = new IntList();
+                        pendingPrunedCondMaxOrders = new IntList();
+                        pendingPrunedCondThrowingOnly = new IntList();
                     }
-                    pendingPrunedCondExprs.add(slaveCondScanPrunedExpr);
-                    pendingPrunedCondMetas.add(slaveCondScanPrunedMeta);
+                    pendingPrunedCondExprs.add(slaveCondScanProbeExpr);
+                    pendingPrunedCondMetas.add(slaveCondScanProbeMeta);
+                    pendingPrunedCondPlanFactories.add(slaveCondScanPlanFactory);
+                    pendingPrunedCondMinOrders.add(slaveCondScanMinWhereOrder);
+                    pendingPrunedCondMaxOrders.add(slaveCondScanMaxWhereOrder);
+                    pendingPrunedCondThrowingOnly.add(0);
                 } else if (slaveCondScanOutcome == COND_SCAN_CONST_THROWS) {
                     hasConstThrowingCondScan = true;
+                }
+            }
+
+            // Flush any trailing pruned potentially-throwing probes from operands joined after the last
+            // marked intermediate join so earlier NullExtensionFilter wrappers still respect WHERE-order
+            // error deferral. Ownership extends the last wrapper's disjoint [ownedFrom, ownedTo) slice.
+            if (lastNullExtFilter != null
+                    && lastNullExtFilter.hasProbeState()
+                    && pendingPrunedCondExprs != null
+                    && pendingPrunedCondExprs.size() > 0) {
+                assert nullExtProbeState != null;
+                final int prevCount = nullExtProbeState.getEntryCount();
+                try {
+                    for (int k = 0, m = pendingPrunedCondExprs.size(); k < m; k++) {
+                        final ExpressionNode prunedExpr = pendingPrunedCondExprs.getQuick(k);
+                        final RecordMetadata prunedMeta = pendingPrunedCondMetas.getQuick(k);
+                        restoreWhereClause(prunedExpr);
+                        final Function prunedProbe = compileProbeFilter(prunedExpr, prunedMeta, executionContext);
+                        if (functionParser.isLastFunctionNonThrowing()) {
+                            Misc.free(prunedProbe);
+                            continue;
+                        }
+                        final Record prunedNull;
+                        try {
+                            prunedNull = NullRecordFactory.getInstance(prunedMeta);
+                        } catch (Throwable th) {
+                            Misc.free(prunedProbe, th);
+                            throw th;
+                        }
+                        nullExtProbeState.addPrunedProbe(
+                                prunedProbe,
+                                prunedNull,
+                                null,
+                                false,
+                                true,
+                                pendingPrunedCondMinOrders.getQuick(k),
+                                pendingPrunedCondMaxOrders.getQuick(k)
+                        );
+                    }
+                    pendingPrunedCondExprs.clear();
+                    pendingPrunedCondMetas.clear();
+                    pendingPrunedCondPlanFactories.clear();
+                    pendingPrunedCondMinOrders.clear();
+                    pendingPrunedCondMaxOrders.clear();
+                    pendingPrunedCondThrowingOnly.clear();
+                    lastNullExtFilter.extendOwnedProbes(nullExtProbeState.getEntryCount());
+                } catch (Throwable th) {
+                    pendingPrunedCondExprs.clear();
+                    pendingPrunedCondMetas.clear();
+                    pendingPrunedCondPlanFactories.clear();
+                    pendingPrunedCondMinOrders.clear();
+                    pendingPrunedCondMaxOrders.clear();
+                    pendingPrunedCondThrowingOnly.clear();
+                    nullExtProbeState.truncateEntries(th, prevCount);
+                    throw th;
                 }
             }
 
@@ -20452,6 +20685,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         listColumnFilterB.setPos(keptCount);
     }
 
+    private void recordConditionalScanGuard(
+            IQueryModel model,
+            @NotNull ConditionalScanFilterRecordCursorFactory guard,
+            @Nullable ExpressionNode probeExpr,
+            @Nullable RecordMetadata probeMeta
+    ) {
+        if (model == condScanTargetModel) {
+            lastCondScanOutcome = COND_SCAN_GUARDED;
+            lastCondScanGuard = guard;
+            lastCondScanProbeExpr = probeExpr;
+            lastCondScanProbeMeta = probeMeta;
+            lastCondScanPlanFactory = null;
+        }
+    }
+
     private void recordConditionalScanOutcome(
             IQueryModel model,
             byte outcome,
@@ -20460,21 +20708,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (model == condScanTargetModel) {
             lastCondScanOutcome = outcome;
             lastCondScanGuard = guard;
-            lastCondScanPrunedExpr = null;
-            lastCondScanPrunedMeta = null;
+            lastCondScanProbeExpr = null;
+            lastCondScanProbeMeta = null;
+            lastCondScanPlanFactory = null;
         }
     }
 
     private void recordConditionalScanPruned(
             IQueryModel model,
             ExpressionNode unprunedProbeExpr,
-            RecordMetadata metadata
+            RecordCursorFactory base
     ) {
         if (model == condScanTargetModel) {
             lastCondScanOutcome = COND_SCAN_PRUNED;
             lastCondScanGuard = null;
-            lastCondScanPrunedExpr = unprunedProbeExpr;
-            lastCondScanPrunedMeta = metadata;
+            lastCondScanProbeExpr = unprunedProbeExpr;
+            lastCondScanProbeMeta = base.getMetadata();
+            lastCondScanPlanFactory = base;
         }
     }
 

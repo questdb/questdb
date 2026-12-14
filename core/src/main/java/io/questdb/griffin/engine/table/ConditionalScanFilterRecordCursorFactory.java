@@ -138,15 +138,6 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
             @NotNull RecordCursorFactory base,
             @NotNull Function serialFilter,
             @NotNull Function probeFilter,
-            @NotNull Record nullRecord
-    ) {
-        this(base, serialFilter, probeFilter, nullRecord, false);
-    }
-
-    public ConditionalScanFilterRecordCursorFactory(
-            @NotNull RecordCursorFactory base,
-            @NotNull Function serialFilter,
-            @NotNull Function probeFilter,
             @NotNull Record nullRecord,
             boolean isProbeNonThrowing
     ) {
@@ -182,6 +173,10 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
 
     public void clearCachedProbeState() {
         cachedProbeState = PROBE_UNSET;
+    }
+
+    public void disableForCurrentExecution() {
+        cachedProbeState = PROBE_THREW;
     }
 
     public byte evaluateAndCacheProbe(SqlExecutionContext executionContext) {

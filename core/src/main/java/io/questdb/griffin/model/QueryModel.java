@@ -145,6 +145,8 @@ public class QueryModel implements IQueryModel {
     // join when its WHERE conjuncts contain bind variables or runtime constants. Codegen wraps
     // the scan in ConditionalScanFilterRecordCursorFactory instead of merging into whereClause.
     private ExpressionNode conditionalScanFilter;
+    private int conditionalScanMaxWhereOrder = -1;
+    private int conditionalScanMinWhereOrder = Integer.MAX_VALUE;
     // where clause expressions that do not reference any tables, not necessarily constants. On a join model
     // other than the first, the conjuncts of its INNER join ON clause that read no table and have one value
     // per execution, which gate the rows of that model, see SqlOptimiser.processJoinConditions()
@@ -461,6 +463,8 @@ public class QueryModel implements IQueryModel {
         whereClause = null;
         backupWhereClause = null;
         conditionalScanFilter = null;
+        conditionalScanMaxWhereOrder = -1;
+        conditionalScanMinWhereOrder = Integer.MAX_VALUE;
         isConditionalNullExtensionMatched = false;
         constWhereClause = null;
         nestedModel = null;
@@ -812,6 +816,16 @@ public class QueryModel implements IQueryModel {
     @Override
     public ExpressionNode getConditionalScanFilter() {
         return conditionalScanFilter;
+    }
+
+    @Override
+    public int getConditionalScanMaxWhereOrder() {
+        return conditionalScanMaxWhereOrder;
+    }
+
+    @Override
+    public int getConditionalScanMinWhereOrder() {
+        return conditionalScanMinWhereOrder;
     }
 
     @Override
@@ -1986,6 +2000,12 @@ public class QueryModel implements IQueryModel {
     @Override
     public void setConditionalScanFilter(ExpressionNode conditionalScanFilter) {
         this.conditionalScanFilter = conditionalScanFilter;
+    }
+
+    @Override
+    public void setConditionalScanWhereOrder(int minWhereOrder, int maxWhereOrder) {
+        this.conditionalScanMinWhereOrder = minWhereOrder;
+        this.conditionalScanMaxWhereOrder = maxWhereOrder;
     }
 
     @Override

@@ -490,6 +490,8 @@ public final class QueryModelGenerationState implements Mutable {
     private static final class Selection {
         private final ExpressionNode backupWhere;
         private final ExpressionNode conditionalScanFilter;
+        private final int conditionalScanMaxWhereOrder;
+        private final int conditionalScanMinWhereOrder;
         private final ExpressionNode constWhere;
         private final boolean isConditionalNullExtensionMatched;
         private final boolean isSkipped;
@@ -502,6 +504,8 @@ public final class QueryModelGenerationState implements Mutable {
             where = copy(model.getWhereClause(), copies, null);
             backupWhere = copy(model.getBackupWhereClause(), copies, null);
             conditionalScanFilter = copy(model.getConditionalScanFilter(), copies, null);
+            conditionalScanMinWhereOrder = model.getConditionalScanMinWhereOrder();
+            conditionalScanMaxWhereOrder = model.getConditionalScanMaxWhereOrder();
             isConditionalNullExtensionMatched = model.isConditionalNullExtensionMatched();
             constWhere = copy(model.getConstWhereClause(), copies, null);
             postJoinWhere = copy(model.getPostJoinWhereClause(), copies, null);
@@ -516,6 +520,7 @@ public final class QueryModelGenerationState implements Mutable {
             model.setWhereClause(copy(where, copies, pool));
             model.setBackupWhereClause(copy(backupWhere, copies, pool));
             model.setConditionalScanFilter(copy(conditionalScanFilter, copies, pool));
+            model.setConditionalScanWhereOrder(conditionalScanMinWhereOrder, conditionalScanMaxWhereOrder);
             model.setConditionalNullExtensionMatched(isConditionalNullExtensionMatched);
             model.setConstWhereClause(copy(constWhere, copies, pool));
             model.setPostJoinWhereClause(copy(postJoinWhere, copies, pool));

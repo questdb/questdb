@@ -350,6 +350,10 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     ExpressionNode getConditionalScanFilter();
 
+    int getConditionalScanMaxWhereOrder();
+
+    int getConditionalScanMinWhereOrder();
+
     ExpressionNode getConstWhereClause();
 
     ObjList<LowerCaseCharSequenceIntHashMap> getCorrelatedColumns();
@@ -732,6 +736,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void setConditionalNullExtensionMatched(boolean conditionalNullExtensionMatched);
 
     void setConditionalScanFilter(ExpressionNode conditionalScanFilter);
+
+    void setConditionalScanWhereOrder(int minWhereOrder, int maxWhereOrder);
 
     void setConstWhereClause(ExpressionNode constWhereClause);
 

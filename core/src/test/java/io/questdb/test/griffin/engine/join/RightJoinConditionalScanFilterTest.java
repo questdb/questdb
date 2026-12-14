@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
@@ -33,6 +34,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
@@ -42,9 +44,12 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.IntFunction;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.join.NullExtensionFilterRecordCursorFactory;
 import io.questdb.griffin.engine.join.NullExtensionProbeState;
 import io.questdb.griffin.engine.join.NullRecordFactory;
@@ -1051,7 +1056,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMultiOuterJoinPrunedConditionalScanSkipsNullExtensionWrappers() throws Exception {
+    public void testMultiOuterJoinPrunedConditionalScanUsesNullExtensionFilter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE s0 (id INT, s VARCHAR, s_str STRING, c INT)");
             execute("""
@@ -1100,7 +1105,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 bindVariableService.setStr(0, "alpha%");
                 assertQuery(pair[0])
                         .noLeakCheck()
-                        .assertsPlanNotContaining("Conditional Filter", "Null-Extension Filter");
+                        .assertsPlanContaining("Conditional Null-Extension Filter");
+                assertQuery(pair[0])
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("Conditional Filter");
                 assertMatchesReferenceForBinds(pair[0], pair[1],
                         s -> s.setStr(0, "alpha%"),
                         s -> s.setStr(0, null),
@@ -1109,7 +1117,8 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 );
             }
 
-            // 2. 4-table star FULL JOIN with multiple expensive lower() predicates (all pruned from s0)
+            // 2. 4-table star FULL JOIN with multiple expensive lower() predicates (all pruned from s0 scan;
+            //    intermediate joins use O(1) Conditional Null-Extension Filter instead of per-row Conditional Filter)
             final String multiLowerSql = """
                     SELECT s0.id, s1.v, s2.v, s3.v
                     FROM s0
@@ -1135,7 +1144,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "alpha_1");
             assertQuery(multiLowerSql)
                     .noLeakCheck()
-                    .assertsPlanNotContaining("Conditional Filter", "Null-Extension Filter");
+                    .assertsPlanContaining("Conditional Null-Extension Filter");
+            assertQuery(multiLowerSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(multiLowerSql, multiLowerRef,
                     s -> {
                         s.setStr(0, "alpha_1");
@@ -1151,7 +1163,8 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     }
             );
 
-            // 3. Guarded non-throwing expensive predicate (previously escaped pruning via SCAN_FILTER_COPY_AMPLIFIED)
+            // 3. Guarded non-throwing expensive predicate: pruned from s0 scan (no Conditional Filter),
+            //    while intermediate join uses O(1) Conditional Null-Extension Filter.
             final String guardedLowerSql = """
                     SELECT s0.id, s1.v, s2.v
                     FROM s0
@@ -1175,7 +1188,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "alpha_1");
             assertQuery(guardedLowerSql)
                     .noLeakCheck()
-                    .assertsPlanNotContaining("Conditional Filter", "Null-Extension Filter");
+                    .assertsPlanContaining("Conditional Null-Extension Filter");
+            assertQuery(guardedLowerSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(guardedLowerSql, guardedLowerRef,
                     s -> {
                         s.setInt(0, 10);
@@ -1216,11 +1232,81 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "alpha%");
             assertQuery(chainEndStarSql)
                     .noLeakCheck()
-                    .assertsPlanNotContaining("Conditional Filter", "Null-Extension Filter");
+                    .assertsPlanContaining("Conditional Null-Extension Filter");
+            assertQuery(chainEndStarSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
             assertMatchesReferenceForBinds(chainEndStarSql, chainEndStarRef,
                     s -> s.setStr(0, "alpha%"),
                     s -> s.setStr(0, null)
             );
+
+            // 5. Pruned ILIKE / non-equi predicates prevent O(U * N) NULL = NULL join blowup on unmatched intermediate rows
+            execute("CREATE TABLE nf0 (id INT, k INT, s VARCHAR)");
+            execute("INSERT INTO nf0 SELECT x::int, (x % 5)::int, 'Alpha_' || x FROM long_sequence(20)");
+            execute("CREATE TABLE nf1 (id INT, v INT)");
+            execute("INSERT INTO nf1 SELECT (1000 + x)::int, x::int FROM long_sequence(500)");
+            execute("INSERT INTO nf1 VALUES (1, 10)");
+            execute("CREATE TABLE nf2 (id INT, v INT)");
+            execute("INSERT INTO nf2 SELECT NULL::int, x::int FROM long_sequence(500)");
+            execute("INSERT INTO nf2 VALUES (1, 20)");
+
+            final String fanoutIlikeSql = """
+                    SELECT nf0.id, nf1.v, nf2.v
+                    FROM nf0
+                    FULL JOIN nf1 ON nf1.id = nf0.id
+                    FULL JOIN nf2 ON nf2.id = nf0.id
+                    WHERE nf0.s ILIKE $1
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "alpha%");
+            try (RecordCursorFactory factory = select(fanoutIlikeSql)) {
+                final CountingSqlExecutionCircuitBreaker breaker =
+                        new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                    ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, breaker);
+                    int rows = 0;
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                    }
+                    Assert.assertEquals(20, rows);
+                }
+                // Without NullExtensionFilter on pruned ILIKE, 500 unmatched nf1 x 500 NULL nf2 executes > 250_000 checks.
+                Assert.assertTrue("Expected O(U + N) checks (< 10_000), got " + breaker.getCheckCount(),
+                        breaker.getCheckCount() < 10_000);
+            }
+
+            // Chained non-equi RIGHT JOIN with pruned a.k = $1 also prevents O(U * N) NULL = NULL blowup
+            execute("CREATE TABLE ne0 (id INT, k INT)");
+            execute("INSERT INTO ne0 SELECT (1000 + x)::int, (x % 5)::int FROM long_sequence(20)");
+            execute("CREATE TABLE ne1 (id INT, v INT)");
+            execute("INSERT INTO ne1 SELECT x::int, x::int FROM long_sequence(500)");
+            execute("INSERT INTO ne1 VALUES (2000, 99)");
+            final String fanoutNonEquiSql = """
+                    SELECT ne0.id, ne1.v, nf2.v
+                    FROM ne0
+                    RIGHT JOIN ne1 ON ne0.id < ne1.id
+                    RIGHT JOIN nf2 ON ne0.id = nf2.id
+                    WHERE ne0.k = $1
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            try (RecordCursorFactory factory = select(fanoutNonEquiSql)) {
+                final CountingSqlExecutionCircuitBreaker breaker =
+                        new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                    ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, breaker);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        while (cursor.hasNext()) {
+                            // drain
+                        }
+                    }
+                }
+                Assert.assertTrue("Expected non-equi O(|ne0|*|ne1| + N) checks (< 30_000), got " + breaker.getCheckCount(),
+                        breaker.getCheckCount() < 30_000);
+            }
         });
     }
 
@@ -1341,7 +1427,8 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             );
 
             // 3. One upstream table pruned (m0.s ILIKE $1) + one survived (m1.v = $2):
-            //    m2 gets Conditional Null-Extension Filter guarded ONLY by v=$1::int (m1's surviving filter).
+            //    m0 gets no Conditional Filter on its scan, while m2 gets an O(1) Conditional Null-Extension Filter
+            //    combining m1's surviving guard and m0's pruned probe.
             final String onePrunedOneSurvivedSql = """
                     SELECT m0.id, m1.v, m2.w, m3.z
                     FROM m0
@@ -1368,7 +1455,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             final String onePrunedPlan = explainPlan(onePrunedOneSurvivedSql);
             Assert.assertEquals(onePrunedPlan, 1, countOccurrences(onePrunedPlan, "Conditional Filter"));
             Assert.assertEquals(onePrunedPlan, 1, countOccurrences(onePrunedPlan, "Conditional Null-Extension Filter"));
-            Assert.assertTrue(onePrunedPlan, onePrunedPlan.contains("Conditional Null-Extension Filter guard: v=$1::int"));
+            Assert.assertTrue(onePrunedPlan, onePrunedPlan.contains("Conditional Null-Extension Filter guard: v=$1::int or "));
             assertMatchesReferenceForBinds(onePrunedOneSurvivedSql, onePrunedOneSurvivedRef,
                     s -> {
                         s.setStr(0, "alpha%");
@@ -2017,17 +2104,20 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     }
             );
 
-            // Prefix-scoped throw isolation: a throwing guard AFTER an inner NullExtensionFilterRecordCursorFactory
-            // must NOT abort the inner wrapper's prefix (which would leak a spurious NULL-extended row into INNER JOIN ce1
-            // on NULL = NULL and cause a spurious CairoException where unoptimized execution returns 0 rows).
+            // Prefix-scoped throw deferral (both 1-wrapper trailing pruned probe and 2-wrapper intermediate stack):
+            // 1) When pfx0=(1, 2) matches pfx2=(1), abortLevel() disables pfx0's scan filter too so pfx0 still
+            //    matches pfx2 and INNER JOIN pfx1(NULL) produces 0 rows without throwing (matching reference).
+            // 2) When pfx0 is empty, pfx2=(1) genuinely NULL-extends -> INNER JOIN pfx1(NULL) matches -> throws CairoException.
             execute("CREATE TABLE pfx0 (id INT, c INT)");
             execute("INSERT INTO pfx0 VALUES (1, 2)");
+            execute("CREATE TABLE pfx0_empty (id INT, c INT)");
             execute("CREATE TABLE pfx1 (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO pfx1 VALUES (NULL, '2024-01-05T00:00:00.000000Z')");
             execute("CREATE TABLE pfx2 (id INT)");
             execute("INSERT INTO pfx2 VALUES (1)");
             execute("CREATE TABLE pfx3 (id INT)");
-            final String prefixThrowIsolationSql = """
+            execute("CREATE TABLE pfx4 (id INT)");
+            final String prefixThrowTrailingSql = """
                     SELECT pfx0.id, pfx2.id, pfx1.id, pfx3.id
                     FROM pfx0
                     RIGHT JOIN pfx2 ON pfx2.id = pfx0.id
@@ -2035,7 +2125,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     FULL JOIN pfx3 ON pfx3.id = pfx2.id
                     WHERE dateadd($1, $2, pfx1.ts) >= '2024-01-01'::TIMESTAMP AND pfx0.c = $3
                     """;
-            final String prefixThrowIsolationRef = """
+            final String prefixThrowTrailingRef = """
                     SELECT id, id1, id2, id3 FROM (
                         SELECT pfx0.id, pfx0.c, pfx2.id AS id1, pfx1.id AS id2, pfx1.ts, pfx3.id AS id3
                         FROM pfx0
@@ -2045,7 +2135,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                         LIMIT 1_000_000_000
                     ) WHERE dateadd($1, $2, ts) >= '2024-01-01'::TIMESTAMP AND c = $3
                     """;
-            assertMatchesReferenceForBinds(prefixThrowIsolationSql, prefixThrowIsolationRef,
+            assertMatchesReferenceForBinds(prefixThrowTrailingSql, prefixThrowTrailingRef,
                     s -> {
                         s.setChar(0, 'd');
                         s.setInt(1, Numbers.INT_NULL);
@@ -2055,6 +2145,266 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                         s.setChar(0, 'd');
                         s.setInt(1, 1);
                         s.setInt(2, 1);
+                    }
+            );
+
+            final String prefixThrowTwoWrappersSql = """
+                    SELECT pfx0.id, pfx2.id, pfx1.id, pfx3.id, pfx4.id
+                    FROM pfx0
+                    RIGHT JOIN pfx2 ON pfx2.id = pfx0.id
+                    INNER JOIN pfx1 ON pfx1.id = pfx0.id
+                    FULL JOIN pfx3 ON pfx3.id = pfx2.id
+                    FULL JOIN pfx4 ON pfx4.id = pfx2.id
+                    WHERE dateadd($1, $2, pfx1.ts) >= '2024-01-01'::TIMESTAMP AND pfx0.c = $3
+                    """;
+            final String prefixThrowTwoWrappersRef = """
+                    SELECT id, id1, id2, id3, id4 FROM (
+                        SELECT pfx0.id, pfx0.c, pfx2.id AS id1, pfx1.id AS id2, pfx1.ts, pfx3.id AS id3, pfx4.id AS id4
+                        FROM pfx0
+                        RIGHT JOIN pfx2 ON pfx2.id = pfx0.id
+                        INNER JOIN pfx1 ON pfx1.id = pfx0.id
+                        FULL JOIN pfx3 ON pfx3.id = pfx2.id
+                        FULL JOIN pfx4 ON pfx4.id = pfx2.id
+                        LIMIT 1_000_000_000
+                    ) WHERE dateadd($1, $2, ts) >= '2024-01-01'::TIMESTAMP AND c = $3
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            bindVariableService.setInt(1, 1);
+            bindVariableService.setInt(2, 1);
+            try (RecordCursorFactory factory = select(prefixThrowTwoWrappersSql)) {
+                Assert.assertEquals(2, findNullExtensionFilterFactories(factory).size());
+            }
+            assertMatchesReferenceForBinds(prefixThrowTwoWrappersSql, prefixThrowTwoWrappersRef,
+                    s -> {
+                        s.setChar(0, 'd');
+                        s.setInt(1, Numbers.INT_NULL);
+                        s.setInt(2, 1);
+                    },
+                    s -> {
+                        s.setChar(0, 'd');
+                        s.setInt(1, 1);
+                        s.setInt(2, 1);
+                    }
+            );
+
+            // Empty pfx0_empty + same 2-wrapper query: NULL-extended pfx2=(1) genuinely matches pfx1(NULL) and throws
+            final String prefixThrowEmptySql = prefixThrowTwoWrappersSql.replace("pfx0", "pfx0_empty");
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            bindVariableService.setInt(1, 1);
+            bindVariableService.setInt(2, 1);
+            try (RecordCursorFactory factory = select(prefixThrowEmptySql)) {
+                Assert.assertEquals(2, findNullExtensionFilterFactories(factory).size());
+                bindVariableService.clear();
+                bindVariableService.setChar(0, 'd');
+                bindVariableService.setInt(1, Numbers.INT_NULL);
+                bindVariableService.setInt(2, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // drain
+                    }
+                    Assert.fail("Expected CairoException on NULL stride with empty pfx0_empty");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "not a valid stride");
+                }
+            }
+
+            // B = 3 stacked wrappers (nefs.size() == 2) with pruned throwing dateadd + surviving ce0.c = $3
+            execute("CREATE TABLE ce4 (id INT)");
+            final String stackedPrunedThrowSql = """
+                    SELECT ce0.id, ce1.id, ce2.id, ce3.id, ce4.id
+                    FROM ce0
+                    INNER JOIN ce1 ON ce1.id > ce0.id
+                    RIGHT JOIN ce2 ON ce2.id = ce0.id
+                    FULL JOIN ce3 ON ce3.id = ce0.id
+                    FULL JOIN ce4 ON ce4.id = ce0.id
+                    WHERE dateadd($1, $2, ce1.ts) >= '2024-01-01'::TIMESTAMP AND ce0.c = $3
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            bindVariableService.setInt(1, 1);
+            bindVariableService.setInt(2, 1);
+            try (RecordCursorFactory factory = select(stackedPrunedThrowSql)) {
+                final ObjList<NullExtensionFilterRecordCursorFactory> nefs = findNullExtensionFilterFactories(factory);
+                Assert.assertEquals(2, nefs.size());
+                Assert.assertEquals(0, countFactoryRows(nefs.getQuick(0)));
+
+                bindVariableService.clear();
+                bindVariableService.setChar(0, 'd');
+                bindVariableService.setInt(1, Numbers.INT_NULL);
+                bindVariableService.setInt(2, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // drain
+                    }
+                    Assert.fail("Expected CairoException on NULL stride for stacked B=3 pruned throwing probe");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "not a valid stride");
+                }
+            }
+
+            // Two potentially-throwing guards sharing one NullExtensionProbeState: guard0 throws while guard1 filters
+            execute("CREATE TABLE ce0_ts (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String twoThrowingGuardsDateaddSql = """
+                    SELECT ce0_ts.id, ce1.id, ce2.id, ce3.id
+                    FROM ce0_ts
+                    INNER JOIN ce1 ON ce1.id = ce0_ts.id
+                    RIGHT JOIN ce2 ON ce2.id = ce0_ts.id
+                    FULL JOIN ce3 ON ce3.id = ce0_ts.id
+                    WHERE dateadd($1, $2, ce1.ts) >= '2024-01-01'::TIMESTAMP AND ce0_ts.ts >= $3
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            bindVariableService.setInt(1, 1);
+            bindVariableService.setStr(2, "2024-01-01");
+            try (RecordCursorFactory factory = select(twoThrowingGuardsDateaddSql)) {
+                final ObjList<NullExtensionFilterRecordCursorFactory> nefs = findNullExtensionFilterFactories(factory);
+                Assert.assertEquals(1, nefs.size());
+                Assert.assertEquals(0, countFactoryRows(nefs.getQuick(0)));
+
+                bindVariableService.clear();
+                bindVariableService.setChar(0, 'd');
+                bindVariableService.setInt(1, Numbers.INT_NULL);
+                bindVariableService.setStr(2, "2024-01-01");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // drain
+                    }
+                    Assert.fail("Expected CairoException when first of two throwing guards throws");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "not a valid stride");
+                }
+            }
+
+            final String twoThrowingGuardsTsSql = """
+                    SELECT ce0_ts.id, ce1.id, ce2.id, ce3.id
+                    FROM ce0_ts
+                    INNER JOIN ce1 ON ce1.id = ce0_ts.id
+                    RIGHT JOIN ce2 ON ce2.id = ce0_ts.id
+                    FULL JOIN ce3 ON ce3.id = ce0_ts.id
+                    WHERE ce1.ts >= $1 AND ce0_ts.ts >= $2
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-01");
+            bindVariableService.setStr(1, "2024-01-01");
+            try (RecordCursorFactory factory = select(twoThrowingGuardsTsSql)) {
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "not-a-timestamp");
+                bindVariableService.setStr(1, "2024-01-01");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // drain
+                    }
+                    Assert.fail("Expected ImplicitCastException when first of two timestamp guards throws");
+                } catch (ImplicitCastException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                }
+            }
+
+            // Straddling multi-conjunct tables (ce0_ts has [min=0, max=2] and ce1 has [min=1, max=3]):
+            // conjunct 0 passes on NULL (OR ce0_ts.ts IS NULL), conjunct 1 (ce1) throws on NULL stride,
+            // conjunct 2 (ce0_ts.id = $5) rejects NULL, and conjunct 3 (ce1.v = $6) keeps ce1's maxWhereOrder
+            // after ce0_ts. ce0_ts evaluates first (min=0 < 1) and returns PROBE_FILTER, then stays at the head
+            // of filterEvalOrder with maxWhereOrder(2) >= ce1.minWhereOrder(1) so ce1 MUST still be checked and abort.
+            final String straddlingMultiConjunctSql = """
+                    SELECT ce0_ts.id, ce1.id, ce2.id, ce3.id
+                    FROM ce0_ts
+                    INNER JOIN ce1 ON ce1.id = ce0_ts.id
+                    RIGHT JOIN ce2 ON ce2.id = ce0_ts.id
+                    FULL JOIN ce3 ON ce3.id = ce0_ts.id
+                    WHERE (dateadd($1, $2, ce0_ts.ts) >= '2024-01-01'::TIMESTAMP OR ce0_ts.ts IS NULL)
+                      AND dateadd($3, $4, ce1.ts) >= '2024-01-01'::TIMESTAMP
+                      AND ce0_ts.id = $5
+                      AND ce1.v = $6
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            bindVariableService.setInt(1, 1);
+            bindVariableService.setChar(2, 'd');
+            bindVariableService.setInt(3, 1);
+            bindVariableService.setInt(4, 1);
+            bindVariableService.setInt(5, 1);
+            try (RecordCursorFactory factory = select(straddlingMultiConjunctSql)) {
+                Assert.assertEquals(0, countFactoryRows(factory));
+
+                bindVariableService.clear();
+                bindVariableService.setChar(0, 'd');
+                bindVariableService.setInt(1, 1);
+                bindVariableService.setChar(2, 'd');
+                bindVariableService.setInt(3, Numbers.INT_NULL);
+                bindVariableService.setInt(4, 1);
+                bindVariableService.setInt(5, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // drain
+                    }
+                    Assert.fail("Expected CairoException when middle throwing predicate straddles first table's WHERE span");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "not a valid stride");
+                }
+            }
+
+            // Trailing non-throwing pruned probe after the last marked wrapper is freed and skipped at flush time
+            execute("CREATE TABLE pfx1s (id INT, s VARCHAR)");
+            final String trailingPrunedNonThrowingSql = """
+                    SELECT pfx0.id, pfx2.id, pfx1s.id, pfx3.id
+                    FROM pfx0
+                    RIGHT JOIN pfx2 ON pfx2.id = pfx0.id
+                    INNER JOIN pfx1s ON pfx1s.id = pfx0.id
+                    FULL JOIN pfx3 ON pfx3.id = pfx2.id
+                    WHERE pfx0.c = $1 AND lower(pfx1s.s) = $2
+                    """;
+            final String trailingPrunedNonThrowingRef = """
+                    SELECT id, id1, id2, id3 FROM (
+                        SELECT pfx0.id, pfx0.c, pfx2.id AS id1, pfx1s.id AS id2, pfx1s.s, pfx3.id AS id3
+                        FROM pfx0
+                        RIGHT JOIN pfx2 ON pfx2.id = pfx0.id
+                        INNER JOIN pfx1s ON pfx1s.id = pfx0.id
+                        FULL JOIN pfx3 ON pfx3.id = pfx2.id
+                        LIMIT 1_000_000_000
+                    ) WHERE c = $1 AND lower(s) = $2
+                    """;
+            assertMatchesReferenceForBinds(trailingPrunedNonThrowingSql, trailingPrunedNonThrowingRef,
+                    s -> {
+                        s.setInt(0, 1);
+                        s.setStr(1, "a");
+                    },
+                    s -> {
+                        s.setInt(0, Numbers.INT_NULL);
+                        s.setStr(1, null);
+                    }
+            );
+
+            // COND_SCAN_UNCONDITIONAL + COND_SCAN_PRUNED (including native-memory ARRAY probe verifying zero leak)
+            final String uncondPlusPrunedArraySql = """
+                    SELECT ce0.id, ce1.id, ce2.id, ce3.id
+                    FROM ce0
+                    INNER JOIN ce1 ON ce1.id > ce0.id
+                    RIGHT JOIN ce2 ON ce2.id = ce0.id
+                    FULL JOIN ce3 ON ce3.id = ce0.id
+                    WHERE ((ce0.c = $1 AND false) OR false)
+                      AND (ce1.s = $2 OR array_position(ARRAY[1.0, 2.0], ce1.id::double) > 0)
+                    """;
+            final String uncondPlusPrunedArrayRef = """
+                    SELECT id, id1, id2, id3 FROM (
+                        SELECT ce0.id, ce0.c, ce1.id AS id1, ce1.s, ce2.id AS id2, ce3.id AS id3
+                        FROM ce0
+                        INNER JOIN ce1 ON ce1.id > ce0.id
+                        RIGHT JOIN ce2 ON ce2.id = ce0.id
+                        FULL JOIN ce3 ON ce3.id = ce0.id
+                        LIMIT 1_000_000_000
+                    ) WHERE ((c = $1 AND false) OR false)
+                      AND (s = $2 OR array_position(ARRAY[1.0, 2.0], id1::double) > 0)
+                    """;
+            assertMatchesReferenceForBinds(uncondPlusPrunedArraySql, uncondPlusPrunedArrayRef,
+                    s -> {
+                        s.setInt(0, 1);
+                        s.setStr(1, "a");
+                    },
+                    s -> {
+                        s.setInt(0, Numbers.INT_NULL);
+                        s.setStr(1, null);
                     }
             );
 
@@ -2167,18 +2517,44 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 final OuterJoinRecordSource ojs = findOuterJoinSource(joinBase);
                 Assert.assertNotNull(ojs);
                 final NullExtensionProbeState state = new NullExtensionProbeState();
-                state.addGuard(guard0);
-                state.addGuard(guard1);
+                state.addGuard(guard0, 0, 0);
+                state.addGuard(guard1, 1, 1);
+
+                // Wire guard0 and guard1 directly inside w1's base so w3.getCursor() exercises BOTH
+                // wrapper memoization AND upstream ConditionalScanFilterRecordCursorFactory cachedProbeState reuse
+                // (including guard0.disableForCurrentExecution() on THREW).
+                final RecordCursorFactory wiredBase = new AbstractRecordCursorFactory(joinBase.getMetadata()) {
+                    @Override
+                    public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+                        try (
+                                RecordCursor c0 = guard0.getCursor(executionContext);
+                                RecordCursor c1 = guard1.getCursor(executionContext)
+                        ) {
+                            while (c0.hasNext()) {
+                                // drain
+                            }
+                            while (c1.hasNext()) {
+                                // drain
+                            }
+                        }
+                        return joinBase.getCursor(executionContext);
+                    }
+
+                    @Override
+                    public boolean recordCursorSupportsRandomAccess() {
+                        return false;
+                    }
+                };
 
                 // Stack 3 wrappers sharing `state` (prefix lengths 1, 2, 2)
                 final NullExtensionFilterRecordCursorFactory w1 =
-                        new NullExtensionFilterRecordCursorFactory(joinBase, ojs, state, 1, 0, false, 0, 0);
+                        new NullExtensionFilterRecordCursorFactory(wiredBase, ojs, state, 1, false, 0, 0);
                 final NullExtensionFilterRecordCursorFactory w2 =
-                        new NullExtensionFilterRecordCursorFactory(w1, ojs, state, 2, 0, false, 0, 0);
+                        new NullExtensionFilterRecordCursorFactory(w1, ojs, state, 2, false, 0, 0);
                 final NullExtensionFilterRecordCursorFactory w3 =
-                        new NullExtensionFilterRecordCursorFactory(w2, ojs, state, 2, 0, false, 0, 0);
+                        new NullExtensionFilterRecordCursorFactory(w2, ojs, state, 2, false, 0, 0);
 
-                // Pass 1 (mode=0 PASS): 3 wrappers + guard0/guard1 evaluate each guard ONCE (not 3x)
+                // Pass 1 (mode=0 PASS): 3 wrappers + guard0/guard1 evaluate each guard ONCE (not 2x or 4x)
                 mode.set(0);
                 evals0.set(0);
                 evals1.set(0);
@@ -2190,7 +2566,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 Assert.assertEquals(1, evals0.get());
                 Assert.assertEquals(1, evals1.get());
 
-                // Pass 2 (mode=1 FILTER): guard0 short-circuits all 3 wrappers -> guard0 evaluated ONCE, guard1 ZERO times
+                // Pass 2 (mode=1 FILTER): guard0 short-circuits all 3 wrappers -> guard0 ONCE, guard1 ONCE (only inside scan)
                 mode.set(1);
                 evals0.set(0);
                 evals1.set(0);
@@ -2200,9 +2576,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     }
                 }
                 Assert.assertEquals(1, evals0.get());
-                Assert.assertEquals(0, evals1.get());
+                Assert.assertEquals(1, evals1.get());
 
-                // Pass 3 (mode=2 THREW): guard0 throws once -> aborts all 3 wrappers -> guard0 ONCE, guard1 ZERO times
+                // Pass 3 (mode=2 THREW): guard0 throws once -> abortLevel() disables both guard0 and guard1
+                // so neither guard re-evaluates its probe when wiredBase opens them!
                 mode.set(2);
                 evals0.set(0);
                 evals1.set(0);
@@ -2214,14 +2591,21 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 Assert.assertEquals(1, evals0.get());
                 Assert.assertEquals(0, evals1.get());
 
-                // Verify cursor metadata + truncatePrunedProbes() cleanup
+                // Verify cursor metadata, collectFrameMemoryPools, evaluateProbeCached reuse, + truncateEntries() cleanup
                 mode.set(1);
                 try (RecordCursor c = w3.getCursor(sqlExecutionContext)) {
                     Assert.assertEquals(-1, c.size());
                     Assert.assertEquals(0, c.preComputedStateSize());
+                    c.collectFrameMemoryPools(new ObjList<>());
                 }
+                evals0.set(0);
+                mode.set(1);
+                Assert.assertEquals(ConditionalScanFilterRecordCursorFactory.PROBE_FILTER, guard0.evaluateAndCacheProbe(sqlExecutionContext));
+                Assert.assertEquals(ConditionalScanFilterRecordCursorFactory.PROBE_FILTER, guard0.evaluateAndCacheProbe(sqlExecutionContext));
+                Assert.assertEquals(1, evals0.get());
+                guard0.clearCachedProbeState();
                 final AtomicInteger closedCount = new AtomicInteger();
-                state.addPrunedThrowingProbe(
+                state.addPrunedProbe(
                         new BooleanFunction() {
                             @Override
                             public void close() {
@@ -2233,13 +2617,92 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                                 return true;
                             }
                         },
-                        NullRecordFactory.getInstance(scan0.getMetadata())
+                        NullRecordFactory.getInstance(scan0.getMetadata()),
+                        null,
+                        false,
+                        true,
+                        2,
+                        2
                 );
-                Assert.assertEquals(1, state.getPrunedProbeCount());
-                Assert.assertNull(state.truncatePrunedProbes(null, 0));
-                Assert.assertEquals(0, state.getPrunedProbeCount());
+                Assert.assertEquals(3, state.getEntryCount());
+                Assert.assertNull(state.truncateEntries(null, 2));
+                Assert.assertEquals(2, state.getEntryCount());
                 Assert.assertEquals(1, closedCount.get());
                 // Note: joinBase/scan0/scan1 closed by try-with-resources; do not close w3 since joinBase is owned by try-with-resources
+            }
+
+            // Real SQL memoization verification: 4-table (2 wrappers) and 6-table (4 wrappers) star RIGHT JOINs
+            // with a custom BindVariableService confirm $1 probe fetch count is O(1) and independent of B.
+            execute("CREATE TABLE ce5 (id INT)");
+            execute("CREATE TABLE ce6 (id INT)");
+            final AtomicInteger bindFetches = new AtomicInteger();
+            final BindVariableServiceImpl countingBinds = new BindVariableServiceImpl(configuration) {
+                @Override
+                public Function getFunction(int index) {
+                    final Function fn = super.getFunction(index);
+                    if (index != 0 || fn == null) {
+                        return fn;
+                    }
+                    return new IntFunction() {
+                        @Override
+                        public int getInt(Record rec) {
+                            bindFetches.incrementAndGet();
+                            return fn.getInt(rec);
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+                    };
+                }
+            };
+            countingBinds.setInt(0, 1);
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                ctx.with(sqlExecutionContext.getSecurityContext(), countingBinds, null, -1, null);
+                final String star4Sql = """
+                        SELECT ce0.id, ce2.id, ce3.id, ce4.id
+                        FROM ce0
+                        RIGHT JOIN ce2 ON ce2.id = ce0.id
+                        RIGHT JOIN ce3 ON ce3.id = ce0.id
+                        RIGHT JOIN ce4 ON ce4.id = ce0.id
+                        WHERE ce0.c = $1
+                        """;
+                final String star6Sql = """
+                        SELECT ce0.id, ce2.id, ce3.id, ce4.id, ce5.id, ce6.id
+                        FROM ce0
+                        RIGHT JOIN ce2 ON ce2.id = ce0.id
+                        RIGHT JOIN ce3 ON ce3.id = ce0.id
+                        RIGHT JOIN ce4 ON ce4.id = ce0.id
+                        RIGHT JOIN ce5 ON ce5.id = ce0.id
+                        RIGHT JOIN ce6 ON ce6.id = ce0.id
+                        WHERE ce0.c = $1
+                        """;
+                final int fetchesB3;
+                try (RecordCursorFactory factory = select(star4Sql, ctx)) {
+                    Assert.assertEquals(2, findNullExtensionFilterFactories(factory).size());
+                    bindFetches.set(0);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        while (cursor.hasNext()) {
+                            // drain
+                        }
+                    }
+                    fetchesB3 = bindFetches.get();
+                }
+                final int fetchesB5;
+                try (RecordCursorFactory factory = select(star6Sql, ctx)) {
+                    Assert.assertEquals(4, findNullExtensionFilterFactories(factory).size());
+                    bindFetches.set(0);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        while (cursor.hasNext()) {
+                            // drain
+                        }
+                    }
+                    fetchesB5 = bindFetches.get();
+                }
+                // 1 shared probe fetch reused by all NullExtensionFilters + ce0's guard (+ at most 1 JIT bind init)
+                Assert.assertTrue("Expected <= 2 bind fetches, got " + fetchesB3, fetchesB3 <= 2);
+                Assert.assertEquals(fetchesB3, fetchesB5);
             }
 
             // 4. Pruned non-throwing ce1 predicate (lower(ce1.s) = $1 pruned by cost, skipped by isLastFunctionNonThrowing)
@@ -2293,6 +2756,490 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullExtensionProbeOrderConstFalseAndNestedIsolation() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Const-false RIGHT JOIN retains upstream throwing predicates (surviving, pruned, ImplicitCast,
+            //    and JoinRecordMetadata subquery) as throwing-only probes while respecting WHERE short-circuit order.
+            execute("CREATE TABLE v1_t0 (id INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE v1_t0b (bid INT)");
+            execute("CREATE TABLE v1_t1 (id INT)");
+            execute("INSERT INTO v1_t1 VALUES (1)");
+            execute("CREATE TABLE v1_t2 (id INT, c INT)");
+            execute("INSERT INTO v1_t2 VALUES (1, 1)");
+            execute("CREATE TABLE v1_t3 (id INT)");
+            execute("INSERT INTO v1_t3 VALUES (99)");
+            execute("CREATE TABLE v1_t4 (id INT)");
+            execute("INSERT INTO v1_t4 VALUES (99)");
+
+            final String[] constFalseThrowDateadd = {
+                    // Surviving conditional scan filter on v1_t0 before const-false RIGHT JOIN
+                    """
+                    SELECT v1_t0.id, v1_t1.id, v1_t2.id, v1_t3.id, v1_t4.id
+                    FROM v1_t0
+                    RIGHT JOIN v1_t1 ON v1_t1.id = v1_t0.id AND 1 = 0
+                    INNER JOIN v1_t2 ON v1_t2.id = v1_t1.id
+                    RIGHT JOIN v1_t3 ON v1_t3.id = v1_t2.id
+                    FULL JOIN v1_t4 ON v1_t4.id = v1_t2.id
+                    WHERE dateadd($1, $2, v1_t0.ts) >= '2024-01-01'::TIMESTAMP AND v1_t2.c = $3
+                    """,
+                    // Pruned conditional scan filter on v1_t0 (non-equi join with v1_t0b) before const-false RIGHT JOIN
+                    """
+                    SELECT v1_t0.id, v1_t1.id, v1_t2.id, v1_t3.id, v1_t4.id
+                    FROM v1_t0b
+                    INNER JOIN v1_t0 ON v1_t0.id > v1_t0b.bid
+                    RIGHT JOIN v1_t1 ON v1_t1.id = v1_t0.id AND 1 = 0
+                    INNER JOIN v1_t2 ON v1_t2.id = v1_t1.id
+                    RIGHT JOIN v1_t3 ON v1_t3.id = v1_t2.id
+                    FULL JOIN v1_t4 ON v1_t4.id = v1_t2.id
+                    WHERE dateadd($1, $2, v1_t0.ts) >= '2024-01-01'::TIMESTAMP AND v1_t2.c = $3
+                    """,
+                    // Subquery JOIN with disjoint column names -> bare JoinRecordMetadata (Closeable), surviving guard
+                    """
+                    SELECT sub.id, v1_t1.id, v1_t2.id, v1_t3.id, v1_t4.id
+                    FROM (SELECT * FROM v1_t0 a JOIN v1_t0b b ON b.bid = a.id) sub
+                    RIGHT JOIN v1_t1 ON v1_t1.id = sub.id AND 1 = 0
+                    INNER JOIN v1_t2 ON v1_t2.id = v1_t1.id
+                    RIGHT JOIN v1_t3 ON v1_t3.id = v1_t2.id
+                    FULL JOIN v1_t4 ON v1_t4.id = v1_t2.id
+                    WHERE dateadd($1, $2, sub.ts) >= '2024-01-01'::TIMESTAMP AND v1_t2.c = $3
+                    """,
+                    // Subquery JOIN with bare JoinRecordMetadata (Closeable), pruned via non-equi join before const-false RIGHT JOIN
+                    """
+                    SELECT sub.id, v1_t1.id, v1_t2.id, v1_t3.id, v1_t4.id
+                    FROM v1_t0b outer_b
+                    INNER JOIN (SELECT * FROM v1_t0 a JOIN v1_t0b b ON b.bid = a.id) sub ON sub.id > outer_b.bid
+                    RIGHT JOIN v1_t1 ON v1_t1.id = sub.id AND 1 = 0
+                    INNER JOIN v1_t2 ON v1_t2.id = v1_t1.id
+                    RIGHT JOIN v1_t3 ON v1_t3.id = v1_t2.id
+                    FULL JOIN v1_t4 ON v1_t4.id = v1_t2.id
+                    WHERE dateadd($1, $2, sub.ts) >= '2024-01-01'::TIMESTAMP AND v1_t2.c = $3
+                    """,
+            };
+            // Verify EXPLAIN skips throwing-only v1_t0 entry and prints only v1_t2's filter guard
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            bindVariableService.setInt(1, 1);
+            bindVariableService.setInt(2, 1);
+            assertQuery(constFalseThrowDateadd[0])
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Null-Extension Filter guard: c=$2::int");
+            for (String sql : constFalseThrowDateadd) {
+                bindVariableService.clear();
+                bindVariableService.setChar(0, 'd');
+                bindVariableService.setInt(1, 1);
+                bindVariableService.setInt(2, 1);
+                try (RecordCursorFactory factory = select(sql)) {
+                    Assert.assertEquals(sql, 0, countFactoryRows(factory));
+
+                    bindVariableService.clear();
+                    bindVariableService.setChar(0, 'd');
+                    bindVariableService.setInt(1, Numbers.INT_NULL);
+                    bindVariableService.setInt(2, 1);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // drain
+                        }
+                        Assert.fail("Expected CairoException on NULL stride for: " + sql);
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "not a valid stride");
+                    }
+                }
+            }
+
+            // ImplicitCastException on v1_t0.ts >= $1 before const-false RIGHT JOIN
+            final String constFalseBadTsSql = """
+                    SELECT v1_t0.id, v1_t1.id, v1_t2.id, v1_t3.id, v1_t4.id
+                    FROM v1_t0
+                    RIGHT JOIN v1_t1 ON v1_t1.id = v1_t0.id AND 1 = 0
+                    INNER JOIN v1_t2 ON v1_t2.id = v1_t1.id
+                    RIGHT JOIN v1_t3 ON v1_t3.id = v1_t2.id
+                    FULL JOIN v1_t4 ON v1_t4.id = v1_t2.id
+                    WHERE v1_t0.ts >= $1 AND v1_t2.c = $2
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-01");
+            bindVariableService.setInt(1, 1);
+            try (RecordCursorFactory factory = select(constFalseBadTsSql)) {
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "not-a-timestamp");
+                bindVariableService.setInt(1, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // drain
+                    }
+                    Assert.fail("Expected ImplicitCastException after const-false RIGHT JOIN");
+                } catch (ImplicitCastException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                }
+            }
+
+            // Reversed WHERE order (v1_t2.c = $3 BEFORE dateadd): v1_t2.c = 1 short-circuits NULL -> 0 rows, no throw
+            final String constFalseReversedSql = """
+                    SELECT v1_t0.id, v1_t1.id, v1_t2.id, v1_t3.id, v1_t4.id
+                    FROM v1_t0
+                    RIGHT JOIN v1_t1 ON v1_t1.id = v1_t0.id AND 1 = 0
+                    INNER JOIN v1_t2 ON v1_t2.id = v1_t1.id
+                    RIGHT JOIN v1_t3 ON v1_t3.id = v1_t2.id
+                    FULL JOIN v1_t4 ON v1_t4.id = v1_t2.id
+                    WHERE v1_t2.c = $3 AND dateadd($1, $2, v1_t0.ts) >= '2024-01-01'::TIMESTAMP
+                    """;
+            final String constFalseReversedRef = """
+                    SELECT id, id1, id2, id3, id4 FROM (
+                        SELECT v1_t0.id, v1_t0.ts, v1_t1.id AS id1, v1_t2.id AS id2, v1_t2.c, v1_t3.id AS id3, v1_t4.id AS id4
+                        FROM v1_t0
+                        RIGHT JOIN v1_t1 ON v1_t1.id = v1_t0.id AND 1 = 0
+                        INNER JOIN v1_t2 ON v1_t2.id = v1_t1.id
+                        RIGHT JOIN v1_t3 ON v1_t3.id = v1_t2.id
+                        FULL JOIN v1_t4 ON v1_t4.id = v1_t2.id
+                        LIMIT 1_000_000_000
+                    ) WHERE c = $3 AND dateadd($1, $2, ts) >= '2024-01-01'::TIMESTAMP
+                    """;
+            assertMatchesReferenceForBinds(constFalseReversedSql, constFalseReversedRef,
+                    s -> {
+                        s.setChar(0, 'd');
+                        s.setInt(1, Numbers.INT_NULL);
+                        s.setInt(2, 1);
+                    },
+                    s -> {
+                        s.setChar(0, 'd');
+                        s.setInt(1, 1);
+                        s.setInt(2, 1);
+                    }
+            );
+
+            // 2. WHERE-order short-circuiting, abortLevel() disabling upstream scan filters, quadratic fanout guard,
+            //    and non-constant filter with constant-false probe (coalesce(id, 0) = 1).
+            execute("CREATE TABLE v2_p0 (id INT, c INT, ts TIMESTAMP)");
+            execute("INSERT INTO v2_p0 VALUES (1, 2, '2024-01-05T00:00:00.000000Z')");
+            execute("CREATE TABLE v2_p0_empty (id INT, c INT, ts TIMESTAMP)");
+            execute("CREATE TABLE v2_p1 (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO v2_p1 VALUES (NULL, '2024-01-05T00:00:00.000000Z')");
+            execute("CREATE TABLE v2_p2 (id INT)");
+            execute("INSERT INTO v2_p2 VALUES (1)");
+            execute("CREATE TABLE v2_p3 (id INT, s VARCHAR)");
+            execute("INSERT INTO v2_p3 VALUES (NULL, 'not-a-timestamp')");
+            execute("CREATE TABLE v2_p4 (id INT)");
+
+            // 2a. Normal WHERE order (v2_p0.c = $3 BEFORE v2_p1.ts >= $1): short-circuits before evaluating throwing
+            //     v2_p1.ts >= 'not-a-timestamp', drops NULL-extended v2_p2(1), avoids leaking into INNER JOIN v2_p3.
+            final String normalOrderNoThrowSql = """
+                    SELECT v2_p0.id, v2_p2.id, v2_p3.id, v2_p4.id
+                    FROM v2_p0
+                    RIGHT JOIN v2_p2 ON v2_p2.id = v2_p0.id
+                    INNER JOIN v2_p3 ON v2_p3.id = v2_p0.id AND v2_p0.ts <= v2_p3.s
+                    INNER JOIN v2_p1 ON v2_p1.id = v2_p0.id
+                    FULL JOIN v2_p4 ON v2_p4.id = v2_p0.id
+                    WHERE v2_p0.c = $2 AND v2_p1.ts >= $1
+                    """;
+            final String normalOrderNoThrowRef = """
+                    SELECT id, id1, id2, id3 FROM (
+                        SELECT v2_p0.id, v2_p0.c, v2_p2.id AS id1, v2_p3.id AS id2, v2_p1.ts, v2_p4.id AS id3
+                        FROM v2_p0
+                        RIGHT JOIN v2_p2 ON v2_p2.id = v2_p0.id
+                        INNER JOIN v2_p3 ON v2_p3.id = v2_p0.id AND v2_p0.ts <= v2_p3.s
+                        INNER JOIN v2_p1 ON v2_p1.id = v2_p0.id
+                        FULL JOIN v2_p4 ON v2_p4.id = v2_p0.id
+                        LIMIT 1_000_000_000
+                    ) WHERE c = $2 AND ts >= $1
+                    """;
+            assertMatchesReferenceForBinds(normalOrderNoThrowSql, normalOrderNoThrowRef,
+                    s -> {
+                        s.setStr(0, "2024-01-01");
+                        s.setInt(1, 1);
+                    },
+                    s -> {
+                        s.setStr(0, "not-a-timestamp");
+                        s.setInt(1, 1);
+                    }
+            );
+
+            // 2b. Normal WHERE order quadratic fanout guard: v2_f0.c = $3 short-circuits dateadd($1, $2, v2_f1.ts),
+            //     dropping 100 unmatched v2_f2 rows before INNER JOIN v2_f3 (100 NULL rows) in O(N) checks.
+            execute("CREATE TABLE v2_f0 (id INT, c INT)");
+            execute("CREATE TABLE v2_f1 (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE v2_f2 (id INT)");
+            execute("INSERT INTO v2_f2 SELECT x::int FROM long_sequence(100)");
+            execute("CREATE TABLE v2_f3 (id INT)");
+            execute("INSERT INTO v2_f3 SELECT NULL::int FROM long_sequence(100)");
+            execute("CREATE TABLE v2_f4 (id INT)");
+            final String normalOrderFanoutSql = """
+                    SELECT v2_f0.id, v2_f2.id, v2_f3.id, v2_f4.id
+                    FROM v2_f0
+                    RIGHT JOIN v2_f2 ON v2_f2.id = v2_f0.id
+                    INNER JOIN v2_f3 ON v2_f3.id = v2_f0.id
+                    INNER JOIN v2_f1 ON v2_f1.id = v2_f0.id
+                    FULL JOIN v2_f4 ON v2_f4.id = v2_f0.id
+                    WHERE v2_f0.c = $3 AND dateadd($1, $2, v2_f1.ts) >= '2024-01-01'::TIMESTAMP
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            bindVariableService.setInt(1, 1);
+            bindVariableService.setInt(2, 1);
+            try (RecordCursorFactory factory = select(normalOrderFanoutSql)) {
+                bindVariableService.clear();
+                bindVariableService.setChar(0, 'd');
+                bindVariableService.setInt(1, Numbers.INT_NULL);
+                bindVariableService.setInt(2, 1);
+                final CountingSqlExecutionCircuitBreaker breaker =
+                        new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                    ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, breaker);
+                    int rows = 0;
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                    }
+                    Assert.assertEquals(0, rows);
+                }
+                Assert.assertTrue("Expected linear checks (< 3_000), got " + breaker.getCheckCount(),
+                        breaker.getCheckCount() < 3_000);
+            }
+
+            // 2c. Reversed WHERE order (dateadd BEFORE v2_p0.c = $3) with non-empty v2_p0=(1,2) matching v2_p2=(1):
+            //     abortLevel() disables v2_p0's scan filter too so v2_p0 still matches v2_p2 and INNER JOIN v2_p3
+            //     produces 0 rows without evaluating v2_p0.ts <= v2_p3.s ('not-a-timestamp').
+            final String reversedOrderDisableScanSql = """
+                    SELECT v2_p0.id, v2_p2.id, v2_p3.id, v2_p4.id
+                    FROM v2_p0
+                    RIGHT JOIN v2_p2 ON v2_p2.id = v2_p0.id
+                    INNER JOIN v2_p3 ON v2_p3.id = v2_p0.id AND v2_p0.ts <= v2_p3.s
+                    INNER JOIN v2_p1 ON v2_p1.id = v2_p0.id
+                    FULL JOIN v2_p4 ON v2_p4.id = v2_p0.id
+                    WHERE dateadd($1, $2, v2_p1.ts) >= '2024-01-01'::TIMESTAMP AND v2_p0.c = $3
+                    """;
+            final String reversedOrderDisableScanRef = """
+                    SELECT id, id1, id2, id3 FROM (
+                        SELECT v2_p0.id, v2_p0.c, v2_p2.id AS id1, v2_p3.id AS id2, v2_p1.ts, v2_p4.id AS id3
+                        FROM v2_p0
+                        RIGHT JOIN v2_p2 ON v2_p2.id = v2_p0.id
+                        INNER JOIN v2_p3 ON v2_p3.id = v2_p0.id AND v2_p0.ts <= v2_p3.s
+                        INNER JOIN v2_p1 ON v2_p1.id = v2_p0.id
+                        FULL JOIN v2_p4 ON v2_p4.id = v2_p0.id
+                        LIMIT 1_000_000_000
+                    ) WHERE dateadd($1, $2, ts) >= '2024-01-01'::TIMESTAMP AND c = $3
+                    """;
+            assertMatchesReferenceForBinds(reversedOrderDisableScanSql, reversedOrderDisableScanRef,
+                    s -> {
+                        s.setChar(0, 'd');
+                        s.setInt(1, 1);
+                        s.setInt(2, 999);
+                    },
+                    s -> {
+                        s.setChar(0, 'd');
+                        s.setInt(1, Numbers.INT_NULL);
+                        s.setInt(2, 999);
+                    }
+            );
+
+            // 2d. Non-constant filter whose NullRecord probe folds to constant FALSE (((c = $3 AND id = 1) OR false)):
+            //     stays wrapped in ConditionalScanFilterRecordCursorFactory so abortLevel() disables it when dateadd throws.
+            //     - Non-empty v2_p0=(1,2): matches v2_p2=(1) -> 0 rows, NO spurious CairoException.
+            //     - Empty v2_p0_empty: genuine unmatched v2_p2=(1) matches v2_p1=(NULL) -> throws CairoException.
+            final String nonConstFoldedProbeSql = """
+                    SELECT v2_p0.id, v2_p2.id, v2_p1.id, v2_p4.id
+                    FROM v2_p0
+                    RIGHT JOIN v2_p2 ON v2_p2.id = v2_p0.id
+                    INNER JOIN v2_p1 ON v2_p1.id = v2_p0.id
+                    FULL JOIN v2_p4 ON v2_p4.id = v2_p2.id
+                    WHERE dateadd($1, $2, v2_p1.ts) >= '2024-01-01'::TIMESTAMP
+                      AND ((v2_p0.c = $3 AND v2_p0.id = 1) OR false)
+                    """;
+            final String nonConstFoldedProbeRef = """
+                    SELECT id, id1, id2, id3 FROM (
+                        SELECT v2_p0.id, v2_p0.c, v2_p2.id AS id1, v2_p1.id AS id2, v2_p1.ts, v2_p4.id AS id3
+                        FROM v2_p0
+                        RIGHT JOIN v2_p2 ON v2_p2.id = v2_p0.id
+                        INNER JOIN v2_p1 ON v2_p1.id = v2_p0.id
+                        FULL JOIN v2_p4 ON v2_p4.id = v2_p2.id
+                        LIMIT 1_000_000_000
+                    ) WHERE dateadd($1, $2, ts) >= '2024-01-01'::TIMESTAMP
+                      AND ((c = $3 AND id = 1) OR false)
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            bindVariableService.setInt(1, 1);
+            bindVariableService.setInt(2, 1);
+            assertQuery(nonConstFoldedProbeSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Null-Extension Filter", "Conditional Filter");
+            assertMatchesReferenceForBinds(nonConstFoldedProbeSql, nonConstFoldedProbeRef,
+                    s -> {
+                        s.setChar(0, 'd');
+                        s.setInt(1, 1);
+                        s.setInt(2, 1);
+                    },
+                    s -> {
+                        s.setChar(0, 'd');
+                        s.setInt(1, Numbers.INT_NULL);
+                        s.setInt(2, 1);
+                    }
+            );
+            final String nonConstFoldedProbeEmptySql = nonConstFoldedProbeSql.replace("v2_p0", "v2_p0_empty");
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            bindVariableService.setInt(1, 1);
+            bindVariableService.setInt(2, 1);
+            try (RecordCursorFactory factory = select(nonConstFoldedProbeEmptySql)) {
+                bindVariableService.clear();
+                bindVariableService.setChar(0, 'd');
+                bindVariableService.setInt(1, Numbers.INT_NULL);
+                bindVariableService.setInt(2, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // drain
+                    }
+                    Assert.fail("Expected CairoException with empty v2_p0_empty and non-constant const-false probe");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "not a valid stride");
+                }
+            }
+
+            // 3. Nested generateJoins() inside a pushed negative LIMIT subquery must NOT clobber lastCondScan*.
+            execute("CREATE TABLE v3_t0 (id INT, c INT)");
+            execute("CREATE TABLE v3_t1 (id INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE v3_t2 (id INT)");
+            execute("INSERT INTO v3_t2 VALUES (1)");
+            execute("CREATE TABLE v3_t3 (id INT)");
+            execute("INSERT INTO v3_t3 VALUES (1)");
+
+            // 3a. Multi-table throwing v3_t1 + surviving v3_t0.c = $3: projecting ts, v with ORDER BY ts, v
+            //     pushes Encode sort light lo: directly above v3_t1's Conditional Filter so generateJoins()
+            //     runs nested inside generateQuery(v3_t1) after recordConditionalScanGuard().
+            final String nestedLimitThrowSql = """
+                    SELECT v3_t1.ts, v3_t1.v, v3_t1.id, v3_t0.id, v3_t2.id, v3_t3.id
+                    FROM v3_t1
+                    INNER JOIN v3_t0 ON v3_t0.id = v3_t1.id
+                    RIGHT JOIN v3_t2 ON v3_t2.id = v3_t0.id
+                    FULL JOIN v3_t3 ON v3_t3.id = v3_t0.id
+                    WHERE dateadd($1, $2, v3_t1.ts) >= '2024-01-01'::TIMESTAMP AND v3_t0.c = $3
+                    ORDER BY ts, v
+                    LIMIT -(CASE WHEN NOT (SELECT count(*) = 0 FROM v3_t2 a CROSS JOIN v3_t3 b) THEN 10 ELSE 10 END)
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            bindVariableService.setInt(1, 1);
+            bindVariableService.setInt(2, 1);
+            assertQuery(nestedLimitThrowSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Null-Extension Filter", "Encode sort light lo:");
+            try (RecordCursorFactory factory = select(nestedLimitThrowSql)) {
+                Assert.assertEquals(0, countFactoryRows(factory));
+
+                bindVariableService.clear();
+                bindVariableService.setChar(0, 'd');
+                bindVariableService.setInt(1, Numbers.INT_NULL);
+                bindVariableService.setInt(2, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // drain
+                    }
+                    Assert.fail("Expected CairoException when negative LIMIT subquery runs inside generateJoins");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "not a valid stride");
+                }
+            }
+
+            // 3b. Single-table surviving v3_t1.v = $1 with pushed Encode sort light lo: subquery:
+            //     Conditional Null-Extension Filter must be preserved (lastCondScan* not clobbered).
+            final String nestedLimitGuardSql = """
+                    SELECT v3_t1.ts, v3_t1.v, v3_t1.id, v3_t2.id, v3_t3.id
+                    FROM v3_t1
+                    RIGHT JOIN v3_t2 ON v3_t2.id = v3_t1.id
+                    FULL JOIN v3_t3 ON v3_t3.id = v3_t1.id
+                    WHERE v3_t1.v = $1
+                    ORDER BY ts, v
+                    LIMIT -(CASE WHEN NOT (SELECT count(*) = 0 FROM v3_t2 a CROSS JOIN v3_t3 b) THEN 10 ELSE 10 END)
+                    """;
+            final String nestedLimitGuardRef = """
+                    SELECT ts, v, id, id1, id2 FROM (
+                        SELECT v3_t1.ts, v3_t1.v, v3_t1.id, v3_t2.id AS id1, v3_t3.id AS id2
+                        FROM v3_t1
+                        RIGHT JOIN v3_t2 ON v3_t2.id = v3_t1.id
+                        FULL JOIN v3_t3 ON v3_t3.id = v3_t1.id
+                        LIMIT 1_000_000_000
+                    ) WHERE v = $1
+                    ORDER BY ts, v
+                    LIMIT -10
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(nestedLimitGuardSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Null-Extension Filter", "Encode sort light lo:");
+            assertMatchesReferenceForBinds(nestedLimitGuardSql, nestedLimitGuardRef,
+                    s -> s.setInt(0, 1),
+                    s -> s.setInt(0, Numbers.INT_NULL)
+            );
+
+            // 4. Pruned (RESCANNED via non-equi RIGHT JOIN) conditional scan whose probe folds to constant TRUE
+            //    must NOT emit a useless Null-Extension Filter, and when paired with a retained throwing-only probe
+            //    after const-false RIGHT JOIN it rolls back the compiled throwing-only probe cleanly without wrapping.
+            execute("CREATE TABLE v3_s (id INT, s VARCHAR)");
+            execute("INSERT INTO v3_s VALUES (1, 'Alpha'), (2, NULL)");
+            final String prunedFoldedTrueSql = """
+                    SELECT v3_s.id, v3_t2.id, v3_t3.id
+                    FROM v3_s
+                    RIGHT JOIN v3_t2 ON v3_t2.id > v3_s.id
+                    FULL JOIN v3_t3 ON v3_t3.id = v3_s.id
+                    WHERE (v3_s.s = $1 OR true)
+                    ORDER BY v3_s.id, v3_t2.id, v3_t3.id
+                    """;
+            final String prunedFoldedTrueRef = """
+                    SELECT id, id1, id2 FROM (
+                        SELECT v3_s.id, v3_s.s, v3_t2.id AS id1, v3_t3.id AS id2
+                        FROM v3_s
+                        RIGHT JOIN v3_t2 ON v3_t2.id > v3_s.id
+                        FULL JOIN v3_t3 ON v3_t3.id = v3_s.id
+                        LIMIT 1_000_000_000
+                    ) WHERE (s = $1 OR true)
+                    ORDER BY id, id1, id2
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "Alpha");
+            assertQuery(prunedFoldedTrueSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Null-Extension Filter");
+            assertMatchesReferenceForBinds(prunedFoldedTrueSql, prunedFoldedTrueRef,
+                    s -> s.setStr(0, "Alpha"),
+                    s -> s.setStr(0, null)
+            );
+
+            final String rollbackThrowingOnlySql = """
+                    SELECT v1_t0.id, v1_t1.id, v3_s.id, v1_t3.id, v1_t4.id
+                    FROM v1_t0
+                    RIGHT JOIN v1_t1 ON v1_t1.id = v1_t0.id AND 1 = 0
+                    INNER JOIN v3_s ON v3_s.id = v1_t1.id
+                    RIGHT JOIN v1_t3 ON v1_t3.id > v3_s.id
+                    FULL JOIN v1_t4 ON v1_t4.id = v3_s.id
+                    WHERE dateadd($1, $2, v1_t0.ts) >= '2024-01-01'::TIMESTAMP
+                      AND (v3_s.s = $3 OR true)
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setChar(0, 'd');
+            bindVariableService.setInt(1, 1);
+            bindVariableService.setStr(2, "Alpha");
+            assertQuery(rollbackThrowingOnlySql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Null-Extension Filter");
+            try (RecordCursorFactory factory = select(rollbackThrowingOnlySql)) {
+                bindVariableService.clear();
+                bindVariableService.setChar(0, 'd');
+                bindVariableService.setInt(1, Numbers.INT_NULL);
+                bindVariableService.setStr(2, "Alpha");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        // drain
+                    }
+                    Assert.fail("Expected CairoException after rollback of throwing-only probe with folded-true candidate");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "not a valid stride");
+                }
+            }
+        });
+    }
+
+    @Test
     public void testNullExtensionFilterDropsUnmatchedRowsAtRuntime() throws Exception {
         assertMemoryLeak(() -> {
             createCoreTables();
@@ -2328,11 +3275,11 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             execute("CREATE TABLE or0 (id INT, c INT)");
             execute("INSERT INTO or0 VALUES (1, 1), (2, 2), (3, NULL)");
             execute("CREATE TABLE or1 (id INT, v INT)");
-            execute("INSERT INTO or1 VALUES (1, 10), (2, 20), (3, NULL)");
+            execute("INSERT INTO or1 VALUES (1, 10), (2, 20), (3, NULL), (5, 10)");
             execute("CREATE TABLE or2 (id INT)");
             execute("INSERT INTO or2 VALUES (1), (2), (5), (6)");
             execute("CREATE TABLE or3 (id INT)");
-            execute("INSERT INTO or3 VALUES (1), (NULL)");
+            execute("INSERT INTO or3 VALUES (1), (NULL), (99)");
             final String multiGuardSql = """
                     SELECT or0.id, or1.v, or2.id, or3.id
                     FROM or0
@@ -2491,10 +3438,13 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 bindVariableService.clear();
                 bindVariableService.setInt(0, Numbers.INT_NULL);
                 bindVariableService.setInt(1, 10);
-                // Inner wrapper (or2, guardCount=1): or0 guard is PASS -> all 4 or2 rows preserved
+                // Inner wrapper (or2, entryCount=1): or0 guard is PASS -> all 4 or2 rows preserved
+                // (including unmatched or2(5) which joins or1(5,10) downstream -> kills firstFilterEntry < entryCount mutations).
                 Assert.assertEquals(4, countFactoryRows(nefs.getQuick(1)));
-                // Outer wrapper (or3, guardCount=2): or1 guard is FILTER -> only matched row (id=1) kept, or3(NULL) dropped
-                Assert.assertEquals(1, countFactoryRows(nefs.getQuick(0)));
+                // Outer wrapper (or3, entryCount=2): or1 guard is FILTER -> keeps 2 matched rows (or3(1) and or3(NULL)), drops or3(99)
+                Assert.assertEquals(2, countFactoryRows(nefs.getQuick(0)));
+                // Full query under ($1=NULL, $2=10) must return 2 non-empty rows (matching t3's two NULL rows via or2(5) -> or1(5,10))
+                Assert.assertEquals(2, countFactoryRows(factory));
             }
             assertMatchesReferenceForBinds(altChainSql, altChainRef,
                     s -> {
@@ -2535,16 +3485,25 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 Assert.assertEquals(expectedLeftRows, countFactoryRows(nef));
             }
 
-            // 8. QueryModelWrapper read-only delegation for isConditionalNullExtensionMatched()
+            // 8. QueryModelWrapper read-only delegation for conditionalNullExtensionMatched, conditionalScanFilter, and whereOrder
             final QueryModel delegate = QueryModel.FACTORY.newInstance();
             final QueryModelWrapper wrapper = new QueryModelWrapper();
             wrapper.of(delegate, 1);
+            Assert.assertNull(wrapper.getConditionalScanFilter());
             Assert.assertFalse(wrapper.isConditionalNullExtensionMatched());
+            Assert.assertEquals(Integer.MAX_VALUE, wrapper.getConditionalScanMinWhereOrder());
+            Assert.assertEquals(-1, wrapper.getConditionalScanMaxWhereOrder());
             delegate.setConditionalNullExtensionMatched(true);
+            delegate.setConditionalScanWhereOrder(2, 5);
             Assert.assertTrue(wrapper.isConditionalNullExtensionMatched());
+            Assert.assertEquals(2, wrapper.getConditionalScanMinWhereOrder());
+            Assert.assertEquals(5, wrapper.getConditionalScanMaxWhereOrder());
             Assert.assertThrows(UnsupportedOperationException.class, () -> wrapper.setConditionalNullExtensionMatched(false));
+            Assert.assertThrows(UnsupportedOperationException.class, () -> wrapper.setConditionalScanWhereOrder(0, 1));
             delegate.clear();
             Assert.assertFalse(wrapper.isConditionalNullExtensionMatched());
+            Assert.assertEquals(Integer.MAX_VALUE, wrapper.getConditionalScanMinWhereOrder());
+            Assert.assertEquals(-1, wrapper.getConditionalScanMaxWhereOrder());
         });
     }
 
@@ -2831,7 +3790,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "a");
             assertQuery(nestedIsolationSql)
                     .noLeakCheck()
-                    .assertsPlanNotContaining("Null-Extension Filter");
+                    .assertsPlanContaining("Conditional Null-Extension Filter guard: to_lowercase(s)=$1::string");
+            assertQuery(nestedIsolationSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Null-Extension Filter guard: c=$0::int");
             assertMatchesReferenceForBinds(nestedIsolationSql, nestedIsolationRef,
                     s -> {
                         s.setInt(0, 1);
