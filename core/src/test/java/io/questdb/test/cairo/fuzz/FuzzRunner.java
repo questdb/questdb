@@ -3758,11 +3758,12 @@ public class FuzzRunner {
     }
 
     protected void assertNoExcessColumnFileSlack(String tableName) {
+        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
         if (Os.isWindows()
                 || ioFailureCount > 0
                 || isIoFailureOnAllocate
                 || engine.getCheckpointStatus().isInProgress()
-                || engine.getConfiguration().getFilesFacade() instanceof FailureFileFacade) {
+                || (ff instanceof FailureFileFacade failureFf && (failureFf.failureGenerated() > 0 || failureFf.isArmed()))) {
             return;
         }
         final TableToken token = engine.getTableTokenIfExists(tableName);
@@ -3770,7 +3771,6 @@ public class FuzzRunner {
             return;
         }
         engine.releaseAllWriters();
-        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
         try (TableReader reader = openWithRetries(() -> getReader(tableName), false); Path path = new Path()) {
             if (!PartitionBy.isPartitioned(reader.getPartitionedBy())) {
                 return;
