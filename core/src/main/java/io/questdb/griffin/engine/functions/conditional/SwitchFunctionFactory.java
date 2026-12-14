@@ -1018,12 +1018,6 @@ public class SwitchFunctionFactory implements FunctionFactory {
             throw new UnsupportedOperationException();
         }
 
-        // two pickers over equivalent operands can differ in their keys
-        @Override
-        public boolean isEquivalentTo(Function other) {
-            return other == this;
-        }
-
         @Override
         public boolean isThreadSafe() {
             return finder.isThreadSafe() && UnaryFunction.super.isThreadSafe();
