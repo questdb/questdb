@@ -278,15 +278,10 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
             return new InTimestampConstFunction(key, values);
         }
 
-        if (listKind == LIST_RUNTIME_CONSTANT) {
-            if (isSingleText) {
-                return new InTimestampRuntimeConstIntervalFunction(key, args.getQuick(1), keyType, argPositions.getQuick(1), isLenient);
-            }
-            return new InTimestampManyRuntimeConstantsFunction(new ObjList<>(args), new IntList(argPositions), keyType, configuration, isLenient);
-        }
-
         if (isSingleText) {
-            return new EqTimestampStrFunction(key, args.getQuick(1), keyType, configuration);
+            return listKind == LIST_RUNTIME_CONSTANT
+                    ? new InTimestampRuntimeConstIntervalFunction(key, args.getQuick(1), keyType, argPositions.getQuick(1), isLenient)
+                    : new EqTimestampStrFunction(key, args.getQuick(1), keyType, configuration);
         }
 
         // have to copy, args is mutable
@@ -339,22 +334,6 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
             return search;
         }
         return null;
-    }
-
-    /**
-     * Sorts the elements of an IN list, the arguments after its key: the intervals of the text elements that spell
-     * intervals, which the binder parsed, see {@link IntervalTextConstant}, go to {@code elementIntervals} as one sorted
-     * union, and the indexes of the other elements to {@code pointIndexes}.
-     */
-    private static void collectElementIntervals(ObjList<Function> args, LongList elementIntervals, IntList pointIndexes) {
-        for (int i = 1, n = args.size(); i < n; i++) {
-            if (args.getQuick(i) instanceof IntervalTextConstant text) {
-                elementIntervals.add(text.getIntervalSearch().getIntervals());
-            } else {
-                pointIndexes.add(i);
-            }
-        }
-        IntervalUtils.sortAndUnionInPlace(elementIntervals, 0);
     }
 
     private static boolean containsDateVariable(CharSequence seq) {
@@ -667,79 +646,6 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
         }
     }
 
-    /**
-     * An IN list of constants and runtime constants. A text element that spells intervals searches the intervals the
-     * binder parsed, see {@link IntervalTextConstant}, and any other element what {@link #addElement} reads when the
-     * cursor opens, into one sorted list of intervals for the rows to search.
-     */
-    private static class InTimestampManyRuntimeConstantsFunction extends NegatableBooleanFunction
-            implements MultiArgFunction {
-        private final ObjList<Function> args;
-        private final CairoConfiguration configuration;
-        // the intervals of the elements that spell intervals, which hold for every execution
-        private final LongList elementIntervals = new LongList();
-        private final LongList intervals = new LongList();
-        private final boolean isLenient;
-        private final int keyType;
-        // the indexes of the elements read when the cursor opens
-        private final IntList pointIndexes = new IntList();
-        private final IntList positions;
-        private final TextElementReader reader = new TextElementReader();
-
-        public InTimestampManyRuntimeConstantsFunction(
-                ObjList<Function> args,
-                IntList positions,
-                int keyType,
-                CairoConfiguration configuration,
-                boolean isLenient
-        ) {
-            this.args = args;
-            this.positions = positions;
-            this.keyType = keyType;
-            this.configuration = configuration;
-            this.isLenient = isLenient;
-            collectElementIntervals(args, elementIntervals, pointIndexes);
-        }
-
-        @Override
-        public ObjList<Function> args() {
-            return args;
-        }
-
-        @Override
-        public boolean getBool(Record rec) {
-            return negated != isInIntervals(intervals, args.getQuick(0).getTimestamp(rec));
-        }
-
-        @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext)
-                throws SqlException {
-            MultiArgFunction.super.init(symbolTableSource, executionContext);
-            intervals.clear();
-            intervals.add(elementIntervals);
-            for (int i = 0, n = pointIndexes.size(); i < n; i++) {
-                final int index = pointIndexes.getQuick(i);
-                addElement(intervals, args.getQuick(index), null, keyType, configuration, positions.getQuick(index), isLenient, reader);
-            }
-            IntervalUtils.sortAndUnionInPlace(intervals, 0);
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return false;
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(args.getQuick(0));
-            if (negated) {
-                sink.val(" not");
-            }
-            sink.val(" in ");
-            sink.val(args, 1);
-        }
-    }
-
     private static class InTimestampRuntimeConstIntervalFunction extends NegatableBooleanFunction
             implements BinaryFunction {
         private final ComparedInstant instant = new ComparedInstant();
@@ -827,23 +733,27 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
     }
 
     /**
-     * An IN list with an element that varies by row. A text element that spells intervals searches the intervals the
-     * binder parsed, see {@link IntervalTextConstant}, and any other element what {@link #addElement} reads from the
-     * row.
+     * An IN list that is not constant. A text element that spells intervals searches the intervals the binder parsed,
+     * see {@link IntervalTextConstant}, a constant or runtime-constant element what {@link #addElement} reads when the
+     * cursor opens, and an element that varies by row what it reads from the row.
      */
     private static class InTimestampVarFunction extends NegatableBooleanFunction implements MultiArgFunction {
         private final ObjList<Function> args;
         private final CairoConfiguration configuration;
-        // the intervals of the elements that spell intervals
+        // the intervals of the elements that spell intervals, which hold for every execution
         private final LongList elementIntervals = new LongList();
+        // the indexes of the constant and runtime-constant elements, read when the cursor opens
+        private final IntList executionIndexes = new IntList();
+        // the intervals of the elements that do not vary by row, which hold within an execution
+        private final LongList executionIntervals = new LongList();
         private final boolean isLenient;
         private final int keyType;
         // what an element read from the row matches
         private final LongList matched = new LongList();
-        // the indexes of the elements read from each row
-        private final IntList pointIndexes = new IntList();
         private final IntList positions;
         private final TextElementReader reader = new TextElementReader();
+        // the indexes of the elements read from each row
+        private final IntList rowIndexes = new IntList();
 
         public InTimestampVarFunction(ObjList<Function> args, IntList positions, int keyType, CairoConfiguration configuration, boolean isLenient) {
             this.args = args;
@@ -851,7 +761,17 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
             this.keyType = keyType;
             this.configuration = configuration;
             this.isLenient = isLenient;
-            collectElementIntervals(args, elementIntervals, pointIndexes);
+            for (int i = 1, n = args.size(); i < n; i++) {
+                final Function arg = args.getQuick(i);
+                if (arg instanceof IntervalTextConstant text) {
+                    elementIntervals.add(text.getIntervalSearch().getIntervals());
+                } else if (arg.isConstant() || arg.isRuntimeConstant()) {
+                    executionIndexes.add(i);
+                } else {
+                    rowIndexes.add(i);
+                }
+            }
+            IntervalUtils.sortAndUnionInPlace(elementIntervals, 0);
         }
 
         @Override
@@ -862,7 +782,19 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
         @Override
         public boolean getBool(Record rec) {
             final long ts = args.getQuick(0).getTimestamp(rec);
-            return negated != (isInIntervals(elementIntervals, ts) || isElementMatched(rec, ts));
+            return negated != (isInIntervals(executionIntervals, ts) || isElementMatched(rec, ts));
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            MultiArgFunction.super.init(symbolTableSource, executionContext);
+            executionIntervals.clear();
+            executionIntervals.add(elementIntervals);
+            for (int i = 0, n = executionIndexes.size(); i < n; i++) {
+                final int index = executionIndexes.getQuick(i);
+                addElement(executionIntervals, args.getQuick(index), null, keyType, configuration, positions.getQuick(index), isLenient, reader);
+            }
+            IntervalUtils.sortAndUnionInPlace(executionIntervals, 0);
         }
 
         @Override
@@ -881,8 +813,8 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
         }
 
         private boolean isElementMatched(Record rec, long ts) {
-            for (int i = 0, n = pointIndexes.size(); i < n; i++) {
-                final int index = pointIndexes.getQuick(i);
+            for (int i = 0, n = rowIndexes.size(); i < n; i++) {
+                final int index = rowIndexes.getQuick(i);
                 matched.clear();
                 addElement(matched, args.getQuick(index), rec, keyType, configuration, positions.getQuick(index), isLenient, reader);
                 if (isInIntervals(matched, ts)) {

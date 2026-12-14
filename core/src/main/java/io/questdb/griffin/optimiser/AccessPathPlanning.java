@@ -257,6 +257,18 @@ final class AccessPathPlanning implements Mutable {
     }
 
     /**
+     * True when the consumers of the scan stop after a prefix of its rows in table order: they order the rows by the
+     * native designated timestamp ascending first and keep a positive constant count of them, so that a sort over the
+     * scan stops once the timestamp passes the last row it keeps.
+     */
+    private static boolean isTableOrderPrefixRead(ScanPlan scan) {
+        final SortKeys order = scan.getRequestedOrder();
+        return order.size() > 0 && order.getColumnIds().getQuick(0) == scan.getNativeTimestampColumnId()
+                && order.getDirections().getQuick(0) == SortDirection.ASCENDING
+                && OperatorPlanning.isTopKCount(scan.getLimitLo(), scan.getLimitHi());
+    }
+
+    /**
      * The row count a filter over the scan may stop after, when the consumer's LIMIT is a plain count.
      */
     private static BoundExpression limitCount(ScanPlan scan) {
@@ -265,14 +277,15 @@ final class AccessPathPlanning implements Mutable {
 
     /**
      * The order a read of a list of keys emits its rows in when it delivers no requested order: merged row by row in
-     * table order when the consumers require the order, key by key within each page frame when an aggregate without
-     * keys folds the rows, and merged frame by frame in table order otherwise.
+     * table order when the consumers require the order or stop after a prefix of it, see
+     * {@link #isTableOrderPrefixRead}, key by key within each page frame when an aggregate without keys folds the rows,
+     * and merged frame by frame in table order otherwise.
      */
     private static IndexOrder unrequestedIndexOrder(ScanPlan scan) {
         return switch (scan.getRowOrder()) {
             case REQUIRED -> IndexOrder.TABLE;
             case ANY_SINGLE_GROUP -> IndexOrder.KEY_PER_FRAME;
-            case ANY -> IndexOrder.TABLE_PER_FRAME;
+            case ANY -> isTableOrderPrefixRead(scan) ? IndexOrder.TABLE : IndexOrder.TABLE_PER_FRAME;
         };
     }
 

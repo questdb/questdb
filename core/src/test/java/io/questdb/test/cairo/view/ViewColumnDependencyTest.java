@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.cairo.view.ViewGraph;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -539,6 +540,44 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                     "DECLARE @c := ts SELECT * FROM v",
                     "permission denied [table=x2, columns=ts]"
             );
+        });
+    }
+
+    @Test
+    public void testFlatViewScansLookUpNoDependency() throws Exception {
+        // A scan of a view whose own entry for the table lends every column the scan reads looks up no dependency of
+        // the view, so opening a view over many tables costs no lookup per scan and table.
+        assertMemoryLeak(() -> {
+            final int tableCount = 8;
+            final StringSink unionSql = new StringSink();
+            final StringSink unionRows = new StringSink();
+            unionRows.put("x\n");
+            for (int i = 0; i < tableCount; i++) {
+                execute("CREATE TABLE t" + i + " (ts TIMESTAMP, x LONG, y LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO t" + i + " VALUES (0, " + i + ", " + 10 * i + ")");
+                unionSql.put(i > 0 ? " UNION ALL " : "").put("SELECT x FROM t").put(i);
+                unionRows.put(i).put('\n');
+            }
+            drainWalQueue();
+            execute("CREATE VIEW v_union AS (" + unionSql + ")");
+            execute("CREATE VIEW v_join AS (SELECT t0.x, t1.y FROM t0 JOIN t1 ON (ts))");
+            drainWalAndViewQueues();
+            execute("CREATE VIEW v_outer AS (SELECT x FROM v_union)");
+            drainWalAndViewQueues();
+            Assert.assertEquals("{t0=[x], t1=[x], t2=[x], t3=[x], t4=[x], t5=[x], t6=[x], t7=[x]}", dependenciesOf("v_union"));
+            Assert.assertEquals("{t0=[ts, x], t1=[ts, y]}", dependenciesOf("v_join"));
+            try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+                assertOpensLookUpNoDependency("SELECT * FROM v_union", context, unionRows.toString());
+                assertOpensLookUpNoDependency("SELECT * FROM v_outer", context, unionRows.toString());
+                assertOpensLookUpNoDependency(
+                        "SELECT * FROM v_join",
+                        context,
+                        """
+                                x\ty
+                                0\t10
+                                """
+                );
+            }
         });
     }
 
@@ -3930,6 +3969,36 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
+    public void testViewLendsScanColumnsPartlyThroughViewItReads() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE VIEW v_in AS (SELECT ts, k, a FROM x)");
+            drainWalAndViewQueues();
+            execute("CREATE VIEW v AS (SELECT k, a FROM v_in)");
+            drainWalAndViewQueues();
+            // v_in reads b in place of a after v recorded what it reads through v_in, so a scan of x under v reads k,
+            // which v lends itself, and b, which only v_in lends as it is defined now.
+            execute("ALTER VIEW v_in AS (SELECT ts, k, b AS a FROM x)");
+            drainWalAndViewQueues();
+            Assert.assertEquals("{v_in=[], x=[a, k]}", dependenciesOf("v"));
+            Assert.assertEquals("{x=[b, k, ts]}", dependenciesOf("v_in"));
+            try (SqlExecutionContext context = denyBaseTableSelectContext()) {
+                assertQuery("SELECT k, a FROM v")
+                        .withContext(context)
+                        .noLeakCheck()
+                        .inferTimestamp()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                k\ta
+                                k1\t2
+                                k1\t4
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testViewOverViewLendsNoColumnThatViewLendsToNoRead() throws Exception {
         assertMemoryLeak(() -> {
             createTablesWithTwoTimestamps();
@@ -4441,6 +4510,18 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                 TestUtils.assertContains(e.getFlyweightMessage(), expectedError);
             }
             Assert.assertEquals(readSql, expectedProbes, securityContext.takeProbedViewNames());
+        }
+    }
+
+    // Opens the cursor of the read twice in the context, and asserts its rows and that no open looked up a dependency of
+    // a view, see ViewGraph.getDependencyLookupCountForTesting().
+    private static void assertOpensLookUpNoDependency(String readSql, SqlExecutionContext context, String expected) throws Exception {
+        try (RecordCursorFactory factory = select(readSql, context)) {
+            for (int i = 0; i < 2; i++) {
+                final long lookupCount = ViewGraph.getDependencyLookupCountForTesting();
+                assertOverrideCursor(expected, factory, context);
+                Assert.assertEquals(readSql, 0, ViewGraph.getDependencyLookupCountForTesting() - lookupCount);
+            }
         }
     }
 

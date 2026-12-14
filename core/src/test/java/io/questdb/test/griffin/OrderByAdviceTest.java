@@ -3327,6 +3327,89 @@ public class OrderByAdviceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampLedTopKReadsIndexKeysRowByRow() throws Exception {
+        assertMemoryLeak(() -> {
+            createIndexedKeyTable();
+            assertIndexOrder(IndexOrder.TABLE, "SELECT ts, v FROM t WHERE sym IN ('a', 'b') ORDER BY ts, v LIMIT 2");
+            assertIndexOrder(IndexOrder.TABLE, "SELECT ts, v FROM t WHERE sym != 'c' ORDER BY ts, v DESC LIMIT 2");
+            assertIndexOrder(IndexOrder.TABLE_PER_FRAME, "SELECT ts, v FROM t WHERE sym IN ('a', 'b') ORDER BY ts, v");
+            assertIndexOrder(IndexOrder.TABLE_PER_FRAME, "SELECT ts, v FROM t WHERE sym IN ('a', 'b') ORDER BY v, ts LIMIT 2");
+            assertIndexOrder(IndexOrder.TABLE_PER_FRAME, "SELECT ts, v FROM t WHERE sym IN ('a', 'b') ORDER BY ts DESC, v LIMIT 2");
+            assertIndexOrder(IndexOrder.TABLE_PER_FRAME, "SELECT ts, v FROM t WHERE sym IN ('a', 'b') ORDER BY ts, v LIMIT -2");
+            assertIndexOrder(IndexOrder.TABLE_PER_FRAME, "SELECT ts, sum(v) FROM t WHERE sym IN ('a', 'b') GROUP BY ts ORDER BY ts LIMIT 2");
+            bindVariableService.setLong(0, 2);
+            assertIndexOrder(IndexOrder.TABLE_PER_FRAME, "SELECT ts, v FROM t WHERE sym IN ('a', 'b') ORDER BY ts, v LIMIT $1");
+            assertQuery("SELECT v FROM t WHERE sym IN ('a', 'b') AND v > 1 ORDER BY ts, v LIMIT 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            SelectedRecord
+                                Encode sort light lo: 2 partiallySorted: true
+                                  keys: [ts, v]
+                                    SelectedRecord
+                                        FilterOnValues
+                                            Table-order scan
+                                                Index forward scan on: sym deferred: true
+                                                  symbolFilter: sym='b'
+                                                  filter: 1<v
+                                                Index forward scan on: sym deferred: true
+                                                  symbolFilter: sym='a'
+                                                  filter: 1<v
+                                            Frame forward scan on: t
+                            """)
+                    .returns("""
+                            v
+                            2
+                            4
+                            """);
+            assertQuery("SELECT v FROM t WHERE sym IN ('a', 'b') AND v > 1 ORDER BY ts, v")
+                    .noLeakCheck()
+                    .withPlan("""
+                            SelectedRecord
+                                Encode sort light
+                                  keys: [ts, v]
+                                    SelectedRecord
+                                        FilterOnValues
+                                            Table-order scan
+                                              filter: 1<v
+                                                Index forward scan on: sym deferred: true
+                                                  filter: sym='b'
+                                                Index forward scan on: sym deferred: true
+                                                  filter: sym='a'
+                                            Frame forward scan on: t
+                            """)
+                    .returns("""
+                            v
+                            2
+                            4
+                            5
+                            """);
+            assertQuery("SELECT v FROM t WHERE sym IN ('a', 'b') AND v > 1 ORDER BY v, ts LIMIT 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            SelectedRecord
+                                Encode sort light lo: 2
+                                  keys: [v, ts]
+                                    SelectedRecord
+                                        FilterOnValues
+                                            Table-order scan
+                                              filter: 1<v
+                                                Index forward scan on: sym deferred: true
+                                                  filter: sym='b'
+                                                Index forward scan on: sym deferred: true
+                                                  filter: sym='a'
+                                            Frame forward scan on: t
+                            """)
+                    .returns("""
+                            v
+                            2
+                            4
+                            """);
+        });
+    }
+
+    @Test
     public void testTimestampLessThan() throws Exception {
         final String expected = """
                 k\tprice\tts

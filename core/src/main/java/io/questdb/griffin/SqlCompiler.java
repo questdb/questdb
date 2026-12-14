@@ -127,6 +127,11 @@ public interface SqlCompiler extends QuietCloseable, Mutable {
      */
     boolean execute(final Operation op, SqlExecutionContext executionContext) throws SqlException, CairoException;
 
+    /**
+     * Frees what the last statement still holds, such as a factory its abandoned model prepared and the compiler of
+     * the legacy planner it leased, without ending the statement: the compiler pool calls it on a compiler it takes
+     * back, and the next statement's {@link #clear()} ends the statement's retention use.
+     */
     void freeResourcesInFlight();
 
     /**

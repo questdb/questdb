@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.Function;
@@ -34,6 +35,7 @@ import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
@@ -59,6 +61,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -384,6 +387,148 @@ public class FunctionBinderDateTest extends AbstractCairoTest {
                     Assert.assertTrue(function.getBool(dateRecord(1, 1_707_523_200_000L)));
                     Assert.assertFalse(function.getBool(dateRecord(1, 1_707_523_200_001L)));
                     Assert.assertTrue(function.getBool(dateRecord(1, 1_709_251_200_000L)));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testInListDropsMembersTheKeyCannotHoldInOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final OutputSchema input = new OutputSchema().add(72, "ts", ColumnType.TIMESTAMP_MICRO, true)
+                    .add(75, "s", ColumnType.STRING, true);
+            // 2024-01-01T00:00:00Z
+            final long micros = 1_704_067_200_000_000L;
+            final int count = 2000;
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                // each microsecond member is followed by a nanosecond member no microsecond key holds, which drops out
+                final ObjList<ExpressionNode> arguments = new ObjList<>();
+                arguments.add(literal("ts", 1));
+                for (int k = 0; k < count; k++) {
+                    arguments.add(constant(String.format("'2024-01-01T00:00:00.%06dZ'", k), 10 + 2 * k));
+                    arguments.add(constant(String.format("'2024-01-01T00:00:00.%09dZ'", k * 1000 + 1), 11 + 2 * k));
+                }
+                final FunctionExpression in = (FunctionExpression) binder.bind(call("in", arguments), input, null, sqlExecutionContext);
+                Assert.assertEquals(count + 1, in.getArgumentCount());
+                Assert.assertEquals(count + 1, in.getArgumentPositions().size());
+                Assert.assertEquals(1, in.getArgumentPosition(0));
+                for (int k = 0; k < count; k++) {
+                    final ConstantExpression member = (ConstantExpression) in.argumentAt(k + 1);
+                    Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, member.getDataType());
+                    Assert.assertEquals(micros + k, member.getLongValue());
+                    Assert.assertEquals(10 + 2 * k, in.getArgumentPosition(k + 1));
+                }
+
+                // a member after those that drop out reports its error at its own position
+                arguments.add(constant("true", 9_999));
+                try {
+                    binder.bind(call("in", arguments), input, null, sqlExecutionContext);
+                    Assert.fail();
+                } catch (SqlException e) {
+                    Assert.assertEquals(9_999, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "cannot compare TIMESTAMP with type BOOLEAN");
+                }
+
+                // the first member that drops out stays, at its own precision, when the rest would leave a single text
+                // member, which the IN would read as intervals
+                arguments.clear();
+                arguments.add(literal("ts", 1));
+                for (int k = 0; k < count; k++) {
+                    arguments.add(constant(String.format("'2024-01-01T00:00:00.%09dZ'", k * 1000 + 1), 10 + k));
+                    if (k == count / 2) {
+                        arguments.add(literal("s", 5));
+                    }
+                }
+                final FunctionExpression single = (FunctionExpression) binder.bind(call("in", arguments), input, null, sqlExecutionContext);
+                Assert.assertEquals(3, single.getArgumentCount());
+                Assert.assertEquals(3, single.getArgumentPositions().size());
+                final ConstantExpression first = (ConstantExpression) single.argumentAt(1);
+                Assert.assertEquals(ColumnType.TIMESTAMP_NANO, first.getDataType());
+                Assert.assertEquals(micros * 1000 + 1, first.getLongValue());
+                Assert.assertEquals(10, single.getArgumentPosition(1));
+                Assert.assertTrue(single.argumentAt(2) instanceof ColumnExpression);
+                Assert.assertEquals(5, single.getArgumentPosition(2));
+
+                // and so it does when it is the only member to drop out
+                final ObjList<ExpressionNode> pair = new ObjList<>();
+                pair.add(literal("ts", 1));
+                pair.add(constant("'2024-01-01T00:00:00.000000001Z'", 10));
+                pair.add(literal("s", 5));
+                final FunctionExpression kept = (FunctionExpression) binder.bind(call("in", pair), input, null, sqlExecutionContext);
+                Assert.assertEquals(3, kept.getArgumentCount());
+                Assert.assertEquals(3, kept.getArgumentPositions().size());
+                Assert.assertEquals(ColumnType.TIMESTAMP_NANO, kept.argumentAt(1).getDataType());
+                Assert.assertEquals(micros * 1000 + 1, ((ConstantExpression) kept.argumentAt(1)).getLongValue());
+                Assert.assertEquals(10, kept.getArgumentPosition(1));
+                Assert.assertTrue(kept.argumentAt(2) instanceof ColumnExpression);
+                Assert.assertEquals(5, kept.getArgumentPosition(2));
+
+                // they all drop out when the one member left, the last, is no text
+                arguments.remove(count / 2 + 2);
+                arguments.add(constant("'2024-01-01T00:00:00.000002Z'", 5));
+                final FunctionExpression instant = (FunctionExpression) binder.bind(call("in", arguments), input, null, sqlExecutionContext);
+                Assert.assertEquals(2, instant.getArgumentCount());
+                Assert.assertEquals(2, instant.getArgumentPositions().size());
+                Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, instant.argumentAt(1).getDataType());
+                Assert.assertEquals(micros + 2, ((ConstantExpression) instant.argumentAt(1)).getLongValue());
+                Assert.assertEquals(5, instant.getArgumentPosition(1));
+
+                // a member that carries an administrative fact stays, at its own precision, wherever it is
+                final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
+                descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+                    @Override
+                    public int getExecutionRequirements() {
+                        return SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT;
+                    }
+
+                    @Override
+                    public int getResultType(IntList argTypes) {
+                        return ColumnType.TIMESTAMP_NANO;
+                    }
+
+                    @Override
+                    public String getSignature() {
+                        return "admin_nanos()";
+                    }
+
+                    @Override
+                    public Function newInstance(int position, ObjList<Function> args, IntList argPositions,
+                                                CairoConfiguration configuration, SqlExecutionContext executionContext) {
+                        return TimestampConstant.newInstance(micros * 1000 + 7, ColumnType.TIMESTAMP_NANO);
+                    }
+                }));
+                engine.getFunctionFactoryCache().getFactories().put("admin_nanos", descriptors);
+                try {
+                    arguments.clear();
+                    arguments.add(literal("ts", 1));
+                    for (int k = 0; k < count; k++) {
+                        arguments.add(constant(String.format("'2024-01-01T00:00:00.%06dZ'", k), 10 + 3 * k));
+                        arguments.add(constant(String.format("'2024-01-01T00:00:00.%09dZ'", k * 1000 + 1), 11 + 3 * k));
+                        if (k % 500 == 0) {
+                            arguments.add(call("admin_nanos", new ObjList<>()));
+                            arguments.getLast().position = 12 + 3 * k;
+                        }
+                    }
+                    final FunctionExpression administrative = (FunctionExpression) binder.bind(call("in", arguments), input, null, sqlExecutionContext);
+                    Assert.assertEquals(count + count / 500 + 1, administrative.getArgumentCount());
+                    Assert.assertEquals(count + count / 500 + 1, administrative.getArgumentPositions().size());
+                    int index = 1;
+                    for (int k = 0; k < count; k++) {
+                        final ConstantExpression member = (ConstantExpression) administrative.argumentAt(index);
+                        Assert.assertEquals(ColumnType.TIMESTAMP_MICRO, member.getDataType());
+                        Assert.assertEquals(micros + k, member.getLongValue());
+                        Assert.assertEquals(10 + 3 * k, administrative.getArgumentPosition(index++));
+                        if (k % 500 == 0) {
+                            final ConstantExpression fact = (ConstantExpression) administrative.argumentAt(index);
+                            Assert.assertEquals(ColumnType.TIMESTAMP_NANO, fact.getDataType());
+                            Assert.assertEquals(micros * 1000 + 7, fact.getLongValue());
+                            Assert.assertNotNull(fact.getAdministrativeFact());
+                            Assert.assertEquals(12 + 3 * k, administrative.getArgumentPosition(index++));
+                        }
+                    }
+                } finally {
+                    TableFunctionTestUtils.unregister(engine, "admin_nanos");
                 }
             }
         });

@@ -80,6 +80,113 @@ public class OuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntervalTextThatSearchesNullOnOuterJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, ts TIMESTAMP, d DATE, n TIMESTAMP_NS)");
+            execute("CREATE TABLE b (k INT)");
+            execute("""
+                    INSERT INTO a VALUES
+                    (1, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000000000Z'),
+                    (2, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000Z', '2024-01-02T00:00:00.000000000Z'),
+                    (3, NULL, NULL, NULL)
+                    """);
+            execute("INSERT INTO b VALUES (1), (2), (3), (4)");
+            // The interval text holds the NULL point, so the NULL-extended row of key 4 passes it.
+            // Keys 1 and 2 match rows that fail it: filtering a first would replace them with
+            // NULL-extended rows, which pass it too.
+            final String nullOnly = """
+                    x\tk
+                    3\t3
+                    null\t4
+                    """;
+            final String nullOrSecondDay = """
+                    x\tk
+                    2\t2
+                    3\t3
+                    null\t4
+                    """;
+            final String[][] predicates = {
+                    {"a.ts IN '-9223372036854775808'", nullOnly},
+                    {"a.ts IN ('-9223372036854775808')", nullOnly},
+                    {"a.ts IN '-9223372036854775808'::VARCHAR", nullOnly},
+                    {"a.d IN '-9223372036854775808'", nullOnly},
+                    {"a.n IN '-9223372036854775808'", nullOnly},
+                    {"a.ts + 1 IN '-9223372036854775808'", nullOnly},
+                    {"a.ts IN '[-9223372036854775808,1]'", nullOnly},
+                    {"a.ts IN '[$today, -9223372036854775808]'", nullOnly},
+                    {"a.ts IN ('[-9223372036854775808,1]', '2024-01-02')", nullOrSecondDay},
+                    {"a.d IN ('[-9223372036854775808,1]', '2024-01-02')", nullOrSecondDay},
+                    {"a.n IN ('[-9223372036854775808,1]', '2024-01-02')", nullOrSecondDay},
+                    {"a.ts IN ('-9223372036854775808', '2024-01-02')", nullOrSecondDay},
+                    {"a.ts IN ('[1,2]', a.ts + 1)", nullOnly},
+                    {"a.ts IN '-9223372036854775808' OR a.x = 2", nullOrSecondDay},
+                    {"a.ts NOT IN '-9223372036854775808'", "x\tk\n1\t1\n2\t2\n"},
+                    {"a.ts NOT IN ('[-9223372036854775808,1]', '2024-01-02')", "x\tk\n1\t1\n"},
+                    {"a.ts IN '2024-01-02'", "x\tk\n2\t2\n"}
+            };
+            final String[] joins = {"a RIGHT JOIN b", "b LEFT JOIN a", "a FULL JOIN b"};
+            for (String[] predicate : predicates) {
+                for (String join : joins) {
+                    final String query = "SELECT a.x, b.k FROM " + join + " ON a.x = b.k WHERE " + predicate[0] + " ORDER BY b.k";
+                    assertQuery(query).noLeakCheck().inferRandomAccess().returns(predicate[1]);
+                    assertSqlCursors(
+                            "SELECT x, k FROM (SELECT a.x, b.k, " + predicate[0] + " m FROM " + join + " ON a.x = b.k LIMIT 100) WHERE m ORDER BY k",
+                            query
+                    );
+                }
+            }
+            assertQuery("SELECT a.x, b.k FROM a RIGHT JOIN b ON a.x = b.k WHERE a.ts IN '-9223372036854775808' ORDER BY b.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort
+                              keys: [k]
+                                SelectedRecord
+                                    Filter filter: a.ts in [null,null]
+                                        Hash Right Outer Join Light
+                                          condition: b.k=a.x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: b
+                            """);
+            assertQuery("SELECT a.x, b.k FROM a RIGHT JOIN b ON a.x = b.k WHERE a.ts IN '2024-01-02' ORDER BY b.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort
+                              keys: [k]
+                                SelectedRecord
+                                    Filter filter: a.ts in [1704153600000000,1704239999999999]
+                                        Hash Right Outer Join Light
+                                          condition: b.k=a.x
+                                            Async JIT Filter workers: 1
+                                              filter: ts in [1704153600000000,1704239999999999]
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: b
+                            """);
+            final String[] bound = {"a.ts IN $1", "a.ts IN ($1, '2024-01-02')"};
+            final String[] boundExpected = {nullOnly, nullOrSecondDay};
+            for (int i = 0; i < bound.length; i++) {
+                for (String join : joins) {
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "-9223372036854775808");
+                    assertQuery("SELECT a.x, b.k FROM " + join + " ON a.x = b.k WHERE " + bound[i] + " ORDER BY b.k")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .returns(boundExpected[i]);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testBetweenAndInListOverRuntimeValuesStayRuntimeOn() throws Exception {
         assertMemoryLeak(() -> {
             createRows();

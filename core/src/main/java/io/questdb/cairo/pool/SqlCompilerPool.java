@@ -167,9 +167,10 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         public void close() {
             // revert any debug flags
             setFullFatJoins(false);
-            delegate.freeResourcesInFlight();
+            // No clear(): the next statement's own clear() ends this statement's retention use, as it does on a
+            // compiler used directly, and a clear() here would end a second use per pooled statement.
             try {
-                delegate.clear();
+                delegate.freeResourcesInFlight();
             } finally {
                 final AbstractMultiTenantPool<C> pool = this.pool;
                 if (pool == null || entry == null || !pool.returnToPool(this)) {

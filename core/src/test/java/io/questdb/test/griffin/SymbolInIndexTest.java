@@ -129,6 +129,66 @@ public class SymbolInIndexTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRebindAfterEarlyStopReadsOnlyNewKeyRows() throws Exception {
+        assertMemoryLeak(() -> {
+            final int[] keyARowCounts = {80, 4_112};
+            final ObjList<String> keyBRows = new ObjList<>(
+                    """
+                            v\ts
+                            81\tB
+                            82\tB
+                            83\tB
+                            """,
+                    """
+                            v\ts
+                            4113\tB
+                            4114\tB
+                            4115\tB
+                            """
+            );
+            for (int i = 0; i < keyARowCounts.length; i++) {
+                final String table = "lp_in_stop" + i;
+                execute("CREATE TABLE " + table + " AS (SELECT x v, (CASE WHEN x <= " + keyARowCounts[i] + " THEN 'A' ELSE 'B' END)::SYMBOL s,"
+                        + " x::TIMESTAMP ts FROM long_sequence(" + (keyARowCounts[i] + 48) + ")), INDEX(s) TIMESTAMP(ts) PARTITION BY DAY");
+                final String sql = "SELECT v, s FROM " + table + " WHERE s IN ($1,$2) AND v > 0 ORDER BY ts, v LIMIT $3";
+                bindVariableService.clear();
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                SelectedRecord
+                                    Encode sort light lo: $2::long partiallySorted: true
+                                      keys: [ts, v]
+                                        FilterOnValues
+                                            Table-order scan
+                                              filter: 0<v
+                                                Index forward scan on: s deferred: true
+                                                  filter: s=$0::string
+                                                Index forward scan on: s deferred: true
+                                                  filter: s=$1::string
+                                            Frame forward scan on:\s""" + table + '\n');
+                final ObjList<BindVarTuple> cases = new ObjList<>();
+                cases.add(BindVarTuple.ok("A,B", """
+                        v\ts
+                        1\tA
+                        2\tA
+                        3\tA
+                        """, binds -> {
+                    setStrBinds(binds, "A", "B");
+                    binds.setLong(2, 3);
+                }));
+                cases.add(BindVarTuple.ok("B,Z", keyBRows.getQuick(i), binds -> {
+                    setStrBinds(binds, "B", "Z");
+                    binds.setLong(2, 3);
+                }));
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .assertBinds(cases);
+            }
+        });
+    }
+
+    @Test
     public void testRepeatedBindValuesReadEachKeyOnce() throws Exception {
         assertMemoryLeak(() -> {
             createRows(false);

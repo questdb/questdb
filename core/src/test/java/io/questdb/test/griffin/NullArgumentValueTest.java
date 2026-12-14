@@ -38,12 +38,16 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.ArgSwappingFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatingFunctionFactory;
+import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.model.ComparedInstant;
+import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Decimal128;
@@ -52,6 +56,7 @@ import io.questdb.std.Decimals;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
@@ -222,6 +227,52 @@ public class NullArgumentValueTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntervalSearchDeclaresTheValueItReturns() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionFactory factory = new InTimestampTimestampFunctionFactory();
+            // the text of an interval IN over a NULL key, the value the call declares, and whether the key matches
+            final Object[][] texts = {
+                    {"-9223372036854775808", NullValue.TRUE, true},
+                    {"[-9223372036854775808,1]", NullValue.TRUE, true},
+                    {"[$today, -9223372036854775808]", NullValue.UNKNOWN, true},
+                    {"$today", NullValue.UNKNOWN, false},
+                    {"2024-01", NullValue.FALSE, false},
+                    {"1", NullValue.FALSE, false}
+            };
+            // the text of an element of an IN list that spells intervals, beside an element that is not NULL
+            final Object[][] elements = {
+                    {"[-9223372036854775808,1]", NullValue.TRUE, true},
+                    {"[1,2]", NullValue.FALSE, false},
+                    {"2024-01-[01,02]", NullValue.FALSE, false}
+            };
+            final StringBuilder failures = new StringBuilder();
+            for (int keyType : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO, ColumnType.DATE}) {
+                for (Object[] text : texts) {
+                    final ObjList<BoundExpression> args = new ObjList<>();
+                    args.add(new ColumnExpression().of(0, keyType, 0));
+                    args.add(new ConstantExpression().ofString((String) text[0], 0)
+                            .withIntervalSearch(IntervalSearch.parse(keyType, configuration, (String) text[0], 0)));
+                    checkIntervalSearch(factory, keyType, args, (int) text[1], (boolean) text[2], failures);
+                }
+                for (Object[] element : elements) {
+                    final LongList intervals = new LongList();
+                    Assert.assertFalse(IntervalSearch.parseElement(keyType, configuration, (String) element[0], 0,
+                            new ComparedInstant(), intervals, new StringSink()));
+                    final ObjList<BoundExpression> args = new ObjList<>();
+                    args.add(new ColumnExpression().of(0, keyType, 0));
+                    args.add(new ConstantExpression().ofString((String) element[0], 0)
+                            .withIntervalSearch(IntervalSearch.ofElement(keyType, intervals)));
+                    args.add(keyType == ColumnType.DATE
+                            ? new ConstantExpression().ofDate(3, 0)
+                            : new ConstantExpression().ofTimestamp(3, keyType, 0));
+                    checkIntervalSearch(factory, keyType, args, (int) element[1], (boolean) element[2], failures);
+                }
+            }
+            Assert.assertEquals("", failures.toString());
+        });
+    }
+
+    @Test
     public void testNullExtendedRowsRejectedAsTheFunctionRejectsThem() throws Exception {
         assertMemoryLeak(() -> {
             final StringBuilder unsound = new StringBuilder();
@@ -346,6 +397,50 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                     kept.toString()
             );
         });
+    }
+
+    /**
+     * Checks the value an interval IN over a NULL key column declares, as the optimiser reads its arguments, see
+     * {@link #valueAsParameter}, and the value the function it builds returns on the row that holds NULL in the key.
+     */
+    private static void checkIntervalSearch(
+            FunctionFactory factory,
+            int keyType,
+            ObjList<BoundExpression> args,
+            int expectedDeclared,
+            boolean expectedMatch,
+            StringBuilder failures
+    ) throws SqlException {
+        final IntList values = new IntList();
+        values.add(valueAsParameter(args.getQuick(0), ColumnType.TIMESTAMP, false));
+        for (int i = 1, n = args.size(); i < n; i++) {
+            values.add(valueAsParameter(args.getQuick(i), args.getQuick(i).getDataType(), true));
+        }
+        final int declared = factory.getNullArgumentValue(args, values);
+        final ObjList<Function> functions = new ObjList<>();
+        final IntList positions = new IntList();
+        final ObjList<Function> nulls = new ObjList<>();
+        nulls.add(Constants.getNullConstant(keyType));
+        functions.add(FunctionInstantiator.createColumnFunction(0, 0, keyType, true));
+        positions.add(0);
+        for (int i = 1, n = args.size(); i < n; i++) {
+            functions.add(FunctionInstantiator.constantFunction((ConstantExpression) args.getQuick(i)));
+            positions.add(0);
+        }
+        Function function = null;
+        final boolean isMatch;
+        try (VirtualRecord row = new VirtualRecord(nulls)) {
+            function = factory.newInstance(0, functions, positions, configuration, sqlExecutionContext);
+            function.init(EMPTY_SYMBOL_TABLES, sqlExecutionContext);
+            isMatch = function.getBool(row);
+        } finally {
+            Misc.free(function);
+            Misc.freeObjList(functions);
+        }
+        if (declared != expectedDeclared || isMatch != expectedMatch) {
+            failures.append(ColumnType.nameOf(keyType)).append(" in '").append(((ConstantExpression) args.getQuick(1)).getText())
+                    .append("': declares ").append(declared).append(", returns ").append(isMatch).append('\n');
+        }
     }
 
     /**

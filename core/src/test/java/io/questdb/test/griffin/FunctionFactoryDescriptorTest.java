@@ -399,6 +399,22 @@ public class FunctionFactoryDescriptorTest {
                 + "timestamp_text(Sn), timestamp_text(Øn), timestamp_text_ceil(Sn), timestamp_text_ceil(Øn), timestamp_text_exact(Sn), "
                 + "timestamp_text_exact(Øn), timestamp_text_floor(Sn), timestamp_text_floor(Øn), timestamp_text_symmetric(Sn), "
                 + "timestamp_text_symmetric(Øn)]", signatures.toString());
+        // SYMBOL text converts only for a comparison, and both TIMESTAMP precisions share a conversion
+        signatures.clear();
+        for (TemporalReading reading : TemporalReading.values()) {
+            for (int type : new int[]{ColumnType.DATE, ColumnType.TIMESTAMP_MICRO}) {
+                final FunctionFactoryDescriptor conversion = TemporalTextFunctionFactory.of(ColumnType.SYMBOL, type, reading);
+                signatures.add(conversion.getFactory().getSignature());
+                Assert.assertEquals(ColumnType.SYMBOL, FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(0)));
+                Assert.assertEquals(ColumnType.tagOf(type), FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(1)));
+            }
+            for (int textType : new int[]{ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL}) {
+                Assert.assertSame(TemporalTextFunctionFactory.of(textType, ColumnType.TIMESTAMP_MICRO, reading),
+                        TemporalTextFunctionFactory.of(textType, ColumnType.TIMESTAMP_NANO, reading));
+            }
+        }
+        Assert.assertEquals("[date_text_ceil(Km), date_text_exact(Km), date_text_floor(Km), date_text_symmetric(Km), "
+                + "timestamp_text_ceil(Kn), timestamp_text_exact(Kn), timestamp_text_floor(Kn), timestamp_text_symmetric(Kn)]", signatures.toString());
         for (int textType : new int[]{ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL}) {
             final FunctionFactoryDescriptor conversion = PolicyTextFunctionFactory.of(textType);
             Assert.assertEquals(textType, FunctionFactoryDescriptor.toTypeTag(conversion.getArgTypeWithFlags(0)));

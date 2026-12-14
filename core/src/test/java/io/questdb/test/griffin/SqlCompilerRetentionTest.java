@@ -113,6 +113,42 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompilerKeepsCapacityForWindowOfStatements() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringSink create = new StringSink();
+            create.put("CREATE TABLE window_wide (");
+            for (int i = 0, n = OutputSchema.MAX_RETAINED_CAPACITY + 88; i < n; i++) {
+                if (i > 0) {
+                    create.put(", ");
+                }
+                create.put('c').put(i).put(" INT");
+            }
+            create.put(')');
+            execute(create);
+            final int expressionFloor = configuration.getSqlExpressionPoolCapacity();
+            final StringSink aliasedSelect = wideSelect(expressionFloor + 1_000, true);
+            final StringSink unaliasedSelect = wideSelect(expressionFloor + 1_000, false);
+            final StringSink cteChain = cteChain(8);
+            final SqlCompilerImpl pooled;
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                pooled = (SqlCompilerImpl) ((SqlCompilerPool.C) compiler).getDelegate();
+            }
+            try (SqlCompilerImpl direct = new SqlCompilerImpl(engine)) {
+                for (SqlCompilerImpl compiler : new SqlCompilerImpl[]{direct, pooled}) {
+                    final boolean isPooled = compiler == pooled;
+                    assertKeepsCapacity(compiler, isPooled, aliasedSelect, SqlCompilerImpl::getSqlNodePoolCapacity, expressionFloor);
+                    assertKeepsCapacity(compiler, isPooled, aliasedSelect, SqlCompilerImpl::getQueryColumnPoolCapacity, configuration.getSqlColumnPoolCapacity());
+                    assertKeepsCapacity(compiler, isPooled, aliasedSelect, SqlCompilerImpl::getPlanColumnPoolCapacity, expressionFloor);
+                    assertKeepsCapacity(compiler, isPooled, unaliasedSelect, SqlCompilerImpl::getCharacterStorePoolCapacity, expressionFloor);
+                    assertKeepsCapacity(compiler, isPooled, cteChain, SqlCompilerImpl::getQueryModelPoolCapacity, configuration.getSqlModelPoolCapacity());
+                    assertKeepsCapacity(compiler, isPooled, cteChain, SqlCompilerImpl::getCharacterStoreCapacity, configuration.getSqlCharacterStoreCapacity());
+                    assertKeepsCapacity(compiler, isPooled, "SELECT * FROM window_wide", SqlCompilerImpl::getPlanTableColumnCapacity, OutputSchema.MAX_RETAINED_CAPACITY);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCteChainReturnsPoolsAfterSmallStatements() throws Exception {
         assertMemoryLeak(() -> {
             final int modelCeiling = configuration.getSqlModelPoolCapacity();
@@ -548,28 +584,6 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                     Assert.assertEquals(planFunctions, compiler.getPlanFunctionPoolCapacity());
                 }
             }
-        });
-    }
-
-    @Test
-    public void testPooledCompilerClearsOnReturn() throws Exception {
-        assertMemoryLeak(() -> {
-            final int ceiling = configuration.getSqlExpressionPoolCapacity();
-            final SqlCompiler compiler = engine.getSqlCompiler();
-            final SqlCompilerImpl delegate = (SqlCompilerImpl) ((SqlCompilerPool.C) compiler).getDelegate();
-            final int grownCapacity;
-            try {
-                compileAndClose(compiler, wideSelect(ceiling + 1_000, true));
-                grownCapacity = delegate.getSqlNodePoolCapacity();
-                Assert.assertTrue(grownCapacity > ceiling);
-            } finally {
-                compiler.close();
-            }
-            Assert.assertTrue(delegate.getSqlNodePoolCapacity() > ceiling);
-            Assert.assertTrue(delegate.getSqlNodePoolCapacity() < grownCapacity);
-            clearPastRetention(delegate);
-            Assert.assertEquals(ceiling, delegate.getSqlNodePoolCapacity());
-            Assert.assertEquals(ceiling, delegate.getPlanColumnPoolCapacity());
         });
     }
 
@@ -1191,6 +1205,33 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertKeepsCapacity(
+            SqlCompilerImpl compiler,
+            boolean isPooled,
+            CharSequence wideSql,
+            ToIntFunction<SqlCompilerImpl> capacity,
+            int floor
+    ) throws SqlException {
+        if (isPooled) {
+            try (SqlCompiler borrowed = borrow(compiler)) {
+                borrowed.releaseRetainedCapacity();
+            }
+        } else {
+            compiler.releaseRetainedCapacity();
+        }
+        Assert.assertTrue(capacity.applyAsInt(compiler) <= floor);
+        compileAndClose(compiler, isPooled, wideSql, 1);
+        compileAndClose(compiler, isPooled, "SELECT 1", 1);
+        final String retained = capacities(compiler) + ", " + compiler.getBindPoolCapacities();
+        final int retainedCapacity = capacity.applyAsInt(compiler);
+        Assert.assertTrue(retainedCapacity > floor);
+        compileAndClose(compiler, isPooled, "SELECT 1", RetainedCapacity.WINDOW_USES - 1);
+        Assert.assertEquals(retained, capacities(compiler) + ", " + compiler.getBindPoolCapacities());
+        Assert.assertEquals(retainedCapacity, capacity.applyAsInt(compiler));
+        compileAndClose(compiler, isPooled, "SELECT 1", RetainedCapacity.USES_TO_FLOOR);
+        Assert.assertTrue(capacity.applyAsInt(compiler) <= floor);
+    }
+
     private static void assertRecurringStatementCreatesNoPooledObjects(
             CharSequence sql,
             ToIntFunction<SqlCompilerImpl> grownCapacity,
@@ -1208,6 +1249,17 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
             }
             Assert.assertTrue(grownCapacity.applyAsInt(compiler) > ceiling);
         }
+    }
+
+    private static SqlCompiler borrow(SqlCompilerImpl delegate) {
+        for (int i = 0; i < 64; i++) {
+            final SqlCompiler compiler = engine.getSqlCompiler();
+            if (((SqlCompilerPool.C) compiler).getDelegate() == delegate) {
+                return compiler;
+            }
+            compiler.close();
+        }
+        throw new AssertionError("the pool did not lend the compiler again");
     }
 
     // the pools grow only by creating objects, so an unchanged capacity means the compile created none
@@ -1240,6 +1292,18 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     private static void compileAndClose(SqlCompiler compiler, CharSequence sql) throws SqlException {
         try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
             Assert.assertNotNull(factory);
+        }
+    }
+
+    private static void compileAndClose(SqlCompilerImpl compiler, boolean isPooled, CharSequence sql, int count) throws SqlException {
+        for (int i = 0; i < count; i++) {
+            if (isPooled) {
+                try (SqlCompiler borrowed = borrow(compiler)) {
+                    compileAndClose(borrowed, sql);
+                }
+            } else {
+                compileAndClose(compiler, sql);
+            }
         }
     }
 

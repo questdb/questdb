@@ -82,8 +82,9 @@ import java.util.Locale;
  * runs, as the conversion's own is.
  */
 public final class TemporalTextFunctionFactory implements FunctionFactory {
-    // [text: STRING, VARCHAR, SYMBOL][target: DATE, TIMESTAMP][reading: none, then by ordinal]
-    private static final FunctionFactoryDescriptor[][][] CONVERSIONS = new FunctionFactoryDescriptor[3][2][TemporalReading.values().length + 1];
+    private static final int READING_COUNT = TemporalReading.values().length + 1;
+    // by conversionIndex(): text STRING, VARCHAR, SYMBOL; target DATE, TIMESTAMP; reading none, then by ordinal
+    private static final ObjList<FunctionFactoryDescriptor> CONVERSIONS = new ObjList<>();
     private final boolean isDate;
     private final boolean isLenient;
     private final @Nullable TemporalReading reading;
@@ -115,7 +116,7 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
     public static FunctionFactoryDescriptor of(int textType, int type, @Nullable TemporalReading reading) {
         assert (ColumnType.isVarcharOrString(textType) || ColumnType.isSymbol(textType) && reading != null)
                 && (type == ColumnType.DATE || ColumnType.isTimestamp(type)) : "temporal text expected";
-        return CONVERSIONS[textIndex(textType)][type == ColumnType.DATE ? 0 : 1][reading == null ? 0 : reading.ordinal() + 1];
+        return CONVERSIONS.getQuick(conversionIndex(textIndex(textType), type == ColumnType.DATE ? 0 : 1, reading == null ? 0 : reading.ordinal() + 1));
     }
 
     /**
@@ -154,6 +155,10 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         return convert(args.getQuick(0), args.getQuick(1).getType(), argPositions.getQuick(0));
+    }
+
+    private static int conversionIndex(int textIndex, int targetIndex, int readingIndex) {
+        return (textIndex * 2 + targetIndex) * READING_COUNT + readingIndex;
     }
 
     private static FunctionFactoryDescriptor descriptor(String signature, boolean isDate, @Nullable TemporalReading reading) {
@@ -475,18 +480,18 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
     }
 
     static {
-        final String[] texts = {"S", "Ø", "K"};
-        final String[] targets = {"date_text", "timestamp_text"};
-        final String[] typeLetters = {"m", "n"};
-        final TemporalReading[] readings = TemporalReading.values();
-        for (int text = 0; text < texts.length; text++) {
+        final String textLetters = "SØK";
+        for (int text = 0; text < textLetters.length(); text++) {
             for (int target = 0; target < 2; target++) {
-                final String arguments = '(' + texts[text] + typeLetters[target] + ')';
+                final boolean isDate = target == 0;
+                final String name = isDate ? "date_text" : "timestamp_text";
+                final String arguments = "(" + textLetters.charAt(text) + (isDate ? 'm' : 'n') + ')';
                 if (text < 2) {
-                    CONVERSIONS[text][target][0] = descriptor(targets[target] + arguments, target == 0, null);
+                    CONVERSIONS.extendAndSet(conversionIndex(text, target, 0), descriptor(name + arguments, isDate, null));
                 }
-                for (TemporalReading reading : readings) {
-                    CONVERSIONS[text][target][reading.ordinal() + 1] = descriptor(targets[target] + '_' + reading.name().toLowerCase(Locale.ROOT) + arguments, target == 0, reading);
+                for (TemporalReading reading : TemporalReading.values()) {
+                    CONVERSIONS.extendAndSet(conversionIndex(text, target, reading.ordinal() + 1),
+                            descriptor(name + '_' + reading.name().toLowerCase(Locale.ROOT) + arguments, isDate, reading));
                 }
             }
         }

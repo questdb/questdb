@@ -416,28 +416,8 @@ final class TemporalLiteralBinder implements Mutable {
                 droppedMembers.add(i);
             }
         }
-        final int droppedCount = droppedMembers.size();
-        int kept = -1;
-        if (droppedCount > 0 && arguments.size() - droppedCount == 2) {
-            int remaining = 1;
-            while (droppedMembers.contains(remaining)) {
-                remaining++;
-            }
-            if (IntervalSearch.isSingleIntervalText(2, arguments.getQuick(remaining).getDataType())) {
-                kept = 0;
-            }
-        }
-        for (int k = droppedCount - 1; k > -1; k--) {
-            final int i = droppedMembers.getQuick(k);
-            if (k == kept || RequirementFact.firstAdministrative(arguments.getQuick(i)) != null) {
-                final ComparedInstant instant = argumentInstants.getQuick(i);
-                replaceTemporalConstant(i, instant.getValue(), instant.getType());
-                continue;
-            }
-            arguments.remove(i);
-            if (positions != null) {
-                positions.removeIndex(i);
-            }
+        if (droppedMembers.size() > 0) {
+            dropMembers(positions);
         }
         return isMatchable ? FOLD_NONE : FOLD_FALSE;
     }
@@ -454,6 +434,48 @@ final class TemporalLiteralBinder implements Mutable {
                 .getCastOverload(isInt ? CastIntToDateFunctionFactory.class : CastLongToDateFunctionFactory.class);
         assert descriptor != null : "integral to DATE cast is not registered";
         binder.captureImplicitConversionBound(index, member.getPosition(), descriptor, ColumnType.DATE);
+    }
+
+    /**
+     * Removes the members {@link #canonicalizeTemporalMembers} drops, see {@link #droppedMembers}, with their positions,
+     * in one pass that moves each member it keeps once. A dropped member stays, as the constant of the instant it
+     * spells at that instant's own precision, when it carries an administrative fact, or when it is the first dropped
+     * member and the test would otherwise be left with a single STRING or VARCHAR member, which an interval search
+     * would read as intervals, see {@link IntervalSearch#isSingleIntervalText}.
+     */
+    private void dropMembers(@Nullable IntList positions) {
+        final int count = arguments.size();
+        final int droppedCount = droppedMembers.size();
+        // a call binds without positions only when it has no arguments
+        assert positions != null && positions.size() == count : "a position for each argument expected";
+        int retained = -1;
+        if (count - droppedCount == 2) {
+            int remaining = 1;
+            for (int k = 0; k < droppedCount && droppedMembers.getQuick(k) == remaining; k++) {
+                remaining++;
+            }
+            if (IntervalSearch.isSingleIntervalText(2, arguments.getQuick(remaining).getDataType())) {
+                retained = droppedMembers.getQuick(0);
+            }
+        }
+        int kept = droppedMembers.getQuick(0);
+        for (int i = kept, k = 0; i < count; i++) {
+            if (k < droppedCount && droppedMembers.getQuick(k) == i) {
+                k++;
+                if (i != retained && RequirementFact.firstAdministrative(arguments.getQuick(i)) == null) {
+                    continue;
+                }
+                final ComparedInstant instant = argumentInstants.getQuick(i);
+                replaceTemporalConstant(i, instant.getValue(), instant.getType());
+            }
+            arguments.setQuick(kept, arguments.getQuick(i));
+            positions.setQuick(kept, positions.getQuick(i));
+            kept++;
+        }
+        if (kept < count) {
+            arguments.remove(kept, count - 1);
+            positions.setPos(kept);
+        }
     }
 
     /**

@@ -152,7 +152,7 @@ public final class TableReadAuthorizer {
         }
         final ViewGraph viewGraph = engine.getViewGraph();
         lentColumns.clear();
-        viewGraph.collectLentColumns(engine, view, tableName, viewRead.isReadOverridden(), lentColumns);
+        viewGraph.collectLentColumns(engine, view, tableName, viewRead.isReadOverridden(), columnNames, lentColumns);
         removeLentColumns(lentColumns, columnNames);
         final ReadOnlyObjList<String> lenders = viewRead.getLenders();
         for (int i = 0, n = lenders.size(); i < n && columnNames.size() > 0; i++) {

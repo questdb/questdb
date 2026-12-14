@@ -864,7 +864,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     @Override
     public void freeResourcesInFlight() {
-        final Throwable failure = planner.closePrepared(null);
+        final LegacySqlCompiler lease = legacyCompiler;
+        legacyCompiler = null;
+        final Throwable failure = planner.closePrepared(Misc.freeBestEffort(null, lease));
         if (failure != null) {
             LOG.error().$("could not free in-flight compilation resources [error=").$(failure).I$();
         }
@@ -1153,6 +1155,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getQueryColumnPoolCapacity() {
+        return queryColumnPool.getCapacity();
+    }
+
+    @TestOnly
     public int getQueryModelPoolCapacity() {
         return queryModelPool.getCapacity();
     }
@@ -1229,6 +1236,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public int getWithClausesCopyPoolCapacity() {
         return parser.getWithClausesCopyPoolCapacity();
+    }
+
+    @TestOnly
+    public boolean hasLegacyCompilerLease() {
+        return legacyCompiler != null;
     }
 
     /**
@@ -3645,11 +3657,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     private void clearExceptSqlText() {
         Throwable failure = Misc.clearBestEffort(null, planner);
-        failure = Misc.clearBestEffort(failure, sqlNodePool);
-        failure = Misc.clearBestEffort(failure, characterStore);
-        failure = Misc.clearBestEffort(failure, queryColumnPool);
-        failure = Misc.clearBestEffort(failure, queryModelPool);
         try {
+            // clears the node, character, column and model pools it shares with this compiler, each ending one use
             parser.clear();
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);

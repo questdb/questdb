@@ -1017,6 +1017,38 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPooledCompilerReturnsLegacyLeaseWithItself() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+            final SqlCompilerImpl compiled;
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiled = (SqlCompilerImpl) ((SqlCompilerPool.C) compiler).getDelegate();
+                final int compilesBefore = COMPILER_FACTORY.getLegacyCompiles();
+                try (RecordCursorFactory ignored = compiler.compile("SELECT x FROM t WHERE x = 1", sqlExecutionContext).getRecordCursorFactory()) {
+                    Assert.assertEquals(compilesBefore + 1, COMPILER_FACTORY.getLegacyCompiles());
+                }
+                Assert.assertTrue(compiled.hasLegacyCompilerLease());
+            }
+            Assert.assertFalse(compiled.hasLegacyCompilerLease());
+
+            final SqlCompilerImpl failed;
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                failed = (SqlCompilerImpl) ((SqlCompilerPool.C) compiler).getDelegate();
+                try {
+                    compiler.compile("SELECT nope FROM t", sqlExecutionContext);
+                    Assert.fail();
+                } catch (SqlException e) {
+                    Assert.assertEquals(7, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column: nope");
+                }
+                Assert.assertTrue(failed.hasLegacyCompilerLease());
+            }
+            Assert.assertFalse(failed.hasLegacyCompilerLease());
+        });
+    }
+
+    @Test
     public void testQueriesMatchTheNewPlanner() throws Exception {
         // The legacy planner is master's front end and the new planner an independent rewrite of it, so each is the
         // other's oracle: the rows must agree for every query shape whose order both planners define.

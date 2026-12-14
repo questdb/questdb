@@ -96,6 +96,44 @@ public class SqlCompilerPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIdleCompilerHoldsNoTableOrMemory() throws Exception {
+        assertMemoryLeak(() -> {
+            // DDL runs on a compiler of its own, so that no statement reuses the idle compiler before the checks
+            try (SqlCompilerImpl ddl = new SqlCompilerImpl(engine)) {
+                createTable(ddl);
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    try (
+                            RecordCursorFactory factory = compiler.compile("SELECT x FROM t WHERE x = (SELECT max(x) FROM t)", sqlExecutionContext)
+                                    .getRecordCursorFactory();
+                            RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                    ) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(1, cursor.getRecord().getInt(0));
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                }
+                assertDropsTable(ddl);
+
+                createTable(ddl);
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    compiler.compile("SELECT t.x FROM t CROSS JOIN wal_tables() w WHERE nope = 1", sqlExecutionContext);
+                    Assert.fail();
+                } catch (SqlException e) {
+                    Assert.assertEquals(50, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column: nope");
+                }
+                assertDropsTable(ddl);
+
+                createTable(ddl);
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    compiler.generateExecutionModel("SELECT t.x FROM t CROSS JOIN wal_tables() w", sqlExecutionContext);
+                }
+                assertDropsTable(ddl);
+            }
+        });
+    }
+
+    @Test
     public void testMaintenanceJobTrimsIdleCompiler() throws Exception {
         assertMemoryLeak(() -> {
             final int modelFloor = configuration.getSqlModelPoolCapacity();
@@ -252,10 +290,21 @@ public class SqlCompilerPoolTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertDropsTable(SqlCompiler ddl) throws SqlException {
+        Assert.assertEquals(0, engine.getBusyReaderCount());
+        execute(ddl, "DROP TABLE t");
+        Assert.assertNull(engine.getTableTokenIfExists("t"));
+    }
+
     private static void compileAndClose(SqlCompiler compiler, CharSequence sql, SqlExecutionContext context) throws SqlException {
         try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
             Assert.assertNotNull(factory);
         }
+    }
+
+    private static void createTable(SqlCompiler ddl) throws SqlException {
+        execute(ddl, "CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute(ddl, "INSERT INTO t VALUES (1, '2024-01-01T00:00:00.000000Z')");
     }
 
     private static StringSink cteChain(int levels) {

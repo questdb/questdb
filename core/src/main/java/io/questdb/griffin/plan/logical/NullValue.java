@@ -26,7 +26,10 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.griffin.model.IntervalSearch;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -136,7 +139,8 @@ public final class NullValue {
      * other value: true when the first argument and an element are NULL, false when the first argument is NULL and no
      * element is. A variadic list keeps the types its elements have at binding, so an element reads as
      * {@code elementType} through the conversion the set of the list applies, see {@link #ofArgument}, where text such
-     * as 0.0.0.0 reads as a typed NULL; it reads as its own type for {@link ColumnType#UNDEFINED}.
+     * as 0.0.0.0 reads as a typed NULL; it reads as its own type for {@link ColumnType#UNDEFINED}. Text that searches
+     * intervals reads as the intervals it spells, see {@link #ofIntervalSearch}.
      */
     public static int membership(ObjList<BoundExpression> args, IntList argValues, short elementType) {
         if (argValues.getQuick(0) != NULL) {
@@ -144,7 +148,10 @@ public final class NullValue {
         }
         int value = FALSE;
         for (int i = 1, n = argValues.size(); i < n; i++) {
-            final int element = ofArgument(args.getQuick(i), argValues.getQuick(i), elementType);
+            final BoundExpression argument = args.getQuick(i);
+            final int element = argument instanceof ConstantExpression constant && constant.getIntervalSearch() != null
+                    ? ofIntervalSearch(constant.getIntervalSearch())
+                    : ofArgument(argument, argValues.getQuick(i), elementType);
             if (element == NULL) {
                 return TRUE;
             }
@@ -394,6 +401,20 @@ public final class NullValue {
             return NULL;
         }
         return Numbers.isFinite(value) ? NOT_NULL : UNKNOWN;
+    }
+
+    /**
+     * The value of text that searches intervals, see {@link ConstantExpression#getIntervalSearch()}, as an element of
+     * a membership reads it: NULL when the intervals hold the NULL point, which the epoch number
+     * -9223372036854775808 spells, so the NULL key matches the text, and a value that is not NULL when they do not.
+     * The intervals of a date variable follow the clock and may hold the NULL point, so its value is unknown.
+     */
+    private static int ofIntervalSearch(IntervalSearch search) {
+        final LongList intervals = search.getIntervals();
+        if (intervals == null) {
+            return UNKNOWN;
+        }
+        return IntervalUtils.isInIntervals(intervals, Numbers.LONG_NULL) ? NULL : NOT_NULL;
     }
 
     /**

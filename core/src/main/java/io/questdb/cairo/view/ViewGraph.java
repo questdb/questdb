@@ -53,9 +53,18 @@ public class ViewGraph implements Mutable {
     private static final BiConsumer<ObjList<TableToken>, TableToken> ADD = ObjList::add;
     private static final Function<CharSequence, ViewDependencyList> CREATE_DEPENDENCY_LIST = name -> new ViewDependencyList();
     private static final BiConsumer<ObjList<TableToken>, TableToken> REMOVE = ObjList::remove;
-    private static final FiberLocal<LowerCaseCharSequenceHashSet> tlVisitedViews = new FiberLocal<>(LowerCaseCharSequenceHashSet::new);
+    private static final FiberLocal<ReadWalk> tlReadWalk = new FiberLocal<>(ReadWalk::new);
     private final ConcurrentHashMap<ViewDefinition> definitionsByTableDirName = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<ViewDependencyList> dependentViewsByTableName = new ConcurrentHashMap<>(false);
+
+    /**
+     * Returns the number of times the walks of the calling thread or fiber have looked up whether a dependency of a
+     * view is a view, see {@link #collectLentColumns} and {@link #readsTable}. Tests check with it the cost of the walks.
+     */
+    @TestOnly
+    public static long getDependencyLookupCountForTesting() {
+        return tlReadWalk.get().dependencyLookupCount;
+    }
 
     /**
      * Whether the columns {@link #collectLentColumns} collected lend the column.
@@ -100,6 +109,25 @@ public class ViewGraph implements Mutable {
             boolean isReadOverridden,
             LowerCaseCharSequenceHashSet sink
     ) {
+        collectLentColumns(engine, view, tableName, isReadOverridden, null, sink);
+    }
+
+    /**
+     * Adds to the sink the columns of the table that the view lends to a read of the columns of the names, as
+     * {@link #collectLentColumns(CairoEngine, ViewDefinition, CharSequence, boolean, LowerCaseCharSequenceHashSet)}
+     * does, but ends the walk once the sink lends each of them, see {@link #isLent}. The sink then lends a column of
+     * the names exactly when the complete set does, and can miss the columns the read does not name.
+     *
+     * @param columnNames the names of the columns of the table the read reads, or null for every column the view lends
+     */
+    public void collectLentColumns(
+            CairoEngine engine,
+            ViewDefinition view,
+            CharSequence tableName,
+            boolean isReadOverridden,
+            @Nullable ReadOnlyObjList<CharSequence> columnNames,
+            LowerCaseCharSequenceHashSet sink
+    ) {
         if (isReadOverridden) {
             final LowerCaseCharSequenceHashSet columns = view.getDependencies().get(tableName);
             if (columns != null) {
@@ -107,9 +135,7 @@ public class ViewGraph implements Mutable {
             }
             return;
         }
-        final LowerCaseCharSequenceHashSet visitedViews = tlVisitedViews.get();
-        visitedViews.clear();
-        walkReads(engine, view, tableName, sink, visitedViews);
+        walkReads(engine, view, tableName, columnNames, sink, startWalk());
     }
 
     public void getDependentViews(TableToken tableToken, ObjList<TableToken> sink) {
@@ -145,9 +171,7 @@ public class ViewGraph implements Mutable {
      * {@link #collectLentColumns}.
      */
     public boolean readsTable(CairoEngine engine, ViewDefinition view, CharSequence tableName) {
-        final LowerCaseCharSequenceHashSet visitedViews = tlVisitedViews.get();
-        visitedViews.clear();
-        return walkReads(engine, view, tableName, null, visitedViews);
+        return walkReads(engine, view, tableName, null, null, startWalk());
     }
 
     public synchronized void removeView(TableToken viewToken) {
@@ -250,6 +274,21 @@ public class ViewGraph implements Mutable {
         return false;
     }
 
+    private static boolean isEveryLent(LowerCaseCharSequenceHashSet lentColumns, ReadOnlyObjList<CharSequence> columnNames) {
+        for (int i = 0, n = columnNames.size(); i < n; i++) {
+            if (!isLent(lentColumns, columnNames.getQuick(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static ReadWalk startWalk() {
+        final ReadWalk walk = tlReadWalk.get();
+        walk.visitedViews.clear();
+        return walk;
+    }
+
     @NotNull
     private ViewDependencyList getOrCreateDependentViews(CharSequence tableName) {
         return dependentViewsByTableName.computeIfAbsent(tableName, CREATE_DEPENDENCY_LIST);
@@ -272,30 +311,42 @@ public class ViewGraph implements Mutable {
     /**
      * Walks what the view reads of the table, directly or through the views it reads. Without a sink, returns true once
      * the view reads the table at all. With one, adds the columns it reads to the sink, and returns true once the sink
-     * holds {@code *}.
+     * holds {@code *}, or lends each column of the names when there are names.
      */
     private boolean walkReads(
             CairoEngine engine,
             ViewDefinition view,
             CharSequence tableName,
+            @Nullable ReadOnlyObjList<CharSequence> columnNames,
             @Nullable LowerCaseCharSequenceHashSet sink,
-            LowerCaseCharSequenceHashSet visitedViews
+            ReadWalk walk
     ) {
-        if (!visitedViews.add(view.getViewToken().getDirName())) {
+        if (!walk.visitedViews.add(view.getViewToken().getDirName())) {
             return false;
         }
         final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = view.getDependencies();
         final LowerCaseCharSequenceHashSet columns = dependencies.get(tableName);
-        if (columns != null && (sink == null || addReadColumns(columns, true, sink))) {
-            return true;
+        if (columns != null) {
+            if (sink == null || addReadColumns(columns, true, sink)) {
+                return true;
+            }
+            if (columnNames != null && isEveryLent(sink, columnNames)) {
+                return true;
+            }
         }
         final ObjList<CharSequence> names = dependencies.keys();
         for (int i = 0, n = names.size(); i < n; i++) {
+            walk.dependencyLookupCount++;
             final ViewDefinition innerView = getViewDefinition(engine, names.getQuick(i));
-            if (innerView != null && walkReads(engine, innerView, tableName, sink, visitedViews)) {
+            if (innerView != null && walkReads(engine, innerView, tableName, columnNames, sink, walk)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static final class ReadWalk {
+        final LowerCaseCharSequenceHashSet visitedViews = new LowerCaseCharSequenceHashSet();
+        long dependencyLookupCount;
     }
 }

@@ -24,13 +24,22 @@
 
 package io.questdb.test.griffin.engine.functions;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.engine.functions.StrFunction;
+import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
+import io.questdb.griffin.engine.functions.columns.TimestampColumn;
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
+import io.questdb.test.tools.BindVariableTestSetter;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -498,6 +507,119 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
 
         assertQuery("test where ts in ('1970-01-01T00:00:00.070000Z', true)")
                 .fails(49, "cannot compare TIMESTAMP with type BOOLEAN");
+    }
+
+    @Test
+    public void testMixedListReadsRuntimeConstantElementOncePerExecution() throws Exception {
+        assertMemoryLeak(() -> {
+            final int[] reads = {0};
+            final StringSink text = new StringSink();
+            final ObjList<Function> args = new ObjList<>();
+            args.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP_MICRO));
+            args.add(new StrFunction() {
+                @Override
+                public CharSequence getStrA(Record rec) {
+                    reads[0]++;
+                    return text;
+                }
+
+                @Override
+                public CharSequence getStrB(Record rec) {
+                    return getStrA(rec);
+                }
+
+                @Override
+                public boolean isRuntimeConstant() {
+                    return true;
+                }
+            });
+            args.add(TimestampColumn.newInstance(1, ColumnType.TIMESTAMP_MICRO));
+            final IntList positions = new IntList();
+            positions.add(0);
+            positions.add(13);
+            positions.add(17);
+            final long[] row = new long[2];
+            final Record record = new Record() {
+                @Override
+                public long getTimestamp(int col) {
+                    return row[col];
+                }
+            };
+            // 2024-04-01T00:00:00Z
+            final long start = 1_711_929_600_000_000L;
+            final long hour = 3_600_000_000L;
+            try (Function in = new InTimestampTimestampFunctionFactory().newInstance(0, args, positions, configuration, sqlExecutionContext)) {
+                for (int execution = 1; execution < 3; execution++) {
+                    text.clear();
+                    text.put(execution == 1 ? "2024-04-[01..02]" : "2024-04-[03..04]");
+                    in.init(null, sqlExecutionContext);
+                    for (int i = 0; i < 1000; i++) {
+                        row[0] = start + i * hour;
+                        row[1] = i == 500 ? row[0] : row[0] + 1;
+                        final boolean isInBoundDays = execution == 1 ? i < 48 : i >= 48 && i < 96;
+                        Assert.assertEquals("row " + i, isInBoundDays || i == 500, in.getBool(record));
+                    }
+                    Assert.assertEquals(execution, reads[0]);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMixedListSearchesBoundElement() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, t TIMESTAMP, u TIMESTAMP)");
+            execute("""
+                    INSERT INTO x VALUES
+                        (1, '2024-04-01T10:00:00.000000Z', NULL),
+                        (2, '2024-04-02T23:59:59.999999Z', NULL),
+                        (3, '2024-04-03T00:00:00.000000Z', '2024-04-03T00:00:00.000000Z'),
+                        (4, '2024-04-05T00:00:00.000000Z', NULL),
+                        (5, NULL, NULL),
+                        (6, NULL, '2024-04-01T00:00:00.000000Z'),
+                        (7, '2024-04-10T12:00:00.000000Z', '2024-04-10T12:00:00.000001Z'),
+                        (8, '2024-04-20T12:00:00.000000Z', NULL),
+                        (9, '2024-04-25T00:00:00.000000Z', NULL)
+                    """);
+            // the bound text, and the ids the list keeps: those within the text's intervals or at its instant, a NULL key
+            // for NULL text, those whose key equals the column, NULL equal to NULL, and those of the constant interval and
+            // instant
+            final String list = "($1, u, '2024-04-20;1d', '2024-04-25T00:00:00.000000Z')";
+            final String constants = " OR t IN '2024-04-20;1d' OR t = '2024-04-25T00:00:00.000000Z'";
+            final ObjList<BindVariableTestSetter> binds = new ObjList<>(
+                    service -> service.setVarchar(0, new Utf8String("2024-04-[01..02]")),
+                    service -> service.setStr(0, "2024-04-05T00:00:00.000000Z"),
+                    service -> service.setVarchar(0, new Utf8String("2024-04-[05..10]")),
+                    service -> service.setVarchar(0, null),
+                    service -> service.setStr(0, null)
+            );
+            final ObjList<String> kept = new ObjList<>("1,2,3,5,8,9", "3,4,5,8,9", "3,4,5,7,8,9", "3,5,6,8,9", "3,5,6,8,9");
+            for (int negated = 0; negated < 2; negated++) {
+                final boolean isNegated = negated == 1;
+                final String sql = "SELECT id FROM x WHERE t " + (isNegated ? "NOT IN " : "IN ") + list;
+                final ObjList<BindVarTuple> cases = new ObjList<>();
+                for (int i = 0, n = binds.size(); i < n; i++) {
+                    cases.add(BindVarTuple.ok("bind " + i, idsOf(kept.getQuick(i), 9, isNegated), binds.getQuick(i)));
+                }
+                cases.add(BindVarTuple.fails("not a timestamp", sql.indexOf("$1"), "inconvertible value: `abc` [VARCHAR -> TIMESTAMP]",
+                        service -> service.setVarchar(0, new Utf8String("abc"))));
+                assertQuery(sql).noLeakCheck().sizeMayVary().assertBinds(cases);
+            }
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (int i = 0, n = binds.size(); i < n; i++) {
+                        bindVariableService.clear();
+                        binds.getQuick(i).assignBindVariables(bindVariableService);
+                        assertSqlCursors("SELECT id FROM x WHERE t IN $1 OR t = u" + constants, "SELECT id FROM x WHERE t IN " + list);
+                        assertSqlCursors("SELECT id FROM x WHERE NOT (t IN $1 OR t = u" + constants + ")", "SELECT id FROM x WHERE t NOT IN " + list);
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
     }
 
     @Test
