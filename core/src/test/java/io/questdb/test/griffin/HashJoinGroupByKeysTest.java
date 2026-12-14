@@ -207,4 +207,51 @@ public class HashJoinGroupByKeysTest {
         }
         return sink.toString();
     }
+
+    @Test
+    public void testRepeatedColumnEncoding__pr7674() {
+        // One column reaches its sink through one encoding, so two keys must agree on it.
+        HashJoinGroupByKeys shared = new HashJoinGroupByKeys();
+        Assert.assertTrue(shared.add(4, ColumnType.INT, 1, ColumnType.INT));
+        Assert.assertTrue(shared.add(4, ColumnType.INT, 2, ColumnType.INT));
+        Assert.assertEquals("4=1:INT 4=2:INT", describe(shared));
+
+        HashJoinGroupByKeys probeConflict = new HashJoinGroupByKeys();
+        Assert.assertTrue(probeConflict.add(4, ColumnType.SYMBOL, 1, ColumnType.SYMBOL));
+        Assert.assertFalse(probeConflict.add(4, ColumnType.SYMBOL, 2, ColumnType.VARCHAR));
+
+        HashJoinGroupByKeys buildConflict = new HashJoinGroupByKeys();
+        Assert.assertTrue(buildConflict.add(1, ColumnType.TIMESTAMP, 4, ColumnType.TIMESTAMP));
+        Assert.assertFalse(buildConflict.add(2, ColumnType.TIMESTAMP_NANO, 4, ColumnType.TIMESTAMP));
+
+        HashJoinGroupByKeys buildNanoConflict = new HashJoinGroupByKeys();
+        Assert.assertTrue(buildNanoConflict.add(1, ColumnType.TIMESTAMP_NANO, 4, ColumnType.TIMESTAMP_NANO));
+        Assert.assertFalse(buildNanoConflict.add(2, ColumnType.TIMESTAMP, 4, ColumnType.TIMESTAMP_NANO));
+
+        HashJoinGroupByKeys sharedMixedBuild = new HashJoinGroupByKeys();
+        Assert.assertTrue(sharedMixedBuild.add(1, ColumnType.TIMESTAMP, 4, ColumnType.TIMESTAMP_NANO));
+        Assert.assertTrue(sharedMixedBuild.add(2, ColumnType.TIMESTAMP, 4, ColumnType.TIMESTAMP_NANO));
+
+        // One probe SYMBOL column translates once: the translating record the probe sink reads
+        // indexes its views by probe column, so a second key over that column conflicts.
+        HashJoinGroupByKeys twoDictionaries = new HashJoinGroupByKeys();
+        Assert.assertTrue(twoDictionaries.add(4, ColumnType.SYMBOL, 1, ColumnType.SYMBOL));
+        Assert.assertFalse(twoDictionaries.add(4, ColumnType.SYMBOL, 2, ColumnType.SYMBOL));
+        // Even the identical pair twice, which no statement produces and no view could carry.
+        HashJoinGroupByKeys repeatedPair = new HashJoinGroupByKeys();
+        Assert.assertTrue(repeatedPair.add(4, ColumnType.SYMBOL, 1, ColumnType.SYMBOL));
+        Assert.assertFalse(repeatedPair.add(4, ColumnType.SYMBOL, 1, ColumnType.SYMBOL));
+        // Two probe columns may share one build column: each translates through its own view.
+        HashJoinGroupByKeys sharedBuild = new HashJoinGroupByKeys();
+        Assert.assertTrue(sharedBuild.add(4, ColumnType.SYMBOL, 1, ColumnType.SYMBOL));
+        Assert.assertTrue(sharedBuild.add(5, ColumnType.SYMBOL, 1, ColumnType.SYMBOL));
+    }
+
+    @Test
+    public void testTimestampPairs__pr7674() {
+        assertKey(ColumnType.TIMESTAMP, ColumnType.TIMESTAMP, "0=1:TIMESTAMP");
+        assertKey(ColumnType.TIMESTAMP_NANO, ColumnType.TIMESTAMP_NANO, "0=1:TIMESTAMP_NS");
+        assertKey(ColumnType.TIMESTAMP, ColumnType.TIMESTAMP_NANO, "0=1:TIMESTAMP,probeTimestampAsNanos,buildTimestampAsNanos");
+        assertKey(ColumnType.TIMESTAMP_NANO, ColumnType.TIMESTAMP, "0=1:TIMESTAMP,probeTimestampAsNanos,buildTimestampAsNanos");
+    }
 }

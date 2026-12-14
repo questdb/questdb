@@ -47,6 +47,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ANY;
+import io.questdb.cairo.EmptySymbolMapReader;
 
 /**
  * A WHERE predicate whose whole compiled filter is a runtime constant - a scalar boolean

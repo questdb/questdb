@@ -1151,7 +1151,6 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
         columnFilter.add(keyColumnIndex + 1);
         return new RecordSinkTemplate(configuration, new BytecodeAssembler(), columnTypes, columnFilter, null, null, null);
     }
-
     // A slave state with an INT join key. HorizonJoinMatcher builds its key sinks from the sink
     // templates of the state, which copy the key columns of MasterRecord and SlaveRecord.
     private static HorizonJoinSlaveState newKeyedSlaveState() {
@@ -1243,15 +1242,17 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
     }
 
     private static final class KeySink implements RecordSink {
-        private final int columnIndex;
+        private final int[] columnIndexes;
 
-        private KeySink(int columnIndex) {
-            this.columnIndex = columnIndex;
+        private KeySink(int... columnIndexes) {
+            this.columnIndexes = columnIndexes;
         }
 
         @Override
         public void copy(Record r, RecordSinkSPI w) {
-            w.putInt(r.getInt(columnIndex));
+            for (int columnIndex : columnIndexes) {
+                w.putInt(r.getInt(columnIndex));
+            }
         }
 
         @Override
@@ -1260,13 +1261,18 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
     }
 
     private static final class MasterRecord implements Record {
+        private static final int KEY2_COLUMN = 1;
         private static final int KEY_COLUMN = 0;
         private int key;
+        private int key2;
         private long keyReadCount;
 
         @Override
         public int getInt(int col) {
             keyReadCount++;
+            if (col == KEY2_COLUMN) {
+                return key2;
+            }
             Assert.assertEquals(KEY_COLUMN, col);
             return key;
         }
@@ -1455,5 +1461,43 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
             );
             return cursor.frameRowOffsets[frameIndex] + rowIndex;
         }
+    }
+
+    // The master key (key, key2) of t.k = s.k AND t.k2 = s.k: both positions compare the slave key column.
+    private static final RecordSink MASTER_SHARED_KEY_SINK = new KeySink(MasterRecord.KEY_COLUMN, MasterRecord.KEY2_COLUMN);
+
+    private static final ArrayColumnTypes SHARED_KEY_TYPES = new ArrayColumnTypes().add(ColumnType.INT).add(ColumnType.INT);
+
+    private static final RecordSink SLAVE_SHARED_KEY_SINK = new KeySink(SlaveRecord.KEY_COLUMN, SlaveRecord.KEY_COLUMN);
+
+    /**
+     * Runs one lookup of the master key (key, key2) at the position, checks the match against a
+     * brute-force scan and returns the number of slave key values that the lookup read, two per row.
+     * A slave row writes its key at both key positions, so only a key whose values agree can match.
+     */
+    private static long lookupSharedKey(
+            HorizonJoinTimeFrameHelper helper,
+            SlaveCursor cursor,
+            Map map,
+            MasterRecord master,
+            long position,
+            int key,
+            int key2
+    ) {
+        final long asOfRowId = helper.findAsOfRow(position, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+        master.key = key;
+        master.key2 = key2;
+        final long keyReadCount = cursor.keyReadCount;
+        final long matchRowId = helper.findKeyedAsOfMatch(asOfRowId, master, MASTER_SHARED_KEY_SINK, SLAVE_SHARED_KEY_SINK, map, null, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+        Assert.assertEquals(
+                "match [position=" + position + ", key=" + key + ", key2=" + key2 + ']',
+                key == key2 ? cursor.findMatch(position, key) : Long.MIN_VALUE,
+                matchRowId
+        );
+        return cursor.keyReadCount - keyReadCount;
+    }
+
+    private static Map newSharedKeyMap() {
+        return MapFactory.createUnorderedMap(configuration, SHARED_KEY_TYPES, new SingleColumnType(ColumnType.LONG));
     }
 }

@@ -38,6 +38,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
+import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
 
 /**
  * Pins the generator-side ownership of the LIMIT advice function on the async filter paths.
@@ -130,6 +131,80 @@ public class AsyncFilterLimitAdviceLeakTest extends AbstractCairoTest {
                 context.setJitMode(jitMode);
                 faultEngine.execute("CREATE TABLE x (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY;", context);
                 faultEngine.execute("INSERT INTO x VALUES (1, '2024-01-01T00:00:00.000000Z');", context);
+
+                // Armed only around select(): each fault getter is read once, inside the factory
+                // constructor, which is after the generator has already built the LIMIT advice
+                // function and before the factory returns holding it.
+                config.setArmed(true);
+                try (RecordCursorFactory ignored = faultEngine.select(query, context)) {
+                    Assert.fail("expected the injected fault");
+                } catch (FaultInjectedException expected) {
+                    // The generator must have freed the LIMIT advice function on the way out.
+                } finally {
+                    config.setArmed(false);
+                }
+            }
+        });
+    }
+
+    private static final String ALLOC_LIMIT = " LIMIT alloc_ts('2024-01-01T00:00:00.000000Z'::timestamp)::long";
+
+    private static final String QUERY = "SELECT * FROM x WHERE i > 0" + ALLOC_LIMIT;
+
+    private static final String UNNEST_QUERY = "SELECT t.i, u.v FROM x t, UNNEST(t.arr) u(v) WHERE t.i > 0" + ALLOC_LIMIT;
+
+    // a random array may change between two reads of a row, so the filter keeps a fan-out limit that it never uses
+    private static final String UNNEST_RANDOM_QUERY = "SELECT t.i, u.v FROM x t, UNNEST(rnd_double_array(1, 0, 0, 3)) u(v) WHERE t.i > 0" + ALLOC_LIMIT;
+
+    @Test
+    public void testJavaFilterConstructorFailureFreesFanOutLimitFunction() throws Exception {
+        assertNoLeakOnFault(SqlJitMode.JIT_MODE_DISABLED, FaultMethod.SQL_PARALLEL_FILTER_PRE_TOUCH_THRESHOLD, UNNEST_QUERY);
+    }
+
+    @Test
+    public void testJavaFilterConstructorFailureFreesLimitAdviceFunction__pr7674() throws Exception {
+        // The non-JIT twin. The Java fallback builds its own LIMIT advice function, and only the
+        // method-level catch can free it; when the two branches kept separate locals that catch
+        // could not see this one. getSqlParallelFilterPreTouchThreshold() is read inside
+        // AsyncFilterAtom's constructor, i.e. after the function exists and before the factory
+        // returns holding it.
+        assertNoLeakOnFault(SqlJitMode.JIT_MODE_DISABLED, FaultMethod.SQL_PARALLEL_FILTER_PRE_TOUCH_THRESHOLD, QUERY);
+    }
+
+    @Test
+    public void testJitConstructorFailureFreesFanOutLimitFunction() throws Exception {
+        Assume.assumeTrue(JitUtil.isJitSupported());
+        assertNoLeakOnFault(SqlJitMode.JIT_MODE_ENABLED, FaultMethod.SQL_PARALLEL_FILTER_PRE_TOUCH_THRESHOLD, UNNEST_QUERY);
+    }
+
+    @Test
+    public void testJitConstructorFailureFreesLimitAdviceFunction__pr7674() throws Exception {
+        Assume.assumeTrue(JitUtil.isJitSupported());
+        // getSqlParallelFilterPreTouchThreshold() is read by the constructor of AsyncJitFilterAtom,
+        // which AsyncJitFilteredRecordCursorFactory's constructor builds, i.e. after the generator has
+        // built the LIMIT advice function and before the factory returns holding it.
+        // getSqlJitBindVarsMemoryPageSize() would not do: CompiledFilterIRSerializer.serialize() reads
+        // it first, ahead of the LIMIT advice function, so its fault left the free unpinned.
+        assertNoLeakOnFault(SqlJitMode.JIT_MODE_ENABLED, FaultMethod.SQL_PARALLEL_FILTER_PRE_TOUCH_THRESHOLD, QUERY);
+    }
+
+    private static void createTable(CairoEngine engine, SqlExecutionContext context) throws Exception {
+        engine.execute("CREATE TABLE x (i INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY;", context);
+        engine.execute("INSERT INTO x VALUES (1, ARRAY[1.0], '2024-01-01T00:00:00.000000Z');", context);
+    }
+
+    private void assertNoLeakOnFault(int jitMode, FaultMethod faultMethod, String query) throws Exception {
+        // The engine and the DDL below read configuration too, so the fault starts disarmed.
+        final FaultInjectingConfiguration config =
+                new FaultInjectingConfiguration(configuration, faultMethod, null, false);
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    CairoEngine faultEngine = new CairoEngine(config);
+                    SqlExecutionContext context = new SqlExecutionContextImpl(faultEngine, 4)
+                            .with(faultEngine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null)
+            ) {
+                context.setJitMode(jitMode);
+                createTable(faultEngine, context);
 
                 // Armed only around select(): each fault getter is read once, inside the factory
                 // constructor, which is after the generator has already built the LIMIT advice

@@ -74,6 +74,8 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Arrays;
+import io.questdb.cairo.map.Unordered8Map;
+import io.questdb.griffin.SqlCompiler;
 
 public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
     private static final SingleColumnType BUILD_ROW_COUNT_TYPE = new SingleColumnType(ColumnType.LONG);
@@ -1142,5 +1144,58 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
         } finally {
             context.setParallelHashJoinGroupByEnabled(true);
         }
+    }
+
+    @Test
+    public void testGeneralKeyTypes__pr7674() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyTables();
+            // Every pair the ordinary hash join reconciles becomes a key. A lone INT pair and a
+            // lone SYMBOL pair take the INT layout; the rest stage their key into a map.
+            assertKeys("ka.i=kb.i", "0=0:INT", true);
+            assertKeys("ka.sym=kb.sym", "16=16:SYMBOL", true);
+            assertKeys("ka.l=kb.l", "1=1:LONG", false);
+            assertKeys("ka.s=kb.s", "2=2:SHORT", false);
+            assertKeys("ka.b=kb.b", "3=3:BYTE", false);
+            assertKeys("ka.c=kb.c", "4=4:CHAR", false);
+            assertKeys("ka.bo=kb.bo", "5=5:BOOLEAN", false);
+            assertKeys("ka.f=kb.f", "6=6:FLOAT", false);
+            assertKeys("ka.d=kb.d", "7=7:DOUBLE", false);
+            assertKeys("ka.dt=kb.dt", "8=8:DATE", false);
+            assertKeys("ka.ts=kb.ts", "9=9:TIMESTAMP", false);
+            assertKeys("ka.tn=kb.tn", "10=10:TIMESTAMP_NS", false);
+            assertKeys("ka.ts=kb.tn", "9=10:TIMESTAMP", false);
+            assertKeys("ka.tn=kb.ts", "10=9:TIMESTAMP", false);
+            assertKeys("ka.ip=kb.ip", "11=11:IPv4", false);
+            assertKeys("ka.u=kb.u", "12=12:UUID", false);
+            assertKeys("ka.l256=kb.l256", "13=13:LONG256", false);
+            assertKeys("ka.g=kb.g", "14=14:GEOHASH(8c)", false);
+            assertKeys("ka.dec=kb.dec", "15=15:DECIMAL(10,2)", false);
+            assertKeys("ka.str=kb.str", "17=17:STRING", false);
+            assertKeys("ka.vc=kb.vc", "18=18:VARCHAR", false);
+            assertKeys("ka.sym=kb.str", "16=17:STRING", false);
+            assertKeys("ka.sym=kb.vc", "16=18:VARCHAR", false);
+            assertKeys("ka.str=kb.vc", "17=18:VARCHAR", false);
+            assertKeys("ka.vc=kb.str", "18=17:VARCHAR", false);
+        });
+    }
+
+    @Test
+    public void testOuterAndNormalizedRight__pr7674() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id", true);
+            assertCandidate("select p.country, sum(r.energy_kwh) from p right join r on r.plant_id=p.plant_id", true);
+            assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id where p.installed_kwp is null", true);
+            assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and p.country in ('ES','IT')", true);
+            assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and r.energy_kwh > 0", false);
+            assertCandidate("select p.country, sum(r.energy_kwh) from r full join p on r.plant_id=p.plant_id", false);
+            // Implied-key outer joins absorb a WHERE equality into JoinContext and must reject fused GROUP BY.
+            assertCandidate("select count() from r left join p on p.installed_kwp > 0 where r.plant_id=p.plant_id", false);
+            assertCandidate("select r.plant_id, count() from r left join p on p.installed_kwp > 0 where r.plant_id=p.plant_id group by r.plant_id", false);
+            assertCandidate("select r.plant_id, count() from p right join r on p.installed_kwp > 0 where p.plant_id=r.plant_id group by r.plant_id", false);
+            assertCandidate("select r.plant_id, count() from r left join p on true where r.plant_id=p.plant_id group by r.plant_id", false);
+            assertCandidate("select r.plant_id, count() from p right join r on p.installed_kwp > 0 where p.plant_id=r.plant_id and p.installed_kwp > 1 group by r.plant_id", false);
+        });
     }
 }

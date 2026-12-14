@@ -36,6 +36,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 
 /**
  * Coverage for the two egress-specific {@code QUERY_ERROR} status codes:
@@ -569,5 +570,4 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
             }
         });
     }
-
 }

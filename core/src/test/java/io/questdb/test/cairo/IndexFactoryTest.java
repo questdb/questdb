@@ -35,6 +35,9 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.idx.IndexFwdNullReader;
+import io.questdb.cairo.idx.IndexReader;
 
 public class IndexFactoryTest extends AbstractCairoTest {
 
@@ -258,5 +261,47 @@ public class IndexFactoryTest extends AbstractCairoTest {
                 Assert.assertTrue(e.getMessage().contains("unsupported index type"));
             }
         }
+    }
+
+    @Test
+    public void testIsReaderOf() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, b SYMBOL INDEX TYPE BITMAP, p SYMBOL INDEX TYPE POSTING) " +
+                    "TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00', 'x', 'x')");
+            try (TableReader reader = newOffPoolReader(configuration, "t")) {
+                reader.openPartition(0);
+                final int b = reader.getMetadata().getColumnIndex("b");
+                final int p = reader.getMetadata().getColumnIndex("p");
+                final IndexReader[] bitmapReaders = {
+                        reader.getIndexReader(0, b, IndexReader.DIR_BACKWARD),
+                        reader.getIndexReader(0, b, IndexReader.DIR_FORWARD)
+                };
+                final IndexReader[] postingReaders = {
+                        reader.getIndexReader(0, p, IndexReader.DIR_BACKWARD),
+                        reader.getIndexReader(0, p, IndexReader.DIR_FORWARD)
+                };
+                final IndexReader nullReader = new IndexFwdNullReader(0, 0);
+                for (IndexReader bitmap : bitmapReaders) {
+                    Assert.assertTrue(IndexFactory.isReaderOf(IndexType.BITMAP, bitmap));
+                    Assert.assertFalse(IndexFactory.isReaderOf(IndexType.POSTING, bitmap));
+                    Assert.assertFalse(IndexFactory.isReaderOf(IndexType.POSTING_DELTA, bitmap));
+                    Assert.assertFalse(IndexFactory.isReaderOf(IndexType.POSTING_EF, bitmap));
+                    Assert.assertFalse(IndexFactory.isReaderOf(IndexType.NONE, bitmap));
+                    Assert.assertFalse(IndexFactory.isReaderOf((byte) 99, bitmap));
+                }
+                for (IndexReader posting : postingReaders) {
+                    Assert.assertFalse(IndexFactory.isReaderOf(IndexType.BITMAP, posting));
+                    Assert.assertTrue(IndexFactory.isReaderOf(IndexType.POSTING, posting));
+                    Assert.assertTrue(IndexFactory.isReaderOf(IndexType.POSTING_DELTA, posting));
+                    Assert.assertTrue(IndexFactory.isReaderOf(IndexType.POSTING_EF, posting));
+                    Assert.assertFalse(IndexFactory.isReaderOf(IndexType.NONE, posting));
+                    Assert.assertFalse(IndexFactory.isReaderOf((byte) 99, posting));
+                }
+                // a stand-in for a column the partition lacks is neither kind
+                Assert.assertFalse(IndexFactory.isReaderOf(IndexType.BITMAP, nullReader));
+                Assert.assertFalse(IndexFactory.isReaderOf(IndexType.POSTING, nullReader));
+            }
+        });
     }
 }

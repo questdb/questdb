@@ -675,40 +675,7 @@ public class PGHashJoinGroupByTest extends BasePGTest {
             boolean isFusedWhenEnabled,
             boolean isBuildChoice
     ) throws Exception {
-        assertMemoryLeak(() -> {
-            createTables();
-            for (boolean isFused : new boolean[]{true, false}) {
-                withServer(isFused, false, null, port -> {
-                    for (boolean isBinary : new boolean[]{true, false}) {
-                        // A prepare threshold of 1 makes pgjdbc parse a named statement once and
-                        // bind it again on every later execution.
-                        try (
-                                Connection connection = getConnection(Mode.EXTENDED, port, isBinary, 1);
-                                PreparedStatement statement = connection.prepareStatement(sql)
-                        ) {
-                            for (int pass = 0; pass < 2; pass++) {
-                                for (int i = 0; i < BINDS.length; i++) {
-                                    binder.bind(statement, BINDS[i]);
-                                    try (ResultSet resultSet = statement.executeQuery()) {
-                                        assertResultSet(Arrays.toString(BINDS[i]), expected[i], sink, resultSet);
-                                    }
-                                }
-                            }
-                            final String plan = explain(connection, sql, binder, BINDS[0]);
-                            assertFused(plan, isFused && isFusedWhenEnabled);
-                            Assert.assertEquals(plan, isFused && isBuildChoice, plan.contains("Hash Join Group By Build Choice"));
-                            // A fused RIGHT join reports the logical join type that NULL-extends the
-                            // rows of f that no build row matches.
-                            Assert.assertEquals(
-                                    plan,
-                                    isFused && isFusedWhenEnabled && sql.contains("RIGHT JOIN"),
-                                    plan.contains("logicalJoinType: right outer")
-                            );
-                        }
-                    }
-                });
-            }
-        });
+        assertNamedStatement(null, sql, binder, expected, isFusedWhenEnabled, isBuildChoice);
     }
 
     private void assertTimedOut(String sql, int latchCount) throws Exception {
@@ -832,5 +799,87 @@ public class PGHashJoinGroupByTest extends BasePGTest {
     @FunctionalInterface
     private interface ServerCode {
         void run(int port) throws Exception;
+    }
+
+    // The rows of d with b, each joined to every row of f with its key, as in EXPECTED[1] for a; the
+    // WHERE clause drops the rows of f that no row of d with the symbol matches.
+    private static final String INDEXED_RIGHT_B_EXPECTED = """
+            g[INTEGER],n[BIGINT],v[BIGINT],w[DOUBLE]
+            0,353,176467,25973.5
+            1,369,183947,27288.5
+            2,353,176333,26256.5
+            3,369,183845,27587.5
+            4,353,176199,26539.5
+            5,370,184744,28057.0
+            6,353,176065,26997.5
+            """;
+
+    // A RIGHT join builds the table before it, here d, and both WHERE conjuncts read only d. The
+    // constant d.w > 0 rejects the NULL row of d, so SqlOptimiser copies both into the scan of d.
+    private static final String INDEXED_RIGHT_SQL = """
+            SELECT d.g, count(*) n, sum(f.v) v, sum(d.w) w FROM d RIGHT JOIN f ON d.k = f.k
+            WHERE d.sym = ? AND d.w > 0 ORDER BY d.g""";
+
+    // With an index on d.sym, the copy of d.sym = ? turns the scan of d into an index scan, which the
+    // fused plan cannot walk, so it compiles d without the copies, and its post-join filter applies
+    // both conjuncts on every rebind.
+    @Test
+    public void testNamedStatementRebindsIndexedSymbolInFusedRightJoin() throws Exception {
+        assertNamedStatement(
+                "ALTER TABLE d ALTER COLUMN sym ADD INDEX",
+                INDEXED_RIGHT_SQL,
+                (statement, values) -> statement.setString(1, values[2]),
+                // the symbols of BINDS: a, a, b, b, a
+                new String[]{EXPECTED[1], EXPECTED[1], INDEXED_RIGHT_B_EXPECTED, INDEXED_RIGHT_B_EXPECTED, EXPECTED[1]},
+                true,
+                false
+        );
+    }
+
+    private void assertNamedStatement(
+            @Nullable String ddl,
+            String sql,
+            Binder binder,
+            String[] expected,
+            boolean isFusedWhenEnabled,
+            boolean isBuildChoice
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            if (ddl != null) {
+                execute(ddl);
+            }
+            for (boolean isFused : new boolean[]{true, false}) {
+                withServer(isFused, false, null, port -> {
+                    for (boolean isBinary : new boolean[]{true, false}) {
+                        // A prepare threshold of 1 makes pgjdbc parse a named statement once and
+                        // bind it again on every later execution.
+                        try (
+                                Connection connection = getConnection(Mode.EXTENDED, port, isBinary, 1);
+                                PreparedStatement statement = connection.prepareStatement(sql)
+                        ) {
+                            for (int pass = 0; pass < 2; pass++) {
+                                for (int i = 0; i < BINDS.length; i++) {
+                                    binder.bind(statement, BINDS[i]);
+                                    try (ResultSet resultSet = statement.executeQuery()) {
+                                        assertResultSet(Arrays.toString(BINDS[i]), expected[i], sink, resultSet);
+                                    }
+                                }
+                            }
+                            final String plan = explain(connection, sql, binder, BINDS[0]);
+                            assertFused(plan, isFused && isFusedWhenEnabled);
+                            Assert.assertEquals(plan, isFused && isBuildChoice, plan.contains("Hash Join Group By Build Choice"));
+                            // A fused RIGHT join reports the logical join type that NULL-extends the
+                            // rows of f that no build row matches.
+                            Assert.assertEquals(
+                                    plan,
+                                    isFused && isFusedWhenEnabled && sql.contains("RIGHT JOIN"),
+                                    plan.contains("logicalJoinType: right outer")
+                            );
+                        }
+                    }
+                });
+            }
+        });
     }
 }

@@ -51,6 +51,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertTrue;
+import java.io.ByteArrayInputStream;
 
 public class OsTest {
     // how many times a major fault test tries to count no major fault on its thread
@@ -516,5 +517,18 @@ public class OsTest {
     @FunctionalInterface
     private interface MappedPageCode {
         long run(long fd, long address) throws Exception;
+    }
+
+    @Test
+    public void testLoadLibFromDottedDirectory() throws Exception {
+        File dir = temporaryFolder.newFolder("dotted.dir");
+        String lib = new File(dir, "libnotalib.so").getAbsolutePath();
+        try {
+            Os.loadLib(lib, new ByteArrayInputStream(new byte[]{1, 2, 3}));
+            Assert.fail();
+        } catch (UnsatisfiedLinkError e) {
+            // loadLib unpacked the stream to a temp file named after the library, and System.load rejected the junk bytes
+            TestUtils.assertContains(e.getMessage(), "libnotalib");
+        }
     }
 }

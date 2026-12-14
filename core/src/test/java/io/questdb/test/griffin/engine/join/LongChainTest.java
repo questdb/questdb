@@ -37,6 +37,8 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import static io.questdb.test.tools.TestUtils.assertMemoryLeak;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 
 public class LongChainTest {
     @SuppressWarnings("unused")

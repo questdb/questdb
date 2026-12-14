@@ -1396,4 +1396,54 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
     private static String string(CharSequence value) {
         return value == null ? null : value.toString();
     }
+
+    @Test
+    public void testSymbolKeySelfJoinsAndBuildSymbolPredicates__pr7674() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables(false);
+            try (SqlExecutionContextImpl context = context(engine, 4)) {
+                context.changePageFrameSizes(1, 2);
+                for (String join : JOINS) {
+                    // Both inputs read one dictionary through separate cursors, and the build still translates.
+                    for (String table : new String[]{"a", "b"}) {
+                        String from = " from " + table + " r" + join + table + " p on r.s=p.s";
+                        assertDifferential("select " + aggregates(3, true) + from, context, true);
+                        assertDifferential("select r.s,p.s2," + aggregates(3, true) + from + " order by r.s,p.s2", context, true);
+                        assertDifferential("select r.s,p.s2,count(*) from " + table + " r" + join + table
+                                + " p on r.s=p.s2 order by r.s,p.s2", context, true);
+                    }
+                    // Joined metadata keeps the build input's static symbol tables, so predicates on build
+                    // SYMBOL columns resolve their constants through the build dictionary at init.
+                    String build = join.equals(" right join ") ? "r" : "p";
+                    for (String on : KEYS) {
+                        for (String predicate : new String[]{
+                                build + ".s='shared'", build + ".s in ('shared','other')", build + ".s is null",
+                                build + ".s is not null", build + ".s!='shared'", build + ".s='absent'",
+                                build + ".s not in ('shared','absent')", build + ".s2='shared'"}) {
+                            String from = from(join, on) + " where " + predicate;
+                            // A RIGHT join's equality of its key r.s with a constant gives p, which it
+                            // preserves, the same equality, which reduces the rows that the ordinary
+                            // plan hashes, so the RIGHT join keeps the ordinary plan.
+                            boolean isFused = !join.equals(" right join ") || !on.equals("r.s=p.s")
+                                    || !(predicate.equals("r.s='shared'") || predicate.equals("r.s='absent'"));
+                            if (isFused) {
+                                // INNER pushes predicates into the build; LEFT keeps them post-join;
+                                // RIGHT downgrades NULL-rejecting predicates onto buildFilter and elides postJoinFilter.
+                                final boolean isRightNullRejecting = join.equals(" right join ")
+                                        && !predicate.endsWith(" is null")
+                                        && !predicate.contains("!=")
+                                        && !predicate.contains(" not in ");
+                                try (RecordCursorFactory factory = engine.select("select count(*)" + from, context)) {
+                                    String plan = plan(factory, context);
+                                    Assert.assertEquals(plan, !join.equals(JOINS[0]) && !isRightNullRejecting, plan.contains("postJoinFilter:"));
+                                }
+                            }
+                            assertDifferential("select " + aggregates(3, true) + from, context, isFused);
+                            assertDifferential("select r.s,p.s," + aggregates(3, true) + from + " order by r.s,p.s", context, isFused);
+                        }
+                    }
+                }
+            }
+        });
+    }
 }

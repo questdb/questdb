@@ -34,6 +34,7 @@ import org.junit.Test;
 
 import java.util.HashMap;
 import java.util.Map;
+import io.questdb.std.str.FlyweightCharSequence;
 
 public class LowerCaseCharSequenceIntHashMapTest {
 

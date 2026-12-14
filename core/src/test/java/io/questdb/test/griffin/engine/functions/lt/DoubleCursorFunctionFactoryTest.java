@@ -73,6 +73,16 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+import io.questdb.cairo.ArrayColumnTypes;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.map.MapValue;
+import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.engine.functions.LongFunction;
+import io.questdb.griffin.engine.functions.columns.DoubleColumn;
+import io.questdb.griffin.engine.functions.lt.GtDoubleCursorFunctionFactory;
+import io.questdb.griffin.engine.groupby.GroupByNotKeyedRecordCursorFactory;
+import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
 
 /**
  * Tests for the {@code double < (sub-query)} / {@code double > (sub-query)} operators, where the
@@ -2786,7 +2796,6 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             throw closeFailure;
         }
     }
-
     private static class CountingSlaveState extends HorizonJoinSlaveState {
         private final RuntimeException failure;
         private final int failureCall;
@@ -2854,5 +2863,187 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
                             6\ttrue\ttrue\ttrue\ttrue\ttrue
                             """);
         });
+    }
+
+    @Test
+    public void testScalarOwnerInitFailureKeepsCachedFactoryReusable__pr7674() throws Exception {
+        // A shared consumer can open a not-keyed group by before its primary consumer.
+        // Fail while the owner's scalar RHS initializes: getSharedCursor must close the partial
+        // owner open before any worker donation or shared init runs. Reopening the same cached
+        // factory must execute a fresh scalar RHS. Under GroupByFunction.initShared(), shared
+        // sum() clones skip unused input-argument init and donation, so the serial path records
+        // zero donations while the parallel path donates only to its worker clones.
+        runWithPool((compiler, ctx) -> {
+            execute(compiler, "create table src (ts timestamp)", ctx);
+            execute(compiler, "insert into src values (5000)", ctx);
+            execute(
+                    compiler,
+                    "create table t as (" +
+                            "  select x::double price, timestamp_sequence(0, 1000000) ts" +
+                            "  from long_sequence(10000)" +
+                            ") timestamp(ts) partition by day",
+                    ctx
+            );
+            execute(compiler, "create table rates (min_amount double, rate double)", ctx);
+            execute(compiler, "insert into rates values (1000.0, 0.1)", ctx);
+
+            final String query = "SELECT o.s, sub1.rate " +
+                    "FROM (SELECT sum((test_fault() AND price::string::double > " +
+                    "(SELECT test_timestamp_counter(ts)::long FROM src WHERE test_fault()))::int) s FROM t) o " +
+                    "JOIN LATERAL (SELECT rate FROM rates WHERE min_amount <= o.s) sub1";
+
+            // serial path: GroupByNotKeyedRecordCursorFactory has no worker clones, and
+            // SumIntGroupByFunction.initShared() is a no-op so it never donates to the shared clone
+            ctx.setParallelGroupByEnabled(false);
+            try {
+                assertQuery(query)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .assertsPlanContaining("(Shared)", "GroupBy vectorized: false");
+
+                try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                    // The outer test_fault initializes first; the second test_fault is in the
+                    // scalar RHS and fails next.
+                    TestFaultFunctionFactory.armToFailAfterInits(1);
+                    try {
+                        factory.getCursor(ctx).close();
+                        Assert.fail("injected scalar RHS init failure expected");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getMessage(), "test_fault: injected init failure");
+                    } finally {
+                        TestFaultFunctionFactory.disarm();
+                    }
+                    Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+                    Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
+                    Assert.assertEquals(
+                            "serial: owner state must not be donated before scalar RHS initialization succeeds",
+                            0,
+                            TestFaultFunctionFactory.offersFromInitProbe()
+                    );
+
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        TestUtils.assertCursor("s\trate\n5000\t0.1\n", cursor, factory.getMetadata(), true, sink);
+                    }
+                    Assert.assertEquals("serial: scalar sub-query must re-execute once after a failed owner open", 1, TestTimestampCounterFactory.COUNTER.get());
+                    Assert.assertEquals(
+                            "serial: shared sum() clone must skip unused input argument donation under initShared()",
+                            0,
+                            TestFaultFunctionFactory.offersFromInitProbe()
+                    );
+                    Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
+                }
+            } finally {
+                ctx.setParallelGroupByEnabled(true);
+            }
+
+            // parallel path: AsyncGroupByNotKeyedRecordCursorFactory donates owner state to its
+            // worker clones after owner init succeeds, while its shared sum() clone still skips
+            // unused input-argument donation
+            assertQuery(query)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .assertsPlanContaining("(Shared)", "Async Group By workers: 4");
+
+            try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                TestFaultFunctionFactory.armToFailAfterInits(1);
+                try {
+                    factory.getCursor(ctx).close();
+                    Assert.fail("injected scalar RHS init failure expected");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getMessage(), "test_fault: injected init failure");
+                } finally {
+                    TestFaultFunctionFactory.disarm();
+                }
+                Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+                Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
+                Assert.assertEquals(
+                        "parallel: owner state must not be donated to workers before scalar RHS initialization succeeds",
+                        0,
+                        TestFaultFunctionFactory.offersFromInitProbe()
+                );
+
+                TestTimestampCounterFactory.COUNTER.set(0);
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    TestUtils.assertCursor("s\trate\n5000\t0.1\n", cursor, factory.getMetadata(), true, sink);
+                }
+                Assert.assertEquals("parallel: scalar sub-query must re-execute once after a failed owner open", 1, TestTimestampCounterFactory.COUNTER.get());
+                Assert.assertEquals(
+                        "parallel: owner state must be donated only to worker clones, not to the shared sum() clone",
+                        ctx.getSharedQueryWorkerCount(),
+                        TestFaultFunctionFactory.offersFromInitProbe()
+                );
+                Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
+            }
+        });
+    }
+
+    private static class ScalarPredicateCountGroupByFunction extends LongFunction implements GroupByFunction {
+        private final Function predicate;
+        private int valueIndex;
+
+        private ScalarPredicateCountGroupByFunction(Function predicate) {
+            this.predicate = predicate;
+        }
+
+        @Override
+        public void close() {
+            Misc.free(predicate);
+        }
+
+        @Override
+        public void computeFirst(MapValue mapValue, io.questdb.cairo.sql.Record record, long rowId) {
+            mapValue.putLong(valueIndex, predicate.getBool(record) ? 1L : 0L);
+        }
+
+        @Override
+        public void computeNext(MapValue mapValue, io.questdb.cairo.sql.Record record, long rowId) {
+            if (predicate.getBool(record)) {
+                mapValue.addLong(valueIndex, 1L);
+            }
+        }
+
+        @Override
+        public void cursorClosed() {
+            if (predicate != null) {
+                predicate.cursorClosed();
+            }
+        }
+
+        @Override
+        public long getLong(io.questdb.cairo.sql.Record rec) {
+            return rec.getLong(valueIndex);
+        }
+
+        @Override
+        public int getValueIndex() {
+            return valueIndex;
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            predicate.init(symbolTableSource, executionContext);
+        }
+
+        @Override
+        public void initValueIndex(int valueIndex) {
+            this.valueIndex = valueIndex;
+        }
+
+        @Override
+        public void initValueTypes(ArrayColumnTypes columnTypes) {
+            this.valueIndex = columnTypes.getColumnCount();
+            columnTypes.add(ColumnType.LONG);
+        }
+
+        @Override
+        public void setEmpty(MapValue mapValue) {
+            mapValue.putLong(valueIndex, 0L);
+        }
+
+        @Override
+        public void setNull(MapValue mapValue) {
+            mapValue.putLong(valueIndex, Numbers.LONG_NULL);
+        }
     }
 }

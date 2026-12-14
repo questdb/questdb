@@ -41,6 +41,18 @@ import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
+import io.questdb.cairo.ColumnType;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.Os;
+import io.questdb.std.Unsafe;
+import io.questdb.std.bytes.NativeByteSink;
+import io.questdb.std.str.DirectUtf8String;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 
 public class SimdJsonParserTest {
     private static final GcUtf8String ELEM_0_POINTER = new GcUtf8String("/0");
@@ -1300,5 +1312,213 @@ public class SimdJsonParserTest {
         // log is needed to greedily allocate logger infra and
         // exclude it from leak detector
         LogFactory.getLog(SimdJsonParserTest.class);
+    }
+
+    @Test
+    public void testBundledNativeLibrariesExportMangledStackArgSymbols() throws IOException {
+        // Every SimdJsonParser native method that passes arguments on the AArch64 stack must bind
+        // through a JNI long-mangled symbol (encoded parameter signature) with no short-name alias.
+        // Without this, a stale binary whose C++ parameters differ (e.g. jint vs jlong) binds by
+        // short name and silently shifts stack slots on Darwin AAPCS64 while still passing on Linux.
+        final ObjList<Method> stackArgNatives = new ObjList<>();
+        for (Method method : SimdJsonParser.class.getDeclaredMethods()) {
+            if (Modifier.isNative(method.getModifiers()) && hasStackArguments(method)) {
+                stackArgNatives.add(method);
+            }
+        }
+        Assert.assertTrue("Expected at least 9 stack-argument natives", stackArgNatives.size() >= 9);
+
+        final String devLibExt;
+        if (Os.isOSX()) {
+            devLibExt = ".dylib";
+        } else if (Os.isWindows()) {
+            devLibExt = ".dll";
+        } else {
+            devLibExt = ".so";
+        }
+        final String devLibPath = "/io/questdb/bin-local/libquestdb" + devLibExt;
+        try (InputStream devStream = Os.class.getResourceAsStream(devLibPath)) {
+            if (devStream != null) {
+                assertLibraryExportsMangledStackArgSymbols(devLibPath, devStream.readAllBytes(), Os.isOSX(), stackArgNatives);
+                return;
+            }
+        }
+
+        final String[] bundledLibs = {
+                "/io/questdb/bin/darwin-aarch64/libquestdb.dylib",
+                "/io/questdb/bin/linux-aarch64/libquestdb.so",
+                "/io/questdb/bin/linux-x86-64/libquestdb.so",
+                "/io/questdb/bin/windows-x86-64/libquestdb.dll"
+        };
+        for (String libPath : bundledLibs) {
+            try (InputStream is = Os.class.getResourceAsStream(libPath)) {
+                Assert.assertNotNull("Missing bundled native library resource: " + libPath, is);
+                assertLibraryExportsMangledStackArgSymbols(libPath, is.readAllBytes(), libPath.endsWith(".dylib"), stackArgNatives);
+            }
+        }
+    }
+
+    @Test
+    public void testNativeArgumentsFitCompiledWrapper() {
+        // On macOS/aarch64, HotSpot builds no compiled wrapper for a native method that passes an argument
+        // narrower than 64 bits on the stack: c_calling_convention_priv() in sharedRuntime_aarch64.cpp gives up
+        // on such an argument, and every call of the method then goes through the interpreter, several times
+        // slower than the parse of a small document. The C function takes JNIEnv and the class first, and eight
+        // registers take the first eight integer and pointer arguments, so every Java argument after the sixth
+        // has to be a long or a reference. JSON UNNEST and json_extract() call these natives once per row.
+        int stackArgumentCount = 0;
+        for (Method method : SimdJsonParser.class.getDeclaredMethods()) {
+            if (!Modifier.isNative(method.getModifiers())) {
+                continue;
+            }
+            // JNIEnv, and the class or the instance
+            int integerRegisterCount = 2;
+            int floatRegisterCount = 0;
+            final Class<?>[] parameterTypes = method.getParameterTypes();
+            for (int i = 0, n = parameterTypes.length; i < n; i++) {
+                final Class<?> type = parameterTypes[i];
+                final boolean isOnStack;
+                final boolean isWide;
+                if (type == float.class || type == double.class) {
+                    isOnStack = floatRegisterCount++ >= 8;
+                    isWide = type == double.class;
+                } else {
+                    isOnStack = integerRegisterCount++ >= 8;
+                    isWide = type == long.class || !type.isPrimitive();
+                }
+                if (isOnStack) {
+                    stackArgumentCount++;
+                    Assert.assertTrue(
+                            method.getName() + " passes argument " + i + ", a " + type.getName() + ", on the stack",
+                            isWide
+                    );
+                }
+            }
+        }
+        // queryAndExtractArray0() and extractAllArrayElements0() pass five arguments each on the stack
+        Assert.assertTrue(stackArgumentCount >= 10);
+    }
+
+    private static void assertBulkObjectExtraction(long resultsPtr, int colCount, int resultSize, DirectUtf8Sink stringBuf) {
+        // Row 0: a=42, s="hello"
+        final long r0c0 = resultsPtr;
+        Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(r0c0 + 8));
+        Assert.assertEquals(SimdJsonType.NUMBER, Unsafe.getInt(r0c0 + 12));
+        Assert.assertEquals(42, (int) Unsafe.getLong(r0c0));
+
+        final long r0c1 = resultsPtr + resultSize;
+        Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(r0c1 + 8));
+        Assert.assertEquals(SimdJsonType.STRING, Unsafe.getInt(r0c1 + 12));
+        Assert.assertEquals(0, Unsafe.getInt(r0c1 + 20));
+        final long packed = Unsafe.getLong(r0c1);
+        final int offset = (int) (packed >>> 32);
+        final int len = (int) (packed & 0xFFFFFFFFL);
+        final DirectUtf8String view = new DirectUtf8String();
+        view.of(stringBuf.ptr() + offset, stringBuf.ptr() + offset + len, true);
+        TestUtils.assertEquals("hello", view);
+
+        // Row 1: a=null, s missing
+        final long r1c0 = resultsPtr + (long) colCount * resultSize;
+        Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(r1c0 + 8));
+        Assert.assertEquals(SimdJsonType.NULL, Unsafe.getInt(r1c0 + 12));
+        Assert.assertEquals(Numbers.INT_NULL, (int) Unsafe.getLong(r1c0));
+
+        final long r1c1 = r1c0 + resultSize;
+        Assert.assertEquals(SimdJsonError.NO_SUCH_FIELD, Unsafe.getInt(r1c1 + 8));
+
+        // Row 2: a=-7, s truncated (> 8 bytes)
+        final long r2c0 = resultsPtr + 2L * colCount * resultSize;
+        Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(r2c0 + 8));
+        Assert.assertEquals(-7, (int) Unsafe.getLong(r2c0));
+
+        final long r2c1 = r2c0 + resultSize;
+        Assert.assertEquals(SimdJsonError.SUCCESS, Unsafe.getInt(r2c1 + 8));
+        Assert.assertEquals(SimdJsonType.STRING, Unsafe.getInt(r2c1 + 12));
+        Assert.assertEquals(1, Unsafe.getInt(r2c1 + 20));
+    }
+
+    private static void assertLibraryExportsMangledStackArgSymbols(
+            String libPath,
+            byte[] binary,
+            boolean isDarwin,
+            ObjList<Method> stackArgNatives
+    ) {
+        final String classPrefix = "Java_" + SimdJsonParser.class.getName().replace('.', '_') + "_";
+        for (int i = 0, n = stackArgNatives.size(); i < n; i++) {
+            final Method method = stackArgNatives.getQuick(i);
+            final String shortSymbol = classPrefix + method.getName().replace("_", "_1");
+            final String longSymbol = shortSymbol + "__" + jniParameterSignature(method);
+            Assert.assertTrue(
+                    libPath + " must export signature-mangled JNI symbol " + longSymbol + " (rebuild native libs?)",
+                    containsExportedSymbol(binary, longSymbol, isDarwin)
+            );
+            Assert.assertFalse(
+                    libPath + " must not export unmangled short JNI symbol " + shortSymbol,
+                    containsExportedSymbol(binary, shortSymbol, isDarwin)
+            );
+        }
+    }
+
+    private static boolean containsExportedSymbol(byte[] binary, String symbol, boolean isDarwin) {
+        final byte[] pattern = ((isDarwin ? "_" : "") + symbol).getBytes(StandardCharsets.US_ASCII);
+        final int patternLen = pattern.length;
+        outer:
+        for (int i = 0, limit = binary.length - patternLen; i < limit; i++) {
+            if (i > 0 && binary[i - 1] != 0) {
+                continue;
+            }
+            if (binary[i + patternLen] != 0) {
+                continue;
+            }
+            for (int j = 0; j < patternLen; j++) {
+                if (binary[i + j] != pattern[j]) {
+                    continue outer;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean hasStackArguments(Method method) {
+        // JNIEnv, and the class or the instance
+        int integerRegisterCount = 2;
+        int floatRegisterCount = 0;
+        for (Class<?> type : method.getParameterTypes()) {
+            if (type == float.class || type == double.class) {
+                if (floatRegisterCount++ >= 8) {
+                    return true;
+                }
+            } else if (integerRegisterCount++ >= 8) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String jniParameterSignature(Method method) {
+        final StringBuilder sb = new StringBuilder();
+        for (Class<?> type : method.getParameterTypes()) {
+            if (type == boolean.class) {
+                sb.append('Z');
+            } else if (type == byte.class) {
+                sb.append('B');
+            } else if (type == char.class) {
+                sb.append('C');
+            } else if (type == short.class) {
+                sb.append('S');
+            } else if (type == int.class) {
+                sb.append('I');
+            } else if (type == long.class) {
+                sb.append('J');
+            } else if (type == float.class) {
+                sb.append('F');
+            } else if (type == double.class) {
+                sb.append('D');
+            } else {
+                throw new AssertionError("Unsupported JNI parameter type in " + method.getName() + ": " + type.getName());
+            }
+        }
+        return sb.toString();
     }
 }

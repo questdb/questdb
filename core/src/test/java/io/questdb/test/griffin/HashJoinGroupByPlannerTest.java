@@ -3968,4 +3968,103 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             return "error: " + e.getFlyweightMessage();
         }
     }
+
+    @Test
+    public void testRightJoinWithFilterOnPreservedInputKeepsOrdinaryPlan__pr7674() throws Exception {
+        assertMemoryLeak(() -> {
+            // a, the build, holds 3 rows and b, the preserved input, 5.
+            execute("CREATE TABLE a (k SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b (k SYMBOL, v LONG, w LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a VALUES ('x', 1, '2024-01-01'), ('y', 2, '2024-01-02'), ('q', 3, '2024-01-03')");
+            execute("""
+                    INSERT INTO b VALUES
+                        ('x', 1, 1, '2024-01-01'),
+                        ('y', 2, 3, '2024-01-02'),
+                        ('y', 3, 3, '2024-01-02T12:00'),
+                        ('z', 4, 0, '2024-01-03'),
+                        ('w', 5, 5, '2024-01-04')
+                    """);
+            final String select = "SELECT b.k bk, count(*) c, sum(a.v) s FROM ";
+            final String right = "a RIGHT JOIN b ON a.k = b.k";
+            final String groupBy = " GROUP BY b.k ORDER BY bk";
+            // The ordinary plan filters b in its own scan before it hashes b, so the fused plan,
+            // which builds all of a, would not be certain to build fewer rows.
+            final String[] ordinaryQueries = {
+                    select + right + " WHERE b.v > 1" + groupBy,
+                    // An interval, and one that a runtime constant bounds.
+                    select + right + " WHERE b.ts IN '2024-01-02'" + groupBy,
+                    select + right + " WHERE b.ts > dateadd('y', -100, now())" + groupBy,
+                    // A bind variable.
+                    select + right + " WHERE b.v > $1" + groupBy,
+                    // Equalities of two columns of b, and of a column of b and a constant.
+                    select + right + " WHERE b.v = b.w" + groupBy,
+                    select + right + " WHERE b.k = 'x'" + groupBy,
+                    // The optimizer derives b.k = 'x' from the join key and filters b's scan with it.
+                    select + right + " WHERE a.k = 'x'" + groupBy,
+                    // A filter of the sub-query that b is, and an outer query's filter that the
+                    // optimizer moves into b's scan.
+                    select + "a RIGHT JOIN (SELECT * FROM b WHERE v > 1) b ON a.k = b.k" + groupBy,
+                    "SELECT k, count(*) c, sum(av) s FROM (SELECT b.k, a.v av, b.v bv FROM " + right + ") WHERE bv > 1 GROUP BY k ORDER BY k",
+                    // A filter two sub-queries below the join.
+                    select + "a RIGHT JOIN (SELECT k, v FROM (SELECT * FROM b WHERE v > 1)) b ON a.k = b.k" + groupBy,
+                    // Filters of the sub-query that b is that read no column of b: a runtime constant
+                    // and a bind variable can each empty b's scan.
+                    select + "a RIGHT JOIN (SELECT * FROM b WHERE now() > '2020-01-01') b ON a.k = b.k" + groupBy,
+                    select + "a RIGHT JOIN (SELECT * FROM b WHERE $1 = 1) b ON a.k = b.k" + groupBy
+            };
+            // Filters that leave b's scan whole keep the fused plan: the build's own filters, the ON
+            // condition on a alone and the filters after the join.
+            final String[] fusedQueries = {
+                    select + right + groupBy,
+                    select + right + " WHERE a.v > 1" + groupBy,
+                    select + right + " WHERE a.v IS NULL" + groupBy,
+                    select + right + " AND a.v > 1" + groupBy,
+                    select + right + " AND a.k = 'x'" + groupBy,
+                    select + "(SELECT * FROM a WHERE v > 1) a RIGHT JOIN b ON a.k = b.k" + groupBy,
+                    "SELECT k, count(*) c, sum(av) s FROM (SELECT b.k, a.v av, b.v bv FROM " + right + ") WHERE av > 1 GROUP BY k ORDER BY k",
+                    // The LEFT and INNER spellings take a filter on b, their probe, into the probe scan.
+                    select + "b LEFT JOIN a ON a.k = b.k WHERE b.v > 1" + groupBy,
+                    select + "a JOIN b ON a.k = b.k WHERE b.v > 1" + groupBy
+            };
+            // These keep the ordinary plan whatever the table sizes: an ON condition on b alone,
+            // and a filter after the join that reads both inputs.
+            final String[] alwaysOrdinaryQueries = {
+                    select + right + " AND b.v > 1" + groupBy,
+                    select + right + " WHERE a.v + b.v > 2" + groupBy
+            };
+            try (SqlExecutionContextImpl context = enabledContext()) {
+                context.with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null);
+                bindVariableService.setLong(0, 1);
+                for (String sql : fusedQueries) {
+                    assertDifferential(sql, context, true);
+                }
+                for (String sql : alwaysOrdinaryQueries) {
+                    assertDifferential(sql, context, false);
+                }
+                assertQuery(select + right + " WHERE a.v > 1" + groupBy)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining("Async Hash Join Group By", "logicalJoinType: right outer", "physicalJoinType: inner", "buildJitFilter: 1<v")
+                        .withPlanNotContaining("postJoinFilter:")
+                        .returns("""
+                                bk\tc\ts
+                                y\t2\t4
+                                """);
+                for (String sql : ordinaryQueries) {
+                    assertDifferential(sql, context, false);
+                }
+                assertQuery(select + right + " WHERE b.ts IN '2024-01-02'" + groupBy)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining("Hash Right Outer Join Light", "Interval forward scan on: b")
+                        .withPlanNotContaining("Hash Join Group By")
+                        .returns("""
+                                bk\tc\ts
+                                y\t2\t4
+                                """);
+            }
+        });
+    }
 }

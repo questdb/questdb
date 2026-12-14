@@ -14281,4 +14281,1557 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         S2\t1970-01-01T00:00:00.000001Z
                         """);
     }
+
+    @Test
+    public void test2686LeftJoinDoesNotMoveOtherTwoTableEqJoinPredicate__pr7674() throws Exception {
+        test2686Prepare();
+        assertQuery("""
+                select a.name, a.age, b.address, a.ts, dateadd('m', -1, b.ts), dateadd('m', 1, b.ts)
+                from table_1 as a\s
+                left join table_2 as b on a.ts >=  dateadd('m', -1, b.ts)  and a.ts <= dateadd('m', 1, b.ts) \
+                join table_2 as b2 on a.ts >= dateadd('m', -1, b2.ts) and a.age = b.age\s""")
+                .assertsPlan("""
+                        VirtualRecord
+                          functions: [name,age,address,ts,dateadd('m',-1,ts1),dateadd('m',1,ts1)]
+                            SelectedRecord
+                                Filter filter: a.ts>=dateadd('m',-1,b2.ts)
+                                    Cross Join
+                                        Hash Left Outer Join Light
+                                          condition: b.age=a.age
+                                          impliedKey: true
+                                          filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: table_1
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: table_2
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: table_2
+                        """);
+    }
+
+    @Test
+    public void testConditionalScanFilterOverIndexedAndCompiledBasePlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table t0 (c int, k int, s symbol index, ts timestamp) timestamp(ts) partition by day");
+            execute("create table t1 (k int)");
+            execute("create table t2 (k int)");
+            execute("create table tl (c int, k symbol index, ts timestamp) timestamp(ts) partition by day");
+            execute("create table tr (k symbol)");
+
+            // Serial Conditional Filter over indexed DeferredSingleSymbolFilterPageFrame base
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(
+                    "select t0.k, t1.k, t2.k from t0 join t1 on t1.k = t0.k and t0.s = 'a'"
+                            + " right join t2 on t2.k = t0.k where t0.c = $1"
+            )
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: t0.c=$0::int
+                                    Hash Right Outer Join Light
+                                      condition: t2.k=t0.k
+                                        Hash Join Light
+                                          condition: t1.k=t0.k
+                                            Conditional Filter filter: c=$0::int guard: c=$0::int
+                                                DeferredSingleSymbolFilterPageFrame
+                                                    Index forward scan on: s deferred: true
+                                                      filter: s='a'
+                                                    Frame forward scan on: t0
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t1
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
+                            """);
+
+            // Two-branch Conditional Filter switching between indexed DeferredSingleSymbolFilterPageFrame and full PageFrame
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "a");
+            assertQuery("select t0.k, t2.k from t0 right join t2 on t2.k = t0.k where t0.s = $1")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: t0.s=$0::string
+                                    Hash Right Outer Join Light
+                                      condition: t2.k=t0.k
+                                        Conditional Filter guard: s=$0::string
+                                            DeferredSingleSymbolFilterPageFrame
+                                                Index forward scan on: s deferred: true
+                                                  filter: s=$0::string
+                                                Frame forward scan on: t0
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t0
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
+                            """);
+
+            // Serial Conditional Filter over indexed LatestByAllIndexed base
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(
+                    "select tl.c, tl.k, tr.k from (select * from tl latest on ts partition by k) tl"
+                            + " right join tr on tr.k = tl.k where tl.c = $1"
+            )
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: tl.c=$0::int
+                                    Hash Right Outer Join Light
+                                      condition: tr.k=tl.k
+                                      symbolKeyJoin: true
+                                        Conditional Filter filter: c=$0::int guard: c=$0::int
+                                            LatestByAllIndexed
+                                                Async index backward scan on: k workers: 2
+                                                Frame backward scan on: tl
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tr
+                            """);
+
+            // Serial Conditional Filter over JIT-compiled subquery base
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            assertQuery(
+                    "select sub.k, t2.k from (select * from t0 where c > 0) sub"
+                            + " right join t2 on t2.k = sub.k where sub.k = $1"
+            )
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: sub.k=$0::int
+                                    Hash Right Outer Join Light
+                                      condition: t2.k=sub.k
+                                        Conditional Filter filter: k=$0::int guard: k=$0::int
+                                            SelectedRecord
+                                                Async JIT Filter workers: 1
+                                                  filter: 0<c
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t0
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testHashInnerJoin__pr7674() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table a ( i int, s1 string)");
+            execute("create table b ( i int, s2 string)");
+
+            // b.i < a.i reads the master key a.i, which the join equates with b.i, so the join evaluates it on
+            // b.i; a.s1 = b.s2 reads a master column that is no key and stays after the join
+            assertQuery("select s1, s2 from (select a.s1, b.s2, b.i, a.i  from a join b on i) where i < i1 and s1 = s2")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: a.s1=b.s2
+                                    Hash Join Light
+                                      condition: b.i=a.i
+                                      filter: b.i<b.i
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                            """);
+        });
+    }
+
+    @Test
+    public void testImpliedKeyLeftJoinAfterMasterNullingJoinPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table a (x int, k int)");
+            execute("create table r (y int, k int)");
+            execute("create table m (k int)");
+            execute("create table l1 (x int, k int)");
+            execute("create table l2 (x int, k int)");
+            execute("create table a_ts (x int, k int, ts timestamp) timestamp(ts) partition by day");
+            execute("create table s_ts (y int, ts timestamp) timestamp(ts) partition by day");
+
+            // 1. Equi RIGHT JOIN followed by implied-key LEFT JOIN (light and full-fat).
+            assertQuery("select count() from a right join r on r.k = a.k left join l1 on l1.x > 1 where l1.k = a.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Left Outer Join Light
+                                  condition: l1.k=a.k
+                                  impliedKey: true
+                                  filter: 1<l1.x
+                                    Hash Right Outer Join Light
+                                      condition: r.k=a.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: r
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: l1
+                            """);
+
+            try (SqlCompiler fullFatCompiler = engine.getSqlCompiler()) {
+                fullFatCompiler.setFullFatJoins(true);
+                assertQuery("select count() from a right join r on r.k = a.k left join l1 on l1.x > 1 where l1.k = a.k")
+                        .noLeakCheck()
+                        .withCompiler(fullFatCompiler)
+                        .assertsPlan("""
+                                Count
+                                    Hash Left Outer Join
+                                      condition: l1.k=a.k
+                                      impliedKey: true
+                                      filter: 1<l1.x
+                                        Hash Right Outer Join
+                                          condition: r.k=a.k
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: r
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: l1
+                                """);
+            }
+
+            // 2. Non-equi RIGHT JOIN + intervening INNER JOIN + implied-key LEFT JOIN.
+            assertQuery("select count() from a right join r on r.y > a.x join m on m.k = a.k left join l1 on l1.x > 1 where l1.k = a.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Left Outer Join Light
+                                  condition: l1.k=a.k
+                                  impliedKey: true
+                                  filter: 1<l1.x
+                                    Hash Join Light
+                                      condition: m.k=a.k
+                                        Nested Loop Right Join
+                                          filter: a.x<r.y
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: r
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: m
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: l1
+                            """);
+
+            // 3. FULL JOIN followed by two chained implied-key LEFT JOINs.
+            assertQuery("select count() from a full join r on r.k = a.k left join l1 on true left join l2 on true where l1.k = a.k and l2.k = a.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Left Outer Join Light
+                                  condition: l2.k=a.k
+                                  impliedKey: true
+                                  filter: true
+                                    Hash Left Outer Join Light
+                                      condition: l1.k=a.k
+                                      impliedKey: true
+                                      filter: true
+                                        Hash Full Outer Join Light
+                                          condition: r.k=a.k
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: r
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: l1
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: l2
+                            """);
+
+            // 4. SPLICE JOIN followed by an implied-key LEFT JOIN.
+            assertQuery("select count() from a_ts splice join s_ts left join l1 on l1.x > 1 where l1.k = a_ts.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Left Outer Join Light
+                                  condition: l1.k=a_ts.k
+                                  impliedKey: true
+                                  filter: 1<l1.x
+                                    Splice Join
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a_ts
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: s_ts
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: l1
+                            """);
+        });
+    }
+
+    @Test
+    public void testImpliedKeyOuterJoinVolatileOnPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table a (id int, k int, ts timestamp, d date)");
+            execute("create table b (id int, k int, ts timestamp, d date)");
+            execute("create table c (id int, k int)");
+
+            assertQuery("select count() from a left join b on rnd_boolean() where a.k = b.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Left Outer Join Light
+                                  condition: b.k=a.k
+                                  impliedKey: true
+                                  filter: rnd_boolean()
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: b
+                            """);
+
+            try (SqlCompiler fullFatCompiler = engine.getSqlCompiler()) {
+                fullFatCompiler.setFullFatJoins(true);
+
+                assertQuery("select count() from a left join b on rnd_boolean() where a.k = b.k")
+                        .noLeakCheck()
+                        .withCompiler(fullFatCompiler)
+                        .assertsPlan("""
+                                Count
+                                    Hash Left Outer Join
+                                      condition: b.k=a.k
+                                      impliedKey: true
+                                      filter: rnd_boolean()
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                """);
+
+                assertQuery("select count() from a right join b on b.ts < dateadd('m', -1, systimestamp()) where a.k = b.k")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Count
+                                    Hash Right Outer Join Light
+                                      condition: b.k=a.k
+                                      impliedKey: true
+                                      filter: b.ts<dateadd('m',-1,systimestamp())
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                """);
+
+                assertQuery("select count() from a right join b on b.ts < dateadd('m', -1, systimestamp()) where a.k = b.k")
+                        .noLeakCheck()
+                        .withCompiler(fullFatCompiler)
+                        .assertsPlan("""
+                                Count
+                                    Hash Right Outer Join
+                                      condition: b.k=a.k
+                                      impliedKey: true
+                                      filter: b.ts<dateadd('m',-1,systimestamp())
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                """);
+            }
+
+            assertQuery("select count() from a full join b on b.d < sysdate() where a.k = b.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Full Outer Join Light
+                                  condition: b.k=a.k
+                                  impliedKey: true
+                                  filter: b.d<sysdate()
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: b
+                            """);
+
+            assertQuery("select count() from a left join b on rnd_boolean() join c on a.k = c.k and b.k = c.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Count
+                                Hash Join Light
+                                  condition: c.k=b.k
+                                    Hash Left Outer Join Light
+                                      condition: b.k=a.k
+                                      impliedKey: true
+                                      filter: rnd_boolean()
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: c
+                            """);
+        });
+    }
+
+    @Test
+    public void testLeftJoinWithPostJoinFilter__pr7674() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab ( created timestamp, value int ) timestamp(created)");
+
+            String[] joinTypes = {"LEFT", "RIGHT", "FULL", "LT", "ASOF"};
+            String[] joinFactoryTypes = {"Hash Left Outer Join Light", "Hash Right Outer Join Light", "Hash Full Outer Join Light", "Lt Join Fast", "AsOf Join Fast"};
+
+            for (int i = 0; i < joinTypes.length; i++) {
+                String joinType = joinTypes[i];
+                String factoryType = joinFactoryTypes[i];
+                // The scalar count over a LEFT or RIGHT equi-join takes the fused hash join
+                // GROUP BY, which carries the predicate as an attribute of its own instead of a
+                // Filter node above the join. FULL OUTER and the temporal joins keep both. A RIGHT
+                // join pushes a T2 predicate into T2, its preserved side, which reduces the rows
+                // that its ordinary plan hashes, so it keeps the ordinary plan for one.
+                boolean isFused = i < 2;
+                boolean isSwapped = "RIGHT".equals(joinType);
+                boolean isT2Fused = isFused && !isSwapped;
+
+                assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 " + (i < 3 ? " ON T1.created=T2.created " : "") + "WHERE not T2.value<>T2.value")
+                        .noLeakCheck()
+                        // The filter compiler folds value=value away in T2's scan: fixed-width NULLs
+                        // compare equal, so the predicate holds for every row. The RIGHT join
+                        // still keeps the ordinary plan, since the analysis sees the predicate
+                        // before the compile folds it.
+                        .assertsPlan(isT2Fused
+                                ? fusedCountPlan(false, "postJoinFilter: T2.value=T2.value", false)
+                                : isSwapped
+                                  ? """
+                                Count
+                                    Hash Right Outer Join Light
+                                      condition: T2.created=T1.created
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tab
+                                """
+                                  : "Count\n" + "    Filter filter: T2.value=T2.value\n" + "        " + factoryType + "\n" + (i < 3 ? "          condition: T2.created=T1.created\n" : "") + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + (i < 3 ? "            Hash\n" : "") + (i < 3 ? "    " : "") + "            PageFrame\n" + (i < 3 ? "    " : "") + "                Row forward scan\n" + (i < 3 ? "    " : "") + "                Frame forward scan on: tab\n");
+
+                assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 " + (i < 3 ? " ON T1.created=T2.created " : "") + "WHERE not T2.value=1")
+                        .noLeakCheck()
+                        .assertsPlan(isT2Fused
+                                ? fusedCountPlan(false, "postJoinFilter: T2.value!=1", false)
+                                : isSwapped
+                                  ? """
+                                Count
+                                    Hash Right Outer Join Light
+                                      condition: T2.created=T1.created
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: value!=1
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                """
+                                  : "Count\n" + "    Filter filter: T2.value!=1\n" + "        " + factoryType + "\n" + (i < 3 ? "          condition: T2.created=T1.created\n" : "") + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + (i < 3 ? "            Hash\n" : "") + (i < 3 ? "    " : "") + "            PageFrame\n" + (i < 3 ? "    " : "") + "                Row forward scan\n" + (i < 3 ? "    " : "") + "                Frame forward scan on: tab\n");
+
+                // Push the predicate down to the 'left' table for joins that keep every left
+                // row (LEFT OUTER, LT, ASOF). RIGHT and FULL OUTER NULL-extend the left table,
+                // so the predicate must stay a post-join filter there instead.
+                boolean isLeftNulled = "RIGHT".equals(joinType) || "FULL".equals(joinType);
+                assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 " + (i < 3 ? " ON T1.created=T2.created " : "") + "WHERE not T1.value=1")
+                        .noLeakCheck()
+                        .assertsPlan(isFused
+                                ? fusedCountPlan(isSwapped, isSwapped ? "postJoinFilter: T1.value!=1" : "probeFilter: value!=1", !isSwapped)
+                                : isLeftNulled
+                                  ? "Count\n" + "    Filter filter: T1.value!=1\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n"
+                                  : "Count\n" + "    " + factoryType + "\n" + (i < 3 ? "      condition: T2.created=T1.created\n" : "") + "        Async JIT Filter workers: 1\n" + "          filter: value!=1\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + (i < 3 ? "        Hash\n" : "") + (i < 3 ? "    " : "") + "        PageFrame\n" + (i < 3 ? "    " : "") + "            Row forward scan\n" + (i < 3 ? "    " : "") + "            Frame forward scan on: tab\n");
+            }
+
+            // two joins
+            for (int i = 0; i < 3; i++) {
+                String joinType = joinTypes[i];
+                String factoryType = joinFactoryTypes[i];
+                // RIGHT and FULL OUTER NULL-extend T1, so SqlOptimiser keeps T1.value=1 post-join and
+                // copies it onto T1's scan. Since T1.value=1 rejects NULL T1, codegen downgrades RIGHT
+                // to INNER and FULL to LEFT OUTER and elides the duplicate post-join filter.
+                boolean isLeftNulled = "RIGHT".equals(joinType) || "FULL".equals(joinType);
+                String downgradedFactoryType = "RIGHT".equals(joinType)
+                        ? "Hash Join Light"
+                        : "FULL".equals(joinType)
+                          ? "Hash Left Outer Join Light"
+                          : factoryType;
+                // The three-input queries below keep the ordinary plan; the two parent-model
+                // ones are two-input joins that the fused hash join GROUP BY takes, except for the
+                // RIGHT join's predicate on T2, its preserved side.
+                boolean isFused = i < 2;
+                boolean isSwapped = "RIGHT".equals(joinType);
+                boolean isT2Fused = isFused && !isSwapped;
+
+                assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T1.value=1")
+                        .noLeakCheck()
+                        .assertsPlan("Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + downgradedFactoryType + "\n" + "          condition: T2.created=T1.created\n" + "            Async JIT Filter workers: 1\n" + "              filter: value=1\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n");
+
+                // A RIGHT join preserves T2, so the predicate narrows T2's scan to an interval.
+                assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T2.created=1")
+                        .noLeakCheck()
+                        .assertsPlan(isSwapped
+                                ? "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Interval forward scan on: tab\n" + "                      intervals: [(\"1970-01-01T00:00:00.000001Z\",\"1970-01-01T00:00:00.000001Z\")]\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n"
+                                : "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        Filter filter: 1=T2.created\n" + "            " + factoryType + "\n" + "              condition: T2.created=T1.created\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "                Hash\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n");
+
+                assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T3.value=1")
+                        .noLeakCheck()
+                        .assertsPlan("Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "        Hash\n" + "            Async JIT Filter workers: 1\n" + "              filter: value=1\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n");
+
+                // where clause in parent model
+                assertQuery("SELECT count(1) " + "FROM ( " + "SELECT * " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created ) e " + "WHERE not value1<>value1")
+                        .noLeakCheck()
+                        .assertsPlan(isT2Fused
+                                ? fusedCountPlan(false, "postJoinFilter: T2.value=T2.value", false)
+                                : isSwapped
+                                  ? """
+                                Count
+                                    SelectedRecord
+                                        Hash Right Outer Join Light
+                                          condition: T2.created=T1.created
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tab
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                """
+                                  : "Count\n" + "    SelectedRecord\n" + "        Filter filter: T2.value=T2.value\n" + "            " + factoryType + "\n" + "              condition: T2.created=T1.created\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "                Hash\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n");
+
+                // value is T1 (the master): RIGHT/FULL OUTER NULL-extend it, so the tautological
+                // not value<>value (T1.value=T1.value) stays a post-join filter instead of pushing
+                // into the master sub-query. The count is unchanged; only the plan moves.
+                assertQuery("SELECT count(1) " + "FROM ( " + "SELECT * " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created ) e " + "WHERE not value<>value")
+                        .noLeakCheck()
+                        .assertsPlan(isFused
+                                ? fusedCountPlan(isSwapped, isSwapped ? "postJoinFilter: T1.value=T1.value" : null, false)
+                                : isLeftNulled
+                                  ? "Count\n" + "    SelectedRecord\n" + "        Filter filter: T1.value=T1.value\n" + "            " + factoryType + "\n" + "              condition: T2.created=T1.created\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "                Hash\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n"
+                                  : "Count\n" + "    SelectedRecord\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n");
+            }
+        });
+    }
+
+    @Test
+    public void testLimitedParallelFilterPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table t (x long, v int, vc varchar, ts timestamp) timestamp(ts) partition by hour");
+            execute("create table s (x long, y long)");
+            execute("create table q (y long, ts timestamp) timestamp(ts) partition by hour");
+            final int callerJitMode = sqlExecutionContext.getJitMode();
+            try {
+                // 1-arg positive LIMIT pushed into Async JIT Filter (forward and DESC)
+                assertQuery("select * from t where v = 0 limit 100")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Async JIT Filter workers: 1
+                                  limit: 100
+                                  filter: v=0
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                                """);
+
+                assertQuery("select * from t where v = 0 order by ts desc limit 100")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Async JIT Filter workers: 1
+                                  limit: 100
+                                  filter: v=0
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: t
+                                """);
+
+                // 2-arg LIMIT above Async JIT Filter
+                assertQuery("select * from t where v = 0 limit 0, 10")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit left: 0 right: 10 skip-rows-max: 0 take-rows-max: 10
+                                    Async JIT Filter workers: 1
+                                      filter: v=0
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                """);
+
+                // Unknown-row-count INNER JOIN above Async JIT Filter with LIMIT
+                assertQuery("select a.x, b.y from t a join s b on a.x = b.x where a.v = 0 limit 10")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: 10 skip-rows-max: 0 take-rows-max: 10
+                                    SelectedRecord
+                                        Hash Join Light
+                                          condition: b.x=a.x
+                                            Async JIT Filter workers: 1
+                                              filter: v=0
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: s
+                                """);
+
+                // HORIZON JOIN projection with LIMIT
+                assertQuery("select a.x, h.offset, b.y from t a horizon join q b list (0s) as h where a.v = 0 limit 10")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: 10 skip-rows-max: 0 take-rows-max: 10
+                                    VirtualRecord
+                                      functions: [a.x,h.offset,b.y]
+                                        Async JIT Horizon Join Projection workers: 1 offsets: 1
+                                          filter: v=0
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: q
+                                """);
+
+                // Non-JIT Java Async Filter equivalents (forward, DESC, 2-arg LIMIT, and INNER JOIN)
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                assertQuery("select * from t where vc = 'hit' limit 100")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Async Filter workers: 1
+                                  limit: 100
+                                  filter: vc='hit'
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                                """);
+
+                assertQuery("select * from t where vc = 'hit' order by ts desc limit 100")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Async Filter workers: 1
+                                  limit: 100
+                                  filter: vc='hit'
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: t
+                                """);
+
+                assertQuery("select * from t where vc = 'hit' limit 0, 10")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit left: 0 right: 10 skip-rows-max: 0 take-rows-max: 10
+                                    Async Filter workers: 1
+                                      filter: vc='hit'
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                """);
+
+                assertQuery("select a.x, b.y from t a join s b on a.x = b.x where a.vc = 'hit' limit 10")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: 10 skip-rows-max: 0 take-rows-max: 10
+                                    SelectedRecord
+                                        Hash Join Light
+                                          condition: b.x=a.x
+                                            Async Filter workers: 1
+                                              filter: vc='hit'
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: s
+                                """);
+            } finally {
+                sqlExecutionContext.setJitMode(callerJitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testNonEquiOuterAndFilteredInnerJoinPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r1 (k INT, x INT)");
+            execute("CREATE TABLE l1 (k INT, x INT)");
+            execute("CREATE TABLE r2 (k INT, x INT)");
+            execute("CREATE TABLE m (k INT, x INT)");
+            execute("CREATE TABLE q (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a VALUES (1, 10, '2024-01-01T00:00:02.000000Z'), (2, 20, '2024-01-01T00:00:04.000000Z')");
+            execute("INSERT INTO r1 VALUES (1, 5), (2, 25)");
+            execute("INSERT INTO l1 VALUES (1, 1), (2, 100)");
+            execute("INSERT INTO r2 VALUES (1, 2), (2, 30)");
+            execute("INSERT INTO m VALUES (1, 10), (2, 20), (3, -5)");
+            execute("INSERT INTO q VALUES (1, 7, '2024-01-01T00:00:01.000000Z'), (2, 9, '2024-01-01T00:00:03.000000Z')");
+
+            // 1. Non-equi RIGHT JOIN chain followed by keyed filtered INNER JOIN (a_j.x > 0):
+            //    OuterJoinOrderingEdges keeps both non-equi boundaries ahead of the Hash Join Light.
+            assertQuery("SELECT a.k ak, r1.k r1k, r2.k r2k, m.k mk FROM a RIGHT JOIN r1 ON r1.x > a.x RIGHT JOIN r2 ON r2.x > r1.x JOIN m ON m.k = r2.k AND m.x > 0 ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [ak, r1k, r2k, mk]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: m.k=r2.k
+                                        Nested Loop Right Join
+                                          filter: r1.x<r2.x
+                                            Nested Loop Right Join
+                                              filter: a.x<r1.x
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: r1
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: r2
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: 0<x
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: m
+                            """)
+                    .returns("""
+                            ak\tr1k\tr2k\tmk
+                            null\tnull\t1\t1
+                            null\t1\t2\t2
+                            1\t2\t2\t2
+                            2\t2\t2\t2
+                            """);
+
+            // 2. Non-equi FULL JOIN followed by keyless filtered INNER JOIN (homogenized to JOIN_CROSS without dependents):
+            //    in-force consumer edge keeps the Cross Join strictly after the Nested Loop Full Join.
+            assertQuery("SELECT a.k ak, r1.k r1k, m.k mk FROM a FULL JOIN r1 ON r1.x > a.x JOIN m ON m.x > 15 ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [ak, r1k, mk]
+                                SelectedRecord
+                                    Cross Join
+                                        Nested Loop Full Join
+                                          filter: a.x<r1.x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: r1
+                                        Async JIT Filter workers: 1
+                                          filter: 15<x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: m
+                            """)
+                    .returns("""
+                            ak\tr1k\tmk
+                            null\t1\t2
+                            1\t2\t2
+                            2\t2\t2
+                            """);
+
+            // 3. Intervening LEFT JOIN between two non-equi RIGHT JOINs with a later INNER JOIN filtering the LEFT JOIN
+            //    (sourceIndex < originIndex with boundary in [sourceIndex, originIndex)).
+            assertQuery("SELECT a.k ak, r1.k r1k, l1.k l1k, r2.k r2k, m.k mk FROM a RIGHT JOIN r1 ON r1.x > a.x LEFT JOIN l1 ON l1.k = r1.k RIGHT JOIN r2 ON r2.x > l1.x JOIN m ON m.k = r2.k AND l1.x > 0 ORDER BY 1, 2, 3, 4, 5")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [ak, r1k, l1k, r2k, mk]
+                                SelectedRecord
+                                    Filter filter: 0<l1.x
+                                        Hash Join Light
+                                          condition: m.k=r2.k
+                                            Nested Loop Right Join
+                                              filter: l1.x<r2.x
+                                                Hash Left Outer Join Light
+                                                  condition: l1.k=r1.k
+                                                    Nested Loop Right Join
+                                                      filter: a.x<r1.x
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: a
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: r1
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: l1
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: r2
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: m
+                            """)
+                    .returns("""
+                            ak\tr1k\tl1k\tr2k\tmk
+                            null\t1\t1\t1\t1
+                            null\t1\t1\t2\t2
+                            """);
+
+            // 4. ASOF JOIN prioritised ahead of non-equi RIGHT JOIN with a later filtered INNER JOIN reading the ASOF JOIN.
+            assertQuery("SELECT a.k ak, r1.k r1k, q.v qv, m.k mk FROM a RIGHT JOIN r1 ON r1.x > a.x ASOF JOIN q ON (q.k = a.k) JOIN m ON m.k = r1.k AND q.v > 0 ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [ak, r1k, qv, mk]
+                                SelectedRecord
+                                    Filter filter: 0<q.v
+                                        Hash Join Light
+                                          condition: m.k=r1.k
+                                            Nested Loop Right Join
+                                              filter: a.x<r1.x
+                                                AsOf Join Fast
+                                                  condition: q.k=a.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: q
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: r1
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: m
+                            """)
+                    .returns("""
+                            ak\tr1k\tqv\tmk
+                            1\t2\t7\t2
+                            2\t2\t9\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testOuterJoinNullableBindFilterThroughView__pr7674() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT)");
+            execute("CREATE TABLE b (id INT)");
+            execute("CREATE TABLE c (id INT)");
+            execute("CREATE TABLE d (x INT, k INT)");
+            execute("CREATE TABLE e (y INT)");
+            execute("CREATE TABLE f (k INT)");
+            execute("CREATE TABLE g (k INT)");
+            execute("INSERT INTO b VALUES (5)");
+            execute("INSERT INTO d VALUES (10, 1)");
+            execute("INSERT INTO e VALUES (5), (100)");
+            execute("INSERT INTO f VALUES (1)");
+            execute("INSERT INTO g VALUES (1)");
+            bindVariableService.clear();
+            bindVariableService.setInt("id", Numbers.INT_NULL);
+            bindVariableService.setInt("v", Numbers.INT_NULL);
+
+            final ObjList<String> joins = new ObjList<>(4);
+            joins.add("RIGHT OUTER JOIN");
+            joins.add("FULL OUTER JOIN");
+            for (int i = 0; i < joins.size(); i++) {
+                final String join = joins.getQuick(i);
+                assertQuery("SELECT * FROM (SELECT a.id AS k, b.id AS bid FROM a " + join
+                        + " b ON b.id = a.id) WHERE k = :id::INT")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("k\tbid\nnull\t5\n");
+
+                assertQuery("SELECT * FROM (SELECT a.id AS k, c.id AS cid, b.id AS bid FROM a"
+                        + " JOIN c ON c.id = a.id " + join + " b ON b.id = a.id) WHERE k = :id::INT")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("k\tcid\tbid\nnull\tnull\t5\n");
+
+                // the non-equi outer join runs at its SQL position, so the inner joins drop the b row
+                // it NULL-extends: c.k = NULL matches no f row. Master ran the inner joins first and
+                // returned that row as (null,100,null,null), which the NULL bind value kept.
+                assertQuery("""
+                        SELECT *
+                        FROM (
+                            SELECT a.x, b.y, c.k AS ck, d.k AS dk
+                            FROM d a
+                            %s e b ON a.x > b.y
+                            JOIN f c ON c.k = a.k
+                            JOIN g d ON d.k = c.k
+                        )
+                        WHERE ck = :v::INT
+                        ORDER BY y
+                        """.formatted(join))
+                        .noLeakCheck()
+                        // the INNER joins on c and d consume the outer join's output, so they drop its
+                        // NULL-master row for b.y = 100, and the matched row's ck = 1 fails ck = NULL
+                        .returns("x\ty\tck\tdk\n");
+            }
+
+            execute("INSERT INTO a VALUES (5)");
+            bindVariableService.setInt("id", 5);
+            joins.add("JOIN");
+            joins.add("LEFT OUTER JOIN");
+            for (int i = 0; i < joins.size(); i++) {
+                final String join = joins.getQuick(i);
+                assertQuery("SELECT * FROM (SELECT a.id AS k, b.id AS bid FROM a " + join
+                        + " b ON b.id = a.id) WHERE k = :id::INT")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("k\tbid\n5\t5\n");
+            }
+
+            for (int i = 0; i < 2; i++) {
+                final String join = joins.getQuick(i);
+                assertQuery("SELECT * FROM (SELECT a.id AS k, b.id AS bid FROM a " + join
+                        + " b ON b.id = a.id) WHERE k = 5")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Hash\n            Async JIT Filter workers: 1\n              filter: id=5")
+                        .returns("k\tbid\n5\t5\n");
+            }
+        });
+    }
+
+    @Test
+    public void testTimeSeriesJoinAfterKeyMoveFiltersMixedTimestampKeyPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes (bid DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE accts (k INT, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE routes (s SYMBOL, v VARCHAR, k INT, t TIMESTAMP, tn TIMESTAMP_NS, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE books (s SYMBOL, t TIMESTAMP, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE desks (s SYMBOL, t TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+
+            final String sameTwoTablesQuery = """
+                    SELECT a0.k, a0.ts, a1.t, a2.t, q.bid
+                    FROM trades a0
+                    CROSS JOIN books a1
+                    JOIN desks a2 ON a2.t = a1.t
+                    JOIN routes a3 ON a3.l = a1.l AND a3.tn = a2.t AND a3.t = a1.t
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    ASOF JOIN quotes q
+                    """;
+
+            // Same-two-tables cascading conflict (light join): emits __timestamp_key_eq filter
+            assertQuery(sameTwoTablesQuery)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                AsOf Join Fast
+                                    Hash Join Light
+                                      condition: a2.t=a3.tn
+                                        Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                            Hash Join Light
+                                              condition: a1.t=a3.t and a1.l=a3.l
+                                                Hash Join Light
+                                                  condition: a3.s=a4.s
+                                                  symbolKeyJoin: true
+                                                    Hash Join Light
+                                                      condition: a4.k=a0.k
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
+                                                        Hash
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: accts
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: routes
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: books
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: desks
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: quotes
+                            """);
+
+            // Same-two-tables cascading conflict (full-fat join): emits __timestamp_key_eq filter
+            try (SqlCompiler fullFatCompiler = engine.getSqlCompiler()) {
+                fullFatCompiler.setFullFatJoins(true);
+                assertQuery(sameTwoTablesQuery)
+                        .noLeakCheck()
+                        .withCompiler(fullFatCompiler)
+                        .assertsPlan("""
+                                SelectedRecord
+                                    AsOf Join
+                                      condition:\s
+                                        Hash Join
+                                          condition: a2.t=a3.tn
+                                            Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                                Hash Join
+                                                  condition: a1.t=a3.t and a1.l=a3.l
+                                                    Hash Join
+                                                      condition: a3.s=a4.s
+                                                      symbolKeyJoin: true
+                                                        Hash Join
+                                                          condition: a4.k=a0.k
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: trades
+                                                            Hash
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: accts
+                                                        Hash
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: routes
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: books
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: desks
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: quotes
+                                """);
+            }
+
+            // 5-table comma-join: emits __timestamp_key_eq filter
+            assertQuery("""
+                    SELECT a0.k, a0.ts, a1.t, a2.t, q.bid
+                    FROM trades a0, books a1, desks a2, routes a3 ASOF JOIN quotes q
+                    WHERE a2.t = a1.t AND a3.tn = a2.t AND a3.t = a1.t AND a3.k = a0.k
+                    """)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                AsOf Join Fast
+                                    Hash Join Light
+                                      condition: a2.t=a3.tn
+                                        Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                            Hash Join Light
+                                              condition: a1.t=a3.t
+                                                Hash Join Light
+                                                  condition: a3.k=a0.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: routes
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: books
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: desks
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: quotes
+                            """);
+
+            // Unresolved subquery column type: isJoinKeyEquality dispatches to __timestamp_key_eq
+            assertQuery("""
+                    SELECT a0.k, a0.ts, a1.t, a2.t, q.bid
+                    FROM trades a0
+                    CROSS JOIN (SELECT dateadd('s', 0, t) t, l, ts FROM books) a1
+                    JOIN desks a2 ON a2.t = a1.t
+                    JOIN routes a3 ON a3.l = a1.l AND a3.tn = a2.t AND a3.t = a1.t
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    ASOF JOIN quotes q
+                    """)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                AsOf Join Fast
+                                    Hash Join Light
+                                      condition: a2.t=a3.tn
+                                        Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                            Hash Join Light
+                                              condition: a1.t=a3.t and a1.l=a3.l
+                                                Hash Join Light
+                                                  condition: a3.s=a4.s
+                                                  symbolKeyJoin: true
+                                                    Hash Join Light
+                                                      condition: a4.k=a0.k
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
+                                                        Hash
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: accts
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: routes
+                                                Hash
+                                                    VirtualRecord
+                                                      functions: [dateadd('s',0,t),l]
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: books
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: desks
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: quotes
+                            """);
+
+            // Shared-partner conflict: moveSlaveConditionsIntoHashJoin pushes __timestamp_key_eq into HashJoinLight
+            assertQuery("""
+                    SELECT a0.k, a0.ts, a1.t, a1.tn, q.bid
+                    FROM trades a0
+                    CROSS JOIN routes a1
+                    JOIN desks a2 ON a2.t = a1.tn
+                    JOIN books a3 ON a3.l = a1.l AND a3.t = a2.t AND a3.T = a1.t
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    ASOF JOIN quotes q
+                    """)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                AsOf Join Fast
+                                    Hash Join Light
+                                      condition: a2.t=a3.t
+                                        Hash Join Light
+                                          condition: a1.t=a3.T and a1.l=a3.l
+                                          filter: __timestamp_key_eq(a1.tn,a1.t)
+                                            Hash Join Light
+                                              condition: a3.s=a4.s
+                                              symbolKeyJoin: true
+                                                Hash Join Light
+                                                  condition: a4.k=a0.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: accts
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: books
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: routes
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: desks
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: quotes
+                            """);
+
+            // Non-timestamp conflict control (SYMBOL/VARCHAR): keeps plain `=` filter
+            assertQuery("""
+                    SELECT a0.k, a0.ts, a1.s, a2.s, q.bid
+                    FROM trades a0
+                    CROSS JOIN books a1
+                    JOIN desks a2 ON a2.s = a1.s
+                    JOIN routes a3 ON a3.l = a1.l AND a3.v = a2.s AND a3.s = a1.s
+                    JOIN accts a4 ON a4.s = a3.s AND a4.k = a0.k
+                    ASOF JOIN quotes q
+                    """)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                AsOf Join Fast
+                                    Hash Join Light
+                                      condition: a2.s=a3.v
+                                        Filter filter: a1.s=a3.v
+                                            Hash Join Light
+                                              condition: a1.s=a3.s and a1.l=a3.l
+                                              symbolKeyJoin: true
+                                                Hash Join Light
+                                                  condition: a3.s=a4.s
+                                                  symbolKeyJoin: true
+                                                    Hash Join Light
+                                                      condition: a4.k=a0.k
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
+                                                        Hash
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: accts
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: routes
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: books
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: desks
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: quotes
+                            """);
+        });
+    }
+
+    @Test
+    public void testTailWindowNegativeLimitJoinPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE w (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE q (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, 10, 5, '2024-01-05T01:00:00.000000Z'),
+                    (2, 11, 0, '2024-01-05T02:00:00.000000Z'),
+                    (3, 10, 8, '2024-01-06T01:00:00.000000Z'),
+                    (4, 12, 9, '2024-01-06T02:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO w VALUES
+                    (10, '2024-01-01T00:00:00.000000Z'),
+                    (12, '2024-01-01T00:00:01.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO q VALUES
+                    (0, '2024-01-01T00:00:00.000000Z'),
+                    (5, '2024-01-05T01:30:00.000000Z'),
+                    (6, '2024-01-06T00:30:00.000000Z')
+                    """);
+
+            // Unfiltered INNER JOIN at the maxNegativeLimit boundary (-10_000 vs -10_001) and positive LIMIT.
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_000")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                              tail-window: true
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: w.k=t.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: w
+                            """);
+
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_001")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: w.k=t.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: w
+                            """);
+
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT 5")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: 5 skip-rows-max: 0 take-rows-max: 5
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: w.k=t.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: w
+                            """);
+
+            // Negative range LIMIT -lo, -hi at the maxNegativeLimit boundary.
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_000, -2")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit left: -10000 right: -2 skip-rows: baseRows-10000 take-rows-max: 9998
+                              tail-window: true
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: w.k=t.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: w
+                            """);
+
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_001, -2")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit left: -10001 right: -2 skip-rows: baseRows-10001 take-rows-max: 9999
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: w.k=t.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: w
+                            """);
+
+            // ASOF JOIN + post-join WHERE at -10_000 vs -10_001.
+            assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                              tail-window: true
+                                SelectedRecord
+                                    Filter filter: 0<q.v
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: q
+                            """);
+
+            assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_001")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                SelectedRecord
+                                    Filter filter: 0<q.v
+                                        AsOf Join Fast
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: q
+                            """);
+
+            // Filtered INNER JOIN across Java and JIT async filter modes.
+            final int callerJitMode = sqlExecutionContext.getJitMode();
+            final int[] jitModes = JitUtil.isJitSupported()
+                    ? new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}
+                    : new int[]{SqlJitMode.JIT_MODE_DISABLED};
+            try {
+                for (int jitMode : jitModes) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    final String filterNode = jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter";
+                    assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -10_000")
+                            .noLeakCheck()
+                            .assertsPlan(String.format("""
+                                    Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                                      tail-window: true
+                                        SelectedRecord
+                                            Hash Join Light
+                                              condition: w.k=t.k
+                                                %s workers: 1
+                                                  filter: 1<x
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: w
+                                    """, filterNode));
+
+                    assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -10_001")
+                            .noLeakCheck()
+                            .assertsPlan(String.format("""
+                                    Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                        SelectedRecord
+                                            Hash Join Light
+                                              condition: w.k=t.k
+                                                %s workers: 1
+                                                  filter: 1<x
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: w
+                                    """, filterNode));
+                }
+
+                // Bind-variable LIMIT :n toggles tail-window: true dynamically at the maxNegativeLimit boundary.
+                final String bindSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT :n";
+                bindVariableService.clear();
+                bindVariableService.setLong("n", -10_000);
+                assertQuery(bindSql)
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: :n::long[-10000] skip-rows: baseRows-10000 take-rows-max: 10000
+                                  tail-window: true
+                                    SelectedRecord
+                                        Filter filter: 0<q.v
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: q
+                                """);
+
+                bindVariableService.setLong("n", -10_001);
+                assertQuery(bindSql)
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: :n::long[-10001] skip-rows: baseRows-10001 take-rows-max: 10001
+                                    SelectedRecord
+                                        Filter filter: 0<q.v
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: q
+                                """);
+
+                bindVariableService.setLong("n", 3);
+                assertQuery(bindSql)
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: :n::long[3] skip-rows-max: 0 take-rows-max: 3
+                                    SelectedRecord
+                                        Filter filter: 0<q.v
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: q
+                                """);
+                bindVariableService.clear();
+
+                // RIGHT JOIN is excluded from tail-windowing.
+                assertQuery("SELECT t.id, w.k FROM t RIGHT JOIN w ON t.k = w.k LIMIT -10")
+                        .noLeakCheck()
+                        .assertsPlan("""
+                                Limit value: -10 skip-rows: baseRows-10 take-rows-max: 10
+                                    SelectedRecord
+                                        Hash Right Outer Join Light
+                                          condition: w.k=t.k
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: w
+                                """);
+
+                // Tight per-query memory limit (200 KiB < 240_016 B at LIMIT -10_000) preserves tail-window: true.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 200 * 1024L);
+                assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .withPlan("""
+                                Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                                  tail-window: true
+                                    SelectedRecord
+                                        Filter filter: 0<q.v
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: q
+                                """)
+                        .returns("""
+                                id\tv
+                                2\t5
+                                3\t6
+                                4\t6
+                                """);
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(callerJitMode);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+            }
+        });
+    }
 }

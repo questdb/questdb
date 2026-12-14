@@ -364,8 +364,7 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
                 assertCursorTwoPass(expected, cursor, factory.getMetadata());
                 live = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
             }
-            long closed = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
-            Assert.assertEquals("JSON output backing released", 2L * JSON_BUFFER_SIZE * jsonFunctions, live - closed);
+            assertJsonOutputReleased(live, jsonFunctions);
             assertLifecycleClosed(baseline);
             Assert.assertEquals(0, tracker.getUsed());
         }
@@ -385,7 +384,7 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
 
     private static void assertLifecycleClosed(long baseline) {
         long retained = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - baseline;
-        // JSON keeps its small parser/input/path state, not its max-size output backing.
+        // Cursor-scoped JSON buffers (including the max-size output backing) are deflated on cursor close.
         Assert.assertTrue("cursor-scoped JSON buffers retained=" + retained, retained >= 0 && retained < 65_536);
         Assert.assertEquals("busy readers after cursor close", 0, engine.getBusyReaderCount());
     }
@@ -428,8 +427,8 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
                         + (isSorted ? "id" : "ts") + ") keep FROM lifecycle";
                 maxRetained = Math.max(maxRetained, assertLifecycleQuery(query, isLight, LIFECYCLE_EXPECTED, 5, 1));
             }
-            // JSON retains its small path/input/parser state until factory disposal, but not
-            // the two max-size output buffers. Check while factories survive each cursor close.
+            // Cursor-scoped JSON buffers (including the two max-size output buffers) are
+            // released on cursor close while factories survive for reuse.
             Assert.assertTrue("cursor-scoped JSON buffers retained=" + maxRetained, maxRetained < 65_536);
         });
     }
@@ -926,5 +925,122 @@ public class SdtWindowFunctionTest extends AbstractCairoTest {
                                 "1970-01-01T00:00:00.000002Z\t1000.0\tfalse\n" +
                                 "1970-01-01T00:00:00.000003Z\t1.0E20\ttrue\n"
                 );
+    }
+
+    @Test
+    public void testPartitionExpressionCancellationThenReuse__pr7674() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, JSON_BUFFER_SIZE);
+            execute("CREATE TABLE lifecycle (id INT, j VARCHAR, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO lifecycle SELECT x::int, '{\"k\":\"12345\"}', x::double, x::timestamp FROM long_sequence(5)");
+            for (boolean isLight : new boolean[]{true, false}) {
+                setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, Boolean.toString(isLight));
+                for (boolean isSorted : new boolean[]{false, true}) {
+                    String query = "SELECT id, sdt(ts, val, 0.1) OVER (PARTITION BY length(json_extract(j, '$.k')) ORDER BY "
+                            + (isSorted ? "id" : "ts") + ") keep FROM lifecycle";
+                    long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                    try (RecordCursorFactory factory = select(query)) {
+                        assertLifecycleFactory(factory, isLight);
+                        MemoryTracker tracker;
+                        long live;
+                        // No hasNext: init alone allocates the JSON path pointer sink. Double close must be safe.
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            tracker = sqlExecutionContext.getMemoryTracker();
+                            live = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                            cursor.close();
+                            assertJsonOutputReleased(live, 1);
+                            assertLifecycleClosed(baseline);
+                            cursor.close();
+                        }
+                        Assert.assertEquals(0, tracker.getUsed());
+                        assertLifecycleClosed(baseline);
+                        SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
+                        AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                        try {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                tracker = sqlExecutionContext.getMemoryTracker();
+                                live = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                                breaker.cancel();
+                                try {
+                                    cursor.hasNext();
+                                    Assert.fail("expected cancellation after partition expression init");
+                                } catch (CairoException e) {
+                                    Assert.assertTrue(e.isCancellation());
+                                }
+                            }
+                            assertJsonOutputReleased(live, 1);
+                            assertLifecycleClosed(baseline);
+                            Assert.assertEquals(0, tracker.getUsed());
+                        } finally {
+                            breaker.reset();
+                            ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
+                        }
+                        assertLifecycleResult(factory, LIFECYCLE_EXPECTED, 5, baseline, 1);
+                    }
+                    Assert.assertEquals(baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPartitionExpressionEvaluationFailureThenReuse__pr7674() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, JSON_BUFFER_SIZE);
+            execute("CREATE TABLE lifecycle (id INT, j VARCHAR, val DOUBLE, ats STRING, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO lifecycle SELECT x::int, '{\"k\":\"12345\"}', 0.0, '1970-01-01T00:00:00.000000001Z', x::timestamp FROM long_sequence(5)");
+            for (boolean isLight : new boolean[]{true, false}) {
+                setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, Boolean.toString(isLight));
+                for (boolean isSorted : new boolean[]{false, true}) {
+                    bindVariableService.setBoolean(0, false);
+                    String query = "SELECT id, sdt(CASE WHEN $1 THEN 'not-a-timestamp' ELSE ats END, val, 0.1) OVER (PARTITION BY length(json_extract(j, '$.k')) ORDER BY "
+                            + (isSorted ? "id" : "ts") + ") keep FROM lifecycle";
+                    long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                    try (RecordCursorFactory factory = select(query)) {
+                        assertLifecycleFactory(factory, isLight);
+                        // Constant valid timestamps make each row a timestamp boundary.
+                        String expected = "id\tkeep\n1\ttrue\n2\ttrue\n3\ttrue\n4\ttrue\n5\ttrue\n";
+                        assertLifecycleResult(factory, expected, 5, baseline, 1);
+                        bindVariableService.setBoolean(0, true);
+                        MemoryTracker tracker;
+                        long live;
+                        try {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                tracker = sqlExecutionContext.getMemoryTracker();
+                                live = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                                try {
+                                    cursor.hasNext();
+                                    Assert.fail("expected implicit STRING timestamp conversion failure in pass1");
+                                } catch (ImplicitCastException e) {
+                                    Assert.assertEquals("inconvertible value: `not-a-timestamp` [STRING -> TIMESTAMP_NS]", e.getFlyweightMessage().toString());
+                                    boolean hasSdtPass1 = false;
+                                    for (StackTraceElement frame : e.getStackTrace()) {
+                                        hasSdtPass1 |= frame.getClassName().endsWith("SdtWindowFunctionFactory$SdtOverPartitionFunction") && frame.getMethodName().equals("pass1");
+                                    }
+                                    // SDT pass1 evaluates the partition key before calling the timestamp getter.
+                                    Assert.assertTrue("error must follow SDT partition-key evaluation", hasSdtPass1);
+                                }
+                            }
+                            assertJsonOutputReleased(live, 1);
+                            assertLifecycleClosed(baseline);
+                            Assert.assertEquals(0, tracker.getUsed());
+                        } finally {
+                            bindVariableService.setBoolean(0, false);
+                        }
+                        assertLifecycleResult(factory, expected, 5, baseline, 1);
+                    }
+                    Assert.assertEquals(baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK));
+                }
+            }
+        });
+    }
+
+    private static void assertJsonOutputReleased(long live, int jsonFunctions) {
+        long released = live - Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+        // Each json_extract() allocates at least its 32-byte JSON pointer sink on init(), plus any
+        // lazily grown output sink during evaluation; cursorClosed() must release all of them.
+        long expectedMin = 32L * jsonFunctions;
+        Assert.assertTrue("JSON cursor-scoped sinks released=" + released + ", expected>=" + expectedMin, released >= expectedMin);
     }
 }

@@ -37,6 +37,17 @@ import org.junit.Test;
 
 import java.util.Arrays;
 import java.util.List;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.model.ExecutionModel;
+import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.QueryColumn;
+import java.util.ArrayDeque;
+import static org.junit.Assert.*;
 
 public class SqlOptimiserTest extends AbstractSqlParserTest {
     private static final String orderByAdviceDdl = """
@@ -10109,5 +10120,421 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "198.162.0.11\t198.162.0.10\t198.162.0.9\t198.162.0.8\t1\n" +
                             "198.162.0.12\t198.162.0.11\t198.162.0.10\t198.162.0.9\t1\n");
         });
+    }
+
+    @Test
+    public void testOrderByAdviceWithMultipleJoinsAndFilters__pr7674() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE 'WorkflowEvent' (
+                      CreateDate timestamp,
+                      Id uuid,
+                      TenantId int,
+                      UserId int,
+                      EventTypeId int
+                    ) timestamp (CreateDate) partition by hour wal;""");
+
+            execute("""
+                    CREATE TABLE 'WorkflowEventAction' (
+                      CreateDate TIMESTAMP,
+                      WorkflowEventId UUID,
+                      ActionTypeId INT,
+                      Message STRING
+                    ) timestamp (CreateDate) PARTITION BY HOUR WAL;""");
+
+            execute("insert into WorkflowEventAction (CreateDate, WorkflowEventId, ActionTypeId, Message) values" +
+                    " ('2016-01-01T00:00:00Z', to_uuid(1, 1), 13, '2')");
+            execute("insert into WorkflowEvent (CreateDate, Id, TenantId, UserId, EventTypeId) values ('2016-01-01T00:00:00Z', to_uuid(1, 1), 24024, 19, 1)");
+            drainWalQueue();
+
+            assertQuery("""
+                    SELECT  1
+                    FROM    WorkflowEvent el
+                    
+                    LEFT JOIN WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    LEFT JOIN    WorkflowEventAction ep
+                      on    el.CreateDate = ep.CreateDate
+                      and   el.Id = ep.WorkflowEventId
+                      and   ep.ActionTypeId = 8
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
+                      and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            VirtualRecord
+                              functions: [1]
+                                Hash Left Outer Join Light
+                                  condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
+                                  filter: ep.ActionTypeId=8
+                                    Hash Left Outer Join Light
+                                      condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
+                                      filter: (ep0.ActionTypeId=13 and ep0.Message='2')
+                                        Async JIT Filter workers: 1
+                                          filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: WorkflowEvent
+                                                  intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: WorkflowEventAction
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: WorkflowEventAction
+                            """);
+
+            assertQuery("""
+                    SELECT  1
+                    FROM    WorkflowEvent el
+                    
+                    Right JOIN WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    Right JOIN    WorkflowEventAction ep
+                      on    el.CreateDate = ep.CreateDate
+                      and   el.Id = ep.WorkflowEventId
+                      and   ep.ActionTypeId = 8
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
+                      and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            VirtualRecord
+                              functions: [1]
+                                Filter filter: ep.ActionTypeId=8
+                                    Hash Join Light
+                                      condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
+                                        Filter filter: (ep0.ActionTypeId=13 and ep0.Message='2')
+                                            Hash Join Light
+                                              condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
+                                                Async JIT Filter workers: 1
+                                                  filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Interval forward scan on: WorkflowEvent
+                                                          intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: WorkflowEventAction
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: WorkflowEventAction
+                            """);
+
+            assertQuery("""
+                    SELECT  1
+                    FROM    WorkflowEvent el
+                    
+                    FULL JOIN WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    FULL JOIN    WorkflowEventAction ep
+                      on    el.CreateDate = ep.CreateDate
+                      and   el.Id = ep.WorkflowEventId
+                      and   ep.ActionTypeId = 8
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
+                      and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            VirtualRecord
+                              functions: [1]
+                                Hash Left Outer Join Light
+                                  condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
+                                  filter: ep.ActionTypeId=8
+                                    Hash Left Outer Join Light
+                                      condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
+                                      filter: (ep0.ActionTypeId=13 and ep0.Message='2')
+                                        Async JIT Filter workers: 1
+                                          filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: WorkflowEvent
+                                                  intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: WorkflowEventAction
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: WorkflowEventAction
+                            """);
+
+            assertQuery("select-virtual 1 1 from (select [Id, CreateDate, UserId, TenantId, EventTypeId] from WorkflowEvent el timestamp (CreateDate) join (select [WorkflowEventId, CreateDate, ActionTypeId, Message] from WorkflowEventAction ep0 timestamp (CreateDate) where ActionTypeId = 13 and Message = '2') ep0 on ep0.WorkflowEventId = el.Id and ep0.CreateDate = el.CreateDate join (select [WorkflowEventId, CreateDate, ActionTypeId] from WorkflowEventAction ep timestamp (CreateDate) where ActionTypeId = 8) ep on ep.WorkflowEventId = el.Id and ep.CreateDate = el.CreateDate where UserId = 19 and TenantId = 24024 and EventTypeId = 1 and CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU') and CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')) el", """
+                    SELECT  1
+                    FROM    WorkflowEvent el
+                    
+                    JOIN    WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    join    WorkflowEventAction ep
+                      on    el.CreateDate = ep.CreateDate
+                      and   el.Id = ep.WorkflowEventId
+                      and   ep.ActionTypeId = 8
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
+                      and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""");
+
+            assertQuery("""
+                    SELECT  1
+                    FROM    WorkflowEvent el
+                    
+                    JOIN    WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    JOIN    WorkflowEventAction ep
+                      on    el.CreateDate = ep.CreateDate
+                      and   el.Id = ep.WorkflowEventId
+                      and   ep.ActionTypeId = 8
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')\s
+                      and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("1\n");
+
+
+            assertQuery("""
+                    SELECT  *
+                    FROM    WorkflowEvent el
+                    
+                    LEFT JOIN WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    LEFT JOIN WorkflowEventAction ep
+                      on    el.CreateDate = ep.CreateDate
+                      and   el.Id = ep.WorkflowEventId
+                      and   ep.ActionTypeId = 8
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= '2016-01-01T00:00:00Z'
+                      and   el.CreateDate <= '2016-01-01T10:00:00Z'""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("CreateDate")
+                    // LEFT preserves the master, so the master-only WHERE pushes into the el scan
+                    // and the timestamp bounds prune it to an interval scan.
+                    .withPlanContaining("Interval forward scan on: WorkflowEvent")
+                    .returns("""
+                            CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage\tCreateDate2\tWorkflowEventId1\tActionTypeId1\tMessage1
+                            2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2\t\t\tnull\t
+                            """);
+
+            assertQuery("""
+                    SELECT  *
+                    FROM    WorkflowEvent el
+                    
+                    RIGHT JOIN WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= '2016-01-01T00:00:00Z'
+                      and   el.CreateDate <= '2016-01-01T10:00:00Z'""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    // RIGHT nulls the master, and its WHERE conjuncts reject the NULL row of el, so
+                    // copies filter the scan of el (pruning to an interval) while codegen downgrades
+                    // the physical join to Hash Join Light and elides the duplicate post-join el filter.
+                    .withPlanContaining("Hash Join Light", "Interval forward scan on: WorkflowEvent\n")
+                    .withPlanNotContaining("el.UserId")
+                    .returns("""
+                            CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage
+                            2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2
+                            """);
+
+            // FULL nulls the master the same way RIGHT does: its copies prune the scan of el to
+            // an interval, and codegen downgrades the physical join to Hash Left Outer Join Light
+            // and elides the duplicate post-join el filter.
+            assertQuery("""
+                    SELECT  *
+                    FROM    WorkflowEvent el
+                    
+                    FULL JOIN WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= '2016-01-01T00:00:00Z'
+                      and   el.CreateDate <= '2016-01-01T10:00:00Z'""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Hash Left Outer Join Light", "Interval forward scan on: WorkflowEvent\n")
+                    .withPlanNotContaining("el.UserId")
+                    .returns("""
+                            CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage
+                            2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testOuterJoinInnerDerivedKeyStaysFilterBeforeSpliceJoin() throws Exception {
+        // The INNER join c implies a.w = b.k, and WHERE b.u > 2 drops the rows that LEFT JOIN b NULL-extends.
+        // A later SPLICE JOIN would pair the rows that the key NULL-extends with d rows before WHERE drops
+        // them, so b keeps the equality as a filter and stays a keyless outer join. SqlCodeGenerator rejects
+        // this query, because the master of the SPLICE is a join, so only the optimised model shows the rule.
+        // An ASOF or LT JOIN in place of the SPLICE matches by the designated timestamp of a alone, so b
+        // hashes on the key. Parts of each model, as QueryModel.toSink0() prints them:
+        // - select-choose: SELECT * lists the columns of a, b, c and d, with suffixes on repeated names;
+        // - select [cols] from t timestamp (ts): each table, with the columns SELECT * uses, in written order;
+        // - SPLICE: b prints as " join ", the spelling of the keyless LEFT JOIN that homogenizeCrossJoins()
+        //   makes, with its ON clause as outer-join-expression and the equality as its post-join-where;
+        //   WHERE b.u > 2 stays after the SPLICE, as the post-join-where of d;
+        // - ASOF and LT: b prints as " left join " keyed on b.k = a.w, and WHERE b.u > 2 filters after b;
+        // - c keys on b.k, the other column of the equality class a.w = b.k = c.k that joins before c.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, w INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b (x INT, k INT, u INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE c (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE d (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String query = """
+                    SELECT * FROM a
+                    LEFT JOIN b ON a.x > b.u
+                    JOIN c ON a.w = c.k AND b.k = c.k
+                    SPLICE JOIN d
+                    WHERE b.u > 2
+                    """;
+            final String columns = "select-choose a.x x, a.w w, a.ts ts, b.x x1, b.k k, b.u u, b.ts ts1, c.k k1, c.ts ts2, d.v v, d.ts ts3";
+            assertQuery(
+                    columns + " from (select [x, w, ts] from a timestamp (ts)"
+                            + " join select [x, k, u, ts] from b timestamp (ts) outer-join-expression a.x > b.u post-join-where a.w = b.k"
+                            + " join select [k, ts] from c timestamp (ts) on c.k = b.k"
+                            + " splice join select [v, ts] from d timestamp (ts) post-join-where b.u > 2)",
+                    query
+            );
+            assertQuery(
+                    columns + " from (select [x, w, ts] from a timestamp (ts)"
+                            + " left join select [x, k, u, ts] from b timestamp (ts) on b.k = a.w outer-join-expression a.x > b.u post-join-where b.u > 2"
+                            + " join select [k, ts] from c timestamp (ts) on c.k = b.k"
+                            + " asof join select [v, ts] from d timestamp (ts))",
+                    query.replace("SPLICE JOIN d", "ASOF JOIN d")
+            );
+            assertQuery(
+                    columns + " from (select [x, w, ts] from a timestamp (ts)"
+                            + " left join select [x, k, u, ts] from b timestamp (ts) on b.k = a.w outer-join-expression a.x > b.u post-join-where b.u > 2"
+                            + " join select [k, ts] from c timestamp (ts) on c.k = b.k"
+                            + " lt join select [v, ts] from d timestamp (ts))",
+                    query.replace("SPLICE JOIN d", "LT JOIN d")
+            );
+        });
+    }
+
+    @Test
+    public void testSetOperationColumnTypeOfOperandWithFewerColumns() throws Exception {
+        // The optimiser types u.c for the filter after the RIGHT join before it checks that every operand of the
+        // union has as many columns as the first. The later operand has no c, so c has no type, and the query fails
+        // on the column count.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, c INT)");
+            execute("CREATE TABLE a (k INT)");
+            assertExceptionNoLeakCheck(
+                    "SELECT * FROM (SELECT k, c FROM t UNION ALL SELECT k FROM t) u RIGHT JOIN a ON a.k = u.k WHERE u.c > 0",
+                    44,
+                    "queries have different number of columns"
+            );
+        });
+    }
+
+    // The code generator widens DECIMAL with an array to VARCHAR, but has no cast from DECIMAL to VARCHAR: the query
+    // fails an assertion, or a NullPointerException without assertions. That is not the type the optimiser reads.
+    private static boolean isDecimalWithArray(String[] types, int... operands) {
+        boolean hasDecimal = false;
+        boolean hasArray = false;
+        for (int operand : operands) {
+            hasDecimal |= types[operand].startsWith("DECIMAL");
+            hasArray |= types[operand].endsWith("[]");
+        }
+        return hasDecimal && hasArray;
+    }
+
+    // Three nested set operations of the operation over the tables t<bottom>, t<middle> and t<top> of the types:
+    // the first operand of the bottom level casts k to x and computes y with a CASE over k that compares c with the
+    // operand, and the first operands of the middle and the top level compute x and y with a CASE over c, x and y
+    // of the level below. The later operand of the bottom level reads t<middle>, those of the middle and the top
+    // level read t<top>. The cast is in parentheses, as the parser reads the alias after a GEOHASH type as part
+    // of the type.
+    private static String nestedComputedSetOperation(String[] types, String operation, int bottom, int middle, int top, String operand) {
+        final String bottomLevel = "SELECT (k::" + types[bottom] + ") AS x, CASE WHEN c > " + operand + " THEN k ELSE k END AS y, c FROM t" + bottom
+                + ' ' + operation + " SELECT k, k, c FROM t" + middle;
+        final String middleLevel = "SELECT CASE WHEN c > 0 THEN x ELSE y END AS x, CASE WHEN c > 0 THEN y ELSE x END AS y, c FROM ("
+                + bottomLevel + ") " + operation + " SELECT k, k, c FROM t" + top;
+        return "SELECT CASE WHEN c > 0 THEN x ELSE y END AS x, CASE WHEN c > 0 THEN y ELSE x END AS y, c FROM ("
+                + middleLevel + ") " + operation + " SELECT k, k, c FROM t" + top;
+    }
+
+    // depth levels of UNION ALL over the table, whose columns a, b, c, e and k are INT, and ts TIMESTAMP when
+    // hasTimestamp. The first operand of each level computes a, b, c and e from a, b, c and e of the level below.
+    private static String nestedComputedUnion(int depth, String table, boolean hasTimestamp) {
+        if (depth == 0) {
+            return table;
+        }
+        return "SELECT a+b+c+e AS a, a-b+c-e AS b, a+b-c-e AS c, a-b-c+e AS e, k" + (hasTimestamp ? ", ts" : "")
+                + " FROM (" + nestedComputedUnion(depth - 1, table, hasTimestamp) + ") UNION ALL SELECT 1, 2, 3, 4, 5"
+                + (hasTimestamp ? ", '2020-01-01'::TIMESTAMP" : "") + " FROM long_sequence(1)";
+    }
+
+    // A UNION ALL whose first operand computes k from x of a UNION ALL of innerCount constants, and whose later
+    // outerCount operands are constants
+    private static String wideComputedUnion(int innerCount, int outerCount) {
+        final StringBuilder sb = new StringBuilder("SELECT x + 0 AS k FROM (SELECT 1 AS x FROM long_sequence(1)");
+        for (int i = 2; i <= innerCount; i++) {
+            sb.append(" UNION ALL SELECT ").append(i).append(" FROM long_sequence(1)");
+        }
+        sb.append(')');
+        for (int i = 1; i <= outerCount; i++) {
+            sb.append(" UNION ALL SELECT ").append(i).append(" FROM long_sequence(1)");
+        }
+        return sb.toString();
     }
 }

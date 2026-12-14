@@ -765,4 +765,39 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
     private void run(CustomisableRunnable runnable) throws Exception {
         assertMemoryLeak(() -> TestUtils.execute(workerCount == 0 ? null : new TestWorkerPool(workerCount), runnable, configuration, LOG));
     }
+
+    @Test
+    public void testSymbolKeysAndValuesWithVarcharPayload__pr7674() throws Exception {
+        run((engine, compiler, context) -> {
+            engine.execute("CREATE TABLE l (ts TIMESTAMP, s SYMBOL, v VARCHAR) TIMESTAMP(ts)", context);
+            engine.execute("CREATE TABLE r (ts TIMESTAMP, s SYMBOL, v VARCHAR) TIMESTAMP(ts)", context);
+            // Different insertion orders give the same symbol different IDs in the two tables.
+            engine.execute("""
+                    INSERT INTO l VALUES
+                        (0, 'B', 'B'), (2, 'A', 'A'), (4, NULL, NULL), (6, 'C', 'C'), (8, 'A', 'A')
+                    """, context);
+            engine.execute("""
+                    INSERT INTO r VALUES
+                        (1, 'A', 'old'), (3, NULL, NULL), (5, 'B', 'other'), (7, 'A', 'new')
+                    """, context);
+            engine.execute("CREATE TABLE r_hash (ts TIMESTAMP, s SYMBOL, v VARCHAR)", context);
+            engine.execute("INSERT INTO r_hash SELECT * FROM r", context);
+            final String sub = "SELECT ts, s, v, v::STRING::SYMBOL AS dynamic_symbol, n FROM "
+                    + "(SELECT ts, s, v, count() AS n FROM r GROUP BY ts, s, v ORDER BY ts)";
+            final String sql = "SELECT l.ts, b.s, b.dynamic_symbol, b.v, b.n FROM l " + join
+                    + " JOIN (" + sub + ") b ON b.s = l.s AND b.s = l.v";
+            final String expected = TestUtils.printSqlToString(engine, context, sql.replace("FROM r ", "FROM r_hash "), new StringSink());
+            // The repeated key matches only left rows whose s and v are equal. The join keeps both key pairs
+            // and every left row, so no filter runs on l and the size is known.
+            final String keys = "condition: b.s=l.v and b.s=l.s";
+            final String oracle = sql.replace("FROM r ", "FROM r_hash ");
+            assertQuery(oracle).withEngine(engine).withContext(context).noLeakCheck()
+                    .timestamp("ts").expectSize().noRandomAccess().withPlanContaining(keys).withPlanNotContaining("Filter")
+                    .returns(expected);
+            assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
+                    .timestamp("ts").expectSize().noRandomAccess().columnType(1, ColumnType.SYMBOL).columnType(2, ColumnType.SYMBOL)
+                    .withPlanContaining("Materialize", "Stream Group By", lightJoinPlan(true), keys)
+                    .withPlanNotContaining("Filter").returns(expected);
+        });
+    }
 }

@@ -4096,7 +4096,6 @@ public class PropServerConfigurationTest {
             sink.put(' ');
         }
     }
-
     private void testSetAllFromFile(CairoConfiguration configuration) {
         final FilesFacade ff = configuration.getFilesFacade();
 

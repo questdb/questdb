@@ -81,6 +81,10 @@ import org.jetbrains.annotations.Nullable;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Iterator;
 
 /**
  * Runs one generated query, materializes every value, and decides whether

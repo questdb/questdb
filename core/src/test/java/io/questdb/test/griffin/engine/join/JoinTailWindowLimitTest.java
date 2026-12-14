@@ -1,0 +1,1618 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.engine.join;
+
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.sql.async.PageFrameReduceTask;
+import io.questdb.cairo.sql.async.PageFrameSequence;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.jit.JitUtil;
+import io.questdb.mp.WorkerPool;
+import io.questdb.std.ConcurrentAssociativeCache;
+import io.questdb.std.DefaultConcurrentCacheConfiguration;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
+import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.fuzz.FuzzConfig;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
+import org.junit.Assume;
+import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+
+/**
+ * Verifies two-phase tail-window execution for negative LIMIT clauses over
+ * joins and post-join filters across all supported join operators, scan
+ * anchors, exclusions, execution modes, OOM/cancellation paths, and early-stop
+ * frame/task invariants.
+ */
+public class JoinTailWindowLimitTest extends AbstractCairoTest {
+    private static final int FUZZ_QUERIES = Integer.getInteger(FuzzConfig.QUERIES_PROP, 200);
+
+    @Test
+    public void testAsOfAndLtJoinTailWindowAllForms() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            // Plain ASOF and LT without post-join filter keep their O(1) size/skip path (no tail-window).
+            assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q LIMIT -2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("""
+                            id\tv
+                            9\t0
+                            10\t0
+                            """);
+            assertQuery("SELECT t.id, q.v FROM t LT JOIN q LIMIT -2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("""
+                            id\tv
+                            9\t0
+                            10\t0
+                            """);
+
+            // Unkeyed ASOF + post-join WHERE (filtered master and unfiltered master).
+            assertTailWindowQuery(
+                    "SELECT t.id, q.v FROM t ASOF JOIN q WHERE t.x > 1 AND q.v > 0 LIMIT -2",
+                    """
+                            id\tv
+                            7\t6
+                            8\t6
+                            """
+            );
+            assertTailWindowQuery(
+                    "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -3",
+                    """
+                            id\tv
+                            6\t6
+                            7\t6
+                            8\t6
+                            """
+            );
+
+            // Keyed ASOF (AsOfJoinFast) + post-join WHERE.
+            execute("CREATE TABLE qk (k INT, sym SYMBOL INDEX, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO qk VALUES"
+                    + " (10, 'p', 100, '2024-01-05T03:00:00.000000Z'),"
+                    + " (11, 'q', 200, '2024-01-05T03:00:00.000000Z'),"
+                    + " (12, 'r', 300, '2024-01-05T03:00:00.000000Z'),"
+                    + " (99, 'z', 0, '2024-01-05T03:00:00.000000Z')");
+            assertTailWindowQuery(
+                    "SELECT t.id, qk.v FROM t ASOF JOIN qk ON (k) WHERE t.x > 1 AND qk.v > 0 LIMIT -2",
+                    """
+                            id\tv
+                            7\t100
+                            8\t300
+                            """
+            );
+            assertTailWindowQuery(
+                    "SELECT t.id, qk.v FROM t ASOF JOIN qk ON (k) WHERE qk.v > 0 LIMIT -2",
+                    """
+                            id\tv
+                            7\t100
+                            8\t300
+                            """
+            );
+
+            // FilteredAsOfJoinNoKeyFast & FilteredAsOfJoinFast (stolen slave filter + post-join WHERE).
+            assertTailWindowQuery(
+                    "SELECT t.id, q.v FROM t ASOF JOIN (SELECT * FROM q WHERE v >= 5) q WHERE t.x > 1 AND q.v = 6 LIMIT -2",
+                    """
+                            id\tv
+                            9\t6
+                            10\t6
+                            """
+            );
+            assertTailWindowQuery(
+                    "SELECT t.id, qk.v FROM t ASOF JOIN (SELECT * FROM qk WHERE v >= 100) qk ON (k) WHERE t.x > 1 AND qk.v > 100 LIMIT -2",
+                    """
+                            id\tv
+                            6\t200
+                            8\t300
+                            """
+            );
+
+            // Indexed ASOF (AsOfJoinIndexed) + post-join WHERE.
+            assertTailWindowQuery(
+                    "SELECT /*+ asof_index(t qk) */ t.id, qk.v FROM t ASOF JOIN qk ON (sym) WHERE t.x > 1 AND qk.v > 0 LIMIT -2",
+                    """
+                            id\tv
+                            7\t100
+                            8\t300
+                            """
+            );
+
+            // Unkeyed LT JOIN (LtJoinNoKeyFast) + post-join WHERE.
+            assertTailWindowQuery(
+                    "SELECT t.id, q.v FROM t LT JOIN q WHERE t.x > 1 AND q.v > 0 LIMIT -2",
+                    """
+                            id\tv
+                            7\t6
+                            8\t6
+                            """
+            );
+
+            // Hint-only cross-row caching variants (dense, memoized) are excluded from tail-windowing
+            // and still produce exact results.
+            assertQuery("SELECT /*+ asof_dense(t qk) */ t.id, qk.v FROM t ASOF JOIN qk ON (k) WHERE t.x > 1 AND qk.v > 0 LIMIT -2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .sizeMayVary()
+                    .withPlanContaining("AsOf Join Dense")
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("""
+                            id\tv
+                            7\t100
+                            8\t300
+                            """);
+            assertQuery("SELECT /*+ asof_memoized(t qk) */ t.id, qk.v FROM t ASOF JOIN qk ON (sym) WHERE t.x > 1 AND qk.v > 0 LIMIT -2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .sizeMayVary()
+                    .withPlanContaining("AsOf Join Memoized")
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("""
+                            id\tv
+                            7\t100
+                            8\t300
+                            """);
+
+            // Serial filter below ASOF (parallelFilterEnabled=false) uses PageFrame tail-windowing.
+            final boolean callerParallel = sqlExecutionContext.isParallelFilterEnabled();
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            try {
+                assertTailWindowQuery(
+                        "SELECT t.id, q.v FROM t ASOF JOIN q WHERE t.x > 1 AND q.v > 0 LIMIT -2",
+                        """
+                                id\tv
+                                7\t6
+                                8\t6
+                                """
+                );
+            } finally {
+                sqlExecutionContext.setParallelFilterEnabled(callerParallel);
+            }
+        });
+    }
+
+    @Test
+    public void testBindVariableLimitCyclingOnOneFactory() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final String sql = "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT $1, $2";
+            try (RecordCursorFactory factory = select(sql)) {
+                // Cycle positive, negative, swapped negative, empty, negative-to-zero, large negative,
+                // positive-to-negative, NULL, and illegal negative-to-positive on the SAME factory.
+                assertBindRange(factory, 0, 2, "id\tk\n4\t10\n6\t11\n", false);
+                assertBindRange(factory, -2, 0, "id\tk\n7\t10\n8\t12\n", true);
+                assertBindRange(factory, -3, -1, "id\tk\n6\t11\n7\t10\n", true);
+                assertBindRange(factory, -1, -3, "id\tk\n6\t11\n7\t10\n", true);
+                assertBindRange(factory, -2, -2, "id\tk\n", false);
+                assertBindRange(factory, 1, -1, "id\tk\n6\t11\n7\t10\n", false);
+                assertBindRange(factory, -1_000_000, 0, "id\tk\n4\t10\n6\t11\n7\t10\n8\t12\n", false);
+                assertBindRange(factory, Numbers.LONG_NULL, -1, "id\tk\n4\t10\n6\t11\n7\t10\n", false);
+                assertBindRange(factory, -2, Numbers.LONG_NULL, "id\tk\n4\t10\n6\t11\n", false);
+                assertBindRange(factory, -10, 0, "id\tk\n4\t10\n6\t11\n7\t10\n8\t12\n", true);
+
+                // Illegal LIMIT <negative>, <positive> throws cleanly and leaves factory reusable.
+                bindVariableService.clear();
+                bindVariableService.setLong(0, -2);
+                bindVariableService.setLong(1, 2);
+                try {
+                    try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("Expected SqlException for LIMIT -2, 2");
+                    }
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "LIMIT <negative>, <positive> is not allowed");
+                }
+                assertBindRange(factory, -1, 0, "id\tk\n8\t12\n", true);
+            }
+
+            // Single bind variable form LIMIT $1 with NULL, 0, +2, -2, -1_000_000.
+            final String singleSql = "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT $1";
+            try (RecordCursorFactory factory = select(singleSql)) {
+                assertBindSingle(factory, -2, "id\tk\n7\t10\n8\t12\n", true);
+                assertBindSingle(factory, 2, "id\tk\n4\t10\n6\t11\n", false);
+                assertBindSingle(factory, 0, "id\tk\n", false);
+                assertBindSingle(factory, Numbers.LONG_NULL, "id\tk\n4\t10\n6\t11\n7\t10\n8\t12\n", false);
+                assertBindSingle(factory, -1_000_000, "id\tk\n4\t10\n6\t11\n7\t10\n8\t12\n", false);
+                assertBindSingle(factory, -1, "id\tk\n8\t12\n", true);
+            }
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
+    public void testCursorLifecycleMethodsAndRandomAccess() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            // Exercise calculateSize() -> toTop() -> skipRows() -> hasNext() -> toTop() -> hasNext()
+            // as well as symbol table access, preComputedStateSize(), and EXPLAIN (closed factory).
+            for (String sql : new String[]{
+                    "SELECT t.id, t.sym, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -3",
+                    "SELECT t.id, t.sym, w.k FROM t JOIN w ON t.k = w.k LIMIT -3"
+            }) {
+                // EXPLAIN runs toPlan() on an unopened factory.
+                assertQuery("EXPLAIN " + sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(
+                                sql.contains("WHERE")
+                                        ? """
+                                        QUERY PLAN
+                                        Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                          tail-window: true
+                                            SelectedRecord
+                                                Hash Join Light
+                                                  condition: w.k=t.k
+                                                    Async JIT Filter workers: 1
+                                                      filter: 1<x
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: w
+                                        """
+                                        : """
+                                        QUERY PLAN
+                                        Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                          tail-window: true
+                                            SelectedRecord
+                                                Hash Join Light
+                                                  condition: w.k=t.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: w
+                                        """
+                        );
+
+                try (RecordCursorFactory factory = select(sql);
+                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(-1, cursor.size());
+                    final RecordCursor.Counter counter = new RecordCursor.Counter();
+                    cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                    Assert.assertEquals(3, counter.get());
+                    Assert.assertEquals(3, cursor.size());
+                    Assert.assertFalse(cursor.hasNext());
+
+                    cursor.toTop();
+                    final SymbolTable symTab = cursor.getSymbolTable(1);
+                    Assert.assertNotNull(symTab);
+                    final SymbolTable newSymTab = cursor.newSymbolTable(1);
+                    Assert.assertNotNull(newSymTab);
+                    Assert.assertTrue(cursor.preComputedStateSize() >= 0);
+
+                    // Skip 1 row and read remaining 2 rows.
+                    counter.set(1);
+                    cursor.skipRows(counter, 2);
+                    Assert.assertEquals(0, counter.get());
+                    final List<Integer> ids = new ArrayList<>();
+                    while (cursor.hasNext()) {
+                        ids.add(cursor.getRecord().getInt(0));
+                    }
+                    Assert.assertEquals(List.of(7, 8), ids);
+
+                    // Second toTop() replays all 3 rows cleanly.
+                    cursor.toTop();
+                    ids.clear();
+                    while (cursor.hasNext()) {
+                        ids.add(cursor.getRecord().getInt(0));
+                    }
+                    Assert.assertEquals(List.of(6, 7, 8), ids);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testExclusionsAndSafetyGates() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+
+            // RIGHT, FULL, SPLICE joins must not use tail-windowing.
+            assertQuery("SELECT t.id, w.k FROM t RIGHT JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, w.k FROM t FULL JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n9\tnull\n10\tnull\n");
+            assertQuery("SELECT t.id, q.v FROM t SPLICE JOIN q WHERE q.v > 0 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tv\n7\t6\n8\t6\n");
+
+            // SharedPrimary self-join CTE must not use tail-windowing.
+            final String sharedCte = "WITH c AS (SELECT k, count() cnt FROM t WHERE x > 1 GROUP BY k) SELECT a.k, b.cnt FROM c a JOIN c b ON a.k = b.k";
+            final List<String> sharedAll = queryRows(sharedCte);
+            assertQuery(sharedCte + " LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("k\tcnt\n" + String.join("\n", sharedAll.subList(sharedAll.size() - 2, sharedAll.size())) + "\n");
+
+            // Non-deterministic post-join WHERE, join ON filters, and slave subqueries are excluded.
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 AND rnd_int(0, 1, 0) >= 0 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k AND rnd_int(0, 1, 0) >= 0 WHERE w.k IS NOT NULL LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k < w.k AND rnd_int(0, 1, 0) >= 0 WHERE w.k IS NOT NULL LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t13\n8\t13\n");
+            assertQuery("SELECT t.id, s.k, s.r * 0 z FROM t CROSS JOIN (SELECT k, rnd_int(0, 1, 0) r FROM w) s WHERE s.k < t.k AND s.k = 11 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanContaining("Cross Join")
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\tz\n9\t11\t0\n10\t11\t0\n");
+
+            // Non-deterministic VirtualRecord BELOW a join/filter is excluded,
+            // whereas a non-deterministic projection ABOVE all joins/filters is allowed.
+            assertQuery("SELECT sub.id, w.k FROM (SELECT id, k, rnd_int(0, 1, 0) r FROM t) sub JOIN w ON sub.k = w.k WHERE sub.r >= 0 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, rnd_int(0, 1, 0) * 0 + 1 r FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanContaining("tail-window: true")
+                    .returns("id\tr\n7\t1\n8\t1\n");
+
+            // rnd_interval() is random and non-deterministic and must be excluded by every tail-window stability gate.
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 AND interval_start(rnd_interval()) >= 0::TIMESTAMP LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k AND interval_start(rnd_interval()) >= 0::TIMESTAMP WHERE w.k IS NOT NULL LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k < w.k AND interval_start(rnd_interval()) >= 0::TIMESTAMP WHERE w.k IS NOT NULL LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t13\n8\t13\n");
+            assertQuery("SELECT t.id, u.v FROM t, UNNEST(CASE WHEN interval_start(rnd_interval()) >= 0::TIMESTAMP THEN ARRAY[t.id::DOUBLE] ELSE ARRAY[]::DOUBLE[] END) u(v) LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tv\n9\t9.0\n10\t10.0\n");
+            assertQuery("SELECT sub.id, w.k FROM (SELECT id, k, interval_start(rnd_interval()) r FROM t) sub JOIN w ON sub.k = w.k WHERE sub.r >= 0::TIMESTAMP LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+
+            // AdaptiveSymbolPattern and multi-key CoveringIndex are excluded, while single-key CoveringIndex works.
+            execute("CREATE TABLE tc (id INT, k INT, x INT, sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tc SELECT id, k, x, sym, ts FROM t");
+            assertQuery("SELECT tc.id, w.k FROM tc JOIN w ON tc.k = w.k WHERE tc.sym LIKE 'p%' AND tc.x > 1 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n4\t10\n7\t10\n");
+
+            execute("CREATE TABLE tcov (id INT, k INT, x INT, sym SYMBOL INDEX INCLUDE(id, k, x), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tcov SELECT id, k, x, sym, ts FROM t");
+            assertTailWindowQuery(
+                    "SELECT tcov.id, w.k FROM tcov JOIN w ON tcov.k = w.k WHERE tcov.sym = 'p' AND tcov.x > 1 LIMIT -1",
+                    "id\tk\n7\t10\n"
+            );
+            assertQuery("SELECT tcov.id, w.k FROM tcov JOIN w ON tcov.k = w.k WHERE tcov.sym IN ('p', 'q') AND tcov.x > 1 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n6\t11\n7\t10\n");
+
+            // read_parquet() does not support reverse page frames and is excluded cleanly.
+            inputRoot = root;
+            execute("CREATE TABLE tp AS (SELECT id, k, x, ts FROM t)");
+            try (
+                    Path path = new Path();
+                    PartitionDescriptor partitionDescriptor = new PartitionDescriptor();
+                    TableReader reader = engine.getReader("tp")
+            ) {
+                path.of(root).concat("tail_window_src.parquet");
+                PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
+                PartitionEncoder.encode(partitionDescriptor, path);
+            }
+            assertQuery("SELECT p.id, w.k FROM read_parquet('tail_window_src.parquet') p JOIN w ON p.k = w.k WHERE p.x > 1 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+
+            // Beyond cairo.sql.max.negative.limit falls back to full scan without throwing.
+            final int limit = configuration.getSqlMaxNegativeLimit() + 1;
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -" + limit)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n4\t10\n6\t11\n7\t10\n8\t12\n");
+        });
+    }
+
+    @Test
+    public void testHashJoinLightSwapCancelsTailWindow() throws Exception {
+        assertMemoryLeak(() -> {
+            // small (4 rows) < big (12 rows): HashJoinLight swaps sides to hash small and probe big.
+            // Tail-windowing must cancel cleanly so small is read in full and row order matches non-LIMIT.
+            execute("CREATE TABLE small_m (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE big_s (k INT, tag INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO small_m VALUES"
+                    + " (1, 1, '2024-01-01T01:00:00.000000Z'),"
+                    + " (2, 2, '2024-01-01T02:00:00.000000Z'),"
+                    + " (3, 1, '2024-01-02T01:00:00.000000Z'),"
+                    + " (4, 3, '2024-01-02T02:00:00.000000Z')");
+            execute("INSERT INTO big_s SELECT (x % 3 + 1)::INT, x::INT, timestamp_sequence(0, 1_000_000) FROM long_sequence(12)");
+
+            final StringSink expectedSink = new StringSink();
+            for (String baseSql : new String[]{
+                    "SELECT s.id, b.tag FROM small_m s JOIN big_s b ON s.k = b.k",
+                    "SELECT sub.id, b.tag FROM (SELECT id, k FROM small_m) sub JOIN big_s b ON sub.k = b.k",
+                    "SELECT sub.id, b.tag FROM (SELECT id, k, id + 1 z FROM small_m) sub JOIN big_s b ON sub.k = b.k"
+            }) {
+                final List<String> allRows = queryRows(baseSql);
+                Assert.assertTrue(allRows.size() >= 6);
+                for (String lim : new String[]{" LIMIT -1", " LIMIT -2", " LIMIT -3", " LIMIT -5, -2"}) {
+                    final int start;
+                    final int end;
+                    if (lim.equals(" LIMIT -1")) {
+                        start = allRows.size() - 1;
+                        end = allRows.size();
+                    } else if (lim.equals(" LIMIT -2")) {
+                        start = allRows.size() - 2;
+                        end = allRows.size();
+                    } else if (lim.equals(" LIMIT -3")) {
+                        start = allRows.size() - 3;
+                        end = allRows.size();
+                    } else {
+                        start = allRows.size() - 5;
+                        end = allRows.size() - 2;
+                    }
+                    // Open plan reports no tail-window because HashJoinLight swapped sides.
+                    assertQuery(baseSql + lim)
+                            .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                            .withPlanNotContaining("tail-window: true")
+                            .returns(formatExpected(expectedSink, "id\ttag", allRows, start, end));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testInnerJoinTailWindowAllForms() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final int callerJit = sqlExecutionContext.getJitMode();
+            final boolean callerParallel = sqlExecutionContext.isParallelFilterEnabled();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    for (boolean parallel : new boolean[]{true, false}) {
+                        sqlExecutionContext.setJitMode(jit);
+                        sqlExecutionContext.setParallelFilterEnabled(parallel);
+                        // Hash Join Light (filtered master)
+                        assertTailWindowQuery(
+                                "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2",
+                                "id\tk\n7\t10\n8\t12\n"
+                        );
+                        // Hash Join Light (unfiltered master -> PageFrame anchor)
+                        assertTailWindowQuery(
+                                "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -2",
+                                "id\tk\n7\t10\n8\t12\n"
+                        );
+                        // Symbol-key Hash Join Light
+                        assertTailWindowQuery(
+                                "SELECT t.id, w.sym FROM t JOIN w ON t.sym = w.sym WHERE t.x > 1 LIMIT -2",
+                                "id\tsym\n7\tp\n8\tr\n"
+                        );
+                        // Full-fat Hash Join (slave doesn't support random access)
+                        assertTailWindowQuery(
+                                "SELECT t.id, s.k FROM t JOIN (SELECT DISTINCT k FROM w) s ON t.k = s.k WHERE t.x > 1 LIMIT -2",
+                                "id\tk\n7\t10\n8\t12\n"
+                        );
+                        // Non-equi INNER join (Cross Join + Filter)
+                        assertTailWindowQuery(
+                                "SELECT t.id, w.k FROM t JOIN w ON t.k < w.k WHERE t.x > 1 AND w.k = 13 LIMIT -2",
+                                "id\tk\n7\t13\n8\t13\n"
+                        );
+                        // Comma join
+                        assertTailWindowQuery(
+                                "SELECT t.id, w.k FROM t, w WHERE t.k = w.k AND t.x > 1 LIMIT -2",
+                                "id\tk\n7\t10\n8\t12\n"
+                        );
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(callerJit);
+                sqlExecutionContext.setParallelFilterEnabled(callerParallel);
+            }
+        });
+    }
+
+    @Test
+    public void testLeftJoinTailWindowAllForms() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            // Filtered master + LEFT JOIN without post-join filter keeps scan-limit pushdown.
+            assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanContaining("limit: 2")
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n9\tnull\n10\tnull\n");
+
+            // Unfiltered LEFT JOIN uses PageFrame tail-windowing.
+            assertTailWindowQuery(
+                    "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k LIMIT -2",
+                    "id\tk\n9\tnull\n10\tnull\n"
+            );
+            // LEFT JOIN with NULL-rejecting right WHERE.
+            assertTailWindowQuery(
+                    "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1 AND w.k IS NOT NULL LIMIT -2",
+                    "id\tk\n7\t10\n8\t12\n"
+            );
+            // LEFT JOIN with non-NULL-rejecting right WHERE.
+            assertTailWindowQuery(
+                    "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1 AND (w.k IS NULL OR w.k = 10) LIMIT -3",
+                    "id\tk\n7\t10\n9\tnull\n10\tnull\n"
+            );
+            // HashOuterJoinFilteredLight (LEFT JOIN with non-equality ON filter).
+            assertTailWindowQuery(
+                    "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k AND t.id > 5 WHERE w.k IS NOT NULL LIMIT -2",
+                    "id\tk\n7\t10\n8\t12\n"
+            );
+            // Full-fat HashOuterJoin and HashOuterJoinFiltered (slave lacks random access).
+            assertTailWindowQuery(
+                    "SELECT t.id, s.k FROM t LEFT JOIN (SELECT DISTINCT k FROM w) s ON t.k = s.k WHERE t.x > 1 AND s.k IS NOT NULL LIMIT -2",
+                    "id\tk\n7\t10\n8\t12\n"
+            );
+            assertTailWindowQuery(
+                    "SELECT t.id, s.k FROM t LEFT JOIN (SELECT DISTINCT k FROM w) s ON t.k = s.k AND t.id > 5 WHERE s.k IS NOT NULL LIMIT -2",
+                    "id\tk\n7\t10\n8\t12\n"
+            );
+            // NestedLoopLeftJoin (non-equi LEFT JOIN): unfiltered uses PageFrame tail-windowing,
+            // and filtered master + post-join WHERE uses Async tail-windowing.
+            assertTailWindowQuery(
+                    "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k > w.k AND w.k = 12 LIMIT -3",
+                    "id\tk\n8\tnull\n9\t12\n10\t12\n"
+            );
+            assertTailWindowQuery(
+                    "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k > w.k AND w.k = 12 WHERE t.x > 1 AND w.k IS NOT NULL LIMIT -2",
+                    "id\tk\n9\t12\n10\t12\n"
+            );
+        });
+    }
+
+    @Test
+    public void testMultiJoinChainsAndOrderByDesc() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            // ASOF -> INNER JOIN chain.
+            assertTailWindowQuery(
+                    "SELECT t.id, q.v, w.k FROM t ASOF JOIN q JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2",
+                    "id\tv\tk\n7\t6\t10\n8\t6\t12\n"
+            );
+            // LEFT -> INNER JOIN chain.
+            assertTailWindowQuery(
+                    "SELECT t.id, w.k FROM t LEFT JOIN u ON t.k = u.k JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2",
+                    "id\tk\n7\t10\n8\t12\n"
+            );
+            // ORDER BY ts DESC LIMIT -N (both filtered and unfiltered).
+            assertTailWindowQuery(
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 ORDER BY t.ts DESC LIMIT -2",
+                    "id\tk\n6\t11\n4\t10\n"
+            );
+            assertTailWindowQuery(
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k ORDER BY t.ts DESC LIMIT -2",
+                    "id\tk\n5\t11\n4\t10\n"
+            );
+            assertTailWindowQuery(
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 ORDER BY t.ts DESC LIMIT -3, -1",
+                    "id\tk\n7\t10\n6\t11\n"
+            );
+        });
+    }
+
+    @Test
+    public void testOomDuringPrepareBuffersAndCursorOpen() throws Exception {
+        Assume.assumeTrue(JitUtil.isJitSupported());
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            TableToken token = engine.verifyTableName("t");
+            try (TableReader warm = engine.getReader(token)) {
+                Assert.assertTrue(warm.isActive());
+            }
+
+            final String sql = "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -1000";
+            final long offloadBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 2)) {
+                ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService);
+                try (RecordCursorFactory factory = engine.select(sql, ctx)) {
+                    final long leakBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
+
+                    // 1. Global RSS OOM during cursor open before discoverTail() allocates buffers.
+                    final long rssBeforeOpen = Unsafe.getRssMemUsed();
+                    Unsafe.setRssMemLimit(rssBeforeOpen + 12 * 1024L);
+                    try {
+                        try (RecordCursor ignore = factory.getCursor(ctx)) {
+                            Assert.fail("Expected global RSS OOM during cursor open");
+                        }
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isOutOfMemory());
+                    } finally {
+                        Unsafe.setRssMemLimit(0);
+                    }
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                    Assert.assertEquals(0, engine.getMetrics().healthMetrics().readerLeakCounter() - leakBefore);
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // 2. Global RSS OOM during lazy TailWindowDriver.prepareBuffers() inside discoverTail().
+                    // Cursor open allocates 0 B in TailWindowDriver; imposing +12 KiB headroom before
+                    // hasNext() forces OOM mid-discovery while async filter workers and readers are open.
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                        final long rssBeforeDiscover = Unsafe.getRssMemUsed();
+                        Unsafe.setRssMemLimit(rssBeforeDiscover + 12 * 1024L);
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("Expected global RSS OOM during discoverTail prepareBuffers");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isOutOfMemory());
+                        } finally {
+                            Unsafe.setRssMemLimit(0);
+                        }
+                    }
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                    Assert.assertEquals(0, engine.getMetrics().healthMetrics().readerLeakCounter() - leakBefore);
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // Factory remains reusable after restoring memory limits and retains buffers <= retain cap.
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                        assertCursor("id\tk\n4\t10\n6\t11\n7\t10\n8\t12\n", cursor, factory.getMetadata(), true);
+                    }
+                    Assert.assertEquals(24_016L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                }
+                Assert.assertEquals(offloadBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+
+                // 3. Deterministic partial-buffer RSS OOM on oversized LIMIT -10_000 (keptRowIds = 80_000 B
+                // succeeds under +100 KiB headroom; frameRing = 160_016 B throws OOM). Partial keptRowIds
+                // must be released immediately on catch, leaving 0 B retained and factory reusable.
+                final String asofSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000";
+                try (RecordCursorFactory factory = engine.select(asofSql, ctx)) {
+                    final long leakBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                        final long rssBeforeDiscover = Unsafe.getRssMemUsed();
+                        Unsafe.setRssMemLimit(rssBeforeDiscover + 100 * 1024L);
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("Expected global RSS OOM on frameRing allocation");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isOutOfMemory());
+                        } finally {
+                            Unsafe.setRssMemLimit(0);
+                        }
+                    }
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                    Assert.assertEquals(0, engine.getMetrics().healthMetrics().readerLeakCounter() - leakBefore);
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        assertCursor("id\tv\n4\t5\n5\t5\n6\t6\n7\t6\n8\t6\n", cursor, factory.getMetadata(), true);
+                    }
+                    // Oversized buffers (> retain cap) are freed in reset(), pinning 0 B.
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBefore);
+                }
+                Assert.assertEquals(offloadBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+            }
+        });
+    }
+
+    @Test
+    public void testTailWindowDoesNotChargePerQueryMemoryTrackerAndStaysMonotonic() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final String expectedAsofUnfiltered = """
+                    id\tv
+                    4\t5
+                    5\t5
+                    6\t6
+                    7\t6
+                    8\t6
+                    """;
+            final String expectedAsofFiltered = """
+                    id\tv
+                    4\t5
+                    6\t6
+                    7\t6
+                    8\t6
+                    """;
+            final String expectedInner = """
+                    id\tk
+                    4\t10
+                    5\t11
+                    6\t11
+                    7\t10
+                    8\t12
+                    """;
+            final String expectedInnerFiltered = """
+                    id\tk
+                    4\t10
+                    6\t11
+                    7\t10
+                    8\t12
+                    """;
+
+            final int callerJitMode = sqlExecutionContext.getJitMode();
+            final int[] jitModes = JitUtil.isJitSupported()
+                    ? new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}
+                    : new int[]{SqlJitMode.JIT_MODE_DISABLED};
+
+            // 200 KiB (204_800 B) is strictly below the 240_016 B TailWindowDriver buffers at LIMIT -10_000.
+            // Because TailWindowDriver is structurally bounded by maxNegativeLimit and stays on the global
+            // counter, LIMIT -10_000 (tail-window) and LIMIT -10_001 (non-tail-window) must both succeed.
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 200 * 1024L);
+            try {
+                // Unfiltered ASOF JOIN + post-join WHERE: PageFrame anchor.
+                assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .withPlan("""
+                                Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                                  tail-window: true
+                                    SelectedRecord
+                                        Filter filter: 0<q.v
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: q
+                                """)
+                        .returns(expectedAsofUnfiltered);
+                assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_001")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .withPlan("""
+                                Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                    SelectedRecord
+                                        Filter filter: 0<q.v
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: q
+                                """)
+                        .returns(expectedAsofUnfiltered);
+
+                // Unfiltered INNER JOIN: PageFrame anchor.
+                assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .withPlan("""
+                                Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                                  tail-window: true
+                                    SelectedRecord
+                                        Hash Join Light
+                                          condition: w.k=t.k
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: w
+                                """)
+                        .returns(expectedInner);
+                assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_001")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .withPlan("""
+                                Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                    SelectedRecord
+                                        Hash Join Light
+                                          condition: w.k=t.k
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: w
+                                """)
+                        .returns(expectedInner);
+
+                // Filtered ASOF JOIN and INNER JOIN across Java and JIT async filters.
+                for (int jitMode : jitModes) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    final String filterNode = jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter";
+
+                    assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE t.x > 1 AND q.v > 0 LIMIT -10_000")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(String.format("""
+                                    Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                                      tail-window: true
+                                        SelectedRecord
+                                            Filter filter: 0<q.v
+                                                AsOf Join Fast
+                                                    %s workers: 1
+                                                      filter: 1<x
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: q
+                                    """, filterNode))
+                            .returns(expectedAsofFiltered);
+                    assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE t.x > 1 AND q.v > 0 LIMIT -10_001")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(String.format("""
+                                    Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                        SelectedRecord
+                                            Filter filter: 0<q.v
+                                                AsOf Join Fast
+                                                    %s workers: 1
+                                                      filter: 1<x
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: q
+                                    """, filterNode))
+                            .returns(expectedAsofFiltered);
+
+                    assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -10_000")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(String.format("""
+                                    Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
+                                      tail-window: true
+                                        SelectedRecord
+                                            Hash Join Light
+                                              condition: w.k=t.k
+                                                %s workers: 1
+                                                  filter: 1<x
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: w
+                                    """, filterNode))
+                            .returns(expectedInnerFiltered);
+                    assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -10_001")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .sizeMayVary()
+                            .withPlan(String.format("""
+                                    Limit value: -10001 skip-rows: baseRows-10001 take-rows-max: 10001
+                                        SelectedRecord
+                                            Hash Join Light
+                                              condition: w.k=t.k
+                                                %s workers: 1
+                                                  filter: 1<x
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: w
+                                    """, filterNode))
+                            .returns(expectedInnerFiltered);
+                }
+
+                // Even under a 1 KiB per-query limit, unfiltered ASOF tail-window at LIMIT -10_000 succeeds
+                // because neither TailWindowDriver nor the PageFrame ASOF join charges MemoryTracker.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024L);
+                assertTailWindowQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000", expectedAsofUnfiltered);
+            } finally {
+                sqlExecutionContext.setJitMode(callerJitMode);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+            }
+        });
+    }
+
+    @Test
+    public void testTailWindowReusesNativeBuffersAcrossExecutionsAndBindCycling() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final String expectedAll = "id\tv\n4\t5\n5\t5\n6\t6\n7\t6\n8\t6\n";
+            final long offloadBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+
+            // 1. Constant LIMIT -10 allocates 10 * 8 + 22 * 8 = 256 B on first open, retains it across
+            // repeated getCursor()/close() cycles with zero extra realloc/free pairs vs non-tail-window,
+            // and releases it only on factory close.
+            final String twSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10";
+            final String controlSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_001";
+            final long twReallocs;
+            final long twFrees;
+            try (RecordCursorFactory factory = select(twSql)) {
+                Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor(expectedAll, cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(256L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                final int iters = 20;
+                final long reallocBefore = Unsafe.getReallocCount();
+                final long freeBefore = Unsafe.getFreeCount();
+                for (int i = 0; i < iters; i++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursor(expectedAll, cursor, factory.getMetadata(), true);
+                    }
+                    Assert.assertEquals(256L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                }
+                twReallocs = Unsafe.getReallocCount() - reallocBefore;
+                twFrees = Unsafe.getFreeCount() - freeBefore;
+            }
+            Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+
+            final long ctrlReallocs;
+            final long ctrlFrees;
+            try (RecordCursorFactory controlFactory = select(controlSql)) {
+                try (RecordCursor cursor = controlFactory.getCursor(sqlExecutionContext)) {
+                    assertCursor(expectedAll, cursor, controlFactory.getMetadata(), true);
+                }
+                final int iters = 20;
+                final long reallocBefore = Unsafe.getReallocCount();
+                final long freeBefore = Unsafe.getFreeCount();
+                for (int i = 0; i < iters; i++) {
+                    try (RecordCursor cursor = controlFactory.getCursor(sqlExecutionContext)) {
+                        assertCursor(expectedAll, cursor, controlFactory.getMetadata(), true);
+                    }
+                }
+                ctrlReallocs = Unsafe.getReallocCount() - reallocBefore;
+                ctrlFrees = Unsafe.getFreeCount() - freeBefore;
+            }
+            Assert.assertEquals(ctrlReallocs, twReallocs);
+            Assert.assertEquals(ctrlFrees, twFrees);
+
+            // 2. Bind-variable factory allocates nothing on positive LIMIT, grows to high-water mark
+            // lazily, never shrinks/churns on smaller or non-tail-window runs, and frees on factory close.
+            final String bindSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT $1";
+            try (RecordCursorFactory factory = select(bindSql)) {
+                Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+                assertBindSingle(factory, 2, "id\tv\n4\t5\n5\t5\n", false);
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -2, "id\tv\n7\t6\n8\t6\n", true);
+                Assert.assertEquals(64L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -100, expectedAll, true);
+                Assert.assertEquals(2_416L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -3, "id\tv\n6\t6\n7\t6\n8\t6\n", true);
+                Assert.assertEquals(2_416L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, 3, "id\tv\n4\t5\n5\t5\n6\t6\n", false);
+                Assert.assertEquals(2_416L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -10_001, expectedAll, false);
+                Assert.assertEquals(2_416L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -100, expectedAll, true);
+                Assert.assertEquals(2_416L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -1, "id\tv\n8\t6\n", true);
+                Assert.assertEquals(2_416L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+            Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+
+            // 3. False RuntimeConstGate calls reset() without freeing buffers, and subsequent true runs reuse them.
+            final String gateSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE $1 = 1 AND q.v > 0 LIMIT -5";
+            try (RecordCursorFactory factory = select(gateSql)) {
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor(expectedAll, cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(136L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                bindVariableService.setInt(0, 0);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("id\tv\n", cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(136L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                bindVariableService.setInt(0, 1);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor(expectedAll, cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(136L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+            bindVariableService.clear();
+            Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+        });
+    }
+
+    @Test
+    public void testTailWindowReleasesOversizedBuffersAtHighCap() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 1_000_000);
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            execute("CREATE TABLE empty_t (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE small_m (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO small_m VALUES"
+                    + " (1, 1, '2024-01-01T01:00:00.000000Z'),"
+                    + " (2, 2, '2024-01-01T02:00:00.000000Z')");
+            execute("CREATE TABLE big_s (k INT, tag INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO big_s SELECT (x % 2 + 1)::INT, x::INT, timestamp_sequence(0, 1_000_000) FROM long_sequence(10)");
+
+            final long offloadBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+
+            // Empty table, false gate, cancelled HashJoinLight swap, and EXPLAIN must allocate 0 B even at 1M cap.
+            for (String zeroAllocSql : new String[]{
+                    "SELECT e.id, w.k FROM empty_t e JOIN w ON e.k = w.k LIMIT -1_000_000",
+                    "SELECT s.id, b.tag FROM small_m s JOIN big_s b ON s.k = b.k LIMIT -1_000_000",
+                    "EXPLAIN SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -1_000_000"
+            }) {
+                try (RecordCursorFactory factory = select(zeroAllocSql)) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                        while (cursor.hasNext()) {
+                            // drain
+                        }
+                        Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    }
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                }
+            }
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE $1 = 1 LIMIT -1_000_000")) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    Assert.assertFalse(cursor.hasNext());
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                }
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+            bindVariableService.clear();
+
+            // Non-empty 1M negative LIMIT frees 16 MiB frameRing before replay streaming and frees
+            // the remaining 8 MiB keptRowIds on cursor close.
+            try (RecordCursorFactory factory = select("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -1_000_000")) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(8_000_000L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    while (cursor.hasNext()) {
+                        // drain
+                    }
+                }
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+            Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+        });
+    }
+
+    @Test
+    public void testTailWindowSkipsUnusedAllocationsAndReleasesOversizedBuffers() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            execute("CREATE TABLE empty_t (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE empty_w (k INT)");
+            execute("CREATE TABLE small_m (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO small_m VALUES"
+                    + " (1, 1, '2024-01-01T01:00:00.000000Z'),"
+                    + " (2, 2, '2024-01-01T02:00:00.000000Z'),"
+                    + " (3, 1, '2024-01-02T01:00:00.000000Z'),"
+                    + " (4, 3, '2024-01-02T02:00:00.000000Z')");
+            execute("CREATE TABLE big_s (k INT, tag INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO big_s SELECT (x % 3 + 1)::INT, x::INT, timestamp_sequence(0, 1_000_000) FROM long_sequence(12)");
+
+            final String expectedAll = "id\tv\n4\t5\n5\t5\n6\t6\n7\t6\n8\t6\n";
+            final long offloadBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+
+            // 1. Empty tables, zero-match filters/joins, cancelled HashJoinLight side-swaps, and EXPLAIN
+            // must allocate 0 B in TailWindowDriver (both during execution and while cached).
+            for (String sql : new String[]{
+                    "SELECT e.id, w.k FROM empty_t e JOIN w ON e.k = w.k LIMIT -10_000",
+                    "SELECT t.id, e.k FROM t JOIN empty_w e ON t.k = e.k LIMIT -10_000",
+                    "SELECT e.id, q.v FROM empty_t e ASOF JOIN q WHERE q.v > 0 LIMIT -10_000",
+                    "SELECT e.id, w.k FROM empty_t e JOIN w ON e.k = w.k WHERE e.x > 1 LIMIT -10_000",
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 999 LIMIT -10_000",
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE w.k = 999 LIMIT -10_000",
+                    "SELECT s.id, b.tag FROM small_m s JOIN big_s b ON s.k = b.k LIMIT -10_000",
+                    "EXPLAIN SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -10_000"
+            }) {
+                try (RecordCursorFactory factory = select(sql)) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(sql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                        while (cursor.hasNext()) {
+                            // drain
+                        }
+                        Assert.assertEquals(sql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    }
+                    Assert.assertEquals(sql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                }
+            }
+
+            // False RuntimeConstGate above anchor and below AsyncFiltered both allocate 0 B.
+            for (String gateSql : new String[]{
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE $1 = 1 LIMIT -10_000",
+                    "SELECT s.id, w.k FROM (SELECT id, k, x FROM t WHERE $1 = 1) s JOIN w ON s.k = w.k WHERE s.x > 1 LIMIT -10_000"
+            }) {
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 0);
+                try (RecordCursorFactory factory = select(gateSql)) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(gateSql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(gateSql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    }
+                    Assert.assertEquals(gateSql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                }
+            }
+            bindVariableService.clear();
+
+            // Cursor opened and closed without reading rows allocates 0 B.
+            try (RecordCursorFactory factory = select("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000")) {
+                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                }
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                // 2. Oversized non-empty run releases 160_016 B frameRing before replay streaming,
+                // supports repeated toTop() over keptRowIds (80_000 B), and releases keptRowIds on close().
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(80_000L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    cursor.toTop();
+                    assertCursor(expectedAll, cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+
+            // 3. Parameterized LIMIT $1 releases oversized buffers (> 1_024 rows) on reset() and only
+            // retains buffers <= retain cap across subsequent small/positive executions.
+            final String bindSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT $1";
+            try (RecordCursorFactory factory = select(bindSql)) {
+                assertBindSingle(factory, -10_000, expectedAll, true);
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -1, "id\tv\n8\t6\n", true);
+                Assert.assertEquals(40L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, 5, expectedAll, false);
+                Assert.assertEquals(40L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -1_024, expectedAll, true);
+                Assert.assertEquals(24_592L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+
+                assertBindSingle(factory, -1_025, expectedAll, true);
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+
+            // 4. 16 cached factories in SelectCache after peak -10_000 -> -1 -> 5 retain 16 * 40 B = 640 B
+            // (instead of 16 * 240_016 B = 3.84 MB).
+            try (ConcurrentAssociativeCache<RecordCursorFactory> cache =
+                         new ConcurrentAssociativeCache<>(new DefaultConcurrentCacheConfiguration() {
+                             @Override
+                             public int getBlocks() {
+                                 return 32;
+                             }
+
+                             @Override
+                             public int getRows() {
+                                 return 4;
+                             }
+                         })) {
+                for (int i = 0; i < 16; i++) {
+                    final String sql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > " + (-i) + " LIMIT $1";
+                    bindVariableService.clear();
+                    bindVariableService.setLong(0, -10_000);
+                    final RecordCursorFactory f = select(sql);
+                    try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
+                        while (c.hasNext()) {
+                            // drain
+                        }
+                    }
+                    bindVariableService.setLong(0, -1);
+                    try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
+                        while (c.hasNext()) {
+                            // drain
+                        }
+                    }
+                    bindVariableService.setLong(0, 5);
+                    try (RecordCursor c = f.getCursor(sqlExecutionContext)) {
+                        while (c.hasNext()) {
+                            // drain
+                        }
+                    }
+                    cache.put(sql, f);
+                }
+                Assert.assertEquals(16L * 40L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+            }
+            bindVariableService.clear();
+            Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+        });
+    }
+
+    @Test
+    public void testUnnestAndCrossJoinTailWindow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ta (id INT, x INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ta VALUES"
+                    + " (1, 5, ARRAY[1.0, 2.0], '2024-01-01T01:00:00.000000Z'),"
+                    + " (2, 0, ARRAY[9.0], '2024-01-01T02:00:00.000000Z'),"
+                    + " (3, 5, ARRAY[0.5, 3.0, 4.0], '2024-01-02T01:00:00.000000Z'),"
+                    + " (4, 5, ARRAY[]::DOUBLE[], '2024-01-02T02:00:00.000000Z'),"
+                    + " (5, 5, ARRAY[0.1], '2024-01-03T01:00:00.000000Z')");
+
+            // Filtered UNNEST without post-join WHERE keeps fan-out limit (no tail-window).
+            assertQuery("SELECT t.id, u.val FROM ta t CROSS JOIN UNNEST(t.arr) u(val) WHERE t.x > 1 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanContaining("fan-out limit: 2")
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tval\n3\t4.0\n5\t0.1\n");
+
+            // Filtered UNNEST WITH post-join WHERE uses tail-windowing.
+            assertTailWindowQuery(
+                    "SELECT t.id, u.val FROM ta t CROSS JOIN UNNEST(t.arr) u(val) WHERE t.x > 1 AND u.val >= 2.0 LIMIT -2",
+                    "id\tval\n3\t3.0\n3\t4.0\n"
+            );
+            // Unfiltered UNNEST uses PageFrame tail-windowing.
+            assertTailWindowQuery(
+                    "SELECT t.id, u.val FROM ta t CROSS JOIN UNNEST(t.arr) u(val) LIMIT -3",
+                    "id\tval\n3\t3.0\n3\t4.0\n5\t0.1\n"
+            );
+
+            // Plain unfiltered CROSS JOIN keeps O(1) size/skip (no tail-window),
+            // whereas CROSS JOIN with post-join WHERE uses tail-windowing.
+            createBaseTables();
+            assertQuery("SELECT t.id, w.k FROM t CROSS JOIN w LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n10\t12\n10\t13\n");
+            assertTailWindowQuery(
+                    "SELECT t.id, w.k FROM t CROSS JOIN w WHERE t.k = w.k LIMIT -2",
+                    "id\tk\n7\t10\n8\t12\n"
+            );
+        });
+    }
+
+    @Test
+    public void testNonLightHashJoinsSlaveFiltersAndWrappers() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+
+            // Non-Light HashJoin, HashOuterJoin, and HashOuterJoinFiltered via non-random-access slave.
+            final String nonRaSlave = "(SELECT k FROM w WHERE k > 9 UNION ALL SELECT k FROM w WHERE k > 99)";
+            assertQuery("SELECT t.id, s.k FROM t JOIN " + nonRaSlave + " s ON t.k = s.k WHERE t.x > 1 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanContaining("Hash Join")
+                    .withPlanNotContaining("Hash Join Light")
+                    .withPlanContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, s.k FROM t LEFT JOIN " + nonRaSlave + " s ON t.k = s.k WHERE s.k IS NOT NULL LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanContaining("Hash Outer Join")
+                    .withPlanNotContaining("Hash Outer Join Light")
+                    .withPlanContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, s.k FROM t LEFT JOIN " + nonRaSlave + " s ON t.k = s.k AND s.k > 10 WHERE s.k IS NOT NULL LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanContaining("Hash Outer Join")
+                    .withPlanNotContaining("Hash Outer Join Light")
+                    .withPlanContaining("tail-window: true")
+                    .returns("id\tk\n6\t11\n8\t12\n");
+            // Non-deterministic ON filter or RIGHT/FULL non-Light hash joins are excluded.
+            assertQuery("SELECT t.id, s.k FROM t LEFT JOIN " + nonRaSlave + " s ON t.k = s.k AND rnd_int(0, 1, 0) >= 0 WHERE s.k IS NOT NULL LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, s.k FROM t RIGHT JOIN " + nonRaSlave + " s ON t.k = s.k WHERE t.x > 1 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, s.k FROM t FULL JOIN " + nonRaSlave + " s ON t.k = s.k AND s.k > 10 WHERE t.x > 1 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n9\tnull\n10\tnull\n");
+
+            // HashJoinLight with slaveFilter (deterministic enabled, non-deterministic excluded).
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.id < w.k LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+            assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.id < w.k AND rnd_int(0, 1, 0) >= 0 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n7\t10\n8\t12\n");
+
+            // FilteredAsOfJoin (keyed and no-key) with non-deterministic slave filter is excluded.
+            execute("CREATE TABLE qs (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO qs VALUES ('p', 5, '2024-01-05T03:00:00.000000Z'), ('q', 6, '2024-01-06T00:00:00.000000Z')");
+            assertQuery("SELECT t.id, qs.v FROM t ASOF JOIN qs ON (sym) WHERE qs.v > 0 AND rnd_int(0, 1, 0) >= 0 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tv\n6\t6\n7\t5\n");
+            assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 AND rnd_int(0, 1, 0) >= 0 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tv\n7\t6\n8\t6\n");
+
+            // ExtraNullColumnCursorFactory (constant-false WINDOW JOIN as master): non-swap tail-window
+            // and runtime-swap cancellation through ExtraNullColumnRecordCursor & SelectedRecordCursor.
+            final String extraNullSub = "(SELECT t.id, t.k, sum(q.v) sv FROM t WINDOW JOIN q ON 1 = 0 RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING)";
+            assertTailWindowQuery(
+                    "SELECT m.id, w.k FROM " + extraNullSub + " m JOIN w ON m.k = w.k LIMIT -2",
+                    "id\tk\n7\t10\n8\t12\n"
+            );
+            execute("CREATE TABLE bigw (k INT, tag INT)");
+            execute("INSERT INTO bigw SELECT (x % 15)::INT, x::INT FROM long_sequence(50)");
+            final String swapExtraNull = "SELECT m.id, bigw.tag FROM " + extraNullSub + " m JOIN bigw ON m.k = bigw.k";
+            final List<String> swapExtraAll = queryRows(swapExtraNull);
+            assertQuery(swapExtraNull + " LIMIT -3")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\ttag\n" + String.join("\n", swapExtraAll.subList(swapExtraAll.size() - 3, swapExtraAll.size())) + "\n");
+            final String swapSelected = "SELECT m.id, bigw.tag FROM (SELECT id, k FROM t) m JOIN bigw ON m.k = bigw.k";
+            final List<String> swapSelAll = queryRows(swapSelected);
+            assertQuery(swapSelected + " LIMIT -3")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\ttag\n" + String.join("\n", swapSelAll.subList(swapSelAll.size() - 3, swapSelAll.size())) + "\n");
+
+            // DeferredSingleSymbolFilterPageFrameRecordCursorFactory (indexed SYMBOL = $1) is excluded.
+            execute("CREATE TABLE tsym (id INT, k INT, x INT, sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tsym SELECT id, k, x, sym, ts FROM t");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "p");
+            assertQuery("SELECT tsym.id, w.k FROM tsym JOIN w ON tsym.k = w.k WHERE tsym.sym = $1 AND tsym.x > 1 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tk\n4\t10\n7\t10\n");
+
+            // RuntimeConstGate and SelectedRecordCursorFactory below AsyncFiltered preserve reverse frames.
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertTailWindowQuery(
+                    "SELECT s.id, w.k FROM (SELECT id, k, x FROM t WHERE $1 = 1) s JOIN w ON s.k = w.k WHERE s.x > 1 LIMIT -2",
+                    "id\tk\n7\t10\n8\t12\n"
+            );
+            bindVariableService.clear();
+
+            // CROSS JOIN and NestedLoopLeftJoin with a stream GROUP BY (isRewindRecomputing) slave are excluded.
+            assertQuery("SELECT t.id, g.cnt FROM t CROSS JOIN (SELECT ts, count() cnt FROM w GROUP BY ts) g WHERE g.cnt > 0 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tcnt\n10\t1\n10\t1\n");
+            assertQuery("SELECT t.id, g.cnt FROM t LEFT JOIN (SELECT ts, count() cnt FROM w GROUP BY ts) g ON t.ts >= g.ts WHERE g.cnt > 0 LIMIT -2")
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                    .withPlanNotContaining("tail-window: true")
+                    .returns("id\tcnt\n10\t1\n10\t1\n");
+        });
+    }
+
+    private static CharSequence formatExpected(StringSink sink, String header, List<String> rows, int start, int end) {
+        sink.clear();
+        sink.put(header).put('\n');
+        for (int i = start; i < end; i++) {
+            sink.put(rows.get(i)).put('\n');
+        }
+        return sink;
+    }
+
+    private static List<String> queryRows(CairoEngine engine, SqlExecutionContext ctx, String sql) throws SqlException {
+        final StringSink sink = new StringSink();
+        TestUtils.printSql(engine, ctx, sql, sink);
+        final String[] lines = sink.toString().split("\n");
+        return new ArrayList<>(Arrays.asList(lines).subList(Math.min(1, lines.length), lines.length));
+    }
+
+    private static <T extends Throwable> void sneakyThrow(Throwable th) throws T {
+        //noinspection unchecked
+        throw (T) th;
+    }
+
+    private void assertBindRange(
+            RecordCursorFactory factory,
+            long lo,
+            long hi,
+            String expected,
+            boolean expectTailWindow
+    ) throws Exception {
+        bindVariableService.clear();
+        bindVariableService.setLong(0, lo);
+        bindVariableService.setLong(1, hi);
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            planSink.of(factory, sqlExecutionContext);
+            final String plan = planSink.getSink().toString();
+            Assert.assertEquals("plan for LIMIT " + lo + ", " + hi + ":\n" + plan, expectTailWindow, plan.contains("tail-window: true"));
+            assertCursorTwoPass(expected, cursor, factory.getMetadata());
+        }
+    }
+
+    private void assertBindSingle(
+            RecordCursorFactory factory,
+            long val,
+            String expected,
+            boolean expectTailWindow
+    ) throws Exception {
+        bindVariableService.clear();
+        bindVariableService.setLong(0, val);
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            planSink.of(factory, sqlExecutionContext);
+            final String plan = planSink.getSink().toString();
+            Assert.assertEquals("plan for LIMIT " + val + ":\n" + plan, expectTailWindow, plan.contains("tail-window: true"));
+            assertCursorTwoPass(expected, cursor, factory.getMetadata());
+        }
+    }
+
+    private void assertMixedModeQueries(CairoEngine e, SqlExecutionContext ctx) throws Exception {
+        final String[][] queries = {
+                {"SELECT wt.id, wd.tag FROM wt JOIN wd ON wt.k = wd.k WHERE wt.x > 1", "id\ttag"},
+                {"SELECT wt.id, wd.tag FROM wt JOIN wd ON wt.k = wd.k", "id\ttag"},
+                {"SELECT wt.id, wd.tag FROM wt LEFT JOIN wd ON wt.k = wd.k WHERE wt.x > 1 AND wd.tag > 100", "id\ttag"},
+                {"SELECT wt.id, wq.v FROM wt ASOF JOIN wq WHERE wt.x > 1 AND wq.v = 2", "id\tv"},
+                {"SELECT wt.id, wd.tag FROM wt JOIN wd ON wt.k = wd.k WHERE wt.x > 1 ORDER BY wt.ts DESC", "id\ttag"}
+        };
+        final StringSink expectedSink = new StringSink();
+        for (String[] entry : queries) {
+            final String q = entry[0];
+            final String header = entry[1];
+            final List<String> all = queryRows(e, ctx, q);
+            Assert.assertTrue("expected non-empty result for " + q, all.size() > 20);
+            for (String lim : new String[]{" LIMIT -1", " LIMIT -7", " LIMIT -12, -3"}) {
+                final int start;
+                final int end;
+                if (lim.equals(" LIMIT -1")) {
+                    start = all.size() - 1;
+                    end = all.size();
+                } else if (lim.equals(" LIMIT -7")) {
+                    start = all.size() - 7;
+                    end = all.size();
+                } else {
+                    start = all.size() - 12;
+                    end = all.size() - 3;
+                }
+                assertQuery(q + lim)
+                        .withEngine(e)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .sizeMayVary()
+                        .returns(formatExpected(expectedSink, header, all, start, end));
+            }
+        }
+    }
+
+    private void assertTailWindowQuery(String sql, CharSequence expected) throws Exception {
+        assertQuery(sql)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .sizeMayVary()
+                .withPlanContaining("tail-window: true")
+                .returns(expected);
+    }
+
+    private void createBaseTables() throws SqlException {
+        execute("CREATE TABLE t (id INT, k INT, sym SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE w (k INT, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE q (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE u (k INT)");
+        execute("INSERT INTO t VALUES"
+                + " (1, 1, 'a', 5, '2024-01-05T01:00:00.000000Z'),"
+                + " (2, 2, 'b', 6, '2024-01-05T02:00:00.000000Z'),"
+                + " (3, 3, 'c', 7, '2024-01-05T03:00:00.000000Z'),"
+                + " (4, 10, 'p', 8, '2024-01-05T04:00:00.000000Z'),"
+                + " (5, 11, 'q', 0, '2024-01-05T05:00:00.000000Z'),"
+                + " (6, 11, 'q', 9, '2024-01-06T01:00:00.000000Z'),"
+                + " (7, 10, 'p', 10, '2024-01-06T02:00:00.000000Z'),"
+                + " (8, 12, 'r', 11, '2024-01-06T03:00:00.000000Z'),"
+                + " (9, 99, 'z', 12, '2024-01-07T01:00:00.000000Z'),"
+                + " (10, 99, 'z', 13, '2024-01-07T02:00:00.000000Z')");
+        execute("INSERT INTO w VALUES"
+                + " (10, 'p', '2024-01-01T00:00:00.000000Z'),"
+                + " (11, 'q', '2024-01-01T00:00:01.000000Z'),"
+                + " (12, 'r', '2024-01-01T00:00:02.000000Z'),"
+                + " (13, 's', '2024-01-01T00:00:03.000000Z')");
+        execute("INSERT INTO q VALUES"
+                + " (0, '2024-01-01T00:00:00.000000Z'),"
+                + " (5, '2024-01-05T03:30:00.000000Z'),"
+                + " (6, '2024-01-06T00:30:00.000000Z'),"
+                + " (0, '2024-01-06T03:30:00.000000Z')");
+        execute("INSERT INTO u VALUES (1), (2), (3), (10), (11), (12), (99)");
+    }
+
+    private List<String> queryRows(String sql) throws SqlException {
+        final StringSink sink = new StringSink();
+        printSql(sql, sink);
+        final String[] lines = sink.toString().split("\n");
+        return new ArrayList<>(Arrays.asList(lines).subList(Math.min(1, lines.length), lines.length));
+    }
+
+    private Throwable runWithOwnerReducedCheckHook(RecordCursorFactory factory, Supplier<Throwable> failureSupplier) throws Exception {
+        PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> sneakyThrow(failureSupplier.get()));
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            cursor.hasNext();
+            Assert.fail("Expected throwable from reduced-check hook");
+            return null;
+        } catch (Throwable th) {
+            return th;
+        } finally {
+            PageFrameSequence.setReducedCheckHookForTesting(null);
+        }
+    }
+}

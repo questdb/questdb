@@ -73,6 +73,7 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
+import io.questdb.griffin.model.ExecutionModel;
 
 public class SqlCodeGeneratorTest extends AbstractCairoTest {
 

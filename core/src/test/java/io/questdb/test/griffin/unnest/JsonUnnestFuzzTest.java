@@ -284,4 +284,160 @@ public class JsonUnnestFuzzTest extends AbstractCairoTest {
             }
         });
     }
+
+    private static final String JSON_WHITESPACE = " \t\n\r";
+
+    @Test
+    public void testRowCountEquivalence__pr7674() throws Exception {
+        // count(*) via JSON UNNEST must equal count(*) via typed array UNNEST
+        // for the same data.
+        assertMemoryLeak(() -> {
+            for (int iter = 0; iter < ITERATIONS; iter++) {
+                int rows = rnd.nextInt(10) + 1;
+                execute("DROP TABLE IF EXISTS t");
+                execute("CREATE TABLE t (arr DOUBLE[], payload VARCHAR)");
+
+                StringBuilder insertSql = new StringBuilder(
+                        "INSERT INTO t VALUES "
+                );
+                for (int r = 0; r < rows; r++) {
+                    if (r > 0) {
+                        insertSql.append(", ");
+                    }
+                    int arrLen = rnd.nextInt(20);
+                    StringBuilder arrLiteral = new StringBuilder("ARRAY[");
+                    StringBuilder jsonArray = new StringBuilder();
+                    appendJsonWhitespace(jsonArray);
+                    jsonArray.append('[');
+                    for (int j = 0; j < arrLen; j++) {
+                        appendJsonWhitespace(jsonArray);
+                        if (j > 0) {
+                            arrLiteral.append(", ");
+                            jsonArray.append(',');
+                            appendJsonWhitespace(jsonArray);
+                        }
+                        double val = rnd.nextInt(10_000) / 100.0;
+                        arrLiteral.append(val);
+                        jsonArray.append(val);
+                    }
+                    appendJsonWhitespace(jsonArray);
+                    arrLiteral.append(']');
+                    jsonArray.append(']');
+                    appendJsonWhitespace(jsonArray);
+                    if (arrLen == 0) {
+                        arrLiteral.append("::DOUBLE[]");
+                    }
+                    insertSql.append("(")
+                            .append(arrLiteral)
+                            .append(", '")
+                            .append(jsonArray)
+                            .append("')");
+                }
+                execute(insertSql.toString());
+
+                printSql(
+                        "SELECT count() cnt "
+                                + "FROM t, UNNEST(t.arr) u(val)"
+                );
+                String viaArray = sink.toString();
+
+                printSql(
+                        "SELECT count() cnt "
+                                + "FROM t, UNNEST("
+                                + "t.payload COLUMNS(val DOUBLE)"
+                                + ") u"
+                );
+                String viaJson = sink.toString();
+
+                TestUtils.assertEquals(
+                        "row count iteration=" + iter
+                                + " rows=" + rows,
+                        viaArray,
+                        viaJson
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testSumEquivalence__pr7674() throws Exception {
+        // SUM via JSON UNNEST must equal SUM via typed array UNNEST for
+        // the same underlying data. This is the primary correctness oracle.
+        assertMemoryLeak(() -> {
+            for (int iter = 0; iter < ITERATIONS; iter++) {
+                int rows = rnd.nextInt(10) + 1;
+                execute("DROP TABLE IF EXISTS t");
+                execute("CREATE TABLE t (arr DOUBLE[], payload VARCHAR)");
+
+                StringBuilder insertSql = new StringBuilder(
+                        "INSERT INTO t VALUES "
+                );
+                for (int r = 0; r < rows; r++) {
+                    if (r > 0) {
+                        insertSql.append(", ");
+                    }
+                    int arrLen = rnd.nextInt(20);
+                    StringBuilder arrLiteral = new StringBuilder("ARRAY[");
+                    StringBuilder jsonArray = new StringBuilder();
+                    appendJsonWhitespace(jsonArray);
+                    jsonArray.append('[');
+                    for (int j = 0; j < arrLen; j++) {
+                        appendJsonWhitespace(jsonArray);
+                        if (j > 0) {
+                            arrLiteral.append(", ");
+                            jsonArray.append(',');
+                            appendJsonWhitespace(jsonArray);
+                        }
+                        double val = rnd.nextInt(10_000) / 100.0;
+                        arrLiteral.append(val);
+                        jsonArray.append(val);
+                    }
+                    appendJsonWhitespace(jsonArray);
+                    arrLiteral.append(']');
+                    jsonArray.append(']');
+                    appendJsonWhitespace(jsonArray);
+                    if (arrLen == 0) {
+                        arrLiteral.append("::DOUBLE[]");
+                    }
+                    insertSql.append("(")
+                            .append(arrLiteral)
+                            .append(", '")
+                            .append(jsonArray)
+                            .append("')");
+                }
+                execute(insertSql.toString());
+
+                printSql(
+                        "SELECT round(sum(val), 4) s "
+                                + "FROM t, UNNEST(t.arr) u(val)"
+                );
+                String viaArray = sink.toString();
+
+                printSql(
+                        "SELECT round(sum(u.val), 4) s "
+                                + "FROM t, UNNEST("
+                                + "t.payload COLUMNS(val DOUBLE)"
+                                + ") u"
+                );
+                String viaJson = sink.toString();
+
+                TestUtils.assertEquals(
+                        "sum equivalence iteration=" + iter
+                                + " rows=" + rows,
+                        viaArray,
+                        viaJson
+                );
+            }
+        });
+    }
+
+    // JSON whitespace changes no element of an array; around and inside an empty array, it leaves the document to
+    // the shortcut of JsonUnnestSource.init(), and anywhere else to simdjson
+    private void appendJsonWhitespace(StringBuilder json) {
+        if (rnd.nextInt(3) == 0) {
+            for (int i = 0, n = 1 + rnd.nextInt(3); i < n; i++) {
+                json.append(JSON_WHITESPACE.charAt(rnd.nextInt(JSON_WHITESPACE.length())));
+            }
+        }
+    }
 }

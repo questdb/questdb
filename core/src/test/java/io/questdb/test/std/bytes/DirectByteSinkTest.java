@@ -36,6 +36,8 @@ import org.junit.Assume;
 import org.junit.Test;
 
 import java.util.function.Supplier;
+import io.questdb.test.tools.LimitedMemoryTracker;
+import io.questdb.test.tools.TestUtils;
 
 public class DirectByteSinkTest {
 

@@ -86,6 +86,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.questdb.std.datetime.DateLocaleFactory.EN_LOCALE;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class TableReaderTest extends AbstractCairoTest {
     public static final int DO_NOT_CARE = 0;
@@ -6871,5 +6872,179 @@ public class TableReaderTest extends AbstractCairoTest {
 
     private interface RecordAssert {
         void assertRecord(Record r, Rnd rnd, long ts, long blob);
+    }
+
+    @Test
+    public void testCloseReleasesResourcesWhenGoPassiveThrows() throws Exception {
+        final AtomicBoolean isArmed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                if (isArmed.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected munmap failure");
+                }
+                super.munmap(address, size, memoryTag);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE fp AS (SELECT timestamp_sequence('2024-01-01', 3_600_000_000L) ts, x v FROM long_sequence(48)) TIMESTAMP(ts) PARTITION BY DAY");
+            final TableToken token = engine.verifyTableName("fp");
+
+            // Case 1: goPassive() fails after releaseTxn() inside closeExcessPartitions().
+            final CairoConfiguration cfg = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return ff;
+                }
+
+                @Override
+                public int getInactiveReaderMaxOpenPartitions() {
+                    return 1;
+                }
+            };
+            final TableReader reader = new TableReader(
+                    0,
+                    cfg,
+                    token,
+                    engine.getTxnScoreboardPool(),
+                    engine.getMessageBus(),
+                    engine.getPartitionOverwriteControl()
+            );
+            reader.openPartition(0);
+            reader.openPartition(1);
+            isArmed.set(true);
+            try {
+                reader.close();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected munmap failure");
+            }
+            Assert.assertFalse(reader.isOpen());
+            Assert.assertFalse(reader.isActive());
+
+            // Case 2: goPassive() fails before releaseTxn(). close() must still release
+            // the scoreboard pin and partition overwrite tracking and free all resources.
+            final TableReader throwingGoPassiveReader = new TableReader(
+                    0,
+                    configuration,
+                    token,
+                    engine.getTxnScoreboardPool(),
+                    engine.getMessageBus(),
+                    engine.getPartitionOverwriteControl()
+            ) {
+                @Override
+                public void goPassive() {
+                    throw CairoException.critical(0).put("goPassive failed before releaseTxn");
+                }
+            };
+            throwingGoPassiveReader.openPartition(0);
+            final long pinnedTxn = throwingGoPassiveReader.getTxn();
+            try {
+                throwingGoPassiveReader.close();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "goPassive failed before releaseTxn");
+            }
+            Assert.assertFalse(throwingGoPassiveReader.isOpen());
+            Assert.assertFalse(throwingGoPassiveReader.isActive());
+
+            // Advance the table and verify the reader's scoreboard slot ID (0) was unlocked
+            // and can be re-acquired by a subsequent reader without pinning the old txn.
+            execute("INSERT INTO fp VALUES ('2024-01-03T00:00:00.000000Z', 49)");
+            try (TableReader verifyReader = new TableReader(
+                    0,
+                    configuration,
+                    token,
+                    engine.getTxnScoreboardPool(),
+                    engine.getMessageBus(),
+                    engine.getPartitionOverwriteControl()
+            )) {
+                Assert.assertTrue(verifyReader.getTxn() > pinnedTxn);
+                Assert.assertTrue(verifyReader.getTxnScoreboard().isTxnAvailable(pinnedTxn));
+            }
+        });
+    }
+
+    @Test
+    public void testSetActiveColumnsOpenPartitionColumnsErrorPathParquet__pr7674() throws Exception {
+        // Verifies that openPartitionCount stays consistent when the index
+        // key file of a Parquet partition cannot be opened. The partition
+        // opens without its index readers, which stay closed until a lookup
+        // needs them, so the failure surfaces at the lookup, and a later
+        // lookup recovers. Match both bitmap (.k) and posting (.pk)
+        // key files so the test works regardless of the default symbol
+        // index type.
+        AtomicInteger failCounter = new AtomicInteger();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                boolean isKeyFile = Utf8s.endsWithAscii(name, ".k") || Utf8s.endsWithAscii(name, ".pk");
+                if (isKeyFile && failCounter.get() > 0 && failCounter.decrementAndGet() >= 0) {
+                    return -1;
+                }
+                return TestFilesFacadeImpl.INSTANCE.openRO(name);
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            execute(
+                    """
+                            CREATE TABLE x (a INT, sym SYMBOL INDEX, b LONG, ts TIMESTAMP)
+                            TIMESTAMP(ts) PARTITION BY DAY WAL
+                            """
+            );
+            execute(
+                    """
+                            INSERT INTO x(a, sym, b, ts) VALUES
+                            (1, 's0', 100, '2020-01-01T01:00:00.000Z'),
+                            (2, 's1', 200, '2020-01-01T02:00:00.000Z'),
+                            (3, 's0', 300, '2020-01-01T03:00:00.000Z')
+                            """
+            );
+            drainWalQueue();
+
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
+            drainWalQueue();
+
+            try (TableReader reader = getReader("x")) {
+                // Close partition left open by drainWalQueue() to get a clean state.
+                reader.closePartitionByIndex(0);
+
+                // Open the Parquet partition and populate its index reader, then close it.
+                reader.openPartition(0);
+                int symIndex = reader.getMetadata().getColumnIndex("sym");
+                reader.getIndexReader(0, symIndex, IndexReader.DIR_BACKWARD);
+                assertOpenPartitionCount(reader);
+
+                // Close the partition. The index reader is closed but the
+                // slot keeps it for reuse.
+                reader.closePartitionByIndex(0);
+                assertOpenPartitionCount(reader);
+
+                // Arm the failure: next key file open will fail. The partition
+                // opens without touching the key file.
+                failCounter.set(1);
+                reader.openPartition(0);
+                Assert.assertEquals(1, failCounter.get());
+                assertOpenPartitionCount(reader);
+
+                // The lookup opens the key file and fails.
+                try {
+                    reader.getIndexReader(0, symIndex, IndexReader.DIR_BACKWARD);
+                    Assert.fail("expected CairoException");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "could not open");
+                }
+                Assert.assertEquals(0, failCounter.get());
+
+                // openPartitionCount must stay consistent after the failure.
+                assertOpenPartitionCount(reader);
+
+                // Disarm failure and verify recovery.
+                failCounter.set(0);
+                Assert.assertTrue(reader.getIndexReader(0, symIndex, IndexReader.DIR_BACKWARD).isOpen());
+                assertOpenPartitionCount(reader);
+            }
+        });
     }
 }

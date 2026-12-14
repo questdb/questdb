@@ -1835,6 +1835,8 @@ public class QueryAssertion {
                             } else {
                                 TestUtils.assertEquals(a, b);
                                 Assert.assertEquals(a.size(), record.getVarcharSize(i));
+                                TestUtils.assertPtrCompliance(a);
+                                TestUtils.assertPtrCompliance(b);
                             }
                             break;
                         }
@@ -1902,52 +1904,37 @@ public class QueryAssertion {
             return;
         }
         runPrepareHook();
-        if (expectedPlan != null || planFragments != null || planFragmentsAbsent != null) {
-            if (fullFatJoins || compiler != null) {
-                throw new IllegalStateException("withPlan(...)/withPlanContaining(...)/withPlanNotContaining(...) cannot be combined with fullFatJoins()/withCompiler()");
-            }
-            final CharSequence exactPlan = expectedPlan;
-            final ObjList<CharSequence> fragments = planFragments;
-            final ObjList<CharSequence> absentFragments = planFragmentsAbsent;
-            final TestUtils.LeakProneCode body = () -> {
-                runDdl();
-                assertReturns(expected, expected2);
-                if (exactPlan != null) {
-                    assertExactPlan(exactPlan);
-                }
-                if (fragments != null) {
-                    assertPlanContains(fragments);
-                }
-                if (absentFragments != null) {
-                    assertPlanNotContains(absentFragments);
-                }
-            };
-            if (leakCheck) {
-                assertMemoryLeak(body);
-            } else {
-                body.run();
-            }
-            return;
+        final boolean isPlanAsserted = expectedPlan != null || planFragments != null || planFragmentsAbsent != null;
+        if (isPlanAsserted && compiler != null) {
+            throw new IllegalStateException("withPlan(...)/withPlanContaining(...)/withPlanNotContaining(...) cannot be combined with withCompiler()");
         }
-        if (fullFatJoins || compiler != null) {
-            if (ddl2 != null || sizeCanBeVariable) {
-                throw new IllegalStateException("fullFatJoins()/withCompiler() supports only ddl()/timestamp()/expectSize()/noRandomAccess()");
-            }
-            if (leakCheck) {
-                assertMemoryLeak(() -> assertViaFactoryCursor(expected));
-            } else {
+        final boolean isFactoryCursorAsserted = fullFatJoins || compiler != null;
+        if (isFactoryCursorAsserted && (ddl2 != null || sizeCanBeVariable)) {
+            throw new IllegalStateException("fullFatJoins()/withCompiler() cannot be combined with mutateWith()/sizeMayVary()");
+        }
+        final TestUtils.LeakProneCode body = () -> {
+            if (isFactoryCursorAsserted) {
                 assertViaFactoryCursor(expected);
-            }
-            return;
-        }
-        if (leakCheck) {
-            assertMemoryLeak(() -> {
+            } else {
                 runDdl();
                 assertReturns(expected, expected2);
-            });
+            }
+            // selectPlanFactory() compiles the EXPLAIN with full-fat joins under fullFatJoins(), so the
+            // plan describes the factory that assertViaFactoryCursor() asserted
+            if (expectedPlan != null) {
+                assertExactPlan(expectedPlan);
+            }
+            if (planFragments != null) {
+                assertPlanContains(planFragments);
+            }
+            if (planFragmentsAbsent != null) {
+                assertPlanNotContains(planFragmentsAbsent);
+            }
+        };
+        if (leakCheck) {
+            assertMemoryLeak(body);
         } else {
-            runDdl();
-            assertReturns(expected, expected2);
+            body.run();
         }
     }
 
@@ -2143,7 +2130,16 @@ public class QueryAssertion {
     }
 
     private RecordCursorFactory selectPlanFactory(CharSequence explainSql) throws SqlException {
-        return compiler != null ? CairoEngine.select(compiler, explainSql, context) : engine.select(explainSql, context);
+        if (compiler != null) {
+            return CairoEngine.select(compiler, explainSql, context);
+        }
+        if (fullFatJoins) {
+            try (SqlCompiler fullFatCompiler = engine.getSqlCompiler()) {
+                fullFatCompiler.setFullFatJoins(true);
+                return CairoEngine.select(fullFatCompiler, explainSql, context);
+            }
+        }
+        return engine.select(explainSql, context);
     }
 
     protected static void dumpMemoryUsage() {

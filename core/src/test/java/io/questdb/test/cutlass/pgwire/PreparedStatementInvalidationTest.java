@@ -52,6 +52,7 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.regex.Pattern;
 
 import static org.junit.Assert.assertTrue;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 
 @SuppressWarnings("SqlNoDataSourceInspection")
 public class PreparedStatementInvalidationTest extends BasePGTest {
@@ -1668,7 +1669,6 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                     .returns(expected);
         });
     }
-
     private void testInsertSelectInTransactionAfterPlanWentStaleMidCopy(boolean isWal) throws Exception {
         // The simple protocol compiles an INSERT from its text on every execution, so only the
         // extended modes hold a plan that can go stale.
@@ -1745,5 +1745,76 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
     @FunctionalInterface
     private interface MainLoopBody {
         void run() throws SQLException;
+    }
+
+    @Test
+    public void testInsertSelectInTransactionAfterTouchTableAltered_nonWal() throws Exception {
+        testInsertSelectInTransactionAfterTouchTableAltered(false);
+    }
+
+    @Test
+    public void testInsertSelectInTransactionAfterTouchTableAltered_wal() throws Exception {
+        testInsertSelectInTransactionAfterTouchTableAltered(true);
+    }
+
+    private void testInsertSelectInTransactionAfterTouchTableAltered(boolean isWal) throws Exception {
+        // The simple protocol compiles an INSERT from its text on every execution, so only the
+        // extended modes hold a plan that can go stale.
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
+            final String walClause = isWal ? "WAL" : "BYPASS WAL";
+            execute("CREATE TABLE src (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
+            execute("CREATE TABLE dst (ts TIMESTAMP, x INT, pages STRING) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
+            execute("INSERT INTO src VALUES ('2026-01-01T00:00:00.000000Z', 1), ('2026-01-02T00:00:00.000000Z', 2)");
+            drainWalQueue();
+
+            // touch() opens its sub-query lazily when the copy reads the first row, so this
+            // plan detects the schema change on src only after the copy starts a row in the writer.
+            try (
+                    PreparedStatement insertSelect = connection.prepareStatement("""
+                            INSERT INTO dst
+                            SELECT '2026-01-03T00:00:00.000000Z'::TIMESTAMP, 7, touch(SELECT * FROM src)
+                            FROM long_sequence(1)
+                            """);
+                    Statement statement = connection.createStatement()
+            ) {
+                // Run more than once, so that the server caches the plan, by its text or in the
+                // named statement.
+                Assert.assertEquals(1, insertSelect.executeUpdate());
+                Assert.assertEquals(1, insertSelect.executeUpdate());
+
+                execute("ALTER TABLE src ADD COLUMN y INT");
+                drainWalQueue();
+
+                connection.setAutoCommit(false);
+                Assert.assertEquals(1, statement.executeUpdate("INSERT INTO dst (ts, x) VALUES ('2026-01-03T00:00:00.000000Z', 42)"));
+                if (isWal) {
+                    try {
+                        insertSelect.executeUpdate();
+                        Assert.fail("the stale plan rolled the transaction's earlier row back, the INSERT should have failed");
+                    } catch (SQLException e) {
+                        assertMessageMatches(e, "cached query plan cannot be used because table schema has changed \\[table=src");
+                    }
+                } else {
+                    Assert.assertEquals(1, insertSelect.executeUpdate());
+                    try {
+                        connection.commit();
+                        Assert.fail("the writer is distressed, the COMMIT should have failed");
+                    } catch (SQLException e) {
+                        assertMessageMatches(e, "Table 'dst' is distressed");
+                    }
+                }
+                connection.rollback();
+                connection.setAutoCommit(true);
+            }
+            drainWalQueue();
+
+            assertQuery("SELECT x, count() FROM dst ORDER BY x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tcount
+                            7\t2
+                            """);
+        });
     }
 }

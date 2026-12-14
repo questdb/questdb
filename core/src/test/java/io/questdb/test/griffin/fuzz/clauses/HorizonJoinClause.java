@@ -138,9 +138,9 @@ public final class HorizonJoinClause {
 
         sql.put(" FROM ").put(masterSource.getFromSql()).put(' ').put(MASTER_ALIAS);
         sql.put(" HORIZON JOIN ").put(slave.getName()).put(' ').put(SLAVE_ALIAS);
-        if (keyed) {
-            sql.put(" ON (").put(MASTER_ALIAS).put(".sym = ").put(SLAVE_ALIAS).put(".sym)");
-        }
+        final int onLo = sql.length();
+        final boolean isRedundantKey = keyed && appendOnClause(sql, rnd);
+        final int onHi = sql.length();
         appendHorizonSpec(sql, rnd, useList);
 
         // WHERE may reference master columns only.
@@ -169,7 +169,8 @@ public final class HorizonJoinClause {
         if (hasLimit) {
             sql.put(" LIMIT ").put(1 + rnd.nextInt(50));
         }
-        return new GeneratedQuery(sql.toString(), !hasLimit);
+        final GeneratedQuery query = new GeneratedQuery(sql.toString(), !hasLimit);
+        return isRedundantKey ? query.withReference(withSingleKey(sql, onLo, onHi)) : query;
     }
 
     private static void appendHorizonSpec(StringSink sql, Rnd rnd, boolean useList) {
@@ -244,9 +245,9 @@ public final class HorizonJoinClause {
         }
         rows.put(" FROM ").put(masterSource.getFromSql()).put(' ').put(MASTER_ALIAS);
         rows.put(" HORIZON JOIN ").put(slave.getName()).put(' ').put(SLAVE_ALIAS);
-        if (isKeyed) {
-            rows.put(" ON (").put(MASTER_ALIAS).put(".sym = ").put(SLAVE_ALIAS).put(".sym)");
-        }
+        final int onLo = rows.length();
+        final boolean isRedundantKey = isKeyed && appendOnClause(rows, rnd);
+        final int onHi = rows.length();
         appendHorizonSpec(rows, rnd, isListSpec);
         // WHERE may reference master columns only.
         PredicateGenerator.appendWhere(rows, rnd, master.getColumns(), MASTER_ALIAS, 1, ctx, injectFaultFn);
@@ -278,7 +279,8 @@ public final class HorizonJoinClause {
             if (hasLimit) {
                 rows.put(" LIMIT ").put(1 + rnd.nextInt(100));
             }
-            return new GeneratedQuery(rows.toString(), !hasLimit);
+            final GeneratedQuery query = new GeneratedQuery(rows.toString(), !hasLimit);
+            return isRedundantKey ? query.withReference(withSingleKey(rows, onLo, onHi)) : query;
         }
 
         final StringSink sql = new StringSink();
@@ -293,7 +295,9 @@ public final class HorizonJoinClause {
                 sql.put(", sum(s").put(i).put(") AS a").put(aggCount++);
             }
         }
-        sql.put(" FROM (").put(rows).put(')');
+        sql.put(" FROM (");
+        final int rowsLo = sql.length();
+        sql.put(rows).put(')');
         if (rnd.nextBoolean()) {
             sql.put(" GROUP BY e0");
         }
@@ -304,7 +308,8 @@ public final class HorizonJoinClause {
         if (hasLimit) {
             sql.put(" LIMIT ").put(1 + rnd.nextInt(5));
         }
-        return new GeneratedQuery(sql.toString(), !hasLimit);
+        final GeneratedQuery query = new GeneratedQuery(sql.toString(), !hasLimit);
+        return isRedundantKey ? query.withReference(withSingleKey(sql, rowsLo + onLo, rowsLo + onHi)) : query;
     }
 
     // count() takes neither BOOLEAN nor CHAR.
@@ -340,4 +345,35 @@ public final class HorizonJoinClause {
         };
     }
 
+
+    // ON clauses that repeat the key t.sym = p.sym, spelled with MASTER_ALIAS and SLAVE_ALIAS: with the
+    // sides swapped, which the optimiser drops as a duplicate, or with a column name in upper case, which
+    // SqlOptimiser.mergeContexts() tells apart from the lower case one. An upper case master column leaves
+    // one master column at two key positions, and an upper case slave column turns into the slave filter
+    // sym = SYM. Each means the same as the single key.
+    private static final String[] REDUNDANT_KEY_ON_CLAUSES = {
+            " ON (t.sym = p.sym AND p.sym = t.sym)",
+            " ON (t.sym = p.sym AND t.SYM = p.sym)",
+            " ON (t.sym = p.sym AND t.sym = p.SYM)",
+            " ON (p.SYM = t.SYM AND t.sym = p.sym)"
+    };
+
+    private static final String SINGLE_KEY_ON_CLAUSE = " ON (t.sym = p.sym)";
+
+    // Appends the ON clause of a keyed join and returns true when it repeats the key, see
+    // REDUNDANT_KEY_ON_CLAUSES.
+    private static boolean appendOnClause(StringSink sql, Rnd rnd) {
+        if (rnd.nextInt(4) == 0) {
+            sql.put(REDUNDANT_KEY_ON_CLAUSES[rnd.nextInt(REDUNDANT_KEY_ON_CLAUSES.length)]);
+            return true;
+        }
+        sql.put(SINGLE_KEY_ON_CLAUSE);
+        return false;
+    }
+
+    // The query with its ON clause, which spans onLo to onHi, replaced by the single key.
+    private static String withSingleKey(CharSequence sql, int onLo, int onHi) {
+        final String query = sql.toString();
+        return query.substring(0, onLo) + SINGLE_KEY_ON_CLAUSE + query.substring(onHi);
+    }
 }

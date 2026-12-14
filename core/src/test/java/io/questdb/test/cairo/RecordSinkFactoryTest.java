@@ -62,6 +62,9 @@ import io.questdb.test.griffin.engine.TestBinarySequence;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
+import io.questdb.cairo.ColumnTypes;
+import io.questdb.std.LongList;
+import io.questdb.std.ex.BytecodeException;
 
 /**
  * Tests for RecordSinkFactory and LoopingRecordSink.
@@ -2175,5 +2178,398 @@ public class RecordSinkFactoryTest extends AbstractCairoTest {
         public void skipVarSize() {
             recordedTypes.add(SKIP_VAR_SIZE);
         }
+    }
+
+    // NULL, 1970-01-01, sub-microsecond and exact microsecond values around 0, the last and the
+    // first TIMESTAMP_NS microsecond (and their exact/fractional nanosecond neighbors), one
+    // microsecond past each TIMESTAMP_NS bound, 9999-12-31T23:59:59.999999Z, 2^60 (whose low 64
+    // bits * 1000 equal LONG_NULL), 2^61 (whose low 64 bits * 1000 equal 0), and extreme values
+    // including Long.MAX_VALUE and Long.MAX_VALUE - 1 (the two disjoint mixed-key sentinels)
+    private static final long[] TIMESTAMP_AS_NANOS_VALUES = {
+            Numbers.LONG_NULL,
+            0,
+            1,
+            -1,
+            8,
+            -8,
+            1_000L,
+            -1_000L,
+            1_001L,
+            -1_001L,
+            9_223_372_036_854_775L,
+            -9_223_372_036_854_775L,
+            9_223_372_036_854_776L,
+            -9_223_372_036_854_776L,
+            9_223_372_036_854_775_000L,
+            -9_223_372_036_854_775_000L,
+            9_223_372_036_854_775_008L,
+            -9_223_372_036_854_775_008L,
+            253_402_300_799_999_999L,
+            1L << 60,
+            1L << 61,
+            Long.MIN_VALUE + 1,
+            Long.MIN_VALUE + 8,
+            Long.MAX_VALUE - 1,
+            Long.MAX_VALUE
+    };
+
+    @Test
+    public void testSkippedColumnsIgnoreConversionFlags__pr7674() {
+        // The conversion flags are indexed by column, so a skipped column can carry one. The
+        // skip takes precedence: a skipped STRING flagged as VARCHAR still takes one var-size
+        // slot, and a skipped SYMBOL or TIMESTAMP still steps over its fixed width.
+        final int paddingCount = 500;
+        for (int sinkType : SINK_TYPES) {
+            final ArrayColumnTypes columnTypes = new ArrayColumnTypes();
+            final ListColumnFilter columnFilter = new ListColumnFilter();
+            final IntList skewIndex = new IntList();
+            final IntList expectedGetIndexes = new IntList();
+            final IntList expectedPutTypes = new IntList();
+            final BitSet symbolAsString = new BitSet();
+            final BitSet stringAsVarchar = new BitSet();
+            final BitSet timestampAsNanos = new BitSet();
+
+            symbolAsString.set(columnTypes.getColumnCount());
+            addSkippedColumn(columnTypes, columnFilter, expectedPutTypes, ColumnType.SYMBOL);
+            stringAsVarchar.set(columnTypes.getColumnCount());
+            addSkippedColumn(columnTypes, columnFilter, expectedPutTypes, ColumnType.STRING);
+            timestampAsNanos.set(columnTypes.getColumnCount());
+            addSkippedColumn(columnTypes, columnFilter, expectedPutTypes, ColumnType.TIMESTAMP);
+            for (int i = 0; i < paddingCount; i++) {
+                addCopiedColumn(columnTypes, columnFilter, skewIndex, expectedGetIndexes, expectedPutTypes, ColumnType.INT);
+            }
+            // the same flags convert the copied columns
+            symbolAsString.set(columnTypes.getColumnCount());
+            addCopiedColumn(columnTypes, columnFilter, skewIndex, expectedGetIndexes, expectedPutTypes, ColumnType.SYMBOL, ColumnType.STRING);
+            stringAsVarchar.set(columnTypes.getColumnCount());
+            addCopiedColumn(columnTypes, columnFilter, skewIndex, expectedGetIndexes, expectedPutTypes, ColumnType.STRING, ColumnType.VARCHAR);
+            timestampAsNanos.set(columnTypes.getColumnCount());
+            addCopiedColumn(columnTypes, columnFilter, skewIndex, expectedGetIndexes, expectedPutTypes, ColumnType.TIMESTAMP, ColumnType.TIMESTAMP);
+
+            final RecordSink sink = RecordSinkFactory.getInstance(
+                    copierConfiguration(sinkType),
+                    new BytecodeAssembler(),
+                    columnTypes,
+                    columnFilter,
+                    null,
+                    skewIndex,
+                    symbolAsString,
+                    stringAsVarchar,
+                    timestampAsNanos
+            );
+            assertSinkKind(sink, sinkType);
+
+            final TestRecord testRecord = new TestRecord();
+            final TestRecordSink testRecordSink = new TestRecordSink();
+            sink.copy(testRecord, testRecordSink);
+            Assert.assertEquals(expectedGetIndexes, testRecord.recordedIndexes);
+            Assert.assertEquals(expectedPutTypes, testRecordSink.recordedTypes);
+        }
+    }
+
+    @Test
+    public void testRecordSinkTemplateKeepsWriteFlagsForAllCopierTypes__pr7674() {
+        // The template keeps the column types, filter and write flags, so every copier type
+        // (single-method, chunked and looping) writes the same key, and each call returns a new
+        // instance. The looping type covers the fallback: getInstanceClass() returns null when
+        // CairoConfiguration#getCopierType() forces the looping sink (SINK_TYPE_LOOPING), and a
+        // bare null class has nothing to build the LoopingRecordSink from.
+        ArrayColumnTypes columnTypes = new ArrayColumnTypes();
+        columnTypes.add(ColumnType.SYMBOL);
+        columnTypes.add(ColumnType.SYMBOL);
+        columnTypes.add(ColumnType.STRING);
+        columnTypes.add(ColumnType.TIMESTAMP);
+
+        ListColumnFilter columnFilter = new ListColumnFilter();
+        for (int i = 0, n = columnTypes.getColumnCount(); i < n; i++) {
+            columnFilter.add(i + 1);
+        }
+
+        BitSet writeSymbolAsString = new BitSet();
+        writeSymbolAsString.set(1);
+        BitSet writeStringAsVarchar = new BitSet();
+        writeStringAsVarchar.set(2);
+        BitSet writeTimestampAsNanos = new BitSet();
+        writeTimestampAsNanos.set(3);
+
+        IntList expectedPutTypes = new IntList();
+        expectedPutTypes.add(ColumnType.INT);
+        expectedPutTypes.add(ColumnType.STRING);
+        expectedPutTypes.add(ColumnType.VARCHAR);
+        expectedPutTypes.add(ColumnType.TIMESTAMP);
+
+        final int[] copierTypes = {
+                RecordSinkFactory.SINK_TYPE_SINGLE_METHOD,
+                RecordSinkFactory.SINK_TYPE_CHUNKED,
+                RecordSinkFactory.SINK_TYPE_LOOPING
+        };
+        for (int copierType : copierTypes) {
+            CairoConfiguration copierConfiguration = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public int getCopierType() {
+                    return copierType;
+                }
+            };
+            RecordSinkTemplate template = new RecordSinkTemplate(
+                    copierConfiguration,
+                    new BytecodeAssembler(),
+                    columnTypes,
+                    columnFilter,
+                    writeSymbolAsString,
+                    writeStringAsVarchar,
+                    writeTimestampAsNanos
+            );
+            RecordSink first = template.newInstance();
+            RecordSink second = template.newInstance();
+            Assert.assertNotSame(first, second);
+            Assert.assertEquals(copierType == RecordSinkFactory.SINK_TYPE_LOOPING, first instanceof LoopingRecordSink);
+            Assert.assertSame(first.getClass(), second.getClass());
+
+            for (RecordSink sink : new RecordSink[]{first, second}) {
+                final long[] recordedTimestamp = new long[1];
+                TestRecordSink testRecordSink = new TestRecordSink() {
+                    @Override
+                    public void putLong128(long lo, long hi) {
+                        Assert.fail("mixed timestamp keys must stay 8-byte TIMESTAMP, not LONG128");
+                    }
+
+                    @Override
+                    public void putTimestamp(long value) {
+                        recordedTimestamp[0] = value;
+                        super.putTimestamp(value);
+                    }
+                };
+                sink.copy(new TestRecord(), testRecordSink);
+                Assert.assertEquals("copierType=" + copierType, expectedPutTypes, testRecordSink.recordedTypes);
+                // the test record returns 1 for every timestamp, and in-range micros stay 1
+                Assert.assertEquals("copierType=" + copierType, 1L, recordedTimestamp[0]);
+            }
+        }
+    }
+
+    @Test
+    public void testColumnIndexExceedingShortMaxFallsBackToLooping() {
+        final ColumnTypes wideIntTypes = new ColumnTypes() {
+            @Override
+            public int getColumnCount() {
+                return 100_000;
+            }
+
+            @Override
+            public int getColumnType(int columnIndex) {
+                return ColumnType.INT;
+            }
+        };
+        final Record indexEchoRecord = new Record() {
+            @Override
+            public int getInt(int col) {
+                return col;
+            }
+        };
+
+        // Short.MAX_VALUE fits in sipush and keeps single-method bytecode generation.
+        final ListColumnFilter maxShortFilter = new ListColumnFilter();
+        maxShortFilter.add(Short.MAX_VALUE + 1);
+        final RecordSink maxShortSink = RecordSinkFactory.getInstance(
+                configuration,
+                new BytecodeAssembler(),
+                wideIntTypes,
+                maxShortFilter,
+                null,
+                null,
+                null
+        );
+        assertSinkKind(maxShortSink, RecordSinkFactory.SINK_TYPE_SINGLE_METHOD);
+        final IntList maxShortRead = new IntList();
+        maxShortSink.copy(indexEchoRecord, new TestRecordSink() {
+            @Override
+            public void putInt(int value) {
+                maxShortRead.add(value);
+            }
+        });
+        Assert.assertEquals(1, maxShortRead.size());
+        Assert.assertEquals(Short.MAX_VALUE, maxShortRead.getQuick(0));
+
+        // Indices past Short.MAX_VALUE fall back to LoopingRecordSink in auto and chunked modes
+        // without truncating (for example, 65_999 -> 463 or 85_999 -> 20_463).
+        final int[] wideIndices = {Short.MAX_VALUE, Short.MAX_VALUE + 1, 65_999, 85_999};
+        final ListColumnFilter wideFilter = new ListColumnFilter();
+        for (int idx : wideIndices) {
+            wideFilter.add(idx + 1);
+        }
+        for (int mode : new int[]{0, RecordSinkFactory.SINK_TYPE_CHUNKED}) {
+            final RecordSink fallbackSink = RecordSinkFactory.getInstance(
+                    copierConfiguration(mode),
+                    new BytecodeAssembler(),
+                    wideIntTypes,
+                    wideFilter,
+                    null,
+                    null,
+                    null
+            );
+            assertSinkKind(fallbackSink, RecordSinkFactory.SINK_TYPE_LOOPING);
+            final IntList actual = new IntList();
+            fallbackSink.copy(indexEchoRecord, new TestRecordSink() {
+                @Override
+                public void putInt(int value) {
+                    actual.add(value);
+                }
+            });
+            Assert.assertEquals("mode=" + mode, wideIndices.length, actual.size());
+            for (int i = 0; i < wideIndices.length; i++) {
+                Assert.assertEquals("mode=" + mode + ", i=" + i, wideIndices[i], actual.getQuick(i));
+            }
+        }
+
+        // Forced SINK_TYPE_SINGLE_METHOD still reports BytecodeException loudly.
+        try {
+            RecordSinkFactory.getInstance(
+                    copierConfiguration(RecordSinkFactory.SINK_TYPE_SINGLE_METHOD),
+                    new BytecodeAssembler(),
+                    wideIntTypes,
+                    wideFilter,
+                    null,
+                    null,
+                    null
+            );
+            Assert.fail("expected BytecodeException");
+        } catch (BytecodeException expected) {
+            Assert.assertSame(BytecodeException.INSTANCE, expected);
+        }
+
+        // Negative skewed index below Short.MIN_VALUE falls back to LoopingRecordSink.
+        final ListColumnFilter firstColFilter = new ListColumnFilter();
+        firstColFilter.add(1);
+        final IntList negativeSkew = new IntList();
+        negativeSkew.add(Short.MIN_VALUE - 1);
+        final RecordSink negativeSkewSink = RecordSinkFactory.getInstance(
+                configuration,
+                new BytecodeAssembler(),
+                wideIntTypes,
+                firstColFilter,
+                null,
+                negativeSkew,
+                null,
+                null,
+                null
+        );
+        assertSinkKind(negativeSkewSink, RecordSinkFactory.SINK_TYPE_LOOPING);
+
+        // Skip (factor < 0) and NULL columns at indices past Short.MAX_VALUE emit no index constant
+        // and stay on the single-method bytecode sink.
+        final ColumnTypes skipAndNullTypes = new ColumnTypes() {
+            @Override
+            public int getColumnCount() {
+                return 50_000;
+            }
+
+            @Override
+            public int getColumnType(int columnIndex) {
+                return columnIndex == 40_000 ? ColumnType.NULL : ColumnType.INT;
+            }
+        };
+        final ListColumnFilter skipAndNullFilter = new ListColumnFilter();
+        skipAndNullFilter.add(-40_000);
+        skipAndNullFilter.add(40_001);
+        final RecordSink skipAndNullSink = RecordSinkFactory.getInstance(
+                configuration,
+                new BytecodeAssembler(),
+                skipAndNullTypes,
+                skipAndNullFilter,
+                null,
+                null,
+                null
+        );
+        assertSinkKind(skipAndNullSink, RecordSinkFactory.SINK_TYPE_SINGLE_METHOD);
+
+        // 3D+ ARRAY column type exceeds Short.MAX_VALUE; auto mode falls back to LoopingRecordSink
+        // and preserves the untruncated type argument.
+        final int array3dType = ColumnType.encodeArrayType(ColumnType.DOUBLE, 3);
+        Assert.assertTrue(array3dType > Short.MAX_VALUE);
+        final ArrayColumnTypes array3dTypes = new ArrayColumnTypes();
+        array3dTypes.add(array3dType);
+        final RecordSink array3dSink = RecordSinkFactory.getInstance(
+                configuration,
+                new BytecodeAssembler(),
+                array3dTypes,
+                firstColFilter,
+                null,
+                null,
+                null
+        );
+        assertSinkKind(array3dSink, RecordSinkFactory.SINK_TYPE_LOOPING);
+        final IntList seenArrayTypes = new IntList();
+        array3dSink.copy(new Record() {
+            @Override
+            public ArrayView getArray(int col, int columnType) {
+                seenArrayTypes.add(columnType);
+                return null;
+            }
+        }, new TestRecordSink() {
+            @Override
+            public void putArray(ArrayView value) {
+            }
+        });
+        Assert.assertEquals(1, seenArrayTypes.size());
+        Assert.assertEquals(array3dType, seenArrayTypes.getQuick(0));
+
+        // 2D ARRAY column type fits in signed short and keeps single-method bytecode generation.
+        final ArrayColumnTypes array2dTypes = new ArrayColumnTypes();
+        array2dTypes.add(ColumnType.encodeArrayType(ColumnType.DOUBLE, 2));
+        final RecordSink array2dSink = RecordSinkFactory.getInstance(
+                configuration,
+                new BytecodeAssembler(),
+                array2dTypes,
+                firstColFilter,
+                null,
+                null,
+                null
+        );
+        assertSinkKind(array2dSink, RecordSinkFactory.SINK_TYPE_SINGLE_METHOD);
+
+        // More than Short.MAX_VALUE + 1 key functions falls back to LoopingRecordSink.
+        final int funcCount = Short.MAX_VALUE + 2;
+        final ObjList<Function> manyFunctions = new ObjList<>(funcCount);
+        final Function fn = new TestFunction(ColumnType.INT);
+        for (int i = 0; i < funcCount; i++) {
+            manyFunctions.add(fn);
+        }
+        final Class<RecordSink> manyFuncClass = RecordSinkFactory.getInstanceClass(
+                configuration,
+                new BytecodeAssembler(),
+                wideIntTypes,
+                new ListColumnFilter(),
+                manyFunctions,
+                null,
+                null,
+                null,
+                null
+        );
+        Assert.assertNull(manyFuncClass);
+    }
+
+    // returns the values that the sink writes for a record whose TIMESTAMP/TIMESTAMP_NS columns all hold value
+    private static LongList copyTimestamps(RecordSink sink, long value) {
+        final LongList written = new LongList();
+        sink.copy(
+                new Record() {
+                    @Override
+                    public long getTimestamp(int col) {
+                        return value;
+                    }
+                },
+                new TestRecordSink() {
+                    @Override
+                    public void putLong128(long lo, long hi) {
+                        Assert.fail("mixed timestamp keys must stay 8-byte TIMESTAMP, not LONG128");
+                    }
+
+                    @Override
+                    public void putTimestamp(long timestamp) {
+                        written.add(timestamp);
+                    }
+                }
+        );
+        return written;
     }
 }

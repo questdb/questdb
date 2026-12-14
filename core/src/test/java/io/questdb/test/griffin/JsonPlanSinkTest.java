@@ -33,6 +33,7 @@ import io.questdb.std.Decimals;
 import io.questdb.std.Numbers;
 import org.junit.Assert;
 import org.junit.Test;
+import io.questdb.test.tools.TestUtils;
 
 public class JsonPlanSinkTest {
 
@@ -196,5 +197,15 @@ public class JsonPlanSinkTest {
             sink.attr("uuid_null");
             sink.valUuid(Numbers.LONG_NULL, Numbers.LONG_NULL);
         }
+    }
+
+    // see TextPlanSinkTest.testChildFactoryNamesOwnColumns()
+    @Test
+    public void testChildFactoryNamesOwnColumns() {
+        final JsonPlanSink sink = new JsonPlanSink();
+        sink.of(new TextPlanSinkTest.CheckFactory(), null);
+        TestUtils.assertContains(sink.getSink(), "\"check\": \"probe = cursor \"");
+        TestUtils.assertContains(sink.getSink(), "\"filter\": \"x\"");
+        TestUtils.assertContains(sink.getSink(), "\" probe\"");
     }
 }
