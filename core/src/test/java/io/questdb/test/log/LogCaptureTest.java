@@ -55,26 +55,9 @@ public class LogCaptureTest {
      */
     @Test
     public void testDrainFailsWhenTheWorkerStaysStuck() throws Exception {
-        final LogConsoleWriter consoleWriter = getFirstConsoleWriter();
-        final CountDownLatch parked = new CountDownLatch(1);
-        final CountDownLatch release = new CountDownLatch(1);
         final LogCapture capture = new LogCapture();
-        try {
-            consoleWriter.setInterceptor(_ -> {
-                parked.countDown();
-                try {
-                    release.await();
-                } catch (InterruptedException ignore) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-
-            LOG.advisory().$("log-capture-test-park-trigger").$();
-            Assert.assertTrue(
-                    "test setup: the logging worker must be parked inside the interceptor",
-                    parked.await(30, TimeUnit.SECONDS)
-            );
-
+        try (ParkedWorker worker = new ParkedWorker(capture)) {
+            worker.park();
             capture.start();
             final long[] nowMs = {0};
             capture.setClockForTest(() -> nowMs[0]);
@@ -82,12 +65,6 @@ public class LogCaptureTest {
             final AssertionError error = Assert.assertThrows(AssertionError.class, capture::drain);
             TestUtils.assertContains(error.getMessage(), "did not deliver the records logged before drain() within " + LogCapture.DRAIN_TIMEOUT_MS + " ms");
             Assert.assertEquals(LogCapture.DRAIN_TIMEOUT_MS, nowMs[0]);
-        } finally {
-            release.countDown();
-            capture.setClockForTest(System::currentTimeMillis);
-            capture.setSleeperForTest(Os::sleep);
-            capture.stop();
-            consoleWriter.setInterceptor(null);
         }
     }
 
@@ -113,26 +90,9 @@ public class LogCaptureTest {
      */
     @Test
     public void testDrainWaitsOutAWorkerStuckForSeconds() throws Exception {
-        final LogConsoleWriter consoleWriter = getFirstConsoleWriter();
-        final CountDownLatch parked = new CountDownLatch(1);
-        final CountDownLatch release = new CountDownLatch(1);
         final LogCapture capture = new LogCapture();
-        try {
-            consoleWriter.setInterceptor(_ -> {
-                parked.countDown();
-                try {
-                    release.await();
-                } catch (InterruptedException ignore) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-
-            LOG.advisory().$("log-capture-test-park-trigger").$();
-            Assert.assertTrue(
-                    "test setup: the logging worker must be parked inside the interceptor",
-                    parked.await(30, TimeUnit.SECONDS)
-            );
-
+        try (ParkedWorker worker = new ParkedWorker(capture)) {
+            worker.park();
             capture.start();
             LOG.advisory().$(LATE_MARKER).$();
 
@@ -141,18 +101,12 @@ public class LogCaptureTest {
             capture.setSleeperForTest(ms -> {
                 nowMs[0] += ms;
                 if (nowMs[0] >= STUCK_WORKER_MS) {
-                    release.countDown();
+                    worker.release();
                     Os.sleep(ms);
                 }
             });
             capture.drain();
             capture.assertLogged(LATE_MARKER);
-        } finally {
-            release.countDown();
-            capture.setClockForTest(System::currentTimeMillis);
-            capture.setSleeperForTest(Os::sleep);
-            capture.stop();
-            consoleWriter.setInterceptor(null);
         }
     }
 
@@ -190,51 +144,19 @@ public class LogCaptureTest {
      */
     @Test
     public void testStartDropsRecordsEnqueuedBeforeIt() throws Exception {
-        final LogConsoleWriter consoleWriter = getFirstConsoleWriter();
-        final CountDownLatch parked = new CountDownLatch(1);
-        final CountDownLatch release = new CountDownLatch(1);
         final LogCapture capture = new LogCapture();
-        Thread releaser = null;
-        try {
-            consoleWriter.setInterceptor(_ -> {
-                parked.countDown();
-                try {
-                    release.await();
-                } catch (InterruptedException ignore) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-
-            LOG.advisory().$("log-capture-test-park-trigger").$();
-            Assert.assertTrue(
-                    "test setup: the logging worker must be parked inside the interceptor",
-                    parked.await(30, TimeUnit.SECONDS)
-            );
-
+        try (ParkedWorker worker = new ParkedWorker(capture)) {
+            worker.park();
             LOG.advisory().$(POISON).$();
 
             // should start() lag past the delay, POISON drains ahead of the window
             // and the test passes without proving anything -- it cannot fail spuriously
-            releaser = new Thread(() -> {
-                Os.sleep(RELEASE_DELAY_MS);
-                release.countDown();
-            }, "log-capture-test-releaser");
-            releaser.start();
+            worker.releaseLater();
 
             capture.start();
-            try {
-                // gives POISON the chance to land in the window it must not land in
-                capture.drain();
-                capture.assertNotLogged(POISON);
-            } finally {
-                capture.stop();
-            }
-        } finally {
-            release.countDown();
-            if (releaser != null) {
-                releaser.join();
-            }
-            consoleWriter.setInterceptor(null);
+            // gives POISON the chance to land in the window it must not land in
+            capture.drain();
+            capture.assertNotLogged(POISON);
         }
     }
 
@@ -244,41 +166,17 @@ public class LogCaptureTest {
      */
     @Test
     public void testStartDropsRecordsTheWorkerDeliversAfterIt() throws Exception {
-        final LogConsoleWriter consoleWriter = getFirstConsoleWriter();
-        final CountDownLatch parked = new CountDownLatch(1);
-        final CountDownLatch release = new CountDownLatch(1);
         final LogCapture capture = new LogCapture();
-        try {
-            consoleWriter.setInterceptor(_ -> {
-                parked.countDown();
-                try {
-                    release.await();
-                } catch (InterruptedException ignore) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-
-            LOG.advisory().$("log-capture-test-park-trigger").$();
-            Assert.assertTrue(
-                    "test setup: the logging worker must be parked inside the interceptor",
-                    parked.await(30, TimeUnit.SECONDS)
-            );
-
+        try (ParkedWorker worker = new ParkedWorker(capture)) {
+            worker.park();
             LOG.advisory().$(LATE_POISON).$();
             capture.start();
-            release.countDown();
-            try {
-                capture.drain();
-                capture.assertNotLogged(LATE_POISON);
-                LOG.advisory().$(MARKER).$();
-                capture.drain();
-                capture.assertLogged(MARKER);
-            } finally {
-                capture.stop();
-            }
-        } finally {
-            release.countDown();
-            consoleWriter.setInterceptor(null);
+            worker.release();
+            capture.drain();
+            capture.assertNotLogged(LATE_POISON);
+            LOG.advisory().$(MARKER).$();
+            capture.drain();
+            capture.assertLogged(MARKER);
         }
     }
 
@@ -289,46 +187,17 @@ public class LogCaptureTest {
      */
     @Test
     public void testStopDrainsRecordsEnqueuedBeforeIt() throws Exception {
-        final LogConsoleWriter consoleWriter = getFirstConsoleWriter();
-        final CountDownLatch parked = new CountDownLatch(1);
-        final CountDownLatch release = new CountDownLatch(1);
         final LogCapture capture = new LogCapture();
-        Thread releaser = null;
-        try {
-            consoleWriter.setInterceptor(_ -> {
-                parked.countDown();
-                try {
-                    release.await();
-                } catch (InterruptedException ignore) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-
-            LOG.advisory().$("log-capture-test-park-trigger").$();
-            Assert.assertTrue(
-                    "test setup: the logging worker must be parked inside the interceptor",
-                    parked.await(30, TimeUnit.SECONDS)
-            );
-
+        try (ParkedWorker worker = new ParkedWorker(capture)) {
+            worker.park();
             // start() returns while the worker is parked. The release is scheduled
             // only after that, so it lands while stop() below is draining.
             capture.start();
             LOG.advisory().$(MARKER).$();
-
-            releaser = new Thread(() -> {
-                Os.sleep(RELEASE_DELAY_MS);
-                release.countDown();
-            }, "log-capture-test-releaser");
-            releaser.start();
+            worker.releaseLater();
 
             capture.stop();
             capture.assertLogged(MARKER);
-        } finally {
-            release.countDown();
-            if (releaser != null) {
-                releaser.join();
-            }
-            consoleWriter.setInterceptor(null);
         }
     }
 
@@ -340,26 +209,9 @@ public class LogCaptureTest {
      */
     @Test
     public void testStopWithABoundGivesUpOnAParkedWorker() throws Exception {
-        final LogConsoleWriter consoleWriter = getFirstConsoleWriter();
-        final CountDownLatch parked = new CountDownLatch(1);
-        final CountDownLatch release = new CountDownLatch(1);
         final LogCapture capture = new LogCapture();
-        try {
-            consoleWriter.setInterceptor(_ -> {
-                parked.countDown();
-                try {
-                    release.await();
-                } catch (InterruptedException ignore) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-
-            LOG.advisory().$("log-capture-test-park-trigger").$();
-            Assert.assertTrue(
-                    "test setup: the logging worker must be parked inside the interceptor",
-                    parked.await(30, TimeUnit.SECONDS)
-            );
-
+        try (ParkedWorker worker = new ParkedWorker(capture)) {
+            worker.park();
             final long[] nowMs = {0};
             capture.setClockForTest(() -> nowMs[0]);
             capture.setSleeperForTest(ms -> nowMs[0] += ms);
@@ -371,9 +223,6 @@ public class LogCaptureTest {
             Assert.assertEquals("stop(100) waits 100 ms for the parked worker", 100, nowMs[0] - stopStartMs);
             Assert.assertFalse(capture.isInstalled());
             Assert.assertEquals(0, capture.countOccurrences(BOUNDED_STOP_MARKER));
-        } finally {
-            release.countDown();
-            consoleWriter.setInterceptor(null);
         }
     }
 
@@ -386,5 +235,64 @@ public class LogCaptureTest {
             }
         }
         throw new AssertionError("no LogConsoleWriter configured");
+    }
+
+    /**
+     * Parks the logging worker inside a console interceptor, so that the records logged from then
+     * on wait in the ring queue. Closing it releases the worker, stops the capture on the real
+     * clock, which lets stop() wait for the worker it just released, and then removes the parking
+     * interceptor, which a capture that never started leaves in place.
+     */
+    private static class ParkedWorker implements AutoCloseable {
+        private final LogCapture capture;
+        private final LogConsoleWriter consoleWriter = getFirstConsoleWriter();
+        private final CountDownLatch release = new CountDownLatch(1);
+        private Thread releaser;
+
+        ParkedWorker(LogCapture capture) {
+            this.capture = capture;
+        }
+
+        @Override
+        public void close() throws InterruptedException {
+            release.countDown();
+            if (releaser != null) {
+                releaser.join();
+            }
+            capture.setClockForTest(System::currentTimeMillis);
+            capture.setSleeperForTest(Os::sleep);
+            capture.stop();
+            consoleWriter.setInterceptor(null);
+        }
+
+        void park() throws InterruptedException {
+            final CountDownLatch parked = new CountDownLatch(1);
+            consoleWriter.setInterceptor(_ -> {
+                parked.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException ignore) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            LOG.advisory().$("log-capture-test-park-trigger").$();
+            Assert.assertTrue(
+                    "test setup: the logging worker must be parked inside the interceptor",
+                    parked.await(30, TimeUnit.SECONDS)
+            );
+        }
+
+        void release() {
+            release.countDown();
+        }
+
+        // Releases the worker RELEASE_DELAY_MS from now, on a thread of its own.
+        void releaseLater() {
+            releaser = new Thread(() -> {
+                Os.sleep(RELEASE_DELAY_MS);
+                release.countDown();
+            }, "log-capture-test-releaser");
+            releaser.start();
+        }
     }
 }
