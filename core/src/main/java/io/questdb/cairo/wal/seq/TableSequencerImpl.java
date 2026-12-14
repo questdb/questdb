@@ -286,7 +286,7 @@ public class TableSequencerImpl implements TableSequencer {
             engine.handleDataSyncFailure(e);
             throw e;
         }
-        setDeltaTableSwitchPending(false);
+        setDeltaTableSwitchState(SeqTxnTracker.DELTA_SWITCH_NONE);
         metadata.dropTable();
         notifyTxnCommitted(Long.MAX_VALUE);
         engine.getWalListener().tableDropped(tableToken, txn, timestamp);
@@ -757,7 +757,7 @@ public class TableSequencerImpl implements TableSequencer {
         metadata.syncToMetaFile();
     }
 
-    private void checkDropped() {
+    void checkDropped() {
         if (metadata.isDropped()) {
             throw CairoException.tableDropped(tableToken);
         }
@@ -776,7 +776,7 @@ public class TableSequencerImpl implements TableSequencer {
         }
     }
 
-    private void checkNoDeltaPublication() {
+    void checkNoDeltaPublication() {
         if (deltaReservedTxn != 0) {
             throw CairoException.nonCritical().put("Delta publication is pending [table=").put(tableToken)
                     .put(", txn=").put(deltaReservedTxn).put(']');
@@ -807,7 +807,9 @@ public class TableSequencerImpl implements TableSequencer {
             // reading it meanwhile: a closed entry that is still registered makes that lookup spin until the close
             // returns.
             closed = true;
-            setDeltaTableSwitchPending(false);
+            // Keep seqTxnTracker's cached switch state across idle close so callers do not miss
+            // a pending switch or re-open the sequencer just to check it.
+            isDeltaTableSwitchPending = false;
             Misc.free(metadata);
             Misc.free(tableTransactionLog);
             Misc.free(walIdGenerator);
@@ -946,7 +948,15 @@ public class TableSequencerImpl implements TableSequencer {
                 }
             }
         }
-        setDeltaTableSwitchPending(pending);
+        final long state;
+        if (pending) {
+            state = txn;
+        } else if (tableToken.isDelta()) {
+            state = SeqTxnTracker.DELTA_SWITCH_COMPLETED;
+        } else {
+            state = SeqTxnTracker.DELTA_SWITCH_NONE;
+        }
+        setDeltaTableSwitchState(state);
     }
 
     private void rebuildMetadataFromCommittedLog(long committedStructureVersion) {
@@ -1012,16 +1022,9 @@ public class TableSequencerImpl implements TableSequencer {
         metadata.skipTableRename();
     }
 
-    private void setDeltaTableSwitchPending(boolean pending) {
-        if (isDeltaTableSwitchPending != pending) {
-            if (pending) {
-                pool.updatePendingDeltaTableSwitchCount(1);
-                isDeltaTableSwitchPending = true;
-            } else {
-                isDeltaTableSwitchPending = false;
-                pool.updatePendingDeltaTableSwitchCount(-1);
-            }
-        }
+    private void setDeltaTableSwitchState(long state) {
+        isDeltaTableSwitchPending = state > 0;
+        pool.setDeltaTableSwitchState(seqTxnTracker, state);
     }
 
     long acceptDeltaPackTxn(long txn, long structureVersion, int walId, int segmentId, int segmentTxn, long timestamp, long minTimestamp, long maxTimestamp, long rowCount) {
@@ -1096,6 +1099,9 @@ public class TableSequencerImpl implements TableSequencer {
         final long orphanSweepMark = isDurableMode ? seqTxnTracker.snapshotOrphanSweepMark() : 0;
         try {
             long txn = tableTransactionLog.addDeltaTableSwitchEntry(metadata.getMetadataVersion(), timestamp);
+            // Publish the pending switch to SeqTxnTracker as soon as SWITCH is committed, before
+            // the header boundary sync, so concurrent ingress writers see it immediately.
+            setDeltaTableSwitchState(txn);
             // Persist after the accepted SWITCH: a boundary ahead of an
             // unaccepted control could reinterpret later ordinary WAL writes.
             tableTransactionLog.setPackStartTxn(txn + 1);
@@ -1113,10 +1119,11 @@ public class TableSequencerImpl implements TableSequencer {
             throw th;
         } finally {
             // A header-sync failure can occur after the switch has become visible.
-            setDeltaTableSwitchPending(lastTxn() > previousTxn);
-            if (isDeltaTableSwitchPending) {
-                notifyTxnCommitted(lastTxn());
-                engine.getWalListener().nonDataTxnCommitted(tableToken, lastTxn(), timestamp);
+            final long currentTxn = lastTxn();
+            if (currentTxn > previousTxn) {
+                setDeltaTableSwitchState(currentTxn);
+                notifyTxnCommitted(currentTxn);
+                engine.getWalListener().nonDataTxnCommitted(tableToken, currentTxn, timestamp);
             }
         }
     }
@@ -1129,7 +1136,7 @@ public class TableSequencerImpl implements TableSequencer {
 
     void completeDeltaTableSwitch(TableToken token) {
         notifyRename(token);
-        setDeltaTableSwitchPending(false);
+        setDeltaTableSwitchState(SeqTxnTracker.DELTA_SWITCH_COMPLETED);
     }
 
     void finishDeltaRecovery(long appliedTxn) {
@@ -1157,6 +1164,10 @@ public class TableSequencerImpl implements TableSequencer {
 
     long getPendingDeltaTableSwitch() {
         return isDeltaTableSwitchPending ? lastTxn() : -1;
+    }
+
+    boolean isDeltaPublicationPending() {
+        return deltaReservedTxn != 0;
     }
 
     boolean isDeltaTableSwitchPending() {

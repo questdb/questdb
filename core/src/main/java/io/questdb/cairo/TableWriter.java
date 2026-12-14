@@ -789,6 +789,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             this.adaptiveEnrollmentPending = !privateRootWriter
                     && tableToken.isWal()
                     && metadata.isWalEnabled()
+                    && metadata.getWriteMode() != TableWriteMode.DELTA_RUNS
                     && configuredCommitMode == CommitMode.ADAPTIVE
                     && (engine.getLocalDurabilityPolicy().isLocalDurabilityEnabled() || tableToken.isView())
                     && DurableEpochManifest.loadCandidates(ff, path.trimTo(pathSize), pathSize, tableToken.getTableId()).length == 0;
@@ -935,6 +936,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             enrolledAdaptive = !privateRootWriter
                     && tableToken.isWal()
                     && metadata.isWalEnabled()
+                    && metadata.getWriteMode() != TableWriteMode.DELTA_RUNS
                     && effectiveCommitMode == CommitMode.ADAPTIVE;
             setDirtyPartitionTracking(enrolledAdaptive && getFlushCommitMode() == CommitMode.ADAPTIVE);
             if (enrolledAdaptive && engine.getTableSequencerAPI().getTxnTracker(tableToken).isDurableEpochCompletionRequired()) {
@@ -2781,6 +2783,28 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // Re-establish both durable boundaries on every pending-switch retry.
         syncDeltaTableDirectory(path.trimTo(pathSize));
         clearTodoLog(true);
+        // Delta tables do not use WAL adaptive save points; every live file and catalog is already
+        // durably synced above. Retire any pre-switch WAL save point so crash recovery never rewinds
+        // _meta/_txn back to WAL mode.
+        enrolledAdaptive = false;
+        setDirtyPartitionTracking(false);
+        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
+        try {
+            if (DurableEpochManifest.exists(ff, path.trimTo(pathSize), pathSize)) {
+                RecoveryCoordinator.removeAdaptiveEpochArtifacts(ff, path.trimTo(pathSize), pathSize);
+            }
+            if (tracker.getPinnedEpochTxn() >= 0) {
+                releaseEpochPin();
+            }
+            // The table is durably synced through seqTxn and no longer has WAL adaptive save points.
+            // Raise the tracker floor so WalPurgeJob does not treat durableEpochSeqTxn == 0 as an
+            // unenrolled adaptive table while registry/provider publication finishes.
+            if (tracker.getDurableEpochSeqTxn() < seqTxn) {
+                tracker.setDurableEpochSeqTxn(seqTxn);
+            }
+        } finally {
+            path.trimTo(pathSize);
+        }
     }
 
     @Override
@@ -4352,6 +4376,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     @Override
+    public boolean hasPendingDataToCommit() {
+        return inTransaction();
+    }
+
+    @Override
     public UpdateOperator getUpdateOperator() {
         if (updateOperatorImpl == null) {
             updateOperatorImpl = new UpdateOperatorImpl(configuration, this, path, pathSize, getPurgingOperator());
@@ -5129,7 +5158,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     public void reconcileDurableEpochAnchor() {
         // Views are not rolled forward by recovery, so their anchors never matter. A distressed writer, also one a
         // DROP TABLE destroyed, never publishes or removes a save point.
-        if (distressed || effectiveCommitMode != CommitMode.ADAPTIVE || tableToken.isView()) {
+        if (distressed || effectiveCommitMode != CommitMode.ADAPTIVE || tableToken.isView() || metadata.getWriteMode() == TableWriteMode.DELTA_RUNS) {
             return;
         }
         // Version before policy; see CairoEngine.getLocalDurabilityPolicyVersion().
@@ -23502,6 +23531,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     private boolean advanceDurableEpoch(long nowMs, boolean forceBaseline) {
+        if (metadata.getWriteMode() == TableWriteMode.DELTA_RUNS) {
+            return false;
+        }
         // Recheck demotion after the caller's gate. Enrolment must publish its baseline before adaptive apply.
         if (!forceBaseline && !engine.getLocalDurabilityPolicy().isLocalDurabilityEnabled()) {
             LOG.info().$("adaptive durable epoch skipped: local durability disabled [table=").$(tableToken).I$();

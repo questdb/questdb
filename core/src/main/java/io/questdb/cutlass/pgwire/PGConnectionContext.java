@@ -371,6 +371,11 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     }
 
     @Override
+    public boolean allowsIntermediateCommits() {
+        return transactionState == IMPLICIT_TRANSACTION;
+    }
+
+    @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
         final int index = pendingWriters.keyIndex(tableToken);
         if (index < 0) {

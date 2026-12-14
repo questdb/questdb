@@ -2424,8 +2424,9 @@ public class CairoEngine implements Closeable, WriterSource {
             throw CairoException.nonCritical().put("Delta table writer is not available");
         }
         // Old borrowers keep their snapshots/buffers; returned pool entries must be rebuilt.
-        tableMetadataPool.notifyDropped(current, true);
-        walWriterPool.notifyDropped(current, true);
+        // Use fullDropped=false so concurrent lookups do not see a spurious "table is dropped" error.
+        tableMetadataPool.notifyDropped(current, false);
+        walWriterPool.notifyDropped(current, false);
         try (TableWriterAPI ignored = createDeltaTableWriter(delta, "Delta table switch")) {
             // Initialize the real provider while legacy admission remains closed.
         }
@@ -4550,7 +4551,8 @@ public class CairoEngine implements Closeable, WriterSource {
         if (isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
         }
-        if (!current.isWal() || current.isView() || current.isMatView() || current.isLiveView()) {
+        if (!current.isWal() || current.isView() || current.isMatView() || current.isLiveView()
+                || current.isSystem() || current.isProtected()) {
             throw CairoException.nonCritical().put("Delta conversion requires an ordinary WAL table");
         }
         if (!isDeltaTableSupported()) {
@@ -5277,8 +5279,9 @@ public class CairoEngine implements Closeable, WriterSource {
                             TableUtils.fsyncDirDurable(configuration.getFilesFacade(), path.of(configuration.getDbRoot()).$());
                         }
 
-                        if (struct.isWalEnabled() && !struct.isView()) {
+                        if (struct.isWalEnabled() && !struct.isView() && struct.getWriteMode() != TableWriteMode.DELTA_RUNS) {
                             // A replica keeps no save point: it would go stale behind WAL its purge does not keep.
+                            // Delta tables sync Runs, _event, and _txn synchronously under ADAPTIVE and do not use WAL save points.
                             if (configuration.getCommitMode() == CommitMode.ADAPTIVE && localDurabilityPolicy.isLocalDurabilityEnabled()) {
                                 try {
                                     final int timestampIndex = struct.getTimestampIndex();

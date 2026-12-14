@@ -88,6 +88,26 @@ public interface TableWriterAPI extends Closeable {
     void commit();
 
     /**
+     * Completes any pending WAL-to-Delta writer transition before acquiring a shared
+     * role-switch fence. Callers that commit multiple writers under a single role fence
+     * call this outside the fence, then {@link #commitUnderRoleFence(boolean)} inside it.
+     */
+    default void awaitDeltaSwitchIfNeeded() {
+    }
+
+    /**
+     * Commits while the caller already holds {@link CairoEngine#getRoleSwitchReadLock()}
+     * and has checked {@link CairoEngine#isReadOnlyMode()}.
+     */
+    default void commitUnderRoleFence(boolean withLag) {
+        if (withLag) {
+            ic();
+        } else {
+            commit();
+        }
+    }
+
+    /**
      * Commits ingress data while excluding a role change. Writers that wait for a
      * mode transition must perform that wait before acquiring the role fence.
      */
@@ -165,6 +185,14 @@ public interface TableWriterAPI extends Closeable {
     TableToken getTableToken();
 
     long getUncommittedRowCount();
+
+    /**
+     * Returns whether this writer holds uncommitted rows or pending out-of-order lag that should be
+     * committed before closing.
+     */
+    default boolean hasPendingDataToCommit() {
+        return getUncommittedRowCount() > 0;
+    }
 
     /**
      * Intermediate commit. It provides the best effort guarantee to commit as much data from the RSS to storage.

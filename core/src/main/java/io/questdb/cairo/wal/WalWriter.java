@@ -584,6 +584,29 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         );
     }
 
+    public static boolean isDeltaSwitchRetry(Throwable th) {
+        return th == DeltaSwitchRetry.INSTANCE;
+    }
+
+    @Override
+    public void awaitDeltaSwitchIfNeeded() {
+        switchToDeltaIfNeeded();
+    }
+
+    @Override
+    public void commitUnderRoleFence(boolean withLag) {
+        if (deltaWriter != null) {
+            deltaWriter.commitUnderRoleFence(withLag);
+            return;
+        }
+        isCommitRoleFenced = true;
+        try {
+            commit();
+        } finally {
+            isCommitRoleFenced = false;
+        }
+    }
+
     @Override
     public void commitWithRoleFence(CairoEngine engine, boolean withLag) {
         while (true) {
@@ -2436,8 +2459,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     private boolean needsDeltaSwitch() {
-        final TableToken current = sequencer.getEngine().getUpdatedTableToken(tableToken);
-        return current != null && current.isDelta() || sequencer.getPendingDeltaTableSwitch(tableToken) > 0;
+        return seqTxnTracker.isDeltaOrSwitchPending();
     }
 
     private void openColumnFiles(CharSequence columnName, int columnType, int columnIndex, int pathTrimToLen) {
@@ -3214,6 +3236,9 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         final TableToken transitionToken = engine.getUpdatedTableToken(tableToken);
         if (transitionToken == null || transitionToken.getTableId() != tableToken.getTableId()) {
             throw TableReferenceOutOfDateException.of(tableToken);
+        }
+        if (switchTxn <= 0 && !transitionToken.isDelta()) {
+            return false;
         }
         WalTxnFiberWait.awaitDeltaSwitchComplete(engine, tableToken, transitionToken, switchTxn);
         applyMetadataChangeLog(Long.MAX_VALUE);

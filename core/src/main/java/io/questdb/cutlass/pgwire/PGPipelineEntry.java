@@ -31,6 +31,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.pool.WriterSource;
@@ -446,24 +447,56 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             return;
         }
         fireSyncCommitObserver();
-        // Cheap early-out: if the node is already read-only before we attempt to acquire the lock, skip
-        // the lock entirely. This is NOT the authoritative refusal -- the in-lock re-check below is.
-        if (engine.isReadOnlyMode()) {
-            rollback(pendingWriters);
-            throw kaput().put((Throwable) CairoException.readOnlyAccess());
-        }
-        try {
-            for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
-                final TableWriterAPI writer = pendingWriter.value;
-                if (writer != null) {
-                    writer.commitWithRoleFence(engine, false);
-                }
-                pendingWriter.value = Misc.free(writer);
+        // Hold one role-switch read lock across the whole multi-table COMMIT so a demotion cannot
+        // land between two writers in the same transaction and leave it half-applied. Any writer
+        // awaiting a WAL -> DELTA conversion handoff waits outside the lock so demotion is never
+        // blocked by a parked handoff.
+        final var roleLock = engine.getRoleSwitchReadLock();
+        while (true) {
+            // Cheap early-out: if the node is already read-only before we attempt to acquire the lock,
+            // skip the lock entirely. This is NOT the authoritative refusal -- the in-lock re-check below is.
+            if (engine.isReadOnlyMode()) {
+                rollback(pendingWriters);
+                throw kaput().put((Throwable) CairoException.readOnlyAccess());
             }
-            pendingWriters.clear();
-        } catch (Throwable th) {
-            rollback(pendingWriters);
-            throw kaput().put(th);
+            try {
+                for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
+                    final TableWriterAPI writer = pendingWriter.value;
+                    if (writer != null) {
+                        writer.awaitDeltaSwitchIfNeeded();
+                    }
+                }
+            } catch (Throwable th) {
+                rollback(pendingWriters);
+                throw kaput().put(th);
+            }
+            roleLock.lock();
+            try {
+                if (engine.isReadOnlyMode()) {
+                    rollback(pendingWriters);
+                    throw kaput().put((Throwable) CairoException.readOnlyAccess());
+                }
+                for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
+                    final TableWriterAPI writer = pendingWriter.value;
+                    if (writer != null) {
+                        writer.commitUnderRoleFence(false);
+                        // Clear the map slot before freeing so rollback() never double-closes a committed writer.
+                        pendingWriters.put(pendingWriter.key, null);
+                        Misc.free(writer);
+                    }
+                }
+                pendingWriters.clear();
+                return;
+            } catch (Throwable th) {
+                if (WalWriter.isDeltaSwitchRetry(th)) {
+                    // A switch raced the precheck. Release the fence before waiting and transferring the tail.
+                    continue;
+                }
+                rollback(pendingWriters);
+                throw kaput().put(th);
+            } finally {
+                roleLock.unlock();
+            }
         }
     }
 
@@ -1079,15 +1112,31 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     public void rollback(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters) {
+        Throwable firstError = null;
         try {
             for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
-                // We rely on the fact that writer will roll back itself when it is returned to the pool.
-                // The pool will also handle a case, when rollback fails. This will release the writer object
-                // fully and force next writer to load its state from disk.
-                pendingWriter.value = Misc.free(pendingWriter.value);
+                final TableWriterAPI writer = pendingWriter.value;
+                if (writer != null) {
+                    pendingWriters.put(pendingWriter.key, null);
+                    try {
+                        // We rely on the fact that writer will roll back itself when it is returned to the pool.
+                        // The pool will also handle a case, when rollback fails. This will release the writer object
+                        // fully and force next writer to load its state from disk.
+                        Misc.free(writer);
+                    } catch (Throwable th) {
+                        if (firstError == null) {
+                            firstError = th;
+                        } else {
+                            firstError.addSuppressed(th);
+                        }
+                    }
+                }
             }
         } finally {
             pendingWriters.clear();
+        }
+        if (firstError != null) {
+            LOG.error().$("error rolling back pending PG writers [error=").$(firstError).I$();
         }
     }
 

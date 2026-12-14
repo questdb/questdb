@@ -491,6 +491,30 @@ public class DeltaTableModeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRegistryDiscoveryAllowsUnknownMetaVersionOnBypassWalTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ok_tbl (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE bad_ver (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            TableToken badToken = engine.verifyTableName("bad_ver");
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            engine.closeNameRegistry();
+            Files.deleteIfExists(java.nio.file.Path.of(root, "tables.d.0"));
+            try (Path path = new Path(); MemoryCMARW mem = Vm.getCMARWInstance()) {
+                path.of(root).concat(badToken).concat(TableUtils.META_FILE_NAME);
+                mem.smallFile(configuration.getFilesFacade(), path.$(), MemoryTag.MMAP_DEFAULT);
+                mem.putInt(TableUtils.META_OFFSET_VERSION, 999);
+            }
+            // One table with an unknown _meta version must not prevent server startup.
+            Assert.assertTrue(engine.reloadTableNames());
+            Assert.assertNotNull(engine.verifyTableName("ok_tbl"));
+            TableToken reloadedBad = engine.verifyTableName("bad_ver");
+            Assert.assertFalse(reloadedBad.isDelta());
+            assertRefused(() -> engine.getReader(reloadedBad), "metadata version does not match runtime version");
+        });
+    }
+
+    @Test
     public void testRegistryDiscoveryRejectsInvalidDeltaMode() throws Exception {
         assertMemoryLeak(() -> {
             TableToken token = createDelta();
@@ -501,11 +525,18 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 mem.smallFile(configuration.getFilesFacade(), path.$(), MemoryTag.MMAP_DEFAULT);
                 mem.putInt(TableUtils.META_OFFSET_WRITE_MODE, 2);
                 try {
-                    assertRefused(() -> engine.reloadTableNames(), "invalid Delta table metadata");
+                    // One table with invalid Delta metadata must not prevent server startup;
+                    // the registry defers refusal to opening that table.
+                    Assert.assertTrue(engine.reloadTableNames());
+                    TableToken reloaded = engine.verifyTableName("d");
+                    Assert.assertFalse(reloaded.isDelta());
+                    assertRefused(() -> engine.getReader(reloaded), "invalid Delta table metadata");
                 } finally {
                     mem.putInt(TableUtils.META_OFFSET_WRITE_MODE, TableWriteMode.DELTA_RUNS);
                 }
             }
+            engine.closeNameRegistry();
+            Files.deleteIfExists(java.nio.file.Path.of(root, "tables.d.0"));
             Assert.assertTrue(engine.reloadTableNames());
             assertTokenAndModeEquals(token, engine.verifyTableName("d"));
         });

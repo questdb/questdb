@@ -34,6 +34,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.SqlCompiler;
@@ -381,6 +382,64 @@ public class DeltaTableSwitchAdmissionTest extends AbstractCairoTest {
                 isDeltaSupported = false;
                 isReadOnly = false;
             }
+        });
+    }
+
+    @Test
+    public void testDropTableRefusedBeforeNotifyDroppedWhenDeltaPublicationPending() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT, 50);
+            TableToken token = createWalTable();
+            TableSequencerAPI api = engine.getTableSequencerAPI();
+            api.beginDeltaTableSwitch(token, TestUtils.getSequencerMetadataVersion(engine, token));
+            TableToken delta = token.withDelta();
+            api.completeDeltaTableSwitch(delta);
+
+            long reservedTxn = api.reserveDeltaTxn(delta, TestUtils.getSequencerMetadataVersion(engine, delta), 1);
+            Assert.assertEquals(2, reservedTxn);
+            try {
+                CairoException error = Assert.assertThrows(CairoException.class, () -> api.dropTableWithNotification(delta));
+                TestUtils.assertContains(error.getFlyweightMessage(), "Delta publication is pending");
+                // Refused DROP must not have removed the table name from the registry.
+                Assert.assertNotNull(engine.getTableTokenIfExists(delta.getTableName()));
+                Assert.assertFalse(engine.isTableDropped(delta));
+            } finally {
+                api.finishDeltaTxn(delta, reservedTxn);
+            }
+            Assert.assertTrue(api.dropTableWithNotification(delta));
+            Assert.assertTrue(engine.isTableDropped(delta));
+        });
+    }
+
+    @Test
+    public void testPendingSwitchFlagSurvivesSequencerIdleClose() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken token = createWalTable();
+            TableSequencerAPI api = engine.getTableSequencerAPI();
+            SeqTxnTracker tracker = api.getTxnTracker(token);
+            Assert.assertFalse(api.isDeltaTableSwitchPendingIfOpen(token));
+            Assert.assertEquals(-1, api.getPendingDeltaTableSwitch(token));
+            Assert.assertFalse(tracker.isDeltaOrSwitchPending());
+
+            long switchTxn = api.beginDeltaTableSwitch(token, TestUtils.getSequencerMetadataVersion(engine, token));
+            Assert.assertEquals(1, switchTxn);
+            Assert.assertTrue(api.isDeltaTableSwitchPendingIfOpen(token));
+            Assert.assertEquals(switchTxn, api.getPendingDeltaTableSwitch(token));
+            Assert.assertTrue(tracker.isDeltaOrSwitchPending());
+
+            // Idle-closing the sequencer must not clear the cached pending switch state.
+            api.closeSequencer(token);
+            Assert.assertTrue(api.isDeltaTableSwitchPendingIfOpen(token));
+            Assert.assertEquals(switchTxn, api.getPendingDeltaTableSwitch(token));
+            Assert.assertTrue(tracker.isDeltaOrSwitchPending());
+
+            // Completing the switch clears the pending flag while keeping isDeltaOrSwitchPending true
+            // so any retained WalWriter still redirects to Delta without extra map lookups.
+            TableToken delta = token.withDelta();
+            api.completeDeltaTableSwitch(delta);
+            Assert.assertFalse(api.isDeltaTableSwitchPendingIfOpen(delta));
+            Assert.assertEquals(-1, api.getPendingDeltaTableSwitch(delta));
+            Assert.assertTrue(tracker.isDeltaOrSwitchPending());
         });
     }
 

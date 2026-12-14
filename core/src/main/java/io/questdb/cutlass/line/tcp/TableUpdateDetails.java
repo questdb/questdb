@@ -214,7 +214,7 @@ public class TableUpdateDetails implements Closeable {
             closeLocals();
             if (writerAPI != null) {
                 try {
-                    if (commitOnClose && writerAPI.getUncommittedRowCount() > 0) {
+                    if (commitOnClose && writerAPI.hasPendingDataToCommit()) {
                         if (!engine.isReadOnlyMode()) {
                             authorizeCommit();
                             writerAPI.commitWithRoleFence(engine, false);

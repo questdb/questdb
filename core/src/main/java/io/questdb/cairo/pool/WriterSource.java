@@ -29,6 +29,15 @@ import io.questdb.cairo.TableWriterAPI;
 import org.jetbrains.annotations.NotNull;
 
 public interface WriterSource {
+    /**
+     * Returns whether multi-batch statements such as {@code INSERT INTO ... SELECT} may commit
+     * intermediate batches on writers obtained from this source. Explicit transactions return
+     * {@code false} so a later {@code ROLLBACK} still rolls back the whole statement.
+     */
+    default boolean allowsIntermediateCommits() {
+        return true;
+    }
+
     TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason);
 
     TableWriterAPI getTableWriterAPI(CharSequence tableName, @NotNull String lockReason);

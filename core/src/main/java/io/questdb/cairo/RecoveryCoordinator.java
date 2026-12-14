@@ -121,6 +121,16 @@ public class RecoveryCoordinator {
                     // Before anything below reads _meta, finish the _todo_ repair of a metadata swap that a
                     // crash interrupted. TableWriter performs it on open, which comes after this pass.
                     repairInterruptedMetaSwap(token, src, dst);
+                    // Delta tables do not use WAL adaptive save points. If a crash landed after _meta swapped
+                    // to DELTA_RUNS (before the switch removed the pre-switch WAL manifest), retire the
+                    // leftover save point instead of restoring pre-switch WAL _meta/_txn over the Delta table.
+                    if (token.isDelta() || isDeltaTableMeta(token, src)) {
+                        tablePath(dir, token);
+                        removeAdaptiveEpochArtifacts(ff, dir, dir.size());
+                        unpinEpoch(engine, token);
+                        LOG.info().$("table is in Delta mode, removed leftover adaptive save point [table=").$(token).I$();
+                        continue;
+                    }
                     // A table converting to non-WAL keeps its save point: the conversion replays its WAL
                     // from it first.
                     if (recoverTable(token, src, dir) && !adaptiveInstance && !isConversionToNonWalPending(token, dir)) {
@@ -240,6 +250,20 @@ public class RecoveryCoordinator {
             return ff.exists(dir.$()) && !TableConverter.readWalEnabled(dir.$(), ff);
         } catch (CairoException e) {
             return false;
+        }
+    }
+
+    private boolean isDeltaTableMeta(TableToken token, Path scratch) {
+        tablePath(scratch, token).concat(TableUtils.META_FILE_NAME);
+        final long fd = ff.openRO(scratch.$());
+        if (fd < 0) {
+            return false;
+        }
+        try {
+            return ff.readNonNegativeInt(fd, TableUtils.META_OFFSET_VERSION) == TableUtils.META_FORMAT_VERSION_DELTA
+                    && ff.readNonNegativeInt(fd, TableUtils.META_OFFSET_WRITE_MODE) == TableWriteMode.DELTA_RUNS;
+        } finally {
+            ff.close(fd);
         }
     }
 

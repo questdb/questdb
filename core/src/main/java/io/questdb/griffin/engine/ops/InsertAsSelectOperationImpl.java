@@ -275,7 +275,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             }
             insertMethod.writer = writer;
         }
-        insertMethod.intermediateCommitsAllowed = writerSource == engine;
+        insertMethod.intermediateCommitsAllowed = writerSource.allowsIntermediateCommits();
         return insertMethod;
     }
 

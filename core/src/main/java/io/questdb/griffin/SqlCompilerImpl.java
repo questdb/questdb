@@ -6118,6 +6118,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 writerAPI.commitWithRoleFence(engine, false);
                 reporter.onProgress(CopyDataProgressReporter.Stage.Finish, insertCount);
             } else {
+                // Release any opened page-frame cursor before falling back to factory.getCursor(context)
+                // so a shared FullPartitionFrameCursorFactory does not overwrite an active TableReader.
+                Misc.free(pageFrameCursor);
                 final RecordCursor effectiveCursor = cursor != null ? cursor : factory.getCursor(context);
                 try {
                     entityColumnFilter.of(writerMetadata.getColumnCount());
@@ -6548,18 +6551,22 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                     LOG.error().$("could not create table as select [message=").$safe(e instanceof FlyweightMessageContainer
                                             ? ((FlyweightMessageContainer) e).getFlyweightMessage() : e.getMessage()).I$();
                                 }
-                                final Lock cleanupLock = engine.getRoleSwitchReadLock();
-                                cleanupLock.lock();
-                                try {
-                                    // A demotion between CTAS batches must not run cleanup DDL on the replica.
-                                    // The created table and any accepted prefix remain; the client receives refusal.
-                                    if (engine.isReadOnlyMode()) {
-                                        throw CairoException.readOnlyAccess();
+                                if (fenced) {
+                                    final Lock cleanupLock = engine.getRoleSwitchReadLock();
+                                    cleanupLock.lock();
+                                    try {
+                                        // A demotion between CTAS batches must not run cleanup DDL on the replica.
+                                        // The created table and any accepted prefix remain; preserve the original error.
+                                        if (!engine.isReadOnlyMode()) {
+                                            engine.dropTableOrViewOrMatView(path, tableToken);
+                                            engine.unlockTableName(tableToken);
+                                        }
+                                    } finally {
+                                        cleanupLock.unlock();
                                     }
+                                } else {
                                     engine.dropTableOrViewOrMatView(path, tableToken);
                                     engine.unlockTableName(tableToken);
-                                } finally {
-                                    cleanupLock.unlock();
                                 }
                                 throw e;
                             }

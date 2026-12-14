@@ -375,10 +375,12 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                         || isWal == 0
                         || !PartitionBy.isPartitioned(ff.readNonNegativeInt(fd, META_OFFSET_PARTITION_BY))
                         || ff.readNonNegativeInt(fd, META_OFFSET_TIMESTAMP_INDEX) < 0) {
-                    throw TableUtils.validationException().put("invalid Delta table metadata [path=").put(path).put(']');
+                    LOG.advisoryW().$("invalid Delta table metadata during registry scan, deferring refusal to table open [path=").$(path).I$();
+                    isDelta = false;
                 }
             } else if (version > ColumnType.MAX_STORAGE_VERSION || version < 0) {
-                throw CairoException.metadataVersionMismatch(path, ColumnType.VERSION, version);
+                LOG.advisoryW().$("unknown metadata version during registry scan, deferring refusal to table open [path=").$(path)
+                        .$(", version=").$(version).I$();
             }
             return tableId | (isWal != 0 ? TABLE_ID_FLAG_WAL : 0) | (isDelta ? TABLE_ID_FLAG_DELTA : 0);
         } finally {

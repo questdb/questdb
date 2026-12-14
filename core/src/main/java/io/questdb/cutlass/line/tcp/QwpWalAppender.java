@@ -524,6 +524,7 @@ public class QwpWalAppender implements QuietCloseable {
     private void appendToWalColumnar(
             QwpTableBlockCursor tableBlock,
             TableWriterAPI walWriter,
+            ColumnarRowAppender appender,
             ColumnMapping mapping,
             int timestampColumnInBlock,
             int columnCount,
@@ -536,7 +537,6 @@ public class QwpWalAppender implements QuietCloseable {
         final int[] columnIndexMap = mapping.columnIndexMap;
         final int[] columnTypeMap = mapping.columnTypeMap;
         final byte[] qwpTypes = mapping.qwpTypes;
-        final ColumnarRowAppender appender = walWriter.getColumnarRowAppender();
         appender.beginColumnarWrite(rowCount);
 
         try {
@@ -1090,7 +1090,7 @@ public class QwpWalAppender implements QuietCloseable {
                     .put(']');
         }
         // A held WAL handle may adopt dense Delta metadata without changing the schema version.
-        writer.getColumnarRowAppender();
+        final ColumnarRowAppender appender = writer.getColumnarRowAppender();
         TableRecordMetadata metadata = writer.getMetadata();
         int timestampIndex = metadata.getTimestampIndex();
         long metadataVersion = writer.getMetadataVersion();
@@ -1102,6 +1102,7 @@ public class QwpWalAppender implements QuietCloseable {
             appendToWalColumnar(
                     tableBlock,
                     writer,
+                    appender,
                     mapping,
                     mapping.timestampColumnInBlock,
                     columnCount,
@@ -1223,7 +1224,7 @@ public class QwpWalAppender implements QuietCloseable {
         }
 
         // Phase 2: use the writer's columnar capability with the same wire coercions.
-        appendToWalColumnar(tableBlock, writer, mapping, timestampColumnInBlock, columnCount, rowCount, tud, metadataVersion, metadata, closesTransaction);
+        appendToWalColumnar(tableBlock, writer, writer.getColumnarRowAppender(), mapping, timestampColumnInBlock, columnCount, rowCount, tud, metadataVersion, metadata, closesTransaction);
         return true;
     }
 

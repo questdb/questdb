@@ -46,6 +46,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
@@ -117,7 +118,8 @@ public class TableSequencerAPI implements QuietCloseable {
             if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();
             }
-            if (!tableToken.isWal() || tableToken.isMatView() || tableToken.isLiveView()) {
+            if (!tableToken.isWal() || tableToken.isMatView() || tableToken.isLiveView()
+                    || tableToken.isSystem() || tableToken.isProtected()) {
                 throw CairoException.nonCritical().put("Delta conversion requires an ordinary WAL table");
             }
             // View creation, storage-policy writes, and SET TYPE _convert writes use this monitor
@@ -197,19 +199,35 @@ public class TableSequencerAPI implements QuietCloseable {
     }
 
     public boolean dropTableWithNotification(TableToken tableToken) {
-        try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
-            try {
-                // notifyDropped must not reacquire this non-reentrant sequencer lock.
-                if (!engine.notifyDropped(tableToken, sequencer.lastTxn())) {
-                    return false;
+        final long deadlineNanos = System.nanoTime() + configuration.getWriterAsyncCommandMaxTimeout() * 1_000_000L;
+        while (true) {
+            boolean waitForDeltaPublication = false;
+            try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
+                try {
+                    sequencer.checkDropped();
+                    if (sequencer.isDeltaPublicationPending()) {
+                        if (System.nanoTime() < deadlineNanos) {
+                            waitForDeltaPublication = true;
+                        } else {
+                            // Refuse before notifyDropped so the table name stays intact on timeout.
+                            sequencer.checkNoDeltaPublication();
+                        }
+                    }
+                    if (!waitForDeltaPublication) {
+                        // notifyDropped must not reacquire this non-reentrant sequencer lock.
+                        if (!engine.notifyDropped(tableToken, sequencer.lastTxn())) {
+                            return false;
+                        }
+                        engine.fireRoleSwitchMintObserver();
+                        sequencer.dropTable();
+                        getSeqTxnTracker(tableToken).notifyOnDrop();
+                        return true;
+                    }
+                } finally {
+                    sequencer.unlockWrite();
                 }
-                engine.fireRoleSwitchMintObserver();
-                sequencer.dropTable();
-                getSeqTxnTracker(tableToken).notifyOnDrop();
-                return true;
-            } finally {
-                sequencer.unlockWrite();
             }
+            Os.sleep(1);
         }
     }
 
@@ -377,6 +395,16 @@ public class TableSequencerAPI implements QuietCloseable {
     }
 
     public long getPendingDeltaTableSwitch(TableToken tableToken) {
+        if (tableToken.isDelta() && pendingDeltaTableSwitchCount.get() == 0) {
+            return -1;
+        }
+        final SeqTxnTracker tracker = seqTxnTrackers.get(tableToken.getDirName());
+        if (tracker != null) {
+            final long state = tracker.getDeltaTableSwitchState();
+            if (state != SeqTxnTracker.DELTA_SWITCH_UNKNOWN) {
+                return state > 0 ? state : -1;
+            }
+        }
         try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.READ)) {
             try {
                 return sequencer.getPendingDeltaTableSwitch();
@@ -458,19 +486,18 @@ public class TableSequencerAPI implements QuietCloseable {
 
     // Writer close/tick can run under the sequencer write lock (e.g. RESUME WAL).
     public boolean isDeltaTableSwitchPending(TableToken tableToken) {
-        TableSequencerImpl sequencer = seqRegistry.get(tableToken.getDirName());
-        return sequencer != null ? sequencer.isDeltaTableSwitchPending() : getPendingDeltaTableSwitch(tableToken) > 0;
+        return getPendingDeltaTableSwitch(tableToken) > 0;
     }
 
     /**
-     * Reads the switch flag of an open sequencer only, without I/O; a closed sequencer reports false.
+     * Reads the cached switch flag without opening the sequencer or performing I/O; survives idle close.
      */
     public boolean isDeltaTableSwitchPendingIfOpen(TableToken tableToken) {
         if (pendingDeltaTableSwitchCount.get() == 0) {
             return false;
         }
-        final TableSequencerImpl sequencer = seqRegistry.get(tableToken.getDirName());
-        return sequencer != null && sequencer.isDeltaTableSwitchPending();
+        final SeqTxnTracker tracker = getTxnTrackerIfExists(tableToken);
+        return tracker != null && tracker.isDeltaTableSwitchPending();
     }
 
     public boolean isSuspended(final TableToken tableToken) {
@@ -605,7 +632,7 @@ public class TableSequencerAPI implements QuietCloseable {
                 if (!tableSequencer.getTableToken().equals(tableToken)) {
                     throw TableReferenceOutOfDateException.of(tableToken);
                 }
-                if (isDeltaTable(tableToken)) {
+                if (tableSequencer.getTableToken().isDelta()) {
                     throw CairoException.nonCritical().put("WAL writes are not supported for Delta tables");
                 }
                 txn = tableSequencer.nextTxn(expectedSchemaVersion, walId, segmentId, segmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
@@ -713,6 +740,7 @@ public class TableSequencerAPI implements QuietCloseable {
     public void purgeTxnTracker(String dirName) {
         final SeqTxnTracker removed = seqTxnTrackers.remove(dirName);
         if (removed != null) {
+            setDeltaTableSwitchState(removed, SeqTxnTracker.DELTA_SWITCH_NONE);
             // Clear the adaptive group-commit contiguous-prefix pins and zero this tracker's contribution to
             // the engine-wide durable-frontier gauge before it is discarded (table drop / reboot reset), so a
             // fresh tracker for the same dir does not inherit stale pins and the gauge does not leak.
@@ -766,6 +794,9 @@ public class TableSequencerAPI implements QuietCloseable {
     }
 
     public boolean releaseAll() {
+        for (SeqTxnTracker tracker : seqTxnTrackers.values()) {
+            setDeltaTableSwitchState(tracker, SeqTxnTracker.DELTA_SWITCH_NONE);
+        }
         seqTxnTrackers.clear();
         return releaseAll(Long.MAX_VALUE);
     }
@@ -1171,6 +1202,13 @@ public class TableSequencerAPI implements QuietCloseable {
 
     protected boolean releaseAll(long deadline) {
         return releaseEntries(deadline);
+    }
+
+    void setDeltaTableSwitchState(SeqTxnTracker tracker, long state) {
+        final int delta = tracker.setDeltaTableSwitchState(state);
+        if (delta != 0) {
+            updatePendingDeltaTableSwitchCount(delta);
+        }
     }
 
     void updatePendingDeltaTableSwitchCount(int delta) {
