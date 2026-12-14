@@ -39,7 +39,6 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -144,14 +143,13 @@ public class LiveViewCheckpointIsolatedRepairRuntimeTest extends AbstractLiveVie
                     catalogueAfterSplice.addAll(catalogue(instance));
                     isPendingClearedAfterSplice.set(state.getPendingRetirements(instance.getLifecycleIdentity()) == null);
                 });
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     commit(row(2, 3, "acct-1"), job);
-                    capture.drain();
-                    capture.assertLogged("suffixRowDelta=1,");
+                    events.assertLogged("suffixRowDelta=1,");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
                 Assert.assertEquals(1, job.getStatsForTest().get(ISOLATED_REPLAY_TURN_COUNT));
                 Assert.assertEquals(headMissRepairsBefore + 1, countHeadMissRepairs(job));

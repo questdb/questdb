@@ -35,7 +35,9 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 
 public class CastBooleanToSymbolFunctionFactory implements FunctionFactory {
@@ -70,8 +72,11 @@ public class CastBooleanToSymbolFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function arg = args.getQuick(0);
         if (arg.isConstant()) {
-            return SymbolConstant.newInstance(arg.getSymbol(null));
+            final Function result = SymbolConstant.newInstance(arg.getSymbol(null));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(arg);
     }
 
@@ -103,8 +108,25 @@ public class CastBooleanToSymbolFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public Utf8Sequence getVarcharA(Record rec) {
+            return arg.getVarcharA(rec);
+        }
+
+        @Override
+        public Utf8Sequence getVarcharB(Record rec) {
+            return arg.getVarcharB(rec);
+        }
+
+        @Override
         public boolean isSymbolTableStatic() {
             return false;
+        }
+
+        // Every getter reads the BOOLEAN's immutable "true" or "false", and newSymbolTable()
+        // hands out a stateless table, so no state is shared.
+        @Override
+        public boolean isThreadSafe() {
+            return arg.isThreadSafe();
         }
 
         @Override

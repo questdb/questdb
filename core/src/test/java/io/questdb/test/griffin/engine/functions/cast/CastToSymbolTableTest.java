@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.functions.cast;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -42,6 +43,7 @@ import io.questdb.griffin.engine.functions.cast.CastDoubleToSymbolFunctionFactor
 import io.questdb.griffin.engine.functions.cast.CastLongToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastStrToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastVarcharToSymbolFunctionFactory;
+import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -757,7 +759,9 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
     private static Function newCast(FunctionFactory factory, Function arg) throws SqlException {
         final ObjList<Function> args = new ObjList<>();
         args.add(arg);
+        args.add(Constants.getTypeConstant(ColumnType.SYMBOL));
         final IntList positions = new IntList();
+        positions.add(0);
         positions.add(0);
         return factory.newInstance(0, args, positions, configuration, sqlExecutionContext);
     }

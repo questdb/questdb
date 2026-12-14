@@ -82,8 +82,9 @@ public class LeadLagWindowFunctionFactoryHelper {
         }
 
         long offset = 1;
+        Function offsetFunc = null;
         if (args.size() >= 2) {
-            final Function offsetFunc = args.getQuick(1);
+            offsetFunc = args.getQuick(1);
             if (!offsetFunc.isConstant()) {
                 throw SqlException.$(argPositions.getQuick(1), "offset must be a constant");
             }
@@ -105,8 +106,11 @@ public class LeadLagWindowFunctionFactoryHelper {
         }
 
         if (offset == 0) {
-            return lagCurrentRowConstructor.newFunction(windowContext.getPartitionByRecord(), args.get(0),
+            final Function result = lagCurrentRowConstructor.newFunction(windowContext.getPartitionByRecord(), args.get(0),
                     LeadLagWindowFunctionFactoryHelper.LAG_NAME, windowContext.isIgnoreNulls());
+            Misc.free(offsetFunc);
+            Misc.free(defaultValue);
+            return result;
         }
 
         if (windowContext.getPartitionByRecord() != null) {
@@ -125,7 +129,7 @@ public class LeadLagWindowFunctionFactoryHelper {
                         configuration.getSqlWindowStoreMaxPages(), MemoryTag.NATIVE_CIRCULAR_BUFFER
                 );
 
-                return lagOverPartitionConstructor.newFunction(map,
+                final Function result = lagOverPartitionConstructor.newFunction(map,
                         windowContext.getPartitionByRecord(),
                         windowContext.getPartitionBySink(),
                         mem,
@@ -135,6 +139,8 @@ public class LeadLagWindowFunctionFactoryHelper {
                         offset,
                         partitionByKeyTypes,
                         liveView);
+                Misc.free(offsetFunc);
+                return result;
             } catch (Throwable th) {
                 Misc.free(map);
                 Misc.free(mem);
@@ -149,7 +155,9 @@ public class LeadLagWindowFunctionFactoryHelper {
                     configuration.getSqlWindowStoreMaxPages(),
                     MemoryTag.NATIVE_CIRCULAR_BUFFER
             );
-            return LagConstructor.newFunction(args.get(0), defaultValue, offset, mem, windowContext.isIgnoreNulls());
+            final Function result = LagConstructor.newFunction(args.get(0), defaultValue, offset, mem, windowContext.isIgnoreNulls());
+            Misc.free(offsetFunc);
+            return result;
         } catch (Throwable th) {
             Misc.free(mem);
             throw th;

@@ -477,6 +477,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
     }
 
     @Override
+    public boolean supportsReversePageFrameScan() {
+        return base.supportsReversePageFrameScan();
+    }
+
+    @Override
     public boolean supportsTimeFrameCursor() {
         return base.supportsTimeFrameCursor();
     }
@@ -616,6 +621,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
 
         @Override
+        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+            baseCursor.calculateSize(circuitBreaker, counter);
+        }
+
+        @Override
         public void close() {
             close0(null);
         }
@@ -643,6 +653,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         @Override
         public boolean hasCustomFrames() {
             return baseCursor.hasCustomFrames();
+        }
+
+        @Override
+        public boolean hasInexactFrames() {
+            return baseCursor.hasInexactFrames();
         }
 
         @Override
@@ -701,6 +716,16 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         @Override
         public long size() {
             return baseCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return baseCursor.sizeEstimate();
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return baseCursor.sizeUpperBound();
         }
 
         @Override
@@ -791,6 +816,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return base.isSizeCheap();
+        }
+
+        @Override
         public boolean isUsingIndex() {
             return base.isUsingIndex();
         }
@@ -839,6 +869,26 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         public long size() {
             try {
                 return base.size();
+            } catch (Throwable th) {
+                close0(th);
+                throw th;
+            }
+        }
+
+        @Override
+        public long sizeEstimate() {
+            try {
+                return base.sizeEstimate();
+            } catch (Throwable th) {
+                close0(th);
+                throw th;
+            }
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            try {
+                return base.sizeUpperBound();
             } catch (Throwable th) {
                 close0(th);
                 throw th;

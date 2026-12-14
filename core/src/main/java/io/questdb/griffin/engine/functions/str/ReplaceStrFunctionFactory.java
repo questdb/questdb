@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf16Sink;
@@ -54,22 +55,28 @@ public class ReplaceStrFunctionFactory implements FunctionFactory {
         final Function withWhat = args.getQuick(2);
         if (withWhat.isConstant() &&
                 withWhat.getStrLen(null) < 0) {
+            Misc.freeObjList(args);
             return StrConstant.NULL;
         }
 
         final Function term = args.getQuick(1);
+        final Function value = args.getQuick(0);
         if (term.isConstant()) {
             if (term.getStrLen(null) < 0) {
+                Misc.freeObjList(args);
                 return StrConstant.NULL;
             } else if (term.getStrLen(null) == 0) {
-                return args.getQuick(0);
+                Misc.free(term);
+                Misc.free(withWhat);
+                return value;
             }
         }
 
-        final Function value = args.getQuick(0);
         if (value.isConstant()) {
             int len = value.getStrLen(null);
             if (len < 1) {
+                Misc.free(term);
+                Misc.free(withWhat);
                 return value;
             }
         }

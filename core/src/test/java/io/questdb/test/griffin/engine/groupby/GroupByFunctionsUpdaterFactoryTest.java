@@ -25,18 +25,30 @@
 package io.questdb.test.griffin.engine.groupby;
 
 import io.questdb.cairo.ArrayColumnTypes;
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.VarcharFunction;
+import io.questdb.griffin.engine.functions.groupby.ApproxCountDistinctLongGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.CountDistinctLongGroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.ModeLongGroupByFunction;
+import io.questdb.griffin.engine.groupby.FastGroupByAllocator;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdaterFactory;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.cairo.TestRecord;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -128,6 +140,142 @@ public class GroupByFunctionsUpdaterFactoryTest {
             updater.merge(destValue, srcValue);
             Assert.assertEquals(42, destValue.getLong(0));
             Assert.assertEquals(0, destValue.getLong(1));
+        }
+    }
+
+    @Test
+    public void testUpdateNewResetsToEmptyOnExceptionAsm() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // 1 function -> single-call try range (first == last).
+            assertUpdateNewResetsToEmptyOnException(1, 0, false);
+            // 4 functions -> handlerPc < 64 (same_locals_1_stack_item_frame).
+            assertUpdateNewResetsToEmptyOnException(4, 0, false);
+            assertUpdateNewResetsToEmptyOnException(4, 1, false);
+            assertUpdateNewResetsToEmptyOnException(4, 3, false);
+            // 10 functions -> handlerPc >= 64 (same_locals_1_stack_item_frame_extended).
+            assertUpdateNewResetsToEmptyOnException(10, 0, false);
+            assertUpdateNewResetsToEmptyOnException(10, 9, false);
+        });
+    }
+
+    @Test
+    public void testUpdateNewResetsToEmptyOnExceptionFallback() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // 34 functions (> 32 threshold) -> SimpleGroupByFunctionUpdater.
+            assertUpdateNewResetsToEmptyOnException(34, 0, true);
+            assertUpdateNewResetsToEmptyOnException(34, 1, true);
+            assertUpdateNewResetsToEmptyOnException(34, 33, true);
+        });
+    }
+
+    @Test
+    public void testUpdateNewZeroFunctionsAsm() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            ObjList<GroupByFunction> functions = new ObjList<>();
+            GroupByFunctionsUpdater updater = GroupByFunctionsUpdaterFactory.getInstance(new BytecodeAssembler(), functions);
+            try (SimpleMapValue value = new SimpleMapValue(1)) {
+                value.putLong(0, 123);
+                updater.updateNew(value, new TestRecord(), 1);
+                Assert.assertEquals(123, value.getLong(0));
+            }
+        });
+    }
+
+    private static void assertUpdateNewResetsToEmptyOnException(int functionCount, int failingIndex, boolean useFallback) {
+        final CairoConfiguration configuration = new DefaultCairoConfiguration(".");
+        final SwitchableVarcharArg validArg = new SwitchableVarcharArg(new Utf8String("42"));
+        final SwitchableVarcharArg failingArg = new SwitchableVarcharArg(new Utf8String("s1"));
+
+        final ObjList<GroupByFunction> functions = new ObjList<>();
+        for (int i = 0; i < functionCount; i++) {
+            final SwitchableVarcharArg arg = i == failingIndex ? failingArg : validArg;
+            final GroupByFunction fn = switch (i % 3) {
+                case 0 -> new ApproxCountDistinctLongGroupByFunction(arg);
+                case 1 -> new CountDistinctLongGroupByFunction(arg, 4, 0.5);
+                default -> new ModeLongGroupByFunction(configuration, arg);
+            };
+            functions.add(fn);
+        }
+
+        final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            functions.getQuick(i).initValueTypes(valueTypes);
+        }
+
+        final Class<? extends GroupByFunctionsUpdater> clazz =
+                GroupByFunctionsUpdaterFactory.getInstanceClass(new BytecodeAssembler(), functions.size());
+        if (useFallback) {
+            Assert.assertEquals("SimpleGroupByFunctionUpdater", clazz.getSimpleName());
+        } else {
+            Assert.assertNotEquals("SimpleGroupByFunctionUpdater", clazz.getSimpleName());
+        }
+
+        final GroupByFunctionsUpdater updater = GroupByFunctionsUpdaterFactory.getInstance(clazz, functions);
+        try (
+                GroupByAllocator allocator = new FastGroupByAllocator(1024, 1024 * 1024);
+                SimpleMapValue value = new SimpleMapValue(valueTypes.getColumnCount())
+        ) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                functions.getQuick(i).setAllocator(allocator);
+            }
+
+            // Fill every slot with a poison non-zero pointer (simulating uninitialized OrderedMap heap).
+            final long poison = 0xdeadbeefcafebabeL;
+            for (int i = 0, n = valueTypes.getColumnCount(); i < n; i++) {
+                value.putLong(i, poison);
+            }
+
+            final Record record = new TestRecord();
+            try {
+                updater.updateNew(value, record, 1);
+                Assert.fail("expected ImplicitCastException");
+            } catch (ImplicitCastException e) {
+                Assert.assertTrue(e.getMessage().contains("inconvertible value: `s1` [VARCHAR -> LONG]"));
+            }
+
+            // Every function's pointer/count slot must be reset to its empty state, never poison.
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                final GroupByFunction fn = functions.getQuick(i);
+                switch (i % 3) {
+                    case 0 -> Assert.assertEquals(0L, value.getLong(fn.getValueIndex() + 1)); // HLL ptr
+                    case 1 -> {
+                        Assert.assertEquals(0L, value.getLong(fn.getValueIndex()));     // count
+                        Assert.assertEquals(0L, value.getLong(fn.getValueIndex() + 1)); // set ptr
+                    }
+                    default -> Assert.assertEquals(0L, value.getLong(fn.getValueIndex())); // mode map ptr
+                }
+            }
+
+            // Subsequent updateExisting() with a valid value must work cleanly without crashing.
+            failingArg.setValue(new Utf8String("5"));
+            updater.updateExisting(value, record, 2);
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                final GroupByFunction fn = functions.getQuick(i);
+                final long expected = i % 3 == 2 ? (i == failingIndex ? 5L : 42L) : 1L;
+                Assert.assertEquals(expected, fn.getLong(value));
+            }
+        }
+    }
+
+    private static class SwitchableVarcharArg extends VarcharFunction {
+        private Utf8Sequence value;
+
+        private SwitchableVarcharArg(Utf8Sequence value) {
+            this.value = value;
+        }
+
+        @Override
+        public Utf8Sequence getVarcharA(Record rec) {
+            return value;
+        }
+
+        @Override
+        public Utf8Sequence getVarcharB(Record rec) {
+            return value;
+        }
+
+        public void setValue(Utf8Sequence value) {
+            this.value = value;
         }
     }
 

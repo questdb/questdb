@@ -26,6 +26,7 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairSession;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
@@ -35,7 +36,6 @@ import io.questdb.griffin.SqlException;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.StringSink;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -72,28 +72,25 @@ public class LiveViewClosingEngineRefreshTest extends AbstractLiveViewTxTest {
     private static final String C3 = "('2026-01-02T09:20:00.000000Z', 'acct-1', 512.0), ('2026-01-02T09:21:00.000000Z', 'acct-2', 1024.0), "
             + "('2026-01-02T09:22:00.000000Z', 'acct-1', 2048.0), ('2026-01-02T09:23:00.000000Z', 'acct-2', 4096.0), "
             + "('2026-01-02T09:24:00.000000Z', 'acct-1', 8192.0), ('2026-01-02T09:25:00.000000Z', 'acct-2', 16384.0)";
-    // What handleRefreshFailure logs when the breaker cancels the turn itself, with any dropped and invalid flags.
-    private static final String CANCELLED_LINE = "live view refresh cancelled [view=lv";
     private static final String DEDUP_CLAUSE = "DEDUP UPSERT KEYS(created_at, account_id)";
     private static final String RECOVERY_CANCELLED_LINE = "live view refresh cancelled during recovery [view=lv, dropped=false, invalid=false]";
     private static final String REDERIVE_CANCELLED_LINE = "live view re-derive from the applied base cancelled [view=lv, dropped=false, invalid=false]";
-    private static final String RESTORE_DECLINED_LINE = "live view cannot restore its runtime from the checkpoint timeline";
     // Long enough for a thread to start and reach its first statement on a loaded CI host; only a broken
     // handshake ever waits it out.
     private static final long THREAD_WAIT_SECONDS = 60;
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @Before
     public void setUpClosingEngine() {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setCurrentMicros(0);
-        capture.start();
+        events.start();
     }
 
     @After
     public void tearDownClosingEngine() {
         engine.setClosing(false);
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -187,8 +184,7 @@ public class LiveViewClosingEngineRefreshTest extends AbstractLiveViewTxTest {
                 });
                 Assert.assertTrue("the run dequeued c1's task", job.run());
                 Assert.assertTrue("the flag must have risen inside the peer's drain", engine.isClosing());
-                capture.drain();
-                Assert.assertEquals(1, capture.countOccurrences(CANCELLED_LINE + ", dropped=false, invalid=false]"));
+                Assert.assertEquals(1, events.count(LiveViewEvent.REFRESH_CANCELLED, "[view=lv" + ", dropped=false, invalid=false]"));
                 Assert.assertEquals("the peer's drain fed c2", ts("2026-01-02T09:13:00.000000Z"), instance.getLatestSeenTs());
                 Assert.assertEquals("the peer's cancellation is the only fault", 1, instance.getRefreshFaultCount());
                 Assert.assertEquals(4, instance.getLastProcessedSeqTxn());
@@ -229,8 +225,7 @@ public class LiveViewClosingEngineRefreshTest extends AbstractLiveViewTxTest {
                 fault.runAtWalRead(2, () -> engine.setClosing(true));
                 Assert.assertTrue(job.run());
                 Assert.assertTrue("the flag must have risen inside the drain", engine.isClosing());
-                capture.drain();
-                Assert.assertEquals(1, capture.countOccurrences(CANCELLED_LINE + ", dropped=false, invalid=false]"));
+                Assert.assertEquals(1, events.count(LiveViewEvent.REFRESH_CANCELLED, "[view=lv" + ", dropped=false, invalid=false]"));
                 Assert.assertEquals("the drain fed c2", ts("2026-01-02T09:13:00.000000Z"), instance.getLatestSeenTs());
                 Assert.assertEquals(4, instance.getLastProcessedSeqTxn());
                 Assert.assertEquals(5, instance.getRefreshedUpToSeqTxn());
@@ -292,8 +287,7 @@ public class LiveViewClosingEngineRefreshTest extends AbstractLiveViewTxTest {
                     job.processNotificationsForTest();
                 }
                 Assert.assertTrue("the resume reaches its derivation", isClosing.get());
-                capture.drain();
-                Assert.assertEquals(1, capture.countOccurrences(CANCELLED_LINE + ", dropped=false, invalid=false]"));
+                Assert.assertEquals(1, events.count(LiveViewEvent.REFRESH_CANCELLED, "[view=lv" + ", dropped=false, invalid=false]"));
                 Assert.assertEquals("the cancelled turn counts as a fault", faultsBefore + 1, instance.getRefreshFaultCount());
                 Assert.assertFalse("a cancellation leaves the view valid", instance.isInvalid());
                 Assert.assertEquals(0, job.getStatsForTest().get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_RESTORE_COUNT));
@@ -366,8 +360,7 @@ public class LiveViewClosingEngineRefreshTest extends AbstractLiveViewTxTest {
                 Assert.assertEquals(0, burst(job, BURST_RUNS - 1));
                 Assert.assertEquals(1, hooks.getRefreshLatchAttempts());
                 Assert.assertEquals(faults, instance.getRefreshFaultCount());
-                capture.drain();
-                capture.assertNotLogged(CANCELLED_LINE);
+                events.assertNotLogged(LiveViewEvent.REFRESH_CANCELLED);
 
                 engine.setClosing(false);
                 driveRefreshToQuiescence(job);
@@ -481,8 +474,7 @@ public class LiveViewClosingEngineRefreshTest extends AbstractLiveViewTxTest {
                 Assert.assertEquals(processed, instance.getLastProcessedSeqTxn());
                 Assert.assertEquals(refreshedUpTo, instance.getRefreshedUpToSeqTxn());
                 Assert.assertEquals(lead, instance.getLeadRowCount());
-                capture.drain();
-                capture.assertNotLogged(CANCELLED_LINE);
+                events.assertNotLogged(LiveViewEvent.REFRESH_CANCELLED);
 
                 engine.setClosing(false);
                 driveRefreshToQuiescence(job);
@@ -577,12 +569,11 @@ public class LiveViewClosingEngineRefreshTest extends AbstractLiveViewTxTest {
                 Assert.assertTrue("the cancelled re-derive leaves the debt", instance.isWindowStateDirty());
                 Assert.assertEquals("the lost segment that spent the budget is charged",
                         configuration.getLiveViewFlushRetryMax(), instance.getFlushRetryCount());
-                capture.drain();
-                Assert.assertEquals(1, capture.countOccurrences(REDERIVE_CANCELLED_LINE));
+                Assert.assertEquals(1, events.count(LiveViewEvent.REDERIVE_CANCELLED, REDERIVE_CANCELLED_LINE));
                 final long faults = instance.getRefreshFaultCount();
                 final long processed = instance.getLastProcessedSeqTxn();
                 final int latchAttempts = hooks.getRefreshLatchAttempts();
-                final int restores = capture.countOccurrences("live view restored its runtime from the checkpoint timeline");
+                final int restores = events.count(LiveViewEvent.RUNTIME_RESTORED);
                 final StringSink diskRows = new StringSink();
                 printDiskOnly("lv", "SELECT * FROM lv ORDER BY 2, 1", diskRows);
 
@@ -596,11 +587,10 @@ public class LiveViewClosingEngineRefreshTest extends AbstractLiveViewTxTest {
                 Assert.assertEquals(processed, instance.getLastProcessedSeqTxn());
                 Assert.assertFalse(instance.isInvalid());
                 Assert.assertTrue(instance.isWindowStateDirty());
-                capture.drain();
-                Assert.assertEquals(restores, capture.countOccurrences("live view restored its runtime from the checkpoint timeline"));
-                Assert.assertEquals(1, capture.countOccurrences(REDERIVE_CANCELLED_LINE));
-                capture.assertNotLogged("live view could not re-derive");
-                capture.assertNotLogged("live view refresh budget exhausted, invalidating");
+                Assert.assertEquals(restores, events.count(LiveViewEvent.RUNTIME_RESTORED));
+                Assert.assertEquals(1, events.count(LiveViewEvent.REDERIVE_CANCELLED, REDERIVE_CANCELLED_LINE));
+                events.assertNotLogged(LiveViewEvent.REDERIVE_FAILED);
+                events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED);
                 final StringSink diskRowsAfter = new StringSink();
                 printDiskOnly("lv", "SELECT * FROM lv ORDER BY 2, 1", diskRowsAfter);
                 TestUtils.assertEquals(diskRows, diskRowsAfter);
@@ -666,9 +656,8 @@ public class LiveViewClosingEngineRefreshTest extends AbstractLiveViewTxTest {
                 hooks.setRefreshFaultObserver(null);
                 engine.setClosing(false);
                 driveRefreshToQuiescence(job);
-                capture.drain();
-                Assert.assertEquals(2, capture.countOccurrences(RESTORE_DECLINED_LINE));
-                Assert.assertEquals(1, capture.countOccurrences("live view recomputed window state from applied base [view=lv"));
+                Assert.assertEquals(2, events.count(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING));
+                Assert.assertEquals(1, events.count(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv"));
                 Assert.assertEquals(faults + 1, instance.getRefreshFaultCount());
                 Assert.assertFalse(instance.isWindowStateDirty());
                 assertViewMatchesRecompute();
@@ -694,11 +683,10 @@ public class LiveViewClosingEngineRefreshTest extends AbstractLiveViewTxTest {
         Assert.assertEquals("a cancellation must not arm the refresh-retry back-off", Numbers.LONG_NULL, instance.getRefreshRetryNotBeforeUs());
         Assert.assertTrue("the cancelled recovery leaves the debt", instance.isWindowStateDirty());
         Assert.assertEquals(processed, instance.getLastProcessedSeqTxn());
-        capture.drain();
-        Assert.assertEquals(1, capture.countOccurrences(RESTORE_DECLINED_LINE));
-        Assert.assertEquals(1, capture.countOccurrences("live view window-state recompute failed [view=lv"));
-        Assert.assertEquals(1, capture.countOccurrences(RECOVERY_CANCELLED_LINE));
-        Assert.assertEquals(0, capture.countOccurrences(CANCELLED_LINE));
+        Assert.assertEquals(1, events.count(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING));
+        Assert.assertEquals(1, events.count(LiveViewEvent.WINDOW_STATE_RECOMPUTE_FAILED, "[view=lv"));
+        Assert.assertEquals(1, events.count(LiveViewEvent.REFRESH_CANCELLED_DURING_RECOVERY, RECOVERY_CANCELLED_LINE));
+        Assert.assertEquals(0, events.count(LiveViewEvent.REFRESH_CANCELLED, "[view=lv"));
     }
 
     private static int burst(LiveViewRefreshJob job) {
@@ -752,9 +740,8 @@ public class LiveViewClosingEngineRefreshTest extends AbstractLiveViewTxTest {
             Assert.assertEquals(0, hooks.getRefreshLatchAttempts());
             Assert.assertEquals(0, instance.getRefreshFaultCount());
             Assert.assertFalse(instance.isWindowStateDirty());
-            capture.drain();
-            capture.assertNotLogged("restored live view from checkpoint timeline [view=lv");
-            capture.assertNotLogged("live view restart rebuilding from applied base [view=lv");
+            events.assertNotLogged(LiveViewEvent.TIMELINE_RESTORED);
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
 
             engine.setClosing(false);
             driveRefreshToQuiescence(job);
@@ -794,8 +781,7 @@ public class LiveViewClosingEngineRefreshTest extends AbstractLiveViewTxTest {
             Assert.assertEquals(0, burst(job, BURST_RUNS - 1));
             Assert.assertEquals(0, hooks.getRefreshLatchAttempts());
             Assert.assertEquals(faults, instance.getRefreshFaultCount());
-            capture.drain();
-            capture.assertNotLogged(CANCELLED_LINE);
+            events.assertNotLogged(LiveViewEvent.REFRESH_CANCELLED);
 
             engine.setClosing(false);
             driveRefreshToQuiescence(job);

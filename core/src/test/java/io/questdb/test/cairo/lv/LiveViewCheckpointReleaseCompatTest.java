@@ -28,10 +28,10 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
 import io.questdb.cairo.lv.LiveViewCheckpointSuperblock;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRebuildRestatementGuard;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -77,11 +77,11 @@ public class LiveViewCheckpointReleaseCompatTest extends AbstractLiveViewCheckpo
     // The layout version 10.0.1 stamped. Pinned rather than derived from this build's own
     // constant, so a later bump cannot quietly redefine what the fixture is.
     private static final int RELEASED_FORMAT_VERSION = 1;
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @After
     public void resetClock() {
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -91,7 +91,7 @@ public class LiveViewCheckpointReleaseCompatTest extends AbstractLiveViewCheckpo
         // seals a boundary of its own rather than waiting for a row budget to fill.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setCurrentMicros(2 * FIXTURE_END_MICROS);
-        capture.start();
+        events.start();
     }
 
     @Test
@@ -115,11 +115,10 @@ public class LiveViewCheckpointReleaseCompatTest extends AbstractLiveViewCheckpo
 
             // The upgrade arm, not the block and not the reset. The catalogue load decides it off
             // the superblock alone, and rebuilds nothing yet.
-            capture.drain();
-            capture.assertLogged("live view checkpoint timeline was written by an older format, rebuilding from base [view=");
-            capture.assertNotLogged("live view checkpoint timeline declares an unsupported format version");
-            capture.assertNotLogged("live view checkpoint timeline carries a foreign layout version");
-            capture.assertNotLogged("live view restart rebuilding from applied base");
+            events.assertLogged(LiveViewEvent.STARTUP_TIMELINE_OLDER_FORMAT_REBUILDING);
+            events.assertNotLogged(LiveViewEvent.TIMELINE_UNSUPPORTED_FORMAT, LiveViewEvent.STARTUP_TIMELINE_UNSUPPORTED_FORMAT);
+            events.assertNotLogged(LiveViewEvent.TIMELINE_FOREIGN_LAYOUT_VERSION);
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
 
             final LiveViewInstance instance = instance("lv");
             Assert.assertTrue(instance.isCheckpointUpgradeRebuildPending());
@@ -149,16 +148,15 @@ public class LiveViewCheckpointReleaseCompatTest extends AbstractLiveViewCheckpo
                 driveRefreshToQuiescence(job);
                 guard = job.rebuildRestatementGuardForTest();
             }
-            capture.drain();
-            capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=timeline format upgrade");
-            capture.assertLogged("live view retired its older-format checkpoint timeline, the next seal writes the supported format [view=lv");
+            events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=timeline format upgrade");
+            events.assertLogged(LiveViewEvent.OLDER_FORMAT_TIMELINE_RETIRED, "[view=lv");
             // The rebuild retired the released directory before its own post-replay seal, so no
             // seal ever met the older superblock.
-            capture.assertNotLogged("could not write live view head checkpoint");
+            events.assertNotLogged(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED);
             // Nothing below the superblock was ever decoded.
-            capture.assertNotLogged("could not restore live view from checkpoint timeline");
+            events.assertNotLogged(LiveViewEvent.TIMELINE_RESTORE_RETRYING, LiveViewEvent.TIMELINE_RESTORE_FAILED);
             // The base still holds every row the view was built from, so nothing was restated.
-            capture.assertNotLogged("live view upgrade rebuild restates rows the view retained");
+            events.assertNotLogged(LiveViewEvent.UPGRADE_REBUILD_RESTATES_ROWS);
             assertUpgradeRebuilt("lv");
             Assert.assertEquals(1, instance.getCheckpointRebuildAttempts());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
@@ -225,10 +223,9 @@ public class LiveViewCheckpointReleaseCompatTest extends AbstractLiveViewCheckpo
             // The rebuild ran rather than refused - the guard would have refused it on any other
             // route, off the same two transaction files - and the one thing that says the view
             // lost rows is the advisory line.
-            capture.drain();
-            capture.assertLogged("live view upgrade rebuild restates rows the view retained [view=lv"
+            events.assertLogged(LiveViewEvent.UPGRADE_REBUILD_RESTATES_ROWS, "[view=lv"
                     + ", viewMinTs=2026-01-01T09:00:00.000000Z, baseRows=1, baseMinTs=2026-01-01T10:00:00.000000Z]");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             assertUpgradeRebuilt("lv");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
             assertNoRefreshFaults("lv");

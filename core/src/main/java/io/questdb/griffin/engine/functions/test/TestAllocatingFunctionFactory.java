@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
@@ -64,8 +65,10 @@ public class TestAllocatingFunctionFactory implements FunctionFactory {
             if (bytes > MAX_BYTES) {
                 throw SqlException.$(argPositions.getQuick(0), "too much to allocate: ").put(bytes);
             }
+            Misc.freeObjList(args);
             return new Func(bytes);
         }
+        Misc.freeObjList(args);
         return LongConstant.ZERO;
     }
 

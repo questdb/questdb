@@ -32,6 +32,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.cast.*;
+import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.std.Decimals;
@@ -80,17 +81,25 @@ public class CaseCommon {
             return arg;
         }
         if (ColumnType.isDecimal(toType)) {
-            return DecimalUtil.getImplicitCastFunction(arg, argPosition, toType, sqlExecutionContext);
+            final Function cast = DecimalUtil.getImplicitCastFunction(arg, argPosition, toType, sqlExecutionContext);
+            if (cast != arg && cast instanceof ConstantFunction) {
+                // the cast of a constant is a new constant that keeps nothing of the argument
+                Misc.free(arg);
+            }
+            return cast;
         }
         final int keyIndex = castFactories.keyIndex(Numbers.encodeLowHighInts(argType, toType));
         if (keyIndex < 0) {
             FunctionFactory factory = castFactories.valueAt(keyIndex);
+            // the arguments of cast(): the value and the constant of the target type
             ObjList<Function> args = tlArgs.get();
             args.clear();
             args.add(arg);
+            args.add(Constants.getTypeConstant(toType));
 
             IntList argPositions = tlArgPositions.get();
             argPositions.clear();
+            argPositions.add(argPosition);
             argPositions.add(argPosition);
             return factory.newInstance(0, args, argPositions, configuration, sqlExecutionContext);
         }

@@ -116,6 +116,94 @@ public class BlockFileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOfCommittedFileCutInsideHeader() throws Exception {
+        // No writer leaves a file shorter than its header: BlockFileWriter.of() extends an empty file to a page at
+        // once. ofCommitted() reports such a file as damaged, as of() does.
+        assertMemoryLeak(() -> {
+            try (Path path = getDefinitionFilePath()) {
+                FilesFacade ff = configuration.getFilesFacade();
+                final long fd = ff.openRW(path.$(), CairoConfiguration.O_NONE);
+                Assert.assertTrue(fd > -1);
+                try {
+                    Assert.assertTrue(ff.truncate(fd, 8));
+                } finally {
+                    ff.close(fd);
+                }
+
+                try (BlockFileReader reader = new BlockFileReader(configuration)) {
+                    reader.ofCommitted(path.$());
+                    Assert.fail("expected the file to be refused");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "block file too small [expected=40, actual=8, path=");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOfCommittedFollowsFirstWrite() throws Exception {
+        // A writer's first write goes through two states that hold no committed block: the file it creates, empty
+        // until it extends it, and the extended file whose version stays 0 until the commit. ofCommitted() returns
+        // false in both, and the same reader reads the block once the writer commits it. The reader read another
+        // file before.
+        assertMemoryLeak(() -> {
+            try (
+                    Path path = getDefinitionFilePath();
+                    Path otherPath = new Path().of(configuration.getDbRoot()).concat("test").concat("other.d");
+                    BlockFileReader reader = new BlockFileReader(configuration)
+            ) {
+                FilesFacade ff = configuration.getFilesFacade();
+                ff.removeQuiet(otherPath.$());
+                try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
+                    writer.of(otherPath.$());
+                    commitMsgA1(writer.append(), 1);
+                    commitMsgA2(writer.append(), 1);
+                    writer.commit();
+                }
+                Assert.assertTrue(reader.ofCommitted(otherPath.$()));
+                readBlocks(reader, 2, 1);
+
+                Assert.assertTrue(ff.touch(path.$()));
+                Assert.assertEquals(0, ff.length(path.$()));
+                Assert.assertFalse(reader.ofCommitted(path.$()));
+
+                try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
+                    writer.of(path.$());
+                    Assert.assertEquals(ff.getPageSize(), ff.length(path.$()));
+                    Assert.assertEquals(0, writer.getVersionVolatile());
+                    Assert.assertFalse(reader.ofCommitted(path.$()));
+                    // of() keeps refusing the file
+                    try {
+                        reader.of(path.$());
+                        Assert.fail("expected the uncommitted file to be refused");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "cannot read block file, expected at least 1 commited data block");
+                    }
+
+                    commitMsgA1(writer.append(), 1);
+                    writer.commit();
+                    Assert.assertTrue(reader.ofCommitted(path.$()));
+                    readBlocks(reader, 1, 1);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOfCommittedMissingFile() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = getDefinitionFilePath()) {
+                try (BlockFileReader reader = new BlockFileReader(configuration)) {
+                    reader.ofCommitted(path.$());
+                    Assert.fail("expected the missing file to be refused");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "cannot open block file [path=");
+                }
+            }
+        });
+    }
+
+    @Test
     public void testReadEmptyDefinitionFile() throws Exception {
         assertMemoryLeak(() -> {
             try (Path path = getDefinitionFilePath()) {
@@ -124,7 +212,8 @@ public class BlockFileTest extends AbstractCairoTest {
 
                 try (BlockFileReader reader = new BlockFileReader(configuration)) {
                     reader.of(path.$());
-                } catch (Exception e) {
+                    Assert.fail("expected the empty file to be refused");
+                } catch (CairoException e) {
                     TestUtils.assertContains(e.getMessage(), "block file too small [expected=40, actual=0");
                 }
             }
@@ -146,7 +235,8 @@ public class BlockFileTest extends AbstractCairoTest {
 
                 try (BlockFileReader reader = new BlockFileReader(configuration)) {
                     reader.of(path.$());
-                } catch (Exception e) {
+                    Assert.fail("expected the uncommitted file to be refused");
+                } catch (CairoException e) {
                     TestUtils.assertContains(e.getMessage(), "cannot read block file, expected at least 1 commited data block");
                 }
             }
@@ -698,42 +788,7 @@ public class BlockFileTest extends AbstractCairoTest {
     private static void readAllBlocks(Path path, CairoConfiguration configuration, int expectedBlocks, long expectedRegionVersion) {
         try (BlockFileReader reader = new BlockFileReader(configuration)) {
             reader.of(path.$());
-            int blockCount = 0;
-            BlockFileReader.BlockCursor cursor = reader.getCursor();
-            if (expectedRegionVersion != -1) {
-                Assert.assertEquals(expectedRegionVersion, cursor.getRegionVersion());
-            }
-            final long regionVersion = cursor.getRegionVersion();
-            while (cursor.hasNext()) {
-                ReadableBlock block = cursor.next();
-                final int type = block.type();
-                final long msgLen = block.length() - BlockFileUtils.BLOCK_HEADER_SIZE;
-                switch (type) {
-                    case MSG_TYPE_A1:
-                        readMsgA1(block, regionVersion);
-                        break;
-                    case MSG_TYPE_A2:
-                        readMsgA2(block, regionVersion);
-                        break;
-                    case MSG_TYPE_B:
-                        readMsgB(block);
-                        break;
-                    case MSG_TYPE_C:
-                        readMsgC(block);
-                        break;
-                    case MSG_TYPE_ALL:
-                        long len = readAllTypesMsg(block);
-                        Assert.assertEquals(msgLen, len);
-                        break;
-                    case MSG_TYPE_NLONGS:
-                        readLongsMsg(block);
-                        break;
-                    default:
-                        Assert.fail("Unexpected type");
-                }
-                blockCount++;
-            }
-            Assert.assertEquals(expectedBlocks, blockCount);
+            readBlocks(reader, expectedBlocks, expectedRegionVersion);
         }
     }
 
@@ -777,6 +832,45 @@ public class BlockFileTest extends AbstractCairoTest {
         Utf8Sequence readUtf8Sequence = memory.getVarchar(offset);
         Assert.assertEquals("Hello, UTF-8 World!", readUtf8Sequence.toString());
         return offset + STRING_LENGTH_BYTES + readUtf8Sequence.size();
+    }
+
+    private static void readBlocks(BlockFileReader reader, int expectedBlocks, long expectedRegionVersion) {
+        int blockCount = 0;
+        BlockFileReader.BlockCursor cursor = reader.getCursor();
+        if (expectedRegionVersion != -1) {
+            Assert.assertEquals(expectedRegionVersion, cursor.getRegionVersion());
+        }
+        final long regionVersion = cursor.getRegionVersion();
+        while (cursor.hasNext()) {
+            ReadableBlock block = cursor.next();
+            final int type = block.type();
+            final long msgLen = block.length() - BlockFileUtils.BLOCK_HEADER_SIZE;
+            switch (type) {
+                case MSG_TYPE_A1:
+                    readMsgA1(block, regionVersion);
+                    break;
+                case MSG_TYPE_A2:
+                    readMsgA2(block, regionVersion);
+                    break;
+                case MSG_TYPE_B:
+                    readMsgB(block);
+                    break;
+                case MSG_TYPE_C:
+                    readMsgC(block);
+                    break;
+                case MSG_TYPE_ALL:
+                    long len = readAllTypesMsg(block);
+                    Assert.assertEquals(msgLen, len);
+                    break;
+                case MSG_TYPE_NLONGS:
+                    readLongsMsg(block);
+                    break;
+                default:
+                    Assert.fail("Unexpected type");
+            }
+            blockCount++;
+        }
+        Assert.assertEquals(expectedBlocks, blockCount);
     }
 
     private static void readLongsMsg(ReadableBlock memory) {

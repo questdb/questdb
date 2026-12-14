@@ -31,6 +31,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 // stub implementation used in grafana meta queries
@@ -54,8 +55,10 @@ public class CurrentSettingFunctionFactory implements FunctionFactory {
         CharSequence argValue = arg.getStrA(null);
 
         if (Chars.equalsNc(SERVER_VERSION_NUM, argValue)) {
+            Misc.freeObjList(args);
             return Constants.PG_COMPATIBLE_VERSION_NUM_CONSTANT;
         } else {
+            Misc.freeObjList(args);
             return new StrConstant("");
         }
     }

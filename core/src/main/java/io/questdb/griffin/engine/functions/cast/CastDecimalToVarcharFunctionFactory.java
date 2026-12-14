@@ -57,12 +57,16 @@ public class CastDecimalToVarcharFunctionFactory implements FunctionFactory {
             Decimal128 decimal128 = sqlExecutionContext.getDecimal128();
             DecimalUtil.load(d, decimal128, arg, null);
             if (d.isNull()) {
+                Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             }
             final var sink = Misc.getThreadLocalUtf8Sink();
             sink.put(d);
-            return new VarcharConstant(sink);
+            final Function result = new VarcharConstant(sink);
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return switch (ColumnType.tagOf(arg.getType())) {
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 ->
                     new Func64(Decimal64LoaderFunctionFactory.getInstance(arg));

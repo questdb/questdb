@@ -127,7 +127,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
         if (rowsHi < rowsLo) {
             boolean isRange = framingMode == WindowExpression.FRAMING_RANGE;
-            return switch (ColumnType.tagOf(targetType)) {
+            final Function result = switch (ColumnType.tagOf(targetType)) {
                 case ColumnType.DECIMAL8 ->
                         new Decimal8NullFunction(arg, NAME, rowsLo, rowsHi, isRange, partitionByRecord, targetType);
                 case ColumnType.DECIMAL16 ->
@@ -141,9 +141,11 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 default ->
                         new Decimal256NullFunction(arg, NAME, rowsLo, rowsHi, isRange, partitionByRecord, targetType);
             };
+            Misc.free(args.getQuick(1));
+            return result;
         }
 
-        return switch (tag) {
+        final Function result = switch (tag) {
             case ColumnType.DECIMAL8 ->
                     newInstanceDecimal8(position, args, configuration, sqlExecutionContext, argType, targetType, argPos);
             case ColumnType.DECIMAL16 ->
@@ -159,6 +161,8 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             default ->
                     throw SqlException.$(argPos, "avg(decimal, scale) is not yet implemented for ").put(ColumnType.nameOf(tag));
         };
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static void readD256(MemoryARW mem, long offset, Decimal256 sink) {

@@ -107,6 +107,20 @@ public class LineProtocolException extends CairoException {
                 .put("; ").put(cause);
     }
 
+    public static LineProtocolException matViewColumnNotFound(String columnName, String tableNameUtf16) {
+        return instance()
+                .put("table: ").put(tableNameUtf16)
+                .put(", column: ").put(columnName)
+                .put(" does not exist; add columns to a materialized view with ALTER MATERIALIZED VIEW ... ADD COLUMN");
+    }
+
+    public static LineProtocolException matViewRowWithoutTimestamp(String tableNameUtf16) {
+        return instance()
+                .put("table: ").put(tableNameUtf16)
+                .put("; backfill row without a designated timestamp takes the server's time, which falls in or past")
+                .put(" the managed zone of the materialized view");
+    }
+
     public static LineProtocolException newColumnsNotAllowed(String columnName, String tableNameUtf16) {
         return instance()
                 .put("table: ").put(tableNameUtf16)

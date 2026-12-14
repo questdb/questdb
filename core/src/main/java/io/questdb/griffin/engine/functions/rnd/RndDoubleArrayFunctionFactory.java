@@ -71,14 +71,17 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
                     .put(" [nDims=").put(nDims).put(']');
         }
         if (nDims == 0) {
+            Misc.freeObjList(args);
             return NullConstant.NULL;
         }
         if (args.size() == 1) {
+            Misc.freeObjList(args);
             return new RndDimLenFunc(configuration, nDims, 0, MAX_DIM_LEN, position);
         }
 
         final int nanRate = validateAndGetArg(args, argPositions, 1, "nanRate");
         if (args.size() == 2) {
+            Misc.freeObjList(args);
             return new RndDimLenFunc(configuration, nDims, nanRate, MAX_DIM_LEN, position);
         }
 
@@ -87,6 +90,7 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
             if (maxDimLen <= 0) {
                 throw SqlException.$(argPositions.getQuick(2), "maxDimLength must be a positive integer [maxDimLength=").put(maxDimLen).put(']');
             }
+            Misc.freeObjList(args);
             return new RndDimLenFunc(configuration, nDims, nanRate, maxDimLen, position);
         }
 
@@ -104,6 +108,7 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
             dimLens.add(validateAndGetArg(args, argPositions, i, "dimLength"));
         }
 
+        Misc.freeObjList(args);
         return new FixDimLenFunc(configuration, nDims, nanRate, dimLens, position);
     }
 

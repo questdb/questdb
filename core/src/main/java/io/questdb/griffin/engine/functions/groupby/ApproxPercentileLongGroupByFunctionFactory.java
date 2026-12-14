@@ -30,6 +30,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 import static io.questdb.griffin.engine.functions.groupby.ApproxPercentileDoubleGroupByFunctionFactory.checkAndReturnPrecision;
@@ -62,9 +63,10 @@ public class ApproxPercentileLongGroupByFunctionFactory implements FunctionFacto
         checkPercentile(percentileFunc, argPositions.getQuick(1));
         final int precision = checkAndReturnPrecision(precisionFunc, argPositions.getQuick(2));
 
-        if (precision > 2) {
-            return new ApproxPercentileLongPackedGroupByFunction(exprFunc, percentileFunc, precision, position);
-        }
-        return new ApproxPercentileLongGroupByFunction(exprFunc, percentileFunc, precision, position);
+        final Function result = precision > 2
+                ? new ApproxPercentileLongPackedGroupByFunction(exprFunc, percentileFunc, precision, position)
+                : new ApproxPercentileLongGroupByFunction(exprFunc, percentileFunc, precision, position);
+        Misc.free(precisionFunc);
+        return result;
     }
 }

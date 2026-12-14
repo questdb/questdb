@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 import static io.questdb.std.Numbers.IPv4_NULL;
@@ -69,6 +70,7 @@ public class EqIPv4FunctionFactory implements FunctionFactory {
 
     private static Function createHalfConstantFunc(Function constFunc, Function varFunc) {
         int constValue = constFunc.getIPv4(null);
+        Misc.free(constFunc);
         if (constValue == IPv4_NULL) {
             return new NullCheckFunc(varFunc);
         }

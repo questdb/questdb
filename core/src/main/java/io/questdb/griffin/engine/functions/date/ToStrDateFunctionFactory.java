@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateFormat;
@@ -73,16 +74,20 @@ public class ToStrDateFunctionFactory implements FunctionFactory {
         if (var.isConstant()) {
             long value = var.getDate(null);
             if (value == Numbers.LONG_NULL) {
+                Misc.freeObjList(args);
                 return StrConstant.NULL;
             }
 
             StringSink sink = tlSink.get();
             sink.clear();
             dateFormat.format(value, configuration.getDefaultDateLocale(), "Z", sink);
+            Misc.freeObjList(args);
             return new StrConstant(sink);
         }
 
-        return new ToCharDateVCFFunc(args.getQuick(0), DateFormatFactory.INSTANCE.get(format), configuration.getDefaultDateLocale(), format);
+        final Function result = new ToCharDateVCFFunc(args.getQuick(0), DateFormatFactory.INSTANCE.get(format), configuration.getDefaultDateLocale(), format);
+        Misc.free(fmt);
+        return result;
     }
 
     private static class ToCharDateVCFFunc extends StrFunction implements UnaryFunction {

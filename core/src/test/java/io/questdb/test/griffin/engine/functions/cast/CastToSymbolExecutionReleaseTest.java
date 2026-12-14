@@ -37,6 +37,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.cast.CastLongToSymbolFunctionFactory;
+import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -338,7 +339,9 @@ public class CastToSymbolExecutionReleaseTest extends AbstractCairoTest {
                 return value;
             }
         });
+        args.add(Constants.getTypeConstant(ColumnType.SYMBOL));
         final IntList positions = new IntList();
+        positions.add(0);
         positions.add(0);
         return new CastLongToSymbolFunctionFactory().newInstance(0, args, positions, configuration, sqlExecutionContext);
     }

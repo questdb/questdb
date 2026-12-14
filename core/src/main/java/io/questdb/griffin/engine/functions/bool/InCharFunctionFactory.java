@@ -40,6 +40,7 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.CharConstant;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
@@ -61,6 +62,7 @@ public class InCharFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         int n = args.size();
         if (n == 1) {
+            Misc.freeObjList(args);
             return BooleanConstant.FALSE;
         }
 
@@ -95,11 +97,23 @@ public class InCharFunctionFactory implements FunctionFactory {
         if (deferredValues == null) {
             Function var = args.getQuick(0);
             if (var.isConstant()) {
-                return BooleanConstant.of(set.contains(var.getChar(null)));
+                final boolean isContained = set.contains(var.getChar(null));
+                Misc.freeObjList(args);
+                return BooleanConstant.of(isContained);
+            }
+            for (int i = 1; i < n; i++) {
+                Misc.free(args.getQuick(i));
             }
             return new InCharConstFunction(var, set);
         }
 
+        // the returned function keeps the deferred values and closes them
+        for (int i = 1; i < n; i++) {
+            final Function func = args.getQuick(i);
+            if (func.isConstant() || !func.isRuntimeConstant()) {
+                Misc.free(func);
+            }
+        }
         return new InCharRuntimeConstFunction(args.getQuick(0), set, deferredValues, deferredValuePositions);
     }
 

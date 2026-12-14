@@ -70,6 +70,7 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
     private static final Log LOG = LogFactory.getLog(AbstractQwpWebSocketTest.class);
     // Factory provider of the HTTP server runInContext() starts, e.g. for the security contexts of its connections.
     protected FactoryProvider factoryProvider = DefaultFactoryProvider.INSTANCE;
+    protected long qwpMaxUncommittedRows = -1;
     protected int recvChunk;
     protected int sendChunk;
     protected WorkerPoolMode workerPoolMode;
@@ -77,6 +78,7 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
     @Before
     public void setUpFragmentationChunks() {
         Rnd rnd = TestUtils.generateRandom(LOG);
+        qwpMaxUncommittedRows = -1;
         recvChunk = 1 + rnd.nextInt(500);
         sendChunk = 1 + rnd.nextInt(500);
         workerPoolMode = TestUtils.getWorkerPoolMode(rnd);
@@ -368,13 +370,19 @@ public class AbstractQwpWebSocketTest extends AbstractCairoTest {
 
             @Override
             public LineHttpProcessorConfiguration getLineHttpProcessorConfiguration() {
-                if (autoCreateNewColumns) {
+                if (autoCreateNewColumns && qwpMaxUncommittedRows < 0) {
                     return super.getLineHttpProcessorConfiguration();
                 }
+                final long maxUncommittedRowsOverride = qwpMaxUncommittedRows;
                 return new DefaultLineHttpProcessorConfiguration(configuration) {
                     @Override
                     public boolean autoCreateNewColumns() {
-                        return false;
+                        return autoCreateNewColumns;
+                    }
+
+                    @Override
+                    public long getQwpMaxUncommittedRows() {
+                        return maxUncommittedRowsOverride >= 0 ? maxUncommittedRowsOverride : super.getQwpMaxUncommittedRows();
                     }
                 };
             }

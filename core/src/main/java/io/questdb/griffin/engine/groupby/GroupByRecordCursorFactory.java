@@ -364,7 +364,10 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                 Misc.free(dataMap);
                 Misc.free(allocator);
                 Misc.clearObjList(groupByFunctions);
+                // super.close() releases the record functions; of() initializes the key functions,
+                // which the factory's _close() frees and nulls before it closes this cursor
                 super.close();
+                CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, keyFunctions));
             }
         }
 

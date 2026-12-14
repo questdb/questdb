@@ -345,6 +345,10 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
                 }
             }
         }
+        // The page frame sequence clears the atom only once no task runs, so no worker still reads
+        // the aggregates here.
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, ownerGroupByFunctions);
+        cleanupFailure = PerWorkerFunctionList.cursorClosedEachBestEffort(cleanupFailure, perWorkerGroupByFunctions);
         memoryTracker = null;
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }

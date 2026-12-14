@@ -161,7 +161,10 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
 
     @Override
     public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
-        if (!isMasterFiltered) {
+        prepareForDispatchConditionally();
+        // Declared frame spans over-count master frames that drop duplicates on decode;
+        // the counting path counts what the workers actually produced.
+        if (!isMasterFiltered && !frameSequence.getPageFrameAddressCache().hasInexactFrames()) {
             calculateSizeNoFilter(counter);
             return;
         }
@@ -312,16 +315,42 @@ class AsyncHorizonJoinProjectionRecordCursor implements NoRandomAccessRecordCurs
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return isMasterFiltered || frameSequence == null || !frameSequence.hasCustomFrames();
+    }
+
+    @Override
     public long size() {
         if (isMasterFiltered) {
             return -1;
         }
         prepareForDispatchConditionally();
+        if (frameSequence.getPageFrameAddressCache().hasInexactFrames()) {
+            return -1;
+        }
         long rowCount = 0;
         for (int i = 0, n = frameSequence.getFrameCount(); i < n; i++) {
             rowCount += frameSequence.getFrameRowCount(i);
         }
         return rowCount * offsetCount;
+    }
+
+    @Override
+    public long sizeEstimate() {
+        if (isMasterFiltered || frameSequence == null) {
+            return -1;
+        }
+        final long masterSize = frameSequence.sizeEstimate();
+        return masterSize >= 0 && masterSize <= Long.MAX_VALUE / offsetCount ? masterSize * offsetCount : -1;
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        if (isMasterFiltered || frameSequence == null) {
+            return -1;
+        }
+        final long masterSize = frameSequence.sizeUpperBound();
+        return masterSize >= 0 && masterSize <= Long.MAX_VALUE / offsetCount ? masterSize * offsetCount : -1;
     }
 
     @Override

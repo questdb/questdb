@@ -31,6 +31,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -73,32 +74,22 @@ public class TimestampFloorFunctionFactory implements FunctionFactory {
         }
         Function arg = args.getQuick(1);
         int timestampType = ColumnType.getHigherPrecisionTimestampType(ColumnType.getTimestampType(arg.getType()), ColumnType.TIMESTAMP_MICRO);
-        switch (c) {
-            case 'M':
-                return createFloorFunction(arg, "month", stride, timestampType);
-            case 'y':
-                return createFloorFunction(arg, "year", stride, timestampType);
-            case 'w':
-                return createFloorFunction(arg, "week", stride, timestampType);
-            case 'd':
-                return createFloorFunction(arg, "day", stride, timestampType);
-            case 'h':
-                return createFloorFunction(arg, "hour", stride, timestampType);
-            case 'm':
-                return createFloorFunction(arg, "minute", stride, timestampType);
-            case 's':
-                return createFloorFunction(arg, "second", stride, timestampType);
-            case 'T':
-                return createFloorFunction(arg, "millisecond", stride, timestampType);
-            case 'U':
-                return createFloorFunction(arg, "microsecond", stride, timestampType);
-            case 'n':
-                return createFloorFunction(arg, "nanosecond", stride, timestampType);
-            case 0:
-                throw SqlException.position(argPositions.getQuick(0)).put("invalid unit 'null'");
-            default:
-                throw SqlException.position(argPositions.getQuick(0)).put("invalid unit '").put(str).put('\'');
-        }
+        final String unit = switch (c) {
+            case 'M' -> "month";
+            case 'y' -> "year";
+            case 'w' -> "week";
+            case 'd' -> "day";
+            case 'h' -> "hour";
+            case 'm' -> "minute";
+            case 's' -> "second";
+            case 'T' -> "millisecond";
+            case 'U' -> "microsecond";
+            case 'n' -> "nanosecond";
+            case 0 -> throw SqlException.position(argPositions.getQuick(0)).put("invalid unit 'null'");
+            default -> throw SqlException.position(argPositions.getQuick(0)).put("invalid unit '").put(str).put('\'');
+        };
+        Misc.free(args.getQuick(0));
+        return createFloorFunction(arg, unit, stride, timestampType);
     }
 
     private static Function createFloorFunction(Function arg, String unit, int stride, int timestampType) {

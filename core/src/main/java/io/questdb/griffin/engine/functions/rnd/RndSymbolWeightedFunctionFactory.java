@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.DoubleList;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
@@ -98,7 +99,9 @@ public class RndSymbolWeightedFunctionFactory implements FunctionFactory {
             weights.add(weight);
         }
 
-        return new Func(symbols, weights);
+        final Function result = new Func(symbols, weights);
+        Misc.freeObjList(args);
+        return result;
     }
 
     private static final class Func extends SymbolFunction implements Function {

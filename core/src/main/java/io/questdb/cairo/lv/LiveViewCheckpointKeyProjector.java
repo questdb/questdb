@@ -109,6 +109,17 @@ public final class LiveViewCheckpointKeyProjector implements QuietCloseable {
     }
 
     /**
+     * Releases the cursor-scoped state {@link #initKeyFunctions} built in an expression-keyed
+     * projector's functions, and does nothing for a column-keyed one. The next cursor a
+     * caller opens initializes them again.
+     */
+    public void cursorClosed() {
+        if (keyFunctions != null) {
+            Function.cursorClosed(keyFunctions);
+        }
+    }
+
+    /**
      * Returns the map key shape the {@link #getCheckpointKeySink() checkpoint projector}
      * writes: this projector's key types with every SYMBOL rewritten to STRING.
      */

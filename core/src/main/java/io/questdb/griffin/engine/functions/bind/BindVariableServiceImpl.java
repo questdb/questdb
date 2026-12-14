@@ -519,7 +519,7 @@ public class BindVariableServiceImpl implements BindVariableService {
         if (index > -1) {
             final CharBindVariable function;
             namedVariables.putAt(index, name, function = charVarPool.next());
-            function.value = value;
+            function.setValue(value);
         } else {
             setChar0(namedVariables.valueAtQuick(index), value, -1, name);
         }
@@ -539,7 +539,7 @@ public class BindVariableServiceImpl implements BindVariableService {
             setChar0(function, value, index, null);
         } else {
             indexedVariables.setQuick(index, function = charVarPool.next());
-            ((CharBindVariable) function).value = value;
+            ((CharBindVariable) function).setValue(value);
         }
     }
 
@@ -1088,7 +1088,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((VarcharBindVariable) function).setValue(value);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = SqlUtil.implicitCastAsChar(value, ColumnType.BYTE);
+                ((CharBindVariable) function).setValue(SqlUtil.implicitCastAsChar(value, ColumnType.BYTE));
                 break;
             default:
                 reportError(function, ColumnType.BYTE, index, name);
@@ -1125,7 +1125,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((DoubleBindVariable) function).value = SqlUtil.implicitCastCharAsType(value, ColumnType.DOUBLE);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = value;
+                ((CharBindVariable) function).setValue(value);
                 break;
             case ColumnType.STRING:
                 ((StrBindVariable) function).setValue(value);
@@ -1176,7 +1176,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((VarcharBindVariable) function).setValue(value);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = value != Numbers.LONG_NULL ? SqlUtil.implicitCastAsChar(value, ColumnType.LONG) : 0;
+                ((CharBindVariable) function).setValue(value != Numbers.LONG_NULL ? SqlUtil.implicitCastAsChar(value, ColumnType.LONG) : 0);
                 break;
             default:
                 reportError(function, ColumnType.DATE, index, name);
@@ -1351,7 +1351,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((VarcharBindVariable) function).setValue(value);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = value != Numbers.INT_NULL ? SqlUtil.implicitCastAsChar(value, ColumnType.INT) : 0;
+                ((CharBindVariable) function).setValue(value != Numbers.INT_NULL ? SqlUtil.implicitCastAsChar(value, ColumnType.INT) : 0);
                 break;
             default:
                 reportError(function, ColumnType.INT, index, name);
@@ -1393,7 +1393,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((VarcharBindVariable) function).setValue(value);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = value != Numbers.LONG_NULL ? SqlUtil.implicitCastAsChar(value, ColumnType.LONG) : 0;
+                ((CharBindVariable) function).setValue(value != Numbers.LONG_NULL ? SqlUtil.implicitCastAsChar(value, ColumnType.LONG) : 0);
                 break;
             default:
                 reportError(function, ColumnType.LONG, index, name);
@@ -1461,7 +1461,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((VarcharBindVariable) function).setValue(value);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = SqlUtil.implicitCastAsChar(value, ColumnType.SHORT);
+                ((CharBindVariable) function).setValue(SqlUtil.implicitCastAsChar(value, ColumnType.SHORT));
                 break;
             default:
                 reportError(function, ColumnType.SHORT, index, name);
@@ -1476,7 +1476,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                     ((BooleanBindVariable) function).value = value != null && SqlKeywords.isTrueKeyword(value);
             case ColumnType.BYTE -> ((ByteBindVariable) function).value = SqlUtil.implicitCastStrAsByte(value);
             case ColumnType.SHORT -> ((ShortBindVariable) function).value = SqlUtil.implicitCastStrAsShort(value);
-            case ColumnType.CHAR -> ((CharBindVariable) function).value = SqlUtil.implicitCastStrAsChar(value);
+            case ColumnType.CHAR -> ((CharBindVariable) function).setValue(SqlUtil.implicitCastStrAsChar(value));
             case ColumnType.IPv4 -> ((IPv4BindVariable) function).value = SqlUtil.implicitCastStrAsIPv4(value);
             case ColumnType.INT -> ((IntBindVariable) function).value = SqlUtil.implicitCastStrAsInt(value);
             case ColumnType.LONG -> ((LongBindVariable) function).value = SqlUtil.implicitCastStrAsLong(value);
@@ -1573,7 +1573,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((ShortBindVariable) function).value = SqlUtil.implicitCastVarcharAsShort(value);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = SqlUtil.implicitCastVarcharAsChar(value);
+                ((CharBindVariable) function).setValue(SqlUtil.implicitCastVarcharAsChar(value));
                 break;
             case ColumnType.IPv4:
                 ((IPv4BindVariable) function).value = SqlUtil.implicitCastStrAsIPv4(value);

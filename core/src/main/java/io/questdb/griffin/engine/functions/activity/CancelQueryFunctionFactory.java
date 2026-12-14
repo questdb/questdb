@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class CancelQueryFunctionFactory implements FunctionFactory {
@@ -74,6 +75,16 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void close() {
+            Misc.free(queryIdFunc);
+        }
+
+        @Override
+        public void cursorClosed() {
+            queryIdFunc.cursorClosed();
+        }
+
+        @Override
         public boolean getBool(Record rec) {
             long queryId = queryIdFunc.getLong(rec);
             if (queryId < 0) {
@@ -90,12 +101,18 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
+            queryIdFunc.init(symbolTableSource, executionContext);
             this.executionContext = executionContext;
         }
 
         @Override
         public void toPlan(PlanSink sink) {
             sink.val(NAME).val('(').val(queryIdFunc).val(')');
+        }
+
+        @Override
+        public void toTop() {
+            queryIdFunc.toTop();
         }
     }
 }

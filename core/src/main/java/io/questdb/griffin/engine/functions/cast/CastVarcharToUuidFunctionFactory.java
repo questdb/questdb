@@ -53,6 +53,7 @@ public class CastVarcharToUuidFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             final Utf8Sequence value = arg.getVarcharA(null);
             if (value == null || value.size() == 0) {
+                Misc.freeObjList(args);
                 return UuidConstant.NULL;
             }
             final Uuid uuid = new Uuid();
@@ -61,8 +62,10 @@ public class CastVarcharToUuidFunctionFactory implements FunctionFactory {
             } catch (NumericException e) {
                 throw SqlException.$(argPositions.getQuick(0), "invalid UUID constant");
             }
+            Misc.freeObjList(args);
             return new UuidConstant(uuid);
         }
+        Misc.free(args.getQuick(1));
         return new Func(arg);
     }
 

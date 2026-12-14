@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class EqBooleanCharFunctionFactory implements FunctionFactory {
@@ -55,10 +56,12 @@ public class EqBooleanCharFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) {
 
-        return new EqBooleanCharFunctionFactory.Func(
+        final Function result = new EqBooleanCharFunctionFactory.Func(
                 args.getQuick(0),
                 (args.getQuick(1).getChar(null) | 32) == 't'
         );
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static class Func extends NegatableBooleanFunction implements UnaryFunction {

@@ -118,6 +118,7 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             offsetStr = Chars.toString(o);
         }
 
+        final Function result;
         if (timezoneFunc.isConstant()) {
             final CharSequence tz = timezoneFunc.getStrA(null);
             long tzOffset = 0;
@@ -131,7 +132,6 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
                                 Numbers.decodeLowInt(DateLocaleFactory.EN_LOCALE.matchZone(tz, 0, hi)), timestampDriver.getTZRuleResolution()
                         );
                     } catch (NumericException e) {
-                        Misc.free(timestampFunc);
                         throw SqlException.$(timezonePos, "invalid timezone: ").put(tz);
                     }
 
@@ -148,34 +148,42 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
 
             if (tzRules == null) { // no timezone or fixed offset rules case
                 if (offsetFunc.isConstant()) {
-                    return createAllConstFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, tzOffset, tzStr, timestampType);
+                    result = createAllConstFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, tzOffset, tzStr, timestampType);
+                } else if (offsetFunc.isRuntimeConstant()) {
+                    result = new RuntimeConstOffsetFunction(name, returnUtc, timestampFunc, stride, unit, from, offsetFunc, offsetPos, tzOffset, tzStr, timestampType);
+                } else {
+                    throw SqlException.$(offsetPos, "const or runtime const expected");
                 }
-                if (offsetFunc.isRuntimeConstant()) {
-                    return new RuntimeConstOffsetFunction(name, returnUtc, timestampFunc, stride, unit, from, offsetFunc, offsetPos, tzOffset, tzStr, timestampType);
-                }
+            } else if (offsetFunc.isConstant()) {
+                result = createAllConstTzFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, tzRules, tzStr, timestampType, timestampDriver);
+            } else if (offsetFunc.isRuntimeConstant()) {
+                result = new RuntimeConstOffsetDstGapAwareFunc(name, returnUtc, timestampFunc, stride, unit, from, offsetFunc, offsetPos, tzRules, tzStr, timestampType);
+            } else {
                 throw SqlException.$(offsetPos, "const or runtime const expected");
             }
-
+        } else if (timezoneFunc.isRuntimeConstant()) {
             if (offsetFunc.isConstant()) {
-                return createAllConstTzFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, tzRules, tzStr, timestampType, timestampDriver);
+                result = createRuntimeConstTzFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, timezoneFunc, timezonePos, timestampType, timestampDriver);
+            } else if (offsetFunc.isRuntimeConstant()) {
+                result = new AllRuntimeConstDstGapAwareFunc(name, returnUtc, timestampFunc, stride, unit, from, offsetFunc, offsetPos, timezoneFunc, timezonePos, timestampType);
+            } else {
+                throw SqlException.$(offsetPos, "const or runtime const expected");
             }
-            if (offsetFunc.isRuntimeConstant()) {
-                return new RuntimeConstOffsetDstGapAwareFunc(name, returnUtc, timestampFunc, stride, unit, from, offsetFunc, offsetPos, tzRules, tzStr, timestampType);
-            }
-            throw SqlException.$(offsetPos, "const or runtime const expected");
+        } else {
+            throw SqlException.$(timezonePos, "const or runtime const expected");
         }
 
-        if (timezoneFunc.isRuntimeConstant()) {
-            if (offsetFunc.isConstant()) {
-                return createRuntimeConstTzFunc(name, returnUtc, timestampFunc, stride, unit, from, offset, offsetStr, timezoneFunc, timezonePos, timestampType, timestampDriver);
-            }
-            if (offsetFunc.isRuntimeConstant()) {
-                return new AllRuntimeConstDstGapAwareFunc(name, returnUtc, timestampFunc, stride, unit, from, offsetFunc, offsetPos, timezoneFunc, timezonePos, timestampType);
-            }
-            throw SqlException.$(offsetPos, "const or runtime const expected");
+        // The returned function keeps the timestamp argument, and keeps the offset and the
+        // timezone arguments only when they are runtime constants.
+        Misc.free(args.getQuick(0));
+        Misc.free(args.getQuick(2));
+        if (offsetFunc.isConstant()) {
+            Misc.free(offsetFunc);
         }
-
-        throw SqlException.$(timezonePos, "const or runtime const expected");
+        if (timezoneFunc.isConstant()) {
+            Misc.free(timezoneFunc);
+        }
+        return result;
     }
 
     // Returns the width of the floor's buckets when add() steps from one bucket boundary to the

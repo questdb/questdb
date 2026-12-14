@@ -61,9 +61,13 @@ public class CastTimestampToVarcharFunctionFactory implements FunctionFactory {
         if (func.isConstant()) {
             StringSink sink = Misc.getThreadLocalSink();
             sink.put(func.getTimestamp(null));
-            return new VarcharConstant(Chars.toString(sink));
+            final Function result = new VarcharConstant(Chars.toString(sink));
+            Misc.freeObjList(args);
+            return result;
         }
-        return new Func(args.getQuick(0), ColumnType.getTimestampType(args.getQuick(0).getType()));
+        final Function result = new Func(args.getQuick(0), ColumnType.getTimestampType(args.getQuick(0).getType()));
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     public static class Func extends AbstractCastToVarcharFunction {

@@ -207,9 +207,11 @@ public class EqGeoHashGeoHashFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testNull6() {
-        args.add(NullConstant.NULL);
         for (int b = 1; b <= ColumnType.GEOLONG_MAX_BITS; b++) {
-            args.extendAndSet(1, nullConstantForBitsPrecision(b));
+            // the factory closes the arguments it drops, so each call gets a fresh list
+            args.clear();
+            args.add(NullConstant.NULL);
+            args.add(nullConstantForBitsPrecision(b));
             createEqFunctionAndAssert(true);
         }
     }

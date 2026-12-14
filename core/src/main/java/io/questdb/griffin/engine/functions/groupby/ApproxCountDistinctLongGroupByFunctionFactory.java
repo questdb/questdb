@@ -30,6 +30,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class ApproxCountDistinctLongGroupByFunctionFactory implements FunctionFactory {
@@ -62,6 +63,8 @@ public class ApproxCountDistinctLongGroupByFunctionFactory implements FunctionFa
             throw SqlException.$(position, "precision must be between 4 and 18");
         }
 
-        return new ApproxCountDistinctLongGroupByFunction(exprFunc, precision);
+        final Function result = new ApproxCountDistinctLongGroupByFunction(exprFunc, precision);
+        Misc.free(precisionFunc);
+        return result;
     }
 }

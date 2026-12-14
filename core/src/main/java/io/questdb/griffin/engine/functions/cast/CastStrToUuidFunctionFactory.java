@@ -51,6 +51,7 @@ public final class CastStrToUuidFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             final CharSequence value = arg.getStrA(null);
             if (value == null || value.length() == 0) {
+                Misc.freeObjList(args);
                 return UuidConstant.NULL;
             }
             final Uuid uuid = new Uuid();
@@ -59,8 +60,10 @@ public final class CastStrToUuidFunctionFactory implements FunctionFactory {
             } catch (NumericException e) {
                 throw SqlException.$(argPositions.getQuick(0), "invalid UUID constant");
             }
+            Misc.freeObjList(args);
             return new UuidConstant(uuid);
         }
+        Misc.free(args.getQuick(1));
         return new Func(arg);
     }
 

@@ -816,6 +816,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [l] x2, l from (select-virtual [l] i * 2 x2, l from (select [l] from w timestamp (ts)) limit 10)) where b = 'c')",
                     3
             );
+            // swapped aliases across a SELECT_MODEL_NONE wrapper must not double-map column types:
+            // outer "wide" maps to inner "narrow" (BYTE), which is narrower than outer "narrow" (VARCHAR)
+            execute("CREATE TABLE swap_t (wide VARCHAR, narrow BYTE)");
+            execute("INSERT INTO swap_t VALUES ('hello', 1)");
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT wide, narrow FROM (SELECT narrow AS wide, wide AS narrow FROM swap_t))) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [wide] wide, narrow from (select-choose [narrow wide] narrow wide, wide narrow from (select [narrow] from swap_t))) where b = 'c')",
+                    1
+            );
         });
     }
 
@@ -6219,6 +6228,43 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     Interval forward scan on: trades
                                       intervals: [("2024-08-11T10:13:00.000000Z","2024-08-11T10:15:59.999999Z")]
                             """);
+        });
+    }
+
+    @Test
+    public void testSampleByJoinSubqueryQuotedDottedAliasResolvesTimestampPrecision() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, ts TIMESTAMP)");
+            execute("CREATE TABLE y (id INT, ts TIMESTAMP_NS)");
+            execute("CREATE TABLE r_us (ts TIMESTAMP)");
+            execute("CREATE TABLE r_ns (ts TIMESTAMP_NS)");
+
+            // Quoted dotted table alias "y.t".ts in a SAMPLE BY join subquery must strip protective quotes
+            // during rewriteSampleBy() (before resolveJoinColumns()) and resolve y.ts as TIMESTAMP_NS:
+            // numeric filter does not push onto r_us (TIMESTAMP), and does push onto r_ns (TIMESTAMP_NS).
+            final IQueryModel usModel = compileModel("""
+                    SELECT a.ts, r_us.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT "y.t".ts AS ts FROM x JOIN y "y.t" ON x.id = "y.t".id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_us ON a.ts = r_us.ts
+                    WHERE a.ts = 60_000_000_000""");
+            final String usStr = usModel.toString0();
+            TestUtils.assertNotContains(usStr, "from r_us where");
+
+            final IQueryModel nsModel = compileModel("""
+                    SELECT a.ts, r_ns.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT "y.t".ts AS ts FROM x JOIN y "y.t" ON x.id = "y.t".id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_ns ON a.ts = r_ns.ts
+                    WHERE a.ts = 60_000_000_000""");
+            final String nsStr = nsModel.toString0();
+            TestUtils.assertContains(nsStr, "from r_ns where ts = 60_000_000_000");
         });
     }
 

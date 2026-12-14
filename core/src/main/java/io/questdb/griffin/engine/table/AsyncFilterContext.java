@@ -45,6 +45,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -54,7 +55,7 @@ import java.io.Closeable;
  * Shared filter and memory-pool infrastructure used by {@link AsyncGroupByAtom},
  * {@link AsyncGroupByNotKeyedAtom}, {@link AsyncStreamGroupByAtom}, and {@link AsyncTopKAtom}.
  */
-public class AsyncFilterContext implements Closeable {
+public class AsyncFilterContext implements Closeable, Mutable {
     private final ObjList<Function> bindVarFunctions;
     private final MemoryCARW bindVarMemory;
     private final CompiledFilter compiledFilter;
@@ -73,6 +74,8 @@ public class AsyncFilterContext implements Closeable {
     private final ObjList<Function> perWorkerFilters;
     private final ObjList<PageFrameMemoryPool> perWorkerMemoryPools;
     private final ObjList<SelectivityStats> perWorkerSelectivityStats;
+    // True from initFilters() until clear() releases what the filters' init() built
+    private boolean isFiltersInitialized;
 
     AsyncFilterContext(
             CairoConfiguration configuration,
@@ -159,6 +162,7 @@ public class AsyncFilterContext implements Closeable {
         }
     }
 
+    @Override
     public void clear() {
         Misc.free(ownerMemoryPool);
         Misc.freeObjListAndKeepObjects(perWorkerMemoryPools);
@@ -176,6 +180,14 @@ public class AsyncFilterContext implements Closeable {
         resetCapacity(perWorkerFilteredRows);
         resetCapacity(perWorkerDataAddresses);
         resetCapacity(perWorkerAuxAddresses);
+        if (isFiltersInitialized) {
+            isFiltersInitialized = false;
+            // The owning atom clears this context only once no task runs, so no worker still
+            // reads a filter copy here.
+            Throwable cleanupFailure = Function.cursorClosedBestEffort(null, ownerFilter);
+            cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, perWorkerFilters);
+            CairoException.rethrowCleanupFailure(cleanupFailure);
+        }
     }
 
     @Override
@@ -199,7 +211,7 @@ public class AsyncFilterContext implements Closeable {
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
-    public PageFrameMemoryRecord filter(PageFrameMemoryRecord record, PageFrameAddressCache addressCache, int slotId, int frameIndex, long rowCount) {
+    public PageFrameMemoryRecord filter(PageFrameMemoryRecord record, PageFrameAddressCache addressCache, int slotId, int frameIndex) {
         final DirectLongList rows = getFilteredRows(slotId);
         rows.clear();
         final boolean isParquet = addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
@@ -208,6 +220,8 @@ public class AsyncFilterContext implements Closeable {
         final PageFrameMemory memory = isLateMaterialization
                 ? pool.navigateTo(frameIndex, filterUsedColumnIndexes) : pool.navigateTo(frameIndex);
         record.init(memory);
+        // A frame whose row count is inexact reports its decoded count once decoded.
+        final long rowCount = memory.getRowCount();
         if (compiledFilter == null || memory.hasColumnTops() || memory.hasColumnTypeCasts()) {
             AsyncFilterUtils.applyFilter(getFilter(slotId), rows, record, rowCount);
         } else {
@@ -300,6 +314,9 @@ public class AsyncFilterContext implements Closeable {
     }
 
     public void initFilters(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+        // set before the calls, so the next clear() also releases the filters that a failed init()
+        // left initialized
+        isFiltersInitialized = true;
         if (ownerFilter != null) {
             ownerFilter.init(symbolTableSource, executionContext);
         }

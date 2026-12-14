@@ -139,6 +139,99 @@ public class PerWorkerFunctionListTest {
     }
 
     @Test
+    public void testCursorClosedBestEffortFoldsFailuresAndReachesEveryFunction() {
+        // a failing cursorClosed() must not keep the later functions from releasing their state:
+        // the first failure becomes the primary and the later ones attach to it as suppressed
+        final PerWorkerFunctionList<Function> list = new PerWorkerFunctionList<>(4);
+        final TrackingFunction first = new TrackingFunction();
+        final TrackingFunction middle = new TrackingFunction();
+        final TrackingFunction last = new TrackingFunction();
+        first.cursorClosedFailure = new RuntimeException("first");
+        last.cursorClosedFailure = new RuntimeException("last");
+        list.add(first, true);
+        list.add(middle, true);
+        list.add(last, true);
+        final Throwable failure = PerWorkerFunctionList.cursorClosedBestEffort(null, list);
+        Assert.assertSame(first.cursorClosedFailure, failure);
+        Assert.assertEquals(1, failure.getSuppressed().length);
+        Assert.assertSame(last.cursorClosedFailure, failure.getSuppressed()[0]);
+        Assert.assertEquals(1, first.cursorClosedCount);
+        Assert.assertEquals(1, middle.cursorClosedCount);
+        Assert.assertEquals(1, last.cursorClosedCount);
+
+        // a primary failure the caller already holds stays the primary
+        final RuntimeException primary = new RuntimeException("primary");
+        Assert.assertSame(primary, Function.cursorClosedBestEffort(primary, (ObjList<Function>) list));
+        Assert.assertEquals(2, primary.getSuppressed().length);
+        Assert.assertSame(first.cursorClosedFailure, primary.getSuppressed()[0]);
+        Assert.assertSame(last.cursorClosedFailure, primary.getSuppressed()[1]);
+        Assert.assertEquals(2, middle.cursorClosedCount);
+    }
+
+    @Test
+    public void testCursorClosedEachBestEffortReachesEveryWorkerList() {
+        final PerWorkerFunctionList<Function> worker0 = new PerWorkerFunctionList<>(2);
+        final PerWorkerFunctionList<Function> worker1 = new PerWorkerFunctionList<>(2);
+        final TrackingFunction borrowed = new TrackingFunction();
+        final TrackingFunction owned0 = new TrackingFunction();
+        final TrackingFunction owned1 = new TrackingFunction();
+        owned0.cursorClosedFailure = new RuntimeException("worker 0");
+        worker0.add(borrowed, false);
+        worker0.add(owned0, true);
+        worker1.add(borrowed, false);
+        worker1.add(owned1, true);
+        final ObjList<ObjList<Function>> perWorker = new ObjList<>();
+        perWorker.add(worker0);
+        perWorker.add(worker1);
+        Assert.assertSame(owned0.cursorClosedFailure, PerWorkerFunctionList.cursorClosedEachBestEffort(null, perWorker));
+        Assert.assertEquals(0, borrowed.cursorClosedCount);
+        Assert.assertEquals(1, owned0.cursorClosedCount);
+        Assert.assertEquals("a failing worker list must not keep the next one from the call", 1, owned1.cursorClosedCount);
+
+        // with no shared workers the per-worker lists are absent
+        Assert.assertNull(PerWorkerFunctionList.cursorClosedEachBestEffort(null, null));
+    }
+
+    @Test
+    public void testCursorClosedBestEffortSkipsNullListAndNullSlots() {
+        final RuntimeException primary = new RuntimeException("primary");
+        Assert.assertNull(Function.cursorClosedBestEffort(null, (Function) null));
+        Assert.assertNull(Function.cursorClosedBestEffort(null, (ObjList<Function>) null));
+        Assert.assertNull(PerWorkerFunctionList.cursorClosedBestEffort(null, null));
+        Assert.assertSame(primary, Function.cursorClosedBestEffort(primary, (Function) null));
+        Assert.assertSame(primary, PerWorkerFunctionList.cursorClosedBestEffort(primary, null));
+
+        // a closed plain list holds null slots
+        final ObjList<Function> plain = new ObjList<>();
+        final TrackingFunction function = new TrackingFunction();
+        plain.add(null);
+        plain.add(function);
+        Assert.assertNull(PerWorkerFunctionList.cursorClosedBestEffort(null, plain));
+        Assert.assertEquals(1, function.cursorClosedCount);
+        Assert.assertEquals(0, primary.getSuppressed().length);
+    }
+
+    @Test
+    public void testCursorClosedBestEffortTouchesOnlyOwnedFunctions() {
+        // the owner list releases a borrowed function, so the per-worker list must not repeat it
+        final PerWorkerFunctionList<Function> list = new PerWorkerFunctionList<>(4);
+        final TrackingFunction borrowed = new TrackingFunction();
+        final TrackingFunction owned = new TrackingFunction();
+        list.add(borrowed, false);
+        list.add(owned, true);
+        Assert.assertNull(PerWorkerFunctionList.cursorClosedBestEffort(null, list));
+        Assert.assertEquals(0, borrowed.cursorClosedCount);
+        Assert.assertEquals(1, owned.cursorClosedCount);
+
+        final ObjList<Function> plain = new ObjList<>();
+        plain.add(borrowed);
+        plain.add(owned);
+        Assert.assertNull(PerWorkerFunctionList.cursorClosedBestEffort(null, plain));
+        Assert.assertEquals(1, borrowed.cursorClosedCount);
+        Assert.assertEquals(2, owned.cursorClosedCount);
+    }
+
+    @Test
     public void testInheritedStructuralMutatorsAreRejected() {
         final PerWorkerFunctionList<Function> list = new PerWorkerFunctionList<>(4);
         final TrackingFunction function = new TrackingFunction();
@@ -478,6 +571,8 @@ public class PerWorkerFunctionListTest {
     private static class TrackingFunction extends LongFunction {
         private int clearCount;
         private int closeCount;
+        private RuntimeException cursorClosedFailure;
+        private int cursorClosedCount;
         private int initCount;
         private Function lastOfferStateTarget;
         private int offerStateCount;
@@ -491,6 +586,14 @@ public class PerWorkerFunctionListTest {
         @Override
         public void close() {
             closeCount++;
+        }
+
+        @Override
+        public void cursorClosed() {
+            cursorClosedCount++;
+            if (cursorClosedFailure != null) {
+                throw cursorClosedFailure;
+            }
         }
 
         @Override

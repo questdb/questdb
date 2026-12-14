@@ -30,6 +30,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class BoolAndGroupByFunctionFactory implements FunctionFactory {
@@ -55,7 +56,9 @@ public class BoolAndGroupByFunctionFactory implements FunctionFactory {
         Function arg = args.getQuick(0);
         if (arg.isConstant()) {
             // bool_and(true) = true, bool_and(false) = false
-            return BooleanConstant.of(arg.getBool(null));
+            final Function result = BooleanConstant.of(arg.getBool(null));
+            Misc.freeObjList(args);
+            return result;
         }
         return new BoolAndGroupByFunction(arg);
     }

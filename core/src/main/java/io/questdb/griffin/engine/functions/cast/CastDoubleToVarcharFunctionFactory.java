@@ -54,8 +54,11 @@ public class CastDoubleToVarcharFunctionFactory implements FunctionFactory {
         if (doubleFunc.isConstant()) {
             final StringSink sink = Misc.getThreadLocalSink();
             sink.put(doubleFunc.getDouble(null));
-            return new VarcharConstant(Chars.toString(sink));
+            final Function result = new VarcharConstant(Chars.toString(sink));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 

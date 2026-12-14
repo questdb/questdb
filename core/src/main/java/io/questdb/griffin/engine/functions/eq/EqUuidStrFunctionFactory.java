@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -77,15 +78,18 @@ public final class EqUuidStrFunctionFactory implements FunctionFactory {
                     hi = Uuid.parseHi(uuidStr);
                 } catch (NumericException e) {
                     // ok, so the constant string is not a UUID format -> it cannot be equal to any UUID
+                    Misc.freeObjList(args);
                     return BooleanConstant.FALSE;
                 }
             }
+            Misc.free(strFunc);
             return new ConstStrFunc(lo, hi, uuidFunc);
         } else if (strFunc.isRuntimeConstant()) {
             return new RuntimeConstStrFunc(strFunc, uuidFunc);
         } else if (uuidFunc.isConstant()) {
             long lo = uuidFunc.getLong128Lo(null);
             long hi = uuidFunc.getLong128Hi(null);
+            Misc.free(uuidFunc);
             if (Uuid.isNull(lo, hi)) {
                 return new EqStrFunctionFactory.NullCheckFunc(strFunc);
             }

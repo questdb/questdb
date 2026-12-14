@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.IPv4Function;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -55,7 +56,9 @@ public class RndIPv4CCFunctionFactory implements FunctionFactory {
             long subnetAndBroadcast = Numbers.getBroadcastAddress(subnetStr);
             int subnet = (int) (subnetAndBroadcast >> 32);
             int broadcast = (int) (subnetAndBroadcast);
-            return new RndFunction(subnet, broadcast, nullRate);
+            final Function result = new RndFunction(subnet, broadcast, nullRate);
+            Misc.freeObjList(args);
+            return result;
         } catch (NumericException ne) {
             throw SqlException.$(argPositions.getQuick(0), "invalid argument: ").put(subnetStr);
         }

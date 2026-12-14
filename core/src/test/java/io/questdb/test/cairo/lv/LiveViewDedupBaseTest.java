@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.SqlJitMode;
@@ -40,6 +41,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRepairMarker;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
@@ -58,7 +60,6 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -426,8 +427,8 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
                 commitNanosMinuteBatchesOverTheLostDay(job, "");
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -444,11 +445,10 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                                     2026-01-01T00:56:00.000000000Z -> 58
                                     """
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2026-01-01T00:56:00.000000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2026-01-01T00:56:00.000000000Z, "
                             + "floor=2026-01-01T00:55:00.000000000Z, openBelow=false, route=warm-up, rootMaxTs=2025-12-31T23:55:00.000000000Z, rows=2]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = inNanos(headMissDepartureRows(true, 56));
@@ -473,8 +473,8 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
                 commitNanosMinuteBatchesOverTheLostDay(job, ", ('2026-01-01T00:56:59.999999999Z', 'a', 1.0)");
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -492,11 +492,10 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                                     2026-01-01T00:56:59.999999999Z -> 59
                                     """
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2026-01-01T00:56:59.999999999Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2026-01-01T00:56:59.999999999Z, "
                             + "floor=2026-01-01T00:55:59.999999999Z, openBelow=false, route=warm-up, rootMaxTs=2025-12-31T23:55:00.000000000Z, rows=2]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = inNanos(headMissDepartureRows(true, 56)) + "2026-01-01T00:56:59.999999999Z\ta\t1.0\t2.0\n";
@@ -723,8 +722,8 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
         // sealed at the new frontier. A root above the frontier would fail that restore's row
         // count and rebuild the view from a base that lost a day of its rows.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 createHeadMissDepartureView("TIMESTAMP");
@@ -737,8 +736,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                     commitDeparture(job, "('2026-01-01T00:56:30.000000Z', 'a', 3.0, NULL)");
                 }
                 final LiveViewInstance instance = departureView();
-                capture.drain();
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=base table metadata change");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=base table metadata change");
                 Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
                 Assert.assertEquals("the restore must not fall back to a rebuild", 0, instance.getCheckpointRebuildAttempts());
                 Assert.assertEquals("the drift is the one fault", 1, instance.getRefreshFaultCount());
@@ -755,7 +753,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2024,8 +2022,8 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
         // zero-row resume kept, over a base that lost a day of the view's rows.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView("TIMESTAMP", DEPARTURE_SUM + " s FROM base WHERE x > 0", "");
@@ -2042,8 +2040,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                             """);
                 }
                 final LiveViewInstance instance = departureView();
-                capture.drain();
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=base table metadata change");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=base table metadata change");
                 Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
                 Assert.assertEquals("the restore must not fall back to a rebuild", 0, instance.getCheckpointRebuildAttempts());
                 Assert.assertEquals("the drift is the one fault", 1, instance.getRefreshFaultCount());
@@ -2054,7 +2051,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                         """);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2322,7 +2319,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
         // that root over and warm the frame from 00:00, without 0.5.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         final String sum = "sum(x) OVER (PARTITION BY sym, timestamp_floor('d', ts) ORDER BY ts) + " + DEPARTURE_SUM;
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView(
@@ -2352,11 +2349,10 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                     final long generationBefore = departureGeneration();
                     final long nextCheckpointIdBefore = departureNextCheckpointId();
                     final long scanRowsBefore = instance.getO3ReplayScanRows();
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:03:00.000000Z', 'a', -4.5)");
-                    capture.drain();
-                    capture.stop();
-                    capture.assertLogged("live view O3 resume derived the frontier state [view=lv, frontier=2026-01-01T00:01:00.000000Z, "
+                    events.stop();
+                    events.assertLogged(LiveViewEvent.O3_RESUME_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2026-01-01T00:01:00.000000Z, "
                             + "floor=, openBelow=false, route=restore, rootMaxTs=2025-12-31T12:00:00.000000Z, rows=1]");
                     Assert.assertEquals(1, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_RESTORE_COUNT));
                     Assert.assertEquals(0, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_WARM_UP_COUNT));
@@ -2382,7 +2378,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 assertMatchesRecompute("SELECT ts, sym, x, " + sum + " s FROM base WHERE x > 0 ORDER BY ts, sym");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2394,7 +2390,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
         // 01-01 the base still holds, which fill the frame as the root would have.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         final TimelineOpenFault fault = new TimelineOpenFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView("TIMESTAMP", DEPARTURE_SUM + " s FROM base WHERE x > 0", "");
@@ -2408,14 +2404,13 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                     final long scanRowsBefore = instance.getO3ReplayScanRows();
                     // The lookup's read of the timeline is the first one after the hook.
                     hooks(job).setSimulateResumeFrontierStateFoldStart(() -> fault.arm(instance, 1));
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:04:00.000000Z', 'a', -8.5)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertTrue("the lookup's read of the timeline fails", fault.hasFired());
-                    capture.assertLogged("could not read the live view checkpoint root below the frontier, deriving its state from the base [view=lv, "
+                    events.assertLogged(LiveViewEvent.ROOT_BELOW_FRONTIER_UNREADABLE, "[view=lv, "
                             + "frontier=2026-01-01T00:02:00.000000Z");
-                    capture.assertLogged("live view O3 resume derived the frontier state [view=lv, frontier=2026-01-01T00:02:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_RESUME_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2026-01-01T00:02:00.000000Z, "
                             + "floor=, openBelow=false, route=warm-up, rootMaxTs=, rows=2]");
                     Assert.assertEquals(0, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_RESTORE_COUNT));
                     Assert.assertEquals(1, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_WARM_UP_COUNT));
@@ -2433,7 +2428,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 assertDepartureRestoresTwice(rows, SINGLE_DEPARTURE_FORWARD_ROW, "2026-01-01T00:05:00.000000Z\ta\t4.5\t8.5\n");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -2735,7 +2730,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
         // at 23:57, and its newest row is the view's frontier: the derivation restores the root and
         // folds its rows above it with a's, so its late row adds to its day's sum.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView("TIMESTAMP", ANCHORED_DAILY_SUM, "");
@@ -2755,11 +2750,10 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                             """);
                     final LiveViewInstance instance = departureView();
                     final long scanRowsBefore = instance.getO3ReplayScanRows();
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-02T00:02:00.000000Z', 'a', -8.5)");
-                    capture.drain();
-                    capture.stop();
-                    capture.assertLogged("live view O3 resume derived the frontier state [view=lv, frontier=2026-01-01T23:58:20.000000Z, "
+                    events.stop();
+                    events.assertLogged(LiveViewEvent.O3_RESUME_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2026-01-01T23:58:20.000000Z, "
                             + "floor=2026-01-01T00:00:00.000000Z, openBelow=false, route=restore, rootMaxTs=2026-01-01T23:57:00.000000Z, rows=3]");
                     Assert.assertEquals(1, job.getStatsForTest().get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_RESTORE_COUNT));
                     Assert.assertEquals("the replay's base row and the fold's three", 4, instance.getO3ReplayScanRows() - scanRowsBefore);
@@ -2787,7 +2781,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3246,12 +3240,13 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
 
     @Test
     public void testZeroRowResumeWhosePrefixTruncateFailsPublishesNothing() throws Exception {
-        // The truncate ahead of the replacement commit fails and retires the timeline, so the
-        // resume holds no prefix: its zero-row replay publishes nothing, and the next row opens a
-        // fresh history.
+        // The truncate ahead of the replacement commit fails after its pre-commit repair marker
+        // became durable, so the resume holds no prefix and defers the retire until the
+        // replacement commit lands: its zero-row replay publishes nothing, the timeline retires
+        // after the commit, and the next row opens a fresh history.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView("TIMESTAMP", DEPARTURE_SUM + " s FROM base WHERE x > 0", "");
@@ -3262,13 +3257,32 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                     final AtomicBoolean hasReachedThePublication = new AtomicBoolean();
                     hooks(job).setSimulateResumeHeadSealStart(() -> hasReachedThePublication.set(true));
                     job.setCheckpointTimelineTestFailureStage(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_METADATA_PUBLISH);
-                    capture.start();
-                    commitDeparture(job, "('2026-01-01T00:02:00.000000Z', 'a', -2.5)");
-                    capture.drain();
-                    capture.stop();
+                    events.start();
+                    execute("INSERT INTO base VALUES ('2026-01-01T00:02:00.000000Z', 'a', -2.5)");
+                    drainWalQueue();
+                    // The observer runs immediately ahead of every live view commit; the first
+                    // one the refresh makes is the replacement commit.
+                    final AtomicInteger commits = new AtomicInteger();
+                    final AtomicBoolean isTimelineOnDiskAtCommit = new AtomicBoolean();
+                    final AtomicBoolean isMarkerOnDiskAtCommit = new AtomicBoolean();
+                    CairoEngine.setRoleSwitchMintObserver(() -> {
+                        if (commits.getAndIncrement() == 0) {
+                            isTimelineOnDiskAtCommit.set(isDepartureTimelineOnDisk());
+                            isMarkerOnDiskAtCommit.set(isDepartureRepairMarkerOnDisk());
+                        }
+                    });
+                    try {
+                        driveRefreshToQuiescence(job);
+                    } finally {
+                        CairoEngine.setRoleSwitchMintObserver(null);
+                    }
+                    events.stop();
                     job.setCheckpointTimelineTestFailureStage(0);
                     hooks(job).setSimulateResumeHeadSealStart(null);
-                    capture.assertLogged("could not preserve live view checkpoint timeline prefix, retiring [view=lv");
+                    events.assertLogged(LiveViewEvent.TIMELINE_PREFIX_PRESERVE_FAILED_RETIRE_DEFERRED, "[view=lv");
+                    Assert.assertTrue("the refresh reaches the replacement commit", commits.get() > 0);
+                    Assert.assertTrue("the timeline stands until the replacement commit", isTimelineOnDiskAtCommit.get());
+                    Assert.assertTrue("the marker guards the replacement commit", isMarkerOnDiskAtCommit.get());
                     Assert.assertFalse("a resume holding no prefix publishes nothing", hasReachedThePublication.get());
                     assertZeroRowResumeRetired(job, instance, resetsBefore, 0);
                     assertDepartureRows(CHAIN_DECLINED_DEPARTURE_ROWS);
@@ -3280,7 +3294,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 assertDepartureRestoresTwiceAfterARetiredZeroRowResume();
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3307,7 +3321,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 return super.openRO(name);
             }
         };
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(ff, () -> {
                 createDepartureView("TIMESTAMP", DEPARTURE_SUM + " s FROM base WHERE x > 0", "");
@@ -3322,13 +3336,12 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                         engine.unlockReaders(instance.getLiveViewToken());
                         failedOpenDir.set(instance.getLiveViewToken().getDirName());
                     });
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:02:00.000000Z', 'a', -2.5)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     hooks(job).setSimulateResumeHeadSealStart(null);
                     Assert.assertEquals("the read of the frontier fails", 1, failedOpens.get());
-                    capture.assertLogged("could not read the live view frontier after an O3 resume that emitted no row [view=lv, error=");
+                    events.assertLogged(LiveViewEvent.O3_RESUME_FRONTIER_UNREADABLE, "[view=lv, error=");
                     assertZeroRowResumeRetired(job, instance, resetsBefore, 0);
                     assertDepartureRows(CHAIN_DECLINED_DEPARTURE_ROWS);
                     commitDeparture(job, SINGLE_DEPARTURE_FORWARD_ROW);
@@ -3338,7 +3351,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 assertDepartureRestoresTwiceAfterARetiredZeroRowResume();
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3434,7 +3447,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 return super.openRO(name);
             }
         };
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(ff, () -> {
                 createDepartureView("TIMESTAMP", DEPARTURE_SUM + " s FROM base WHERE x > 0", "");
@@ -3443,20 +3456,19 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                     final LiveViewInstance instance = commitTwoRootsAboveTheLostDay(job, false);
                     final long resetsBefore = instance.getCheckpointTimelineResets();
                     hooks(job).setSimulateResumeHeadSealStart(() -> isMetaSegmentOpenFailing.set(true));
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-01T00:02:00.000000Z', 'a', -2.5)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     hooks(job).setSimulateResumeHeadSealStart(null);
                     Assert.assertEquals("the read of the root at the frontier fails", 1, failedOpens.get());
-                    capture.assertLogged("could not read the live view checkpoint root at the frontier [view=lv, frontier=2026-01-01T00:01:00.000000Z, error=");
+                    events.assertLogged(LiveViewEvent.ROOT_AT_FRONTIER_UNREADABLE, "[view=lv, frontier=2026-01-01T00:01:00.000000Z, error=");
                     assertZeroRowResumeRetired(job, instance, resetsBefore, 0);
                 }
                 assertDepartureRows(CHAIN_DECLINED_DEPARTURE_ROWS);
                 assertNoRefreshFaults("lv");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -3467,8 +3479,8 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
         // departure left. A root above the frontier would fail that restore's row count and
         // rebuild the view from a base that lost a day of its rows.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView("TIMESTAMP", DEPARTURE_SUM + " s FROM base WHERE x > 0", "");
@@ -3485,8 +3497,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                             """);
                 }
                 final LiveViewInstance instance = departureView();
-                capture.drain();
-                capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=base table metadata change");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=base table metadata change");
                 Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
                 Assert.assertEquals("the restore must not fall back to a rebuild", 0, instance.getCheckpointRebuildAttempts());
                 Assert.assertEquals("the drift is the one fault", 1, instance.getRefreshFaultCount());
@@ -3504,7 +3515,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                         """);
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4706,7 +4717,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
         final String frontierTs = isNanos ? "2026-01-01T00:01:00.000000000Z" : "2026-01-01T00:01:00.000000Z";
         final String anchorTs = isNanos ? "2026-01-01T00:01:00.000000001Z" : "2026-01-01T00:02:00.000000Z";
         final String departedTs = isNanos ? "2026-01-01T00:03:00.000000000Z" : "2026-01-01T00:03:00.000000Z";
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView(isNanos ? "TIMESTAMP_NS" : "TIMESTAMP", DEPARTURE_SUM + " s FROM base WHERE x > 0", "");
@@ -4728,10 +4739,9 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                     final long generationBefore = departureGeneration();
                     final long nextCheckpointIdBefore = departureNextCheckpointId();
                     final long scanRowsBefore = instance.getO3ReplayScanRows();
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('" + departedTs + "', 'a', -3.5)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertEquals("the zero-row resume keeps its timeline", resetsBefore, instance.getCheckpointTimelineResets());
                     Assert.assertEquals(1, job.getStatsForTest().get(LiveViewRefreshStats.TRUNCATE_ZERO_ROW_KEEP_COUNT));
                     // The anchor sits above the frontier, so the resume restores the root at the
@@ -4749,7 +4759,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                     Assert.assertEquals(snapshotCheckpointLadder(instance).getQuick(2), instance.getHeadCheckpointMaxTs());
                     Assert.assertEquals("at the repair commit", lastBaseSeqTxn(), instance.getHeadCheckpointBaseSeqTxn());
                     assertNoDepartureRepairMarker();
-                    capture.assertLogged("live view O3 resume emitted no row below a root above the frontier, truncating at the frontier [view=lv, frontier="
+                    events.assertLogged(LiveViewEvent.O3_RESUME_NO_ROW_BELOW_ROOT_TRUNCATED, "[view=lv, frontier="
                             + frontierTs + ", anchorMaxTs=" + anchorTs + "]");
                 }
                 final String rows = "ts\tsym\tx\ts\n"
@@ -4761,7 +4771,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 assertDepartureRestoresTwice(rows, "('" + forwardTs + "', 'a', 4.5)", forwardTs + "\ta\t4.5\t6.5\n");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4817,9 +4827,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
     }
 
     private void assertNoDepartureRepairMarker() {
-        try (Path dir = departureCheckpointsDir()) {
-            Assert.assertFalse("no repair marker stays", LiveViewCheckpointRepairMarker.exists(configuration.getFilesFacade(), dir));
-        }
+        Assert.assertFalse("no repair marker stays", isDepartureRepairMarkerOnDisk());
     }
 
     private void assertMatchesRecompute(String recomputeSql) throws Exception {
@@ -4835,14 +4843,14 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
      */
     private void assertNewestDayDeparture(NewestDay c) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, c.isDefaultCadence ? 1_000_000 : 1);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 execute(c.createTable);
                 execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms " + c.inMemoryClause + "START FROM BEGINNING AS SELECT ts, sym, x, " + c.selectTail);
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     driveSeedToCompletion(job, "lv");
-                    departTheNewestDayInTwoCorrections(job, c, capture);
+                    departTheNewestDayInTwoCorrections(job, c, events);
                     if (!c.isRestartBeforeTheLateRow) {
                         commitNewestDayRows(job, c, c.row(c.before(59), "1.0"), DURATION_CADENCE_ELAPSED_MICROS);
                         commitNewestDayRows(job, c, c.row(c.after(3), "3.0"), DURATION_CADENCE_ELAPSED_MICROS);
@@ -4877,7 +4885,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -4926,14 +4934,13 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 );
             }
             restoreTheCrashImage();
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 restartLiveViewsAndRecover();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
             } finally {
-                capture.stop();
+                events.stop();
             }
             if (isDayLost) {
                 Assert.assertEquals("rebuild_blocked", LiveViewCheckpointRecoveryPhase.routeName(departureView().getCheckpointRestoreRoute()));
@@ -4974,7 +4981,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
             @Nullable BetweenTheDepartures betweenTheDepartures
     ) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView("TIMESTAMP", RANGE_FRAME_SUM, "");
@@ -5012,11 +5019,10 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                     final LiveViewRefreshStats stats = job.getStatsForTest();
                     final long scanRowsBefore = instance.getO3ReplayScanRows();
                     final long generationBefore = departureGeneration();
-                    capture.start();
+                    events.start();
                     commitDeparture(job, shiftedRow("2026-01-02T00:02:00.000000Z", "a", "-8.5", offsetMinutes));
-                    capture.drain();
-                    capture.stop();
-                    capture.assertLogged("live view O3 resume derived the frontier state [view=lv, frontier=" + frontierTs
+                    events.stop();
+                    events.assertLogged(LiveViewEvent.O3_RESUME_FRONTIER_STATE_DERIVED, "[view=lv, frontier=" + frontierTs
                             + ", floor=" + shifted("2026-01-01T23:48:00.000000Z", offsetMinutes)
                             + ", openBelow=false, route=warm-up, rootMaxTs=" + shifted("2026-01-01T23:40:00.000000Z", offsetMinutes) + ", rows=8]");
                     Assert.assertEquals(0, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_RESTORE_COUNT));
@@ -5053,7 +5059,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -5067,7 +5073,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
      */
     private void assertTwoDeparturesOverARootAtTheFrontier(boolean isChainDeclined) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView("TIMESTAMP", ANCHORED_DAILY_SUM, "");
@@ -5083,11 +5089,10 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                     final long nextCheckpointIdBefore = departureNextCheckpointId();
                     final long scanRowsBefore = instance.getO3ReplayScanRows();
                     final long resetsBefore = instance.getCheckpointTimelineResets();
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-02T00:02:00.000000Z', 'a', -8.5)");
-                    capture.drain();
-                    capture.stop();
-                    capture.assertLogged("live view O3 resume derived the frontier state [view=lv, frontier=2026-01-01T23:58:00.000000Z, "
+                    events.stop();
+                    events.assertLogged(LiveViewEvent.O3_RESUME_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2026-01-01T23:58:00.000000Z, "
                             + "floor=2026-01-01T00:00:00.000000Z, openBelow=false, route=restore, rootMaxTs=2026-01-01T23:58:00.000000Z, rows=0]");
                     Assert.assertEquals(1, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_RESTORE_COUNT));
                     Assert.assertEquals(0, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_WARM_UP_COUNT));
@@ -5118,7 +5123,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 assertTheRootAtTheFrontierFoldedTheLateRow();
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -5182,7 +5187,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
     ) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         final TimelineOpenFault fault = new TimelineOpenFault();
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView("TIMESTAMP", ANCHORED_DAILY_SUM, "");
@@ -5198,13 +5203,12 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                     final long nextCheckpointIdBefore = departureNextCheckpointId();
                     final long scanRowsBefore = instance.getO3ReplayScanRows();
                     hooks(job).setSimulateResumeFrontierStateFoldStart(() -> fault.arm(instance, nthOpen));
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-02T00:02:00.000000Z', 'a', -8.5)");
-                    capture.drain();
-                    capture.stop();
+                    events.stop();
                     Assert.assertTrue("the read of the timeline fails", fault.hasFired());
-                    capture.assertLogged(failureLog);
-                    capture.assertLogged("live view O3 resume derived the frontier state [view=lv, frontier=2026-01-01T23:58:00.000000Z, "
+                    events.assertLogged(failureLog);
+                    events.assertLogged(LiveViewEvent.O3_RESUME_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2026-01-01T23:58:00.000000Z, "
                             + "floor=2026-01-01T00:00:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=" + rootMaxTs + ", rows=2]");
                     Assert.assertEquals(0, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_RESTORE_COUNT));
                     Assert.assertEquals(1, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_WARM_UP_COUNT));
@@ -5232,7 +5236,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 assertTheRootAtTheFrontierFoldedTheLateRow();
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -5267,7 +5271,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
      */
     private void assertTwoDeparturesLeavingTheOnlyRowBelowTheAnchor(boolean isChainDeclined) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
             assertMemoryLeak(() -> {
                 createDepartureView("TIMESTAMP", ANCHORED_DAILY_SUM, "");
@@ -5293,11 +5297,10 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                     final LiveViewRefreshStats stats = job.getStatsForTest();
                     final long resetsBefore = instance.getCheckpointTimelineResets();
                     final long scanRowsBefore = instance.getO3ReplayScanRows();
-                    capture.start();
+                    events.start();
                     commitDeparture(job, "('2026-01-02T00:02:00.000000Z', 'a', -8.5)");
-                    capture.drain();
-                    capture.stop();
-                    capture.assertLogged("live view O3 resume derived the frontier state [view=lv, frontier=2026-01-01T23:58:00.000000Z, "
+                    events.stop();
+                    events.assertLogged(LiveViewEvent.O3_RESUME_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2026-01-01T23:58:00.000000Z, "
                             + "floor=2026-01-01T00:00:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=, rows=1]");
                     Assert.assertEquals(0, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_RESTORE_COUNT));
                     Assert.assertEquals(1, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_WARM_UP_COUNT));
@@ -5324,7 +5327,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -5518,7 +5521,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
      * 23:58 ahead of its commit: it restores the root at 23:57 and folds the base rows above it, and
      * the seal puts the root at 23:58 on that state, at the repair commit, in three publications.
      */
-    private void departTheNewestDayInTwoCorrections(LiveViewRefreshJob job, NewestDay c, @Nullable LogCapture capture) throws Exception {
+    private void departTheNewestDayInTwoCorrections(LiveViewRefreshJob job, NewestDay c, @Nullable LiveViewEventRecorder events) throws Exception {
         final LiveViewInstance instance = commitTheNewestDayAndItsFirstCorrection(job, c);
         if (c.isChainDeclined) {
             setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
@@ -5536,15 +5539,14 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
         final long resetsBefore = instance.getCheckpointTimelineResets();
         final long generationBefore = departureGeneration();
         final long nextCheckpointIdBefore = departureNextCheckpointId();
-        final boolean isLogged = capture != null && c.expectedLog != null;
+        final boolean isLogged = events != null && c.expectedLog != null;
         if (isLogged) {
-            capture.start();
+            events.start();
         }
         commitNewestDayRows(job, c, c.row(c.after(2), c.departed("-8.5")), DURATION_CADENCE_ELAPSED_MICROS);
         if (isLogged) {
-            capture.drain();
-            capture.stop();
-            capture.assertLogged(c.expectedLog);
+            events.stop();
+            events.assertLogged(c.expectedLog);
         }
         Assert.assertEquals("the second correction resumes from an anchor", resumesBefore + 1, countAnchorResumes(job));
         Assert.assertEquals("the resume restores the root at 23:57", restoresBefore + 1, stats.get(LiveViewRefreshStats.RESUME_FRONTIER_STATE_RESTORE_COUNT));
@@ -5683,14 +5685,13 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 TestUtils.copyDirectory(crashImage, checkpoints, configuration.getMkDirMode());
                 Assert.assertTrue(ff.rmdir(crashImage));
             }
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 restartLiveViewsAndRecover();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
             } finally {
-                capture.stop();
+                events.stop();
             }
             if (isDayLost) {
                 Assert.assertEquals("rebuild_blocked", LiveViewCheckpointRecoveryPhase.routeName(departureView().getCheckpointRestoreRoute()));
@@ -5871,10 +5872,7 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
     }
 
     private void assertNoDepartureTimeline() {
-        try (Path dir = departureCheckpointsDir(); Path timelinePath = new Path()) {
-            LiveViewCheckpointLayout.timelinePath(timelinePath, dir);
-            Assert.assertFalse("the view keeps no timeline", configuration.getFilesFacade().exists(timelinePath.$()));
-        }
+        Assert.assertFalse("the view keeps no timeline", isDepartureTimelineOnDisk());
     }
 
     /**
@@ -6157,6 +6155,19 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
         try (Path dir = departureCheckpointsDir(); LiveViewCheckpointMetaStore store = new LiveViewCheckpointMetaStore(configuration)) {
             store.of(dir);
             return store.getSuperblock().nextCheckpointId;
+        }
+    }
+
+    private boolean isDepartureRepairMarkerOnDisk() {
+        try (Path dir = departureCheckpointsDir()) {
+            return LiveViewCheckpointRepairMarker.exists(configuration.getFilesFacade(), dir);
+        }
+    }
+
+    private boolean isDepartureTimelineOnDisk() {
+        try (Path dir = departureCheckpointsDir(); Path timelinePath = new Path()) {
+            LiveViewCheckpointLayout.timelinePath(timelinePath, dir);
+            return configuration.getFilesFacade().exists(timelinePath.$());
         }
     }
 

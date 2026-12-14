@@ -33,6 +33,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 
 
 /**
@@ -99,6 +100,14 @@ public abstract class AbstractGenerateSeriesRecordCursorFactory extends Abstract
                 .meta("step").val(stepFunc);
     }
 
+    // The factory owns its arguments, and a runtime constant one, such as a sub-query, holds native memory.
+    @Override
+    protected void _close() {
+        Misc.free(startFunc);
+        Misc.free(endFunc);
+        Misc.free(stepFunc);
+    }
+
     /**
      * Abstract base class for generate_series record cursors.
      */
@@ -132,6 +141,10 @@ public abstract class AbstractGenerateSeriesRecordCursorFactory extends Abstract
 
         @Override
         public void close() {
+            // of() initializes the functions, so close() releases what their init() built
+            startFunc.cursorClosed();
+            endFunc.cursorClosed();
+            stepFunc.cursorClosed();
         }
 
         public void of(SqlExecutionContext executionContext) throws SqlException {
