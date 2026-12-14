@@ -756,8 +756,9 @@ public class PostingIndexWriter implements IndexWriter {
                 // path-based of(...) starts with close(), and the setter
                 // contract is "call setCurrentTableTxn before of() so
                 // recovery can consume it"; clearing the field here would
-                // race with that pattern. runRecoveryWalkIfRequested
-                // resets the field after it consumes the value.
+                // race with that pattern. of(...) resets currentTableTxn
+                // to -1 in its finally block on every path (isInit,
+                // recovery walk, or failure).
                 recoveryOrphanScratch.clear();
                 chain.resetState();
                 partitionPath.clear();
@@ -1687,6 +1688,10 @@ public class PostingIndexWriter implements IndexWriter {
             }
             throw e;
         } finally {
+            // Single-shot consumption on every path: isInit skips recovery,
+            // and a failed open never reaches it, so reset here to prevent a
+            // pooled writer from reusing a stale table txn on its next open.
+            currentTableTxn = -1L;
             path.trimTo(plen);
         }
     }
@@ -2232,6 +2237,10 @@ public class PostingIndexWriter implements IndexWriter {
             if (isSealed && sealTxn != oldSealTxn) {
                 recordPostingSealPurge(oldSealTxn);
             }
+            // Free seal-sized codec scratch so a cached writer idling in the
+            // pool does not retain large encode/decode/pack buffers across
+            // commits; every use site reallocates lazily.
+            freeCodecScratch();
         }
 
         // Pair with sealFull/sealIncremental's path-based sync block: those
@@ -2244,8 +2253,13 @@ public class PostingIndexWriter implements IndexWriter {
     }
 
     @Override
+    public boolean needsSeal(int threshold) {
+        return keyMem.isOpen() && partitionPath.size() > 0 && genCount > threshold;
+    }
+
+    @Override
     public void sealIfMultiGen(int threshold) {
-        if (keyMem.isOpen() && partitionPath.size() > 0 && genCount > threshold) {
+        if (needsSeal(threshold)) {
             seal();
         }
     }
@@ -4092,6 +4106,21 @@ public class PostingIndexWriter implements IndexWriter {
         }
     }
 
+    private void freeCodecScratch() {
+        encodeCtx.close();
+        decodeCtx.close();
+        if (packedResidualsAddr != 0) {
+            Unsafe.free(packedResidualsAddr, (long) packedResidualsCapacity * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
+            packedResidualsAddr = 0;
+            packedResidualsCapacity = 0;
+        }
+        if (unpackBatchAddr != 0) {
+            Unsafe.free(unpackBatchAddr, (long) unpackBatchCapacity * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
+            unpackBatchAddr = 0;
+            unpackBatchCapacity = 0;
+        }
+    }
+
     private void freeFsstScratch() {
         if (fsstSrcOffsAddr != 0) {
             Unsafe.free(fsstSrcOffsAddr, fsstSrcOffsCap, MemoryTag.NATIVE_INDEX_READER);
@@ -4128,18 +4157,7 @@ public class PostingIndexWriter implements IndexWriter {
             flushHeaderBuf = 0;
             flushHeaderBufCapacity = 0;
         }
-        encodeCtx.close();
-        decodeCtx.close();
-        if (packedResidualsAddr != 0) {
-            Unsafe.free(packedResidualsAddr, (long) packedResidualsCapacity * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
-            packedResidualsAddr = 0;
-            packedResidualsCapacity = 0;
-        }
-        if (unpackBatchAddr != 0) {
-            Unsafe.free(unpackBatchAddr, (long) unpackBatchCapacity * Long.BYTES, MemoryTag.NATIVE_INDEX_READER);
-            unpackBatchAddr = 0;
-            unpackBatchCapacity = 0;
-        }
+        freeCodecScratch();
         unmapCoveredColumnReads();
         // Don't null coveredColumnNames/coveredPartitionPath/coveredColumnNameTxns here —
         // those are configuration set by configureCovering(), not runtime buffers.

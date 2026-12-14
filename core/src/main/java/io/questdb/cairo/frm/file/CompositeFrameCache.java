@@ -55,9 +55,9 @@ import org.jetbrains.annotations.Nullable;
  * the partition's physical extent, and a lookup under any other key closes it. All of it coarse on purpose: the cache
  * is a fast path for the steady state, and anything that is not the steady state simply reopens.
  * <p>
- * Every table is cached whatever its width: an entry holds up to two files per column in each of its two frames, open
- * while the writer idles in its pool, and {@code cairo.o3.partition.merge.append.frame.cache.size} is what bounds
- * that.
+ * Every table is cached whatever its width: an entry holds up to two files per column in each of its two frames
+ * (plus open index files for indexed columns), open while the writer idles in its pool, and
+ * {@code cairo.o3.partition.merge.append.frame.cache.size} is what bounds that.
  * <p>
  * Partition tasks run on worker threads, one task per partition at a time, so an entry has at most one user and the
  * lookup is the only thing several threads contend on.
@@ -232,14 +232,22 @@ public class CompositeFrameCache implements QuietCloseable {
      * version's directory being removed: the frames hold every column file of it open, and mapped.
      */
     public synchronized void evict(long partitionTimestamp, long nameTxn) {
+        evict(partitionTimestamp, nameTxn, false);
+    }
+
+    /**
+     * Closes the entry holding version {@code nameTxn} of partition {@code partitionTimestamp}, if any, optionally
+     * trimming preallocated column and index append-page slack before closing.
+     */
+    public synchronized void evict(long partitionTimestamp, long nameTxn, boolean isTrimUnused) {
         for (int i = 0, n = entries.length; i < n; i++) {
             final Entry e = entries[i];
             if (e.partitionTimestamp == partitionTimestamp && e.nameTxn == nameTxn) {
                 if (e.inUse) {
                     e.evictOnRelease = true;
-                    e.isSkipTrimOnRelease = true;
+                    e.isSkipTrimOnRelease = !isTrimUnused;
                 } else {
-                    evictEntry(e, false);
+                    evictEntry(e, isTrimUnused && e.target != null);
                 }
             }
         }
@@ -339,6 +347,15 @@ public class CompositeFrameCache implements QuietCloseable {
             entry.plainTsLo = plainTsLo;
             entry.plainTsHi = plainTsHi;
             entry.marked = true;
+        }
+    }
+
+    public synchronized void syncIndexWriters() {
+        for (int i = 0, n = entries.length; i < n; i++) {
+            final Entry e = entries[i];
+            if (!e.inUse && e.target != null) {
+                e.target.syncIndexWriters();
+            }
         }
     }
 

@@ -361,6 +361,88 @@ public class CompositePreallocationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIndexedTablesPreallocateAvoidReopenAndTrimOnRollover() throws Exception {
+        final PartitionSyscallFacade ff = new PartitionSyscallFacade("2026-01-01T10");
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "1M");
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "1");
+            engine.resetFrameFactory();
+
+            for (String indexClause : new String[]{"BITMAP", "POSTING", "POSTING INCLUDE (seq, a)"}) {
+                final String ddl = " (ts TIMESTAMP, seq LONG, sym SYMBOL INDEX TYPE " + indexClause + ", a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR";
+                execute("CREATE TABLE t" + ddl + " WAL");
+                execute("CREATE TABLE ref" + ddl + " BYPASS WAL");
+                final TableToken token = engine.verifyTableName("t");
+                ff.setTableDir(token.getDirName());
+
+                // Warm up: commit 0 creates the partition, commit 1 populates the cache, commit 2 activates preallocation.
+                for (int i = 0; i < 3; i++) {
+                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:0" + i + ":00'::TIMESTAMP), "
+                            + (i * 1000L) + " + x, 'sym' || ((x + " + i + ") % 7), " + ARRAY_20 + " FROM long_sequence(40)";
+                    execute("INSERT INTO t " + sql);
+                    execute("INSERT INTO ref " + sql);
+                    drainWalQueue();
+                }
+
+                // 36 consecutive commits cross the default 16-gen posting seal threshold twice while staying cached.
+                ff.arm();
+                for (int i = 0; i < 36; i++) {
+                    final int minute = 4 + (i / 2);
+                    final int second = (i % 2) * 30;
+                    final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:" + String.format("%02d:%02d", minute, second)
+                            + "'::TIMESTAMP), " + ((10 + i) * 1000L) + " + x, 'sym' || ((x + " + i + ") % 7), " + ARRAY_20 + " FROM long_sequence(40)";
+                    execute("INSERT INTO t " + sql);
+                    execute("INSERT INTO ref " + sql);
+                    drainWalQueue();
+                }
+                ff.disarm();
+
+                Assert.assertFalse("table suspended for " + indexClause, engine.getTableSequencerAPI().isSuspended(token));
+                if (!indexClause.contains("INCLUDE")) {
+                    Assert.assertEquals("ts.d reopened on cached indexed appends (" + indexClause + "): " + ff.report(), 0, ff.tsOpenRo.get());
+                } else {
+                    // Covering POSTING auto-includes the designated timestamp column and maps ts.d RO to copy covered values;
+                    // every mapping must be released before return so Windows trims never fail.
+                    Assert.assertEquals("ts.d RO mapping leaked (" + indexClause + "): " + ff.report(), ff.tsMmap.get(), ff.tsMunmap.get());
+                }
+                Assert.assertEquals("index key file reopened on cached appends (" + indexClause + "): " + ff.report(), 0, ff.indexKeyOpenRw.get());
+                Assert.assertTrue("expected geometric preallocation on a.d (" + indexClause + "): " + ff.report(),
+                        ff.allocationsFor("a.d") <= 4);
+
+                // Roll over to hour 11 to evict hour 10 from the 1-slot cache and verify Windows-safe trim of all columns.
+                final String nextHour = "SELECT dateadd('u', x::int, '2026-01-01T11:00:00'::TIMESTAMP), 900_000 + x, 'sym' || (x % 7), " + ARRAY_20 + " FROM long_sequence(40)";
+                execute("INSERT INTO t " + nextHour);
+                execute("INSERT INTO ref " + nextHour);
+                drainWalQueue();
+                final String nextHour2 = "SELECT dateadd('u', x::int, '2026-01-01T11:01:00'::TIMESTAMP), 910_000 + x, 'sym' || (x % 7), " + ARRAY_20 + " FROM long_sequence(40)";
+                execute("INSERT INTO t " + nextHour2);
+                execute("INSERT INTO ref " + nextHour2);
+                drainWalQueue();
+
+                Assert.assertFalse("table suspended on rollover for " + indexClause, engine.getTableSequencerAPI().isSuspended(token));
+                assertPartitionHasNoExcessSlack(token, 0);
+
+                engine.releaseAllWriters();
+                TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+                for (int k = 0; k < 7; k++) {
+                    TestUtils.assertSqlCursors(
+                            engine,
+                            sqlExecutionContext,
+                            "SELECT ts, seq, a FROM ref WHERE sym = 'sym" + k + "'",
+                            "SELECT ts, seq, a FROM t WHERE sym = 'sym" + k + "'",
+                            LOG
+                    );
+                }
+
+                execute("DROP TABLE t");
+                execute("DROP TABLE ref");
+                drainWalQueue();
+            }
+        });
+    }
+
+    @Test
     public void testPreallocatedCompositePartitionTailAppendsAndDedupMerges() throws Exception {
         final PartitionSyscallFacade ff = new PartitionSyscallFacade("2026-01-01");
         assertMemoryLeak(ff, () -> {
@@ -2691,7 +2773,9 @@ public class CompositePreallocationTest extends AbstractCairoTest {
 
     private static class PartitionSyscallFacade extends WindowsMappedTruncateFacade {
         private static final Pattern COLUMN_FILE = Pattern.compile("[^/\\\\]+\\.[di](\\.\\d+)?$");
+        private static final Pattern INDEX_KEY_FILE = Pattern.compile("[^/\\\\]+\\.(k|pk)(\\.\\d+)?$");
         final AtomicInteger allocateCalls = new AtomicInteger();
+        final AtomicInteger indexKeyOpenRw = new AtomicInteger();
         final AtomicInteger lengthCalls = new AtomicInteger();
         final AtomicInteger mremapCalls = new AtomicInteger();
         final AtomicInteger openRw = new AtomicInteger();
@@ -2796,6 +2880,8 @@ public class CompositePreallocationTest extends AbstractCairoTest {
                 if (isArmed) {
                     openRw.incrementAndGet();
                 }
+            } else if (fd > 0 && isArmed && isIndexKeyFile(name)) {
+                indexKeyOpenRw.incrementAndGet();
             }
             return fd;
         }
@@ -2807,6 +2893,7 @@ public class CompositePreallocationTest extends AbstractCairoTest {
 
         void arm() {
             allocateCalls.set(0);
+            indexKeyOpenRw.set(0);
             lengthCalls.set(0);
             mremapCalls.set(0);
             openRw.set(0);
@@ -2828,12 +2915,22 @@ public class CompositePreallocationTest extends AbstractCairoTest {
 
         String report() {
             return "[allocate=" + allocateCalls.get()
+                    + ", indexKeyOpenRw=" + indexKeyOpenRw.get()
                     + ", length=" + lengthCalls.get()
                     + ", mremap=" + mremapCalls.get()
                     + ", tsOpenRo=" + tsOpenRo.get()
                     + ", tsMmap=" + tsMmap.get()
                     + ", tsMunmap=" + tsMunmap.get()
                     + ", perFile=" + fileAllocations + ']';
+        }
+
+        private boolean isIndexKeyFile(LPSZ name) {
+            if (!Utf8s.containsAscii(name, pathNeedle)) {
+                return false;
+            }
+            final String path = Utf8s.stringFromUtf8Bytes(name);
+            final String file = path.substring(path.lastIndexOf(Files.SEPARATOR) + 1);
+            return INDEX_KEY_FILE.matcher(file).matches();
         }
 
         private String matchColumnFile(LPSZ name) {

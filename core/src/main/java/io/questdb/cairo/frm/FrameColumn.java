@@ -26,8 +26,10 @@ package io.questdb.cairo.frm;
 
 import io.questdb.cairo.frm.file.RecycleBin;
 import io.questdb.cairo.idx.PostingSealPurgeSink;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
+import java.util.function.BooleanSupplier;
 
 public interface FrameColumn extends Closeable {
     /**
@@ -136,6 +138,22 @@ public interface FrameColumn extends Closeable {
     }
 
     /**
+     * Posting-index hook: returns true when this column owns an open posting index writer whose sparse
+     * generation count exceeds {@code threshold} and therefore needs {@link #sealPostingIndex}.
+     */
+    default boolean needsPostingSeal(int threshold) {
+        return false;
+    }
+
+    /**
+     * Posting-index hook: compacts sparse generations in place when the column's index writer has accumulated more
+     * than {@code threshold} generations, tagging any sealed entry with {@code upcomingTableTxn}, flushing at
+     * {@code commitMode}, and handing off any deferred purges. No-op for column types without a posting index writer.
+     */
+    default void sealPostingIndex(int threshold, long upcomingTableTxn, int commitMode) {
+    }
+
+    /**
      * Writable file columns only, a no-op for every other kind. Supplies the partition's committed physical row count
      * at open time so the column derives its initial used byte floor from committed rows rather than from a potentially
      * preallocated on-disk file length. A negative value (the default) floors used bytes to the existing file length.
@@ -153,11 +171,17 @@ public interface FrameColumn extends Closeable {
 
     /**
      * Posting-index hook: has the column's index writer address the seal purges it records to the partition directory
-     * of {@code partitionTimestamp} and {@code partitionNameTxn}, and hand them to {@code sink} at each commit. A null
-     * sink leaves them to be dropped as the writer closes. Scoped to the open that set it: {@link #close()} drops it.
-     * No-op for column types that do not own an index writer.
+     * of {@code partitionTimestamp} and {@code partitionNameTxn}, hand them to {@code sink} at each commit, and
+     * consult {@code isCoveredBySavePoint} for adaptive durability seals. A null sink leaves purges to be dropped as
+     * the writer closes. Scoped to the open that set it: {@link #close()} drops it. No-op for column types that do
+     * not own an index writer.
      */
-    default void setPostingSealPurgeSink(PostingSealPurgeSink sink, long partitionTimestamp, long partitionNameTxn) {
+    default void setPostingSealPurgeSink(
+            PostingSealPurgeSink sink,
+            long partitionTimestamp,
+            long partitionNameTxn,
+            @Nullable BooleanSupplier isCoveredBySavePoint
+    ) {
     }
 
     /**
@@ -217,5 +241,11 @@ public interface FrameColumn extends Closeable {
      * the last.
      */
     default void sync() {
+    }
+
+    /**
+     * Synchronously flushes this column's open index writer, if any, for durable epoch checkpoints.
+     */
+    default void syncIndexWriter() {
     }
 }

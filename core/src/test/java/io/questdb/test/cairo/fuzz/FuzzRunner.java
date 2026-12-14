@@ -3633,10 +3633,32 @@ public class FuzzRunner {
         }
         final LongList rowIds = new LongList();
         final Rnd rnd = new Rnd(reader.getTxn(), reader.getTableToken().getTableId());
+        final int tsIndex = reader.getMetadata().getTimestampIndex();
+        final TestTableReaderRecord record = tsIndex >= 0 ? new TestTableReaderRecord() : null;
+        if (record != null) {
+            record.of(reader);
+        }
         for (int partitionIndex = 0, n = reader.getPartitionCount(); partitionIndex < n; partitionIndex++) {
             final long size = reader.openPartition(partitionIndex);
             if (reader.getPartitionFormat(partitionIndex) == PartitionFormat.PARQUET) {
                 continue;
+            }
+            if (record != null && size > 1) {
+                final long checkLo = Math.max(0, size - 256);
+                long prevTs = Long.MIN_VALUE;
+                for (long row = checkLo; row < size; row++) {
+                    record.jumpTo(partitionIndex, row);
+                    final long ts = record.getTimestamp(tsIndex);
+                    if (ts < prevTs) {
+                        Assert.fail("unsorted timestamp in partition [table=" + reader.getTableToken()
+                                + ", txn=" + reader.getTxn()
+                                + ", partitionIndex=" + partitionIndex
+                                + ", row=" + row
+                                + ", prevTs=" + prevTs
+                                + ", ts=" + ts + ']');
+                    }
+                    prevTs = ts;
+                }
             }
             rowIds.add(Rows.toRowID(partitionIndex, ROW_ID_PARTITION_SIZE));
             final long tailLo = Math.max(0, size - SNAPSHOT_TAIL_ROWS);
