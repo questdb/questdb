@@ -228,12 +228,17 @@ public class LiveViewRefreshRetryBackoffTest extends AbstractLiveViewTest {
                     + ") AS moving_total FROM tx_hourly");
             final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
             Assert.assertNotNull(instance);
-            final String fourBucketsOutput = """
+            // Every bucket the mat view commits below the full refresh's TRUNCATE: the four buckets
+            // before the base TRUNCATE, and the 05:00 bucket that the incremental refresh commits
+            // after it. The view keeps its rows through a base TRUNCATE, so the 05:00 moving total
+            // spans the three buckets before it: 2 + 3 + 4 + 100.
+            final String belowTruncateOutput = """
                     created_at\taccount_id\tmoving_total
                     2026-01-01T00:00:00.000000Z\tacct-1\t1.0
                     2026-01-01T01:00:00.000000Z\tacct-1\t3.0
                     2026-01-01T02:00:00.000000Z\tacct-1\t6.0
                     2026-01-01T03:00:00.000000Z\tacct-1\t10.0
+                    2026-01-01T05:00:00.000000Z\tacct-1\t109.0
                     """;
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 execute("""
@@ -258,10 +263,12 @@ public class LiveViewRefreshRetryBackoffTest extends AbstractLiveViewTest {
                 final long notBeforeUs = instance.getRefreshRetryNotBeforeUs();
                 Assert.assertEquals(firstFaultUs + REFRESH_RETRY_BACKOFF_BASE_MICROS, notBeforeUs);
 
-                // During the backoff the mat view is rebuilt over a truncated base. Only the mat
-                // view's refresh runs, so its WAL holds the TRUNCATE and the rebuilt rows, and its
-                // apply stays behind them from here on. The worker consumes the notification, whose
-                // target stays owed.
+                // During the backoff the base is truncated and takes a new row, and the mat view is
+                // rebuilt. A base TRUNCATE keeps the mat view valid, so the refresh queue first runs
+                // the incremental refresh that the base's apply enqueued, which commits the 05:00
+                // bucket, and then the full refresh, which commits the TRUNCATE and the rebuilt rows.
+                // Only the mat view's refresh runs, so its apply stays behind these commits from here
+                // on. The worker consumes the notification, whose target stays owed.
                 execute("TRUNCATE TABLE tx");
                 execute("INSERT INTO tx (created_at, account_id, amount) VALUES ('2026-01-01T05:00:00.000000Z', 'acct-1', 100.0)");
                 drainWalQueue();
@@ -289,8 +296,8 @@ public class LiveViewRefreshRetryBackoffTest extends AbstractLiveViewTest {
                         .noLeakCheck()
                         .timestamp("created_at")
                         .expectSize()
-                        .returns(fourBucketsOutput);
-                // One drive that serves the bucket below the TRUNCATE and stops there, and one that
+                        .returns(belowTruncateOutput);
+                // One drive that serves the commits below the TRUNCATE and stops there, and one that
                 // gets no further and retires the target. Nothing else is work.
                 Assert.assertEquals(
                         "the job must go quiet once a drive stops short of the held-back target [workingRuns=" + workingRuns + ']',
@@ -321,7 +328,7 @@ public class LiveViewRefreshRetryBackoffTest extends AbstractLiveViewTest {
                     .noLeakCheck()
                     .timestamp("created_at")
                     .expectSize()
-                    .returns(fourBucketsOutput);
+                    .returns(belowTruncateOutput);
         });
     }
 
