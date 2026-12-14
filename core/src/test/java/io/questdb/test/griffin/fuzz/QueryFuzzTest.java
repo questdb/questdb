@@ -1594,6 +1594,75 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnsatisfiableIndexedWhereReportsFilterOnlyOneSpellingCompiles() throws Exception {
+        // Both spellings read the same table, so the contradiction on the indexed SYMBOL folds both WHEREs to an
+        // Empty table. The keyword spelling still fails to compile its CASE, whose duplicate key switch() rejects,
+        // while the plain spelling compiles it: a spelling divergence, not a filter one side never compiled.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE spell_short (sym SYMBOL INDEX, i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO spell_short VALUES ('a', 1, '2024-01-01T00:00:00.000000Z'), ('b', 2, '2024-01-01T01:00:00.000000Z')");
+            final String from = " FROM spell_short WHERE sym = 'a' AND sym = 'b'";
+            final String keyword = "SELECT CASE abs(i) WHEN 1 THEN 1 WHEN 1 THEN 2 ELSE 0 END c" + from;
+            final String plain = "SELECT CASE WHEN (abs(i)) = 1 THEN 1 WHEN (abs(i)) = 1 THEN 2 ELSE 0 END c" + from;
+
+            assertException(keyword, keyword.indexOf("WHEN 1 THEN 2") + 5, "duplicate branch");
+            assertQuery(plain)
+                    .noLeakCheck()
+                    .withPlanContaining("Empty table")
+                    .returns("c\n");
+
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext,
+                    false, false, false, false, null, true, new ObjList<>(), QUERY_POOL_NAME + '_');
+            final QueryRunner.Result result = runner.run(new GeneratedQuery(keyword, true).withSpelling(plain));
+            Assert.assertTrue(result.getSkipReason(), result.isFailed());
+            TestUtils.assertContains(result.getFailure().getMessage(), "keyword vs plain spelling divergence");
+
+            // every other axis that reruns the query on the same tables reports the asymmetry as well
+            final QueryRunner.Outcome erroring = QueryRunner.Outcome.error(SqlException.$(0, "rejected"), "rejected", false);
+            final QueryRunner.Outcome folded = QueryRunner.Outcome.ok(0, true, false, false, false, false, false, new boolean[0]);
+            final RowSetDigest empty = new RowSetDigest();
+            for (String diffName : new String[]{"JIT divergence", "fused hash join GROUP BY divergence", "map page divergence", "stream GROUP BY divergence"}) {
+                Assert.assertTrue(diffName, runner.reconcilePair("q", folded, erroring, empty, empty, true, diffName, "a", "b").isFailed());
+                Assert.assertTrue(diffName, runner.reconcilePair("q", erroring, folded, empty, empty, true, diffName, "a", "b").isFailed());
+            }
+        });
+    }
+
+    @Test
+    public void testUnsatisfiableIndexedWhereToleratesFilterOnlyBindFormCompiles() throws Exception {
+        // The literal contradiction on the indexed SYMBOL folds the WHERE to an Empty table, so its compiler never
+        // reaches length(). The bind variables keep the WHERE from folding, and the bind form compiles and rejects it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE bind_short (sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO bind_short VALUES ('a', '2024-01-01T00:00:00.000000Z'), ('b', '2024-01-01T01:00:00.000000Z')");
+            final String literal = "SELECT * FROM bind_short WHERE sym = 'a' AND sym = 'b' AND length() > 0";
+            final String bind = "SELECT * FROM bind_short WHERE sym = :b0 AND sym = :b1 AND length() > 0";
+
+            assertQuery(literal)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlan("Empty table\n")
+                    .returns("sym\tts\n");
+            bindVariableService.clear();
+            bindVariableService.setStr("b0", "a");
+            bindVariableService.setStr("b1", "b");
+            assertException(bind, bind.indexOf("length"), "function `length` requires arguments");
+
+            final ObjList<String> names = new ObjList<>();
+            names.add("b0");
+            names.add("b1");
+            final ObjList<String> values = new ObjList<>();
+            values.add("a");
+            values.add("b");
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext,
+                    false, false, false, false, null, true, new ObjList<>(), QUERY_POOL_NAME + '_');
+            final QueryRunner.Result result = runner.run(new GeneratedQuery(literal, true).withBind(bind, names, values));
+            Assert.assertTrue(result.getFailure() != null ? result.getFailure().getMessage() : "", result.isSkipped());
+            Assert.assertEquals("unsatisfiable-shortcircuit SqlException", result.getSkipReason());
+        });
+    }
+
+    @Test
     public void testUnsatisfiableIndexedWhereToleratesFilterOnlyShadowCompiles() throws Exception {
         // The contradiction on the indexed SYMBOL folds the primary's WHERE to an Empty table, so its
         // compiler never reaches length(), which the shadow, with no index, compiles and rejects.

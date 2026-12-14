@@ -789,6 +789,17 @@ public class QueryRunner {
     }
 
     /**
+     * Whether the two runs that the axis {@code diffName} compares can fold the same WHERE
+     * differently. A contradiction on an indexed SYMBOL ('sym = 5 AND sym = 42') folds only where
+     * the column is indexed, which the storage axis's primary and shadow choose independently, and
+     * a literal folds where its bind variable stays opaque. Every other axis runs the query, or on
+     * the spelling axis its plain spelling, on the same tables, so both of its runs fold alike.
+     */
+    private static boolean isFoldAsymmetricAxis(String diffName) {
+        return diffName.startsWith("storage") || diffName.startsWith("bind variable");
+    }
+
+    /**
      * One outcome threw an allowlisted cast error, the other succeeded.
      * Without checking row count or access path. Caller restricts when to apply
      * this -- see the bind-axis use site for rationale.
@@ -1021,12 +1032,22 @@ public class QueryRunner {
                 && Chars.contains(((CairoException) t).getFlyweightMessage(), "Overflow in addition");
     }
 
+    /**
+     * Erroring side failed to compile, succeeding side returned no rows from a plan with an
+     * {@code Empty table}. Caller restricts it to the axes {@link #isFoldAsymmetricAxis} names.
+     */
+    private static boolean isSkippedFilterAsymmetry(Outcome erroring, Outcome succeeding) {
+        if (succeeding.failure != null || succeeding.rowsRead != 0) {
+            return false;
+        }
+        return erroring.failure instanceof SqlException && succeeding.hasEmptyTable;
+    }
+
     private static boolean isUnsatisfiableShortCircuitAsymmetry(Outcome erroring, Outcome succeeding) {
         if (succeeding.failure != null || succeeding.rowsRead != 0) {
             return false;
         }
-        return erroring.failure instanceof ImplicitCastException
-                || (erroring.failure instanceof SqlException && succeeding.hasEmptyTable);
+        return erroring.failure instanceof ImplicitCastException;
     }
 
     /**
@@ -1707,13 +1728,7 @@ public class QueryRunner {
         // out-of-range cast literal. The erroring side's compiler reached
         // that subtree and threw on the constant fold. Both sides agree the
         // query has zero valid rows; the diff is purely planner-fold-order,
-        // not a data divergence. The same short circuit skips the whole
-        // filter: a contradiction on an indexed SYMBOL ('sym = 5 AND sym = 42')
-        // folds only where the column is indexed, and the code generator
-        // returns an Empty table without compiling the rest of the WHERE, so
-        // a filter the compiler rejects (SqlException) fails only the side
-        // that has no index. That asymmetry needs the Empty table in the
-        // succeeding side's plan as its proof.
+        // not a data divergence.
         if (isUnsatisfiableShortCircuitAsymmetry(a, b) || isUnsatisfiableShortCircuitAsymmetry(b, a)) {
             return Result.skipped("unsatisfiable-shortcircuit " + exceptionClass);
         }
@@ -1728,6 +1743,16 @@ public class QueryRunner {
         // elidable constant subtree differs.
         if (diffName.contains("bind variable") && isFoldOrderAsymmetry(a, b)) {
             return Result.skipped("bind-fold-order " + exceptionClass);
+        }
+        // One side failed to compile, the other returned no rows from a plan
+        // with an Empty table. The code generator returns that Empty table for
+        // a scan whose WHERE folded to FALSE without compiling the rest of the
+        // WHERE, so a filter the compiler rejects (SqlException) fails only the
+        // side whose WHERE did not fold. Only the storage and bind axes compare
+        // runs that can fold one WHERE differently, see isFoldAsymmetricAxis;
+        // on every other axis the asymmetry is a divergence.
+        if (isFoldAsymmetricAxis(diffName) && (isSkippedFilterAsymmetry(a, b) || isSkippedFilterAsymmetry(b, a))) {
+            return Result.skipped("unsatisfiable-shortcircuit " + exceptionClass);
         }
         // Anything else: divergence (one succeeded, one threw a non-skip
         // error; or both threw different exception classes).
