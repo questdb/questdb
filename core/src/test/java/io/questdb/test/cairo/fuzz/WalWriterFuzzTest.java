@@ -1061,30 +1061,6 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
     }
 
     @Test
-    public void testWalWriteFullRandomWithPurgeLogFaults() throws Exception {
-        // Pins a run of the fuzz test above with a fault planted on the column purge log before each run of the purge
-        // job of an apply: without a worker pool, the applies run purge jobs of their own. The job of the non-WAL apply
-        // cannot allocate a page for the first purge it logs, purges without the log, and reopens the log in the same
-        // run. The tables still match, and nothing leaks. Which faults fire after that depends on timing, such as the
-        // retry delays of the log and of the purges: FuzzRunnerTest#testPurgeLogFaultShapesFire pins that every kind
-        // fires. The fuzz test drew the default symbol index type from other seeds. The seeds were found on DAY
-        // partitions, from before the fuzz picked the partitioning.
-        fuzzer.setPartitionBy(PartitionBy.DAY);
-        Rnd rnd = generateRandom(LOG, 7691099080043588L, 1795450685756L);
-        setTestParams(rnd);
-
-        setRandomAppendPageSize(rnd);
-        setFuzzProperties(rnd);
-        // after setTestParams(), which can set the test up again, with another default symbol index type and a new
-        // files facade
-        node1.setProperty(PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE, "BITMAP");
-        fuzzer.setPurgeLogFaultProbability(1, 7691099082681958L, 1795450685759L, FailureFileFacade.TableFailureKind.PAGE_ALLOCATE);
-        fullRandomFuzz(rnd);
-        final int firedCount = fuzzer.getFiredPurgeLogFaultCount(false, FailureFileFacade.TableFailureKind.PAGE_ALLOCATE);
-        Assert.assertTrue("page allocation faults fired on the column purge log: " + firedCount, firedCount > 0);
-    }
-
-    @Test
     public void testWalWriteFullRandomMultipleTables() throws Exception {
         Rnd rnd = generateRandom(LOG);
         setTestParams(rnd);

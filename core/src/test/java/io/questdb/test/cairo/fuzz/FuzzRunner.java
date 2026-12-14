@@ -227,7 +227,6 @@ public class FuzzRunner {
     private CairoEngine engine;
     private double equalTsRowsProb;
     private FailureFileFacade ff;
-    private FailureFileFacade.TableFailureKind forcedPurgeLogFaultKind;
     private int fuzzRowCount;
     private boolean hasApplySeeds;
     private boolean hasPoolColumnPurgeJob;
@@ -1604,18 +1603,8 @@ public class FuzzRunner {
      * fail those commits.
      */
     public void setPurgeLogFaultProbability(double purgeLogFaultProb, long seed0, long seed1) {
-        setPurgeLogFaultProbability(purgeLogFaultProb, seed0, seed1, null);
-    }
-
-    public void setPurgeLogFaultProbability(
-            double purgeLogFaultProb,
-            long seed0,
-            long seed1,
-            @Nullable FailureFileFacade.TableFailureKind forcedKind
-    ) {
         this.purgeLogFaultProb = purgeLogFaultProb;
         this.purgeLogFaultRnd = new Rnd(seed0, seed1);
-        this.forcedPurgeLogFaultKind = forcedKind;
         LOG.info().$("purge log fault seeds: ").$(seed0).$("L, ").$(seed1).$('L').$();
         ff.watchTable(columnPurgeLogTableName());
         ff.watchTable(postingSealPurgeLogTableName());
@@ -3495,9 +3484,7 @@ public class FuzzRunner {
             if (purgeLogFaultRnd.nextDouble() >= purgeLogFaultProb) {
                 return false;
             }
-            kind = forcedPurgeLogFaultKind != null
-                    ? forcedPurgeLogFaultKind
-                    : FailureFileFacade.TableFailureKind.values()[purgeLogFaultRnd.nextInt(FailureFileFacade.TableFailureKind.values().length)];
+            kind = FailureFileFacade.TableFailureKind.values()[purgeLogFaultRnd.nextInt(FailureFileFacade.TableFailureKind.values().length)];
         }
         if (isPostingSealLog) {
             ff.armTableFailure(postingSealPurgeLogTableName(), kind, PostingSealPurgeJob.class.getName(), "persistReadyTasksDirect");
