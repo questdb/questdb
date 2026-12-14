@@ -63,6 +63,10 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      */
     void calculateSize(RecordCursor.Counter counter);
 
+    default void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+        calculateSize(counter);
+    }
+
     /**
      * Returns column mapping that bundles local (query) column indexes
      * and writer indexes (field_ids) for parquet column mapping.
@@ -124,6 +128,16 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      * such as the parquet exporters, must read these cursors row by row.
      */
     default boolean hasCustomFrames() {
+        return false;
+    }
+
+    /**
+     * Returns true when this cursor may produce a frame whose row count is inexact, i.e.
+     * one that decodes to fewer rows than its declared span (see
+     * {@link PageFrame#isExactRowCount()}). Metadata-only shortcuts that trust declared
+     * spans (sizes, skipping, LIMIT clamps) must not be taken on such a cursor.
+     */
+    default boolean hasInexactFrames() {
         return false;
     }
 
@@ -237,6 +251,24 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      * @return number of rows in all page frames
      */
     long size();
+
+    /**
+     * Returns a cheap O(1) row-count estimate from already-loaded metadata without opening
+     * partitions or binding Delta Runs, or -1 if unavailable. May over- or under-count on
+     * cold Delta tables; callers that need an exact count must use {@link #size()}.
+     */
+    default long sizeEstimate() {
+        return size();
+    }
+
+    /**
+     * Returns a row-count upper bound (never less than the rows yielded), or -1 if unavailable.
+     * May open Delta partition catalogs on cold Delta tables to include late Run rows, unlike
+     * {@link #sizeEstimate()} which stays O(1) on already-loaded metadata.
+     */
+    default long sizeUpperBound() {
+        return sizeEstimate();
+    }
 
     /**
      * @return true if cursor supports fast size calculation,

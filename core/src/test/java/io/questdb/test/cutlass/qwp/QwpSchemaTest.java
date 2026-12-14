@@ -105,6 +105,61 @@ public class QwpSchemaTest {
     }
 
     @Test
+    public void testColumnNameLengthBoundsCheckDoesNotOverflowInt() {
+        byte[] buf = new byte[16];
+        int offset = QwpVarint.encode(buf, 0, Integer.MAX_VALUE);
+        buf[offset++] = QwpConstants.TYPE_DOUBLE;
+        long address = Unsafe.malloc(offset, MemoryTag.NATIVE_DEFAULT);
+        try {
+            for (int i = 0; i < offset; i++) {
+                Unsafe.putByte(address + i, buf[i]);
+            }
+            QwpSchema.parse(address, offset, 1, Integer.MAX_VALUE, new QwpSchema.ParseResult());
+            Assert.fail("Expected HEADER_TOO_SHORT for truncated Integer.MAX_VALUE column name length");
+        } catch (QwpParseException e) {
+            Assert.assertEquals(QwpParseException.ErrorCode.HEADER_TOO_SHORT, e.getErrorCode());
+        } finally {
+            Unsafe.free(address, offset, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @Test
+    public void testColumnNameLengthRespectsConfiguredLimit() throws QwpParseException {
+        // The server passes cairo.max.file.name.length; names longer than the
+        // default 127 bytes must parse when the limit is raised.
+        final int maxNameLength = 255;
+        final String acceptedName = "x".repeat(maxNameLength);
+        final byte[] accepted = encodeColumns(new QwpColumnDef(acceptedName, QwpConstants.TYPE_DOUBLE));
+        final long acceptedAddress = Unsafe.malloc(accepted.length, MemoryTag.NATIVE_DEFAULT);
+        try {
+            for (int i = 0; i < accepted.length; i++) {
+                Unsafe.putByte(acceptedAddress + i, accepted[i]);
+            }
+            final QwpSchema.ParseResult result = new QwpSchema.ParseResult();
+            QwpSchema.parse(acceptedAddress, accepted.length, 1, maxNameLength, result);
+            Assert.assertEquals(acceptedName, result.schema.getColumn(0).getName());
+            Assert.assertEquals(accepted.length, result.bytesConsumed);
+        } finally {
+            Unsafe.free(acceptedAddress, accepted.length, MemoryTag.NATIVE_DEFAULT);
+        }
+
+        final byte[] rejected = encodeColumns(new QwpColumnDef("x".repeat(maxNameLength + 1), QwpConstants.TYPE_DOUBLE));
+        final long rejectedAddress = Unsafe.malloc(rejected.length, MemoryTag.NATIVE_DEFAULT);
+        try {
+            for (int i = 0; i < rejected.length; i++) {
+                Unsafe.putByte(rejectedAddress + i, rejected[i]);
+            }
+            QwpSchema.parse(rejectedAddress, rejected.length, 1, maxNameLength, new QwpSchema.ParseResult());
+            Assert.fail("Expected exception for column name over the configured limit");
+        } catch (QwpParseException e) {
+            Assert.assertEquals(QwpParseException.ErrorCode.INVALID_COLUMN_NAME, e.getErrorCode());
+            Assert.assertTrue(e.getMessage(), e.getMessage().contains("invalid column name length at column 0: 256"));
+        } finally {
+            Unsafe.free(rejectedAddress, rejected.length, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @Test
     public void testColumnNameMaxLength() throws QwpParseException {
         // Create column name at max length
         String longName = "x".repeat(QwpConstants.MAX_COLUMN_NAME_LENGTH);

@@ -1940,6 +1940,16 @@ public final class Numbers {
                         throw NumericException.instance().put("invalid duration format: ").put(sequence);
                     }
                     break OUT;
+                case 'd':
+                    if (digitCount > 0 && i + 1 == lim) {
+                        if (val < Long.MIN_VALUE / Dates.DAY_MILLIS) {
+                            throw NumericException.instance().put("duration overflow: ").put(sequence);
+                        }
+                        val *= Dates.DAY_MILLIS;
+                    } else {
+                        throw NumericException.instance().put("invalid duration format: ").put(sequence);
+                    }
+                    break OUT;
                 case 127:
                     if (digitCount == 0) {
                         throw NumericException.instance().put("invalid duration format: ").put(sequence);

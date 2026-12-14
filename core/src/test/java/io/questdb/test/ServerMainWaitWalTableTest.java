@@ -27,6 +27,7 @@ package io.questdb.test;
 import io.questdb.PropertyKey;
 import io.questdb.ServerMain;
 import io.questdb.cairo.ErrorTag;
+import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.client.cutlass.http.client.Fragment;
 import io.questdb.client.cutlass.http.client.HttpClient;
@@ -34,6 +35,7 @@ import io.questdb.client.cutlass.http.client.HttpClientFactory;
 import io.questdb.client.cutlass.http.client.Response;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Misc;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -162,6 +164,7 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
                         }
                     } finally {
                         Path.clearThreadLocals();
+                        Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                     }
                 }, "wait-fuzz-drainer");
                 drainer.setDaemon(true);
@@ -247,6 +250,7 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
                             failures.add(outer);
                         } finally {
                             Path.clearThreadLocals();
+                            Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                             doneLatch.countDown();
                         }
                     }, "wait-wal-fuzz-" + threadId);

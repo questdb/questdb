@@ -460,7 +460,15 @@ public final class LiveViewCheckpointKeyedScanCost {
             indexOpens++;
             for (int k = 0; k < keyCount; k++) {
                 indexSeeks += partitionSeeks;
-                rows += countPostings(indexReader, symbolKeys.getQuick(k), i, partitionRows, budgetRows - rows);
+                try {
+                    rows += countPostings(indexReader, symbolKeys.getQuick(k), i, partitionRows, budgetRows - rows);
+                } catch (Throwable ignore) {
+                    // Residual cold Delta indexes cannot serve data-row cursors without a source-row resolver.
+                    indexOpens = 0;
+                    indexSeeks = 0;
+                    postingRows = 0;
+                    return UNPRICEABLE;
+                }
                 if (rows >= budgetRows) {
                     // The verdict is settled. Report what is known and stop paying for an
                     // answer nothing reads - but say that it is what is known and not what

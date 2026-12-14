@@ -38,6 +38,10 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
     default void calculateSize(RecordCursor.Counter counter) {
     }
 
+    default void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+        calculateSize(counter);
+    }
+
     /**
      * Returns the table reader. The same TableReader is available on each partition frame.
      *
@@ -75,6 +79,15 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
      */
     default @Nullable LongList getIntervals() {
         return null;
+    }
+
+    /**
+     * Returns whether a frame of this cursor may decode to fewer rows than it declares (see
+     * {@link TableReader#hasInexactRowCount()}). Checks only the partitions this cursor can
+     * reach, binding their delta partition states.
+     */
+    default boolean hasInexactRowCount() {
+        return getTableReader().hasInexactRowCount();
     }
 
     /**
@@ -120,6 +133,24 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
      * @return number of rows in all partition frames.
      */
     long size();
+
+    /**
+     * Returns a cheap O(1) row-count estimate from already-loaded metadata without opening
+     * partitions or binding Delta Runs, or -1 if unavailable. May over- or under-count on
+     * cold Delta tables; callers that need an exact count must use {@link #size()}.
+     */
+    default long sizeEstimate() {
+        return size();
+    }
+
+    /**
+     * Returns a row-count upper bound (never less than the rows yielded), or -1 if unavailable.
+     * May open Delta partition catalogs on cold Delta tables to include late Run rows, unlike
+     * {@link #sizeEstimate()} which stays O(1) on already-loaded metadata.
+     */
+    default long sizeUpperBound() {
+        return sizeEstimate();
+    }
 
     /**
      * @return true if cursor supports fast size calculation,

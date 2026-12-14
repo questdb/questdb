@@ -43,7 +43,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static io.questdb.tasks.TableWriterTask.CMD_UPDATE_TABLE;
 
 public class UpdateOperation extends AbstractOperation {
-    public static final String MAT_VIEW_INVALIDATION_REASON = "update operation";
+    public static final String LIVE_VIEW_INVALIDATION_REASON = "update operation";
     public static final int SENDER_CLOSED_INCREMENT = 7;
     public static final int WRITER_CLOSED_INCREMENT = 10;
     public static final int FULLY_CLOSED_STATE = WRITER_CLOSED_INCREMENT + SENDER_CLOSED_INCREMENT;
@@ -141,11 +141,6 @@ public class UpdateOperation extends AbstractOperation {
 
     public boolean isWriterClosePending() {
         return executingAsync && closeState.get() != WRITER_CLOSED_INCREMENT;
-    }
-
-    @Override
-    public String matViewInvalidationReason() {
-        return MAT_VIEW_INVALIDATION_REASON;
     }
 
     @Override

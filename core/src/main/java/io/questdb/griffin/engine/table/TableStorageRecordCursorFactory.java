@@ -52,7 +52,6 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
-import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -77,7 +76,6 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
     private static final int WAL_ENABLED = 1;
     private final CairoConfiguration configuration;
     private final CairoEngine engine;
-    private final StringSink nameSink = new StringSink();
     private TableStorageRecordCursor cursor = new TableStorageRecordCursor();
     private TableDiskSizeCache.DiskSizeScratch diskSizeScratch;
     private Path path;
@@ -319,7 +317,6 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
                                 timestampType,
                                 partitionBy,
                                 path,
-                                nameSink,
                                 diskSizeScratch,
                                 circuitBreaker
                         );
