@@ -64,6 +64,8 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
     private long fd = -1;
     // False until the first write of this open asked the file for its length; allocatedBytes means nothing before.
     private boolean isAllocatedBytesKnown;
+    // ensureAllocated() sets this when allocateRange() fails or cannot trim a partial extension; triggers trim on eviction/close.
+    private boolean isPartialTrimPending;
     private boolean isReadOnly;
     // Set by a write under CommitMode.SYNC, cleared by sync(): the file owes an fsync. Every other commit mode leaves
     // the file to the kernel's writeback, see markWritten.
@@ -312,11 +314,12 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
             if (fd > -1) {
                 if (isTrimOnClose) {
                     // After the munmap above: Windows refuses to shorten a file while a view of it is mapped.
-                    trimUnused(ff, fd, allocatedBytes, usedBytes, columnIndex);
+                    trimUnused(ff, fd, allocatedBytes, usedBytes, isPartialTrimPending, columnIndex);
                 }
                 ff.close(fd);
                 fd = -1;
             }
+            isPartialTrimPending = false;
             isTrimOnClose = false;
             committedRowCount = -1;
             maxPreallocSize = 0;
@@ -411,6 +414,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
         int plen = partitionPath.size();
         allocatedBytes = 0;
         isAllocatedBytesKnown = false;
+        isPartialTrimPending = false;
         usedBytes = 0;
         committedRowCount = -1;
         maxPreallocSize = 0;
@@ -441,6 +445,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
         allocatedBytes = 0;
         usedBytes = 0;
         isAllocatedBytesKnown = false;
+        isPartialTrimPending = false;
         isTrimOnClose = false;
         committedRowCount = -1;
         maxPreallocSize = 0;
@@ -500,21 +505,23 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
 
     @Override
     public boolean hasUnusedReservation() {
-        return fd > -1 && !isReadOnly && isAllocatedBytesKnown && allocatedBytes > Files.ceilPageSize(usedBytes);
+        return fd > -1 && !isReadOnly && isAllocatedBytesKnown
+                && (allocatedBytes > Files.ceilPageSize(usedBytes) || isPartialTrimPending);
     }
 
     @Override
     public void trimUnusedReservation() {
         if (fd > -1 && !isReadOnly && isAllocatedBytesKnown) {
             final long trimmedSize = Files.ceilPageSize(usedBytes);
-            if (allocatedBytes > trimmedSize) {
+            if (allocatedBytes > trimmedSize || isPartialTrimPending) {
                 if (mapAddr != 0) {
                     ff.munmap(mapAddr, mapSize, MEMORY_TAG);
                     mapAddr = 0;
                     mapSize = 0;
                 }
-                if (trimUnused(ff, fd, allocatedBytes, usedBytes, columnIndex)) {
-                    allocatedBytes = trimmedSize;
+                if (trimUnused(ff, fd, allocatedBytes, usedBytes, isPartialTrimPending, columnIndex)) {
+                    allocatedBytes = Math.min(allocatedBytes, trimmedSize);
+                    isPartialTrimPending = false;
                 }
             }
         }
@@ -536,6 +543,29 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
             mapSize = allocatedBytes;
         }
         return mapAddr;
+    }
+
+    private static boolean trimPartialAllocation(FilesFacade ff, long fd, long targetLength) {
+        final long fileLength;
+        try {
+            fileLength = ff.length(fd);
+        } catch (CairoException e) {
+            LOG.debug().$("could not inspect partial allocation length [fd=").$(fd)
+                    .$(", target=").$(targetLength)
+                    .$(", errno=").$(e.getErrno())
+                    .I$();
+            return false;
+        }
+        if (fileLength > targetLength && !ff.truncate(fd, targetLength)) {
+            final int truncateErrno = ff.errno();
+            LOG.debug().$("could not trim partial allocation [fd=").$(fd)
+                    .$(", from=").$(fileLength)
+                    .$(", to=").$(targetLength)
+                    .$(", errno=").$(truncateErrno)
+                    .I$();
+            return false;
+        }
+        return true;
     }
 
     private void copyFromFile(FrameColumn sourceColumn, long srcOffset, long dstOffset, long size) {
@@ -580,28 +610,57 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
                 }
             }
             final long exactSize = Files.ceilPageSize(size);
-            if (maxPreallocSize > Files.PAGE_SIZE) {
-                final long nextStep = nextPreallocStep(preallocStep, maxPreallocSize);
-                final long targetSize = nextAllocationSize(allocatedBytes, exactSize, nextStep);
-                allocatedBytes = allocateRange(ff, fd, allocatedBytes, exactSize, targetSize);
-                preallocStep = allocatedBytes == targetSize ? nextStep : 0;
-            } else {
-                allocatedBytes = allocateRange(ff, fd, allocatedBytes, exactSize, exactSize);
+            try {
+                if (maxPreallocSize > Files.PAGE_SIZE) {
+                    final long nextStep = nextPreallocStep(preallocStep, maxPreallocSize);
+                    final long targetSize = nextAllocationSize(allocatedBytes, exactSize, nextStep);
+                    final long result = allocateRange(ff, fd, allocatedBytes, exactSize, targetSize);
+                    if (result < 0) {
+                        allocatedBytes = -result;
+                        isPartialTrimPending = true;
+                    } else {
+                        allocatedBytes = result;
+                    }
+                    preallocStep = allocatedBytes == targetSize ? nextStep : 0;
+                } else {
+                    allocatedBytes = allocateRange(ff, fd, allocatedBytes, exactSize, exactSize);
+                }
+            } catch (CairoException e) {
+                isPartialTrimPending = true;
+                throw e;
             }
         }
     }
 
+    /**
+     * Grows {@code fd} from {@code allocatedBytes} to {@code targetSize}, falling back to {@code exactSize}
+     * after reclaiming any partial extension past {@code exactSize}. Returns a negative value
+     * ({@code -exactSize}) when the exact fallback succeeded but reclaiming a partial tail past
+     * {@code exactSize} failed, signalling the caller to retry trimming on eviction or close.
+     */
     static long allocateRange(FilesFacade ff, long fd, long allocatedBytes, long exactSize, long targetSize) {
         // Only the growth: the file already holds allocatedBytes, and allocating from 0 would cost every
         // extent the file has, not just the new ones.
         if (ff.allocate(fd, allocatedBytes, targetSize)) {
             return targetSize;
         }
-        // On a nearly full disk, retry with the exact page-aligned requirement before failing the commit.
-        if (targetSize > exactSize && ff.allocate(fd, allocatedBytes, exactSize)) {
-            return exactSize;
+        int errno = ff.errno();
+        // On a nearly full disk, posix_fallocate() on filesystems such as ext4, glibc's fallback, and
+        // FreeBSD UFS can leave partially allocated extents and advance file size past exactSize.
+        // Reclaim any tail past exactSize before retrying exact-size, and roll back past allocatedBytes
+        // if exact allocation also fails.
+        if (targetSize > exactSize) {
+            final boolean isTrimmed = trimPartialAllocation(ff, fd, exactSize);
+            if (ff.allocate(fd, allocatedBytes, exactSize)) {
+                return isTrimmed ? exactSize : -exactSize;
+            }
+            final int retryErrno = ff.errno();
+            if (retryErrno != 0) {
+                errno = retryErrno;
+            }
         }
-        throw CairoException.critical(ff.errno()).put("No space left [size=").put(exactSize).put(", fd=").put(fd).put(']');
+        trimPartialAllocation(ff, fd, allocatedBytes);
+        throw CairoException.critical(errno).put("No space left [size=").put(exactSize).put(", fd=").put(fd).put(']');
     }
 
     static long nextAllocationSize(long allocatedBytes, long exactSize, long step) {
@@ -677,20 +736,40 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
     }
 
     /**
-     * Shortens a file this open grew to {@code usedBytes}, page rounded, when it was grown past that - and makes no
-     * call at all otherwise: an exact reservation is page aligned at the same length, and a file this open never grew
-     * has {@code allocatedBytes} at most its own length. Never below {@code usedBytes}, which is no shorter than the
-     * length the file had when this open first looked, so nothing written before this open is touched. Best-effort:
-     * Windows refuses while any view of the file is mapped, a reader's included, and the bytes then stay, which only
-     * means the next open writes into them instead of allocating.
+     * Shortens a file this open grew to {@code usedBytes}, page rounded, when {@code allocatedBytes} exceeds that
+     * length or {@code isPartialTrimPending} indicates a prior failed allocation may have left an untrimmed partial
+     * extension (in which case {@code ff.length(fd)} inspects the on-disk size). Makes no syscall otherwise: an exact
+     * reservation is page aligned at the same length, and a file this open never grew has {@code allocatedBytes} at
+     * most its own length. Never shortens below {@code usedBytes}. Best-effort: Windows refuses while any view of the
+     * file is mapped, a reader's included, and the bytes then stay for a later open to reuse or trim.
      */
-    static boolean trimUnused(FilesFacade ff, long fd, long allocatedBytes, long usedBytes, int columnIndex) {
+    static boolean trimUnused(
+            FilesFacade ff,
+            long fd,
+            long allocatedBytes,
+            long usedBytes,
+            boolean isPartialTrimPending,
+            int columnIndex
+    ) {
         final long size = Files.ceilPageSize(usedBytes);
-        if (allocatedBytes > size && !ff.truncate(fd, size)) {
+        long trimFrom = allocatedBytes;
+        if (trimFrom <= size && isPartialTrimPending) {
+            try {
+                trimFrom = ff.length(fd);
+            } catch (CairoException e) {
+                LOG.debug().$("could not inspect unused reservation length [fd=").$(fd)
+                        .$(", columnIndex=").$(columnIndex)
+                        .$(", used=").$(usedBytes)
+                        .$(", errno=").$(e.getErrno())
+                        .I$();
+                return false;
+            }
+        }
+        if (trimFrom > size && !ff.truncate(fd, size)) {
             final int errno = ff.errno();
             LOG.debug().$("could not trim unused reservation [fd=").$(fd)
                     .$(", columnIndex=").$(columnIndex)
-                    .$(", allocated=").$(allocatedBytes)
+                    .$(", allocated=").$(trimFrom)
                     .$(", used=").$(usedBytes)
                     .$(", errno=").$(errno)
                     .I$();

@@ -29,12 +29,15 @@ import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypeDriver;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.frm.file.CompositeFrameCache;
+import io.questdb.cairo.frm.file.ContiguousFileFixFrameColumn;
+import io.questdb.cairo.frm.file.ContiguousFileVarFrameColumn;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.mp.WorkerPool;
@@ -650,6 +653,600 @@ public class CompositePreallocationTest extends AbstractCairoTest {
             Assert.assertFalse("RESUME WAL failed to recover", engine.getTableSequencerAPI().isSuspended(token));
             execute("INSERT INTO ref SELECT dateadd('u', x::int, '2026-01-01T10:20:00'::TIMESTAMP), 900_000 + x, " + ARRAY_20 + " FROM long_sequence(" + failAllRows + ")");
             TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+        });
+    }
+
+    @Test
+    public void testSpeculativePreallocationPartialEnospcReclaimsTailMixedIo() throws Exception {
+        assertPartialEnospcReclaimsTail(true);
+    }
+
+    @Test
+    public void testSpeculativePreallocationPartialEnospcReclaimsTailMmap() throws Exception {
+        Assume.assumeFalse("Windows forbids truncating a mapped file and does not partially extend on ENOSPC", Os.isWindows());
+        assertPartialEnospcReclaimsTail(false);
+    }
+
+    @Test
+    public void testSpeculativePreallocationPartialEnospcDoesNotLeakAcrossCloseAndResume() throws Exception {
+        final PartialEnospcFacade ff = new PartialEnospcFacade();
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, true);
+            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "16M");
+            node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, true);
+            engine.resetFrameFactory();
+
+            execute("CREATE TABLE t (ts TIMESTAMP, v VARCHAR) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE TABLE ref (ts TIMESTAMP, v VARCHAR) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final TableToken token = engine.verifyTableName("t");
+            ff.setPathNeedle(Files.SEPARATOR + token.getDirName() + Files.SEPARATOR + "2026-01-01T10");
+
+            final long pageSize = Files.PAGE_SIZE;
+            final long minStep = Math.max(pageSize, 64 * 1024L);
+            final String val512 = "a".repeat(512);
+            final long rowsPerPage = pageSize / 512L;
+            long totalRows = 0;
+
+            // Commit 1 creates the partition; commit 2 populates the cache at exact page boundaries.
+            insertVarcharBatch("2026-01-01T10:00:00", val512, rowsPerPage);
+            drainWalQueue();
+            totalRows += rowsPerPage;
+            insertVarcharBatch("2026-01-01T10:05:00", val512, rowsPerPage);
+            drainWalQueue();
+            totalRows += rowsPerPage;
+
+            // Grow v.d until its next speculative step exceeds pageSize + 64 KiB while ts.d and v.i stay in 1 page.
+            long step = minStep;
+            int minute = 10;
+            while (step <= pageSize + 64 * 1024L) {
+                final long fillRows = step / 512L;
+                insertVarcharBatch("2026-01-01T10:" + String.format("%02d", minute) + ":00", val512, fillRows);
+                drainWalQueue();
+                totalRows += fillRows;
+                minute += 5;
+                step <<= 1;
+            }
+
+            final long vdBefore = columnFileLength(token, 0, "v.d");
+            final long viBefore = columnFileLength(token, 0, "v.i");
+
+            // Commit under tight free space: v.d needs 1 page exact and leaves 64 KiB for the next commit.
+            final long spareBytes = 64 * 1024L;
+            final long budget = pageSize + spareBytes;
+            insertVarcharBatch("2026-01-01T10:25:00", val512, rowsPerPage);
+            ff.arm(budget);
+            drainWalQueue();
+            totalRows += rowsPerPage;
+
+            Assert.assertFalse("fallback commit should not suspend table", engine.getTableSequencerAPI().isSuspended(token));
+            Assert.assertEquals(1, ff.getEnospcCount());
+            Assert.assertEquals(1, ff.getTruncateCalls());
+            Assert.assertEquals(spareBytes, ff.getFreeBytes());
+
+            // Clean writer close must leave v.d at exact size with zero leaked tail.
+            engine.releaseAllWriters();
+            Assert.assertEquals(vdBefore + pageSize, columnFileLength(token, 0, "v.d"));
+            Assert.assertEquals(spareBytes, ff.getFreeBytes());
+
+            // Subsequent commit pushes v.i past its initial page using the reclaimed 64 KiB.
+            final long viRowsToNextPage = (viBefore / 16L) - totalRows + 1;
+            insertVarcharBatch("2026-01-01T10:30:00", "x", viRowsToNextPage);
+            drainWalQueue();
+            ff.disarm();
+
+            Assert.assertFalse("subsequent commit should succeed with reclaimed space", engine.getTableSequencerAPI().isSuspended(token));
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+        });
+    }
+
+    @Test
+    public void testAllocateRangePartialEnospcRollsBackAndPreservesErrno() throws Exception {
+        final PartialEnospcFacade ff = new PartialEnospcFacade();
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, true);
+            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "16M");
+            node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, true);
+            engine.resetFrameFactory();
+
+            execute("CREATE TABLE t (ts TIMESTAMP, v VARCHAR) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE TABLE ref (ts TIMESTAMP, v VARCHAR) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final TableToken token = engine.verifyTableName("t");
+            ff.setPathNeedle(Files.SEPARATOR + token.getDirName() + Files.SEPARATOR + "2026-01-01T10");
+
+            final long pageSize = Files.PAGE_SIZE;
+            final long minStep = Math.max(pageSize, 64 * 1024L);
+            final String val512 = "a".repeat(512);
+            final long rowsPerPage = pageSize / 512L;
+
+            // Populate cache at exact page boundaries; on 64 KiB pages warm preallocStep past 2 * pageSize.
+            insertVarcharBatch("2026-01-01T10:00:00", val512, rowsPerPage);
+            drainWalQueue();
+            insertVarcharBatch("2026-01-01T10:02:00", val512, rowsPerPage);
+            drainWalQueue();
+            int minute = 4;
+            long step = minStep;
+            while (step <= 2 * pageSize) {
+                insertVarcharBatch("2026-01-01T10:" + String.format("%02d", minute) + ":00", val512, step / 512L);
+                drainWalQueue();
+                minute += 2;
+                step <<= 1;
+            }
+
+            // Case 1: speculative + exact both fail after partial allocation; rollback restores file size and budget.
+            final long vdBeforeCase1 = columnFileLength(token, 0, "v.d");
+            insertVarcharBatch("2026-01-01T10:12:00", val512, 2 * rowsPerPage);
+            ff.arm(pageSize);
+            drainWalQueue();
+
+            Assert.assertTrue("total ENOSPC must suspend table", engine.getTableSequencerAPI().isSuspended(token));
+            Assert.assertEquals("partial allocation must roll back on total failure", vdBeforeCase1, columnFileLength(token, 0, "v.d"));
+            Assert.assertEquals("reclaimed space must return to budget", pageSize, ff.getFreeBytes());
+            Assert.assertEquals(1, ff.getTruncateCalls());
+
+            ff.disarm();
+            execute("ALTER TABLE t RESUME WAL");
+            drainWalQueue();
+            Assert.assertFalse("RESUME WAL must recover after case 1", engine.getTableSequencerAPI().isSuspended(token));
+
+            // Case 2: speculative + exact both fail with zero free space (no partial extension).
+            minute = 14;
+            if (minStep <= pageSize) {
+                insertVarcharBatch("2026-01-01T10:" + minute + ":00", val512, minStep / 512L);
+                drainWalQueue();
+                minute += 2;
+            }
+            final long vdBeforeCase2 = columnFileLength(token, 0, "v.d");
+            insertVarcharBatch("2026-01-01T10:" + minute + ":00", val512, rowsPerPage);
+            ff.arm(0L);
+            drainWalQueue();
+
+            Assert.assertTrue("zero-space ENOSPC must suspend table", engine.getTableSequencerAPI().isSuspended(token));
+            Assert.assertEquals(vdBeforeCase2, columnFileLength(token, 0, "v.d"));
+            Assert.assertEquals(2, ff.getEnospcCount());
+            Assert.assertEquals("no truncate needed when file was not extended", 0, ff.getTruncateCalls());
+
+            ff.disarm();
+            execute("ALTER TABLE t RESUME WAL");
+            drainWalQueue();
+            Assert.assertFalse("RESUME WAL must recover after case 2", engine.getTableSequencerAPI().isSuspended(token));
+
+            // Case 3: speculative partial ENOSPC where truncate() fails initially on both data (v.d) and aux (a.i);
+            // exact retry succeeds, and pending partial trim reclaims the tail on close once truncate recovers.
+            step = minStep;
+            minute = 20;
+            while (step <= 2 * pageSize) {
+                insertVarcharBatch("2026-01-01T10:" + String.format("%02d", minute) + ":00", val512, step / 512L);
+                drainWalQueue();
+                minute += 5;
+                step <<= 1;
+            }
+            final long vdBeforeCase3 = columnFileLength(token, 0, "v.d");
+            insertVarcharBatch("2026-01-01T10:" + String.format("%02d", minute) + ":00", val512, rowsPerPage);
+            ff.setFailTruncate(true);
+            ff.arm(2 * pageSize);
+            drainWalQueue();
+            Assert.assertFalse("refused partial trim must still allow exact fallback", engine.getTableSequencerAPI().isSuspended(token));
+            Assert.assertEquals(1, ff.getTruncateCalls());
+            // While truncate failed in allocateRange(), the untrimmed partial tail remains on disk until trim recovers.
+            Assert.assertEquals(vdBeforeCase3 + 2 * pageSize, columnFileLength(token, 0, "v.d"));
+            // Once truncate recovers, clean writer close trims the pending partial tail down to exact size.
+            ff.setFailTruncate(false);
+            engine.releaseAllWriters();
+            ff.disarm();
+            Assert.assertEquals(vdBeforeCase3 + pageSize, columnFileLength(token, 0, "v.d"));
+            Assert.assertEquals(pageSize, ff.getFreeBytes());
+
+            // Second refused partial trim on v.d followed by partition rollover while truncate still fails:
+            // exercises trimUnused() refusal inside trimUnusedReservation() on dataFd, then reopen-driven reclaim.
+            ff.setFileSuffix(Files.SEPARATOR + "v.d");
+            insertVarcharBatch("2026-01-01T10:36:00", val512, rowsPerPage);
+            drainWalQueue();
+            step = minStep;
+            minute = 38;
+            while (step <= 3 * pageSize) {
+                insertVarcharBatch("2026-01-01T10:" + String.format("%02d", minute) + ":00", val512, step / 512L);
+                drainWalQueue();
+                minute += 2;
+                step <<= 1;
+            }
+            final long vdBeforeCase3Roll = columnFileLength(token, 0, "v.d");
+            insertVarcharBatch("2026-01-01T10:50:00", val512, rowsPerPage);
+            ff.setFailTruncate(true);
+            ff.arm(3 * pageSize);
+            drainWalQueue();
+            Assert.assertFalse("second refused v.d partial trim must allow exact fallback", engine.getTableSequencerAPI().isSuspended(token));
+            Assert.assertEquals(vdBeforeCase3Roll + 3 * pageSize, columnFileLength(token, 0, "v.d"));
+            insertVarcharBatch("2026-01-01T11:00:00", val512, rowsPerPage);
+            drainWalQueue();
+            Assert.assertEquals(vdBeforeCase3Roll + 3 * pageSize, columnFileLength(token, 0, "v.d"));
+            ff.setFailTruncate(false);
+            ff.disarm();
+            ff.setFileSuffix(null);
+            // Reopening hour 10 with a non-inlined VARCHAR write touches v.d, derives used bytes from committed rows,
+            // and reclaims the remaining partial tail page on writer close.
+            insertVarcharBatch("2026-01-01T10:55:00", "a".repeat(20), 1);
+            drainWalQueue();
+            engine.releaseAllWriters();
+            Assert.assertEquals(vdBeforeCase3Roll + 2 * pageSize, columnFileLength(token, 0, "v.d"));
+
+            // Also cover var aux (a.i) refused partial trim (direct close trim and rollover refusal) + total aux ENOSPC rollback.
+            execute("CREATE TABLE t_aux (ts TIMESTAMP, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE TABLE ref_aux (ts TIMESTAMP, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final TableToken auxToken = engine.verifyTableName("t_aux");
+            ff.setPathNeedle(Files.SEPARATOR + auxToken.getDirName() + Files.SEPARATOR + "2026-01-01T10");
+            ff.setFileSuffix(Files.SEPARATOR + "a.i");
+            final long auxRowsPerPage = pageSize / 16L;
+            insertNullArrayBatch("t_aux", "ref_aux", "2026-01-01T10:00:00", auxRowsPerPage);
+            drainWalQueue();
+            insertNullArrayBatch("t_aux", "ref_aux", "2026-01-01T10:02:00", auxRowsPerPage);
+            drainWalQueue();
+            long auxStep = minStep;
+            int auxMinute = 4;
+            while (auxStep <= 2 * pageSize) {
+                insertNullArrayBatch("t_aux", "ref_aux", "2026-01-01T10:" + String.format("%02d", auxMinute) + ":00", auxStep / 16L);
+                drainWalQueue();
+                auxMinute += 2;
+                auxStep <<= 1;
+            }
+            // Refused partial trim on a.i: exact fallback succeeds, then writer close trims a.i once truncate recovers.
+            final long aiBeforeRefuse1 = columnFileLength(auxToken, 0, "a.i");
+            insertNullArrayBatch("t_aux", "ref_aux", "2026-01-01T10:20:00", auxRowsPerPage);
+            ff.setFailTruncate(true);
+            ff.arm(2 * pageSize);
+            drainWalQueue();
+            Assert.assertFalse("refused aux partial trim must allow exact fallback", engine.getTableSequencerAPI().isSuspended(auxToken));
+            Assert.assertEquals(aiBeforeRefuse1 + 2 * pageSize, columnFileLength(auxToken, 0, "a.i"));
+            ff.setFailTruncate(false);
+            engine.releaseAllWriters();
+            ff.disarm();
+            Assert.assertEquals(aiBeforeRefuse1 + pageSize, columnFileLength(auxToken, 0, "a.i"));
+            Assert.assertEquals(pageSize, ff.getFreeBytes());
+
+            // Second refused partial trim on a.i followed by partition rollover while truncate still fails.
+            insertNullArrayBatch("t_aux", "ref_aux", "2026-01-01T10:21:00", auxRowsPerPage);
+            drainWalQueue();
+            auxStep = minStep;
+            auxMinute = 22;
+            while (auxStep <= 2 * pageSize) {
+                insertNullArrayBatch("t_aux", "ref_aux", "2026-01-01T10:" + String.format("%02d", auxMinute) + ":00", auxStep / 16L);
+                drainWalQueue();
+                auxMinute += 2;
+                auxStep <<= 1;
+            }
+            final long aiBeforeRefuse2 = columnFileLength(auxToken, 0, "a.i");
+            insertNullArrayBatch("t_aux", "ref_aux", "2026-01-01T10:40:00", auxRowsPerPage);
+            ff.setFailTruncate(true);
+            ff.arm(2 * pageSize);
+            drainWalQueue();
+            Assert.assertFalse("second refused aux partial trim must allow exact fallback", engine.getTableSequencerAPI().isSuspended(auxToken));
+            Assert.assertEquals(aiBeforeRefuse2 + 2 * pageSize, columnFileLength(auxToken, 0, "a.i"));
+            insertNullArrayBatch("t_aux", "ref_aux", "2026-01-01T11:00:00", auxRowsPerPage);
+            drainWalQueue();
+            Assert.assertEquals(aiBeforeRefuse2 + 2 * pageSize, columnFileLength(auxToken, 0, "a.i"));
+            ff.setFailTruncate(false);
+            engine.releaseAllWriters();
+            ff.disarm();
+
+            // Total aux ENOSPC failure on hour 11 rolls back partial a.i extension.
+            ff.setPathNeedle(Files.SEPARATOR + auxToken.getDirName() + Files.SEPARATOR + "2026-01-01T11");
+            ff.setFileSuffix(Files.SEPARATOR + "a.i");
+            long hour11Rows = auxRowsPerPage;
+            insertNullArrayBatch("t_aux", "ref_aux", "2026-01-01T11:05:00", auxRowsPerPage);
+            drainWalQueue();
+            hour11Rows += auxRowsPerPage;
+            // Warm auxPreallocStep past 2 * pageSize so the failing commit hits speculative + exact ENOSPC on all page sizes.
+            auxStep = minStep;
+            auxMinute = 10;
+            while (auxStep <= 2 * pageSize) {
+                final long fillRows = auxStep / 16L;
+                insertNullArrayBatch("t_aux", "ref_aux", "2026-01-01T11:" + String.format("%02d", auxMinute) + ":00", fillRows);
+                drainWalQueue();
+                hour11Rows += fillRows;
+                auxMinute += 2;
+                auxStep <<= 1;
+            }
+            final long aiBeforeFail = columnFileLength(auxToken, 1, "a.i");
+            Assert.assertEquals(hour11Rows * 16L, aiBeforeFail);
+            insertNullArrayBatch("t_aux", "ref_aux", "2026-01-01T11:30:00", 2 * auxRowsPerPage);
+            ff.arm(pageSize);
+            drainWalQueue();
+            Assert.assertTrue("total aux ENOSPC must suspend table", engine.getTableSequencerAPI().isSuspended(auxToken));
+            Assert.assertEquals("partial aux allocation must roll back", aiBeforeFail, columnFileLength(auxToken, 1, "a.i"));
+            Assert.assertEquals(pageSize, ff.getFreeBytes());
+            Assert.assertEquals(2, ff.getEnospcCount());
+            Assert.assertEquals(1, ff.getTruncateCalls());
+            ff.disarm();
+            execute("ALTER TABLE t_aux RESUME WAL");
+            drainWalQueue();
+            Assert.assertFalse("RESUME WAL must recover aux table", engine.getTableSequencerAPI().isSuspended(auxToken));
+
+            // Case 4: exact-only allocation (targetSize == exactSize) rolls back partial allocation on ENOSPC.
+            engine.releaseAllWriters();
+            ff.setFileSuffix(null);
+            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, String.valueOf(pageSize));
+            execute("CREATE TABLE t_exact (ts TIMESTAMP, v VARCHAR) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE TABLE ref_exact (ts TIMESTAMP, v VARCHAR) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final TableToken exactToken = engine.verifyTableName("t_exact");
+            ff.setPathNeedle(Files.SEPARATOR + exactToken.getDirName() + Files.SEPARATOR + "2026-01-01T10");
+
+            insertVarcharBatch("t_exact", "ref_exact", "2026-01-01T10:00:00", val512, rowsPerPage);
+            drainWalQueue();
+            // Second commit populates the cache and page-aligns ts.d, v.i, and v.d.
+            insertVarcharBatch("t_exact", "ref_exact", "2026-01-01T10:02:00", val512, rowsPerPage);
+            drainWalQueue();
+
+            final long exactBefore = columnFileLength(exactToken, 0, "v.d");
+            insertVarcharBatch("t_exact", "ref_exact", "2026-01-01T10:05:00", val512, 2 * rowsPerPage);
+            ff.arm(pageSize);
+            drainWalQueue();
+
+            Assert.assertTrue("exact-only ENOSPC must suspend table", engine.getTableSequencerAPI().isSuspended(exactToken));
+            Assert.assertEquals("exact-only partial allocation must roll back", exactBefore, columnFileLength(exactToken, 0, "v.d"));
+            Assert.assertEquals(pageSize, ff.getFreeBytes());
+            Assert.assertEquals(1, ff.getEnospcCount());
+            Assert.assertEquals(1, ff.getTruncateCalls());
+
+            ff.disarm();
+            execute("ALTER TABLE t_exact RESUME WAL");
+            drainWalQueue();
+            Assert.assertFalse("RESUME WAL must recover exact-only table", engine.getTableSequencerAPI().isSuspended(exactToken));
+
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref_aux", "t_aux", LOG);
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref_exact", "t_exact", LOG);
+
+            // Case 5: direct public ContiguousFileFixFrameColumn / ContiguousFileVarFrameColumn checks for errno preservation,
+            // successful vs refused partial trim, fstat/length failure handling, and close-time pending-trim cleanup.
+            try (Path colDir = new Path(); ContiguousFileFixFrameColumn col = new ContiguousFileFixFrameColumn(configuration)) {
+                colDir.of(configuration.getDbRoot()).concat("errno_probe");
+                ff.mkdirs(colDir.slash(), configuration.getMkDirMode());
+                colDir.trimTo(colDir.size() - 1);
+                ff.setPathNeedle(Files.SEPARATOR + "errno_probe" + Files.SEPARATOR);
+                col.ofRW(colDir, "c", -1, ColumnType.LONG, 0, 0);
+                Assert.assertFalse(col.hasUnusedReservation());
+                final long rowsFor1Page = pageSize / Long.BYTES;
+                col.setMaxPreallocSize(0);
+                col.reserve(0, rowsFor1Page, 0, false);
+                Assert.assertTrue(col.hasUnusedReservation());
+                col.setMaxPreallocSize(Math.max(16L * 1024 * 1024, 8 * minStep));
+                long curRows = warmFixColumnPrealloc(col, rowsFor1Page, pageSize, minStep);
+                final long baselineLen = Files.length(col.getPrimaryFd());
+                Assert.assertEquals(curRows * Long.BYTES, baselineLen);
+                Assert.assertFalse(col.hasUnusedReservation());
+                final long targetRows = curRows + (2 * pageSize) / Long.BYTES;
+
+                // 5a: speculative ENOSPC + retry errno 0 with truncate clobbering errno=13 must still preserve initial ENOSPC.
+                ff.setRetryErrnoOverride(0);
+                ff.setTruncateErrnoOverride(13);
+                ff.arm(pageSize);
+                try {
+                    col.reserve(curRows, targetRows, 0, false);
+                    Assert.fail("expected CairoException on ENOSPC");
+                } catch (CairoException e) {
+                    Assert.assertEquals(PartialEnospcFacade.ERRNO_ENOSPC, e.getErrno());
+                }
+                Assert.assertEquals(baselineLen, Files.length(col.getPrimaryFd()));
+                Assert.assertEquals(pageSize, ff.getFreeBytes());
+                // After rollback succeeded, pending trim sees fileLength == baselineLen and clears without truncating.
+                Assert.assertTrue(col.hasUnusedReservation());
+                col.trimUnusedReservation();
+                Assert.assertFalse(col.hasUnusedReservation());
+                Assert.assertEquals(1, ff.getTruncateCalls());
+
+                // 5b: speculative ENOSPC + non-zero retry errno (EIO=5) with truncate clobbering errno=13 must surface retry errno 5.
+                ff.setRetryErrnoOverride(5);
+                ff.arm(pageSize);
+                try {
+                    col.reserve(curRows, targetRows, 0, false);
+                    Assert.fail("expected CairoException on retry failure");
+                } catch (CairoException e) {
+                    Assert.assertEquals(5, e.getErrno());
+                }
+                Assert.assertEquals(baselineLen, Files.length(col.getPrimaryFd()));
+                Assert.assertEquals(pageSize, ff.getFreeBytes());
+                ff.setRetryErrnoOverride(-1);
+
+                // 5c: exact-only ENOSPC with truncate clobbering errno=13 must preserve original ENOSPC errno.
+                col.setMaxPreallocSize(0);
+                ff.arm(pageSize);
+                try {
+                    col.reserve(curRows, targetRows, 0, false);
+                    Assert.fail("expected CairoException on exact-only ENOSPC");
+                } catch (CairoException e) {
+                    Assert.assertEquals(PartialEnospcFacade.ERRNO_ENOSPC, e.getErrno());
+                }
+                Assert.assertEquals(baselineLen, Files.length(col.getPrimaryFd()));
+                Assert.assertEquals(pageSize, ff.getFreeBytes());
+                ff.setTruncateErrnoOverride(-1);
+
+                // 5d: ff.length(fd) throwing CairoException inside trimPartialAllocation must not abort exact retry or mask ENOSPC.
+                col.setMaxPreallocSize(Math.max(16L * 1024 * 1024, 8 * minStep));
+                ff.setFailLength(true);
+                ff.arm(pageSize);
+                try {
+                    col.reserve(curRows, targetRows, 0, false);
+                    Assert.fail("expected CairoException on ENOSPC despite failing length()");
+                } catch (CairoException e) {
+                    Assert.assertEquals(PartialEnospcFacade.ERRNO_ENOSPC, e.getErrno());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "No space left");
+                }
+                // trimUnusedReservation() handles throwing ff.length(fd) gracefully and retains pending trim.
+                Assert.assertTrue(col.hasUnusedReservation());
+                col.trimUnusedReservation();
+                Assert.assertTrue(col.hasUnusedReservation());
+                ff.setFailLength(false);
+                // Once length() recovers, trimUnusedReservation() rolls back the partial page left above baselineLen.
+                col.trimUnusedReservation();
+                Assert.assertEquals(baselineLen, Files.length(col.getPrimaryFd()));
+                Assert.assertEquals(pageSize, ff.getFreeBytes());
+                Assert.assertFalse(col.hasUnusedReservation());
+
+                // Speculative partial ENOSPC where ff.length(fd) throws during trimPartialAllocation(exactSize),
+                // while exact retry succeeds: allocateRange() must return -exactSize so isPartialTrimPending triggers deferred trim.
+                final long rowsAfter5d = curRows + rowsFor1Page;
+                ff.setFailLength(true);
+                ff.arm(2 * pageSize);
+                col.reserve(curRows, rowsAfter5d, 0, false);
+                col.appendNulls(curRows, rowsFor1Page, CommitMode.NOSYNC);
+                Assert.assertEquals(baselineLen + 2 * pageSize, Files.length(col.getPrimaryFd()));
+                Assert.assertTrue(col.hasUnusedReservation());
+                col.trimUnusedReservation();
+                Assert.assertTrue(col.hasUnusedReservation());
+                ff.setFailLength(false);
+                col.trimUnusedReservation();
+                Assert.assertEquals(baselineLen + pageSize, Files.length(col.getPrimaryFd()));
+                Assert.assertEquals(pageSize, ff.getFreeBytes());
+                Assert.assertFalse(col.hasUnusedReservation());
+                curRows = rowsAfter5d;
+                ff.disarm();
+
+                // Speculative partial ENOSPC where trimPartialAllocation(exactSize) succeeds:
+                // allocateRange() returns +exactSize so isPartialTrimPending stays false.
+                curRows = warmFixColumnPrealloc(col, curRows, pageSize, minStep);
+                final long baselineBeforeCleanFallback = Files.length(col.getPrimaryFd());
+                ff.arm(2 * pageSize);
+                col.reserve(curRows, curRows + rowsFor1Page, 0, false);
+                col.appendNulls(curRows, rowsFor1Page, CommitMode.NOSYNC);
+                Assert.assertEquals(baselineBeforeCleanFallback + pageSize, Files.length(col.getPrimaryFd()));
+                Assert.assertEquals(pageSize, ff.getFreeBytes());
+                Assert.assertEquals(1, ff.getTruncateCalls());
+                Assert.assertFalse("successful partial trim must not leave pending trim", col.hasUnusedReservation());
+                curRows += rowsFor1Page;
+                ff.disarm();
+
+                // 5e: speculative partial ENOSPC with refused truncate sets pending trim, which succeeds on trimUnusedReservation().
+                curRows = warmFixColumnPrealloc(col, curRows, pageSize, minStep);
+                final long baselineBefore5e = Files.length(col.getPrimaryFd());
+                Assert.assertEquals(curRows * Long.BYTES, baselineBefore5e);
+                final long rowsAfter5e = curRows + rowsFor1Page;
+                ff.setFailTruncate(true);
+                ff.arm(2 * pageSize);
+                col.reserve(curRows, rowsAfter5e, 0, false);
+                col.appendNulls(curRows, rowsFor1Page, CommitMode.NOSYNC);
+                Assert.assertEquals(baselineBefore5e + 2 * pageSize, Files.length(col.getPrimaryFd()));
+                Assert.assertTrue(col.hasUnusedReservation());
+                col.trimUnusedReservation();
+                Assert.assertTrue(col.hasUnusedReservation());
+                ff.setFailTruncate(false);
+                col.trimUnusedReservation();
+                Assert.assertEquals(baselineBefore5e + pageSize, Files.length(col.getPrimaryFd()));
+                Assert.assertEquals(pageSize, ff.getFreeBytes());
+                Assert.assertFalse(col.hasUnusedReservation());
+                // setTrimOnClose(true) + close() handles clean state (no pending trim) and closed fd check.
+                col.setTrimOnClose(true);
+                col.close();
+                Assert.assertFalse(col.hasUnusedReservation());
+                ff.disarm();
+
+                // setTrimOnClose(true) + close() also trims a pending partial tail when allocatedBytes == usedBytes.
+                col.ofRW(colDir, "c", -1, ColumnType.LONG, 0, 0);
+                col.setMaxPreallocSize(0);
+                ff.setFailTruncate(true);
+                ff.arm(pageSize);
+                try {
+                    col.reserve(rowsAfter5e, rowsAfter5e + 2 * rowsFor1Page, 0, false);
+                    Assert.fail("expected CairoException on ENOSPC before close");
+                } catch (CairoException e) {
+                    Assert.assertEquals(PartialEnospcFacade.ERRNO_ENOSPC, e.getErrno());
+                }
+                Assert.assertEquals(baselineBefore5e + 2 * pageSize, Files.length(col.getPrimaryFd()));
+                ff.setFailTruncate(false);
+                col.setTrimOnClose(true);
+                col.close();
+                final int colDirLen = colDir.size();
+                Assert.assertEquals(baselineBefore5e + pageSize, Files.length(colDir.concat("c.d").$()));
+                colDir.trimTo(colDirLen);
+                Assert.assertEquals(pageSize, ff.getFreeBytes());
+                ff.disarm();
+
+                // Read-only column never reports unused reservation.
+                col.ofRO(colDir, "c", -1, ColumnType.LONG, 0, 0, false);
+                Assert.assertFalse(col.hasUnusedReservation());
+                col.close();
+
+                // 5f: direct ContiguousFileVarFrameColumn reservation, pending partial trim on close, and RO/closed guards.
+                try (ContiguousFileVarFrameColumn varCol = new ContiguousFileVarFrameColumn(configuration)) {
+                    varCol.ofRW(colDir, "vc", -1, ColumnType.VARCHAR, 0, 1);
+                    Assert.assertFalse(varCol.hasUnusedReservation());
+                    varCol.setMaxPreallocSize(0);
+                    varCol.reserve(0, auxRowsPerPage, 0, false);
+                    Assert.assertTrue(varCol.hasUnusedReservation());
+                    varCol.trimUnusedReservation();
+                    Assert.assertFalse(varCol.hasUnusedReservation());
+                    varCol.reserve(0, auxRowsPerPage, 0, false);
+                    varCol.appendNulls(0, auxRowsPerPage, CommitMode.NOSYNC);
+                    Assert.assertFalse(varCol.hasUnusedReservation());
+                    varCol.reserve(0, auxRowsPerPage, pageSize, false);
+                    Assert.assertTrue(varCol.hasUnusedReservation());
+                    varCol.trimUnusedReservation();
+                    Assert.assertFalse(varCol.hasUnusedReservation());
+                    varCol.trimUnusedReservation();
+                    // Failed aux and data allocations set isAuxPartialTrimPending / isDataPartialTrimPending
+                    // even when allocated == used, surfacing through hasUnusedReservation() and trimUnusedReservation().
+                    ff.setFailTruncate(true);
+                    ff.arm(pageSize);
+                    try {
+                        varCol.reserve(0, 3 * auxRowsPerPage, 0, false);
+                        Assert.fail("expected CairoException on aux ENOSPC");
+                    } catch (CairoException e) {
+                        Assert.assertEquals(PartialEnospcFacade.ERRNO_ENOSPC, e.getErrno());
+                    }
+                    Assert.assertTrue(varCol.hasUnusedReservation());
+                    ff.setFailTruncate(false);
+                    varCol.trimUnusedReservation();
+                    Assert.assertFalse(varCol.hasUnusedReservation());
+                    Assert.assertEquals(pageSize, ff.getFreeBytes());
+
+                    ff.setFailTruncate(true);
+                    ff.arm(pageSize);
+                    try {
+                        varCol.reserve(0, auxRowsPerPage, 2 * pageSize, false);
+                        Assert.fail("expected CairoException on data ENOSPC");
+                    } catch (CairoException e) {
+                        Assert.assertEquals(PartialEnospcFacade.ERRNO_ENOSPC, e.getErrno());
+                    }
+                    Assert.assertTrue(varCol.hasUnusedReservation());
+                    ff.setFailTruncate(false);
+                    varCol.trimUnusedReservation();
+                    Assert.assertFalse(varCol.hasUnusedReservation());
+                    Assert.assertEquals(pageSize, ff.getFreeBytes());
+
+                    // Leave pending partial tails on BOTH vc.i (allocatedAux == usedAux == pageSize) and
+                    // vc.d (allocatedData == usedData == 0), then rely on setTrimOnClose(true) + close() to reclaim both.
+                    ff.setFailTruncate(true);
+                    ff.arm(pageSize);
+                    try {
+                        varCol.reserve(0, 3 * auxRowsPerPage, 0, false);
+                        Assert.fail("expected CairoException on aux ENOSPC before close");
+                    } catch (CairoException e) {
+                        Assert.assertEquals(PartialEnospcFacade.ERRNO_ENOSPC, e.getErrno());
+                    }
+                    ff.arm(pageSize);
+                    try {
+                        varCol.reserve(0, auxRowsPerPage, 2 * pageSize, false);
+                        Assert.fail("expected CairoException on data ENOSPC before close");
+                    } catch (CairoException e) {
+                        Assert.assertEquals(PartialEnospcFacade.ERRNO_ENOSPC, e.getErrno());
+                    }
+                    Assert.assertEquals(2 * pageSize, Files.length(colDir.concat("vc.i").$()));
+                    colDir.trimTo(colDirLen);
+                    Assert.assertEquals(pageSize, Files.length(colDir.concat("vc.d").$()));
+                    colDir.trimTo(colDirLen);
+                    ff.setFailTruncate(false);
+                    varCol.setTrimOnClose(true);
+                    varCol.close();
+                    Assert.assertFalse(varCol.hasUnusedReservation());
+                    Assert.assertEquals(pageSize, Files.length(colDir.concat("vc.i").$()));
+                    colDir.trimTo(colDirLen);
+                    Assert.assertEquals(0, Files.length(colDir.concat("vc.d").$()));
+                    colDir.trimTo(colDirLen);
+                    ff.disarm();
+
+                    varCol.ofRO(colDir, "vc", -1, ColumnType.VARCHAR, 0, 1, false);
+                    Assert.assertFalse(varCol.hasUnusedReservation());
+                    varCol.close();
+                }
+            }
         });
     }
 
@@ -1348,16 +1945,23 @@ public class CompositePreallocationTest extends AbstractCairoTest {
                     """);
             final TableToken token = engine.verifyTableName("t");
 
-            // Grow hour 10 into geometric preallocation across fixed and var-size columns.
+            // Grow hour 10 into geometric preallocation across fixed and var-size columns (4 KiB, 16 KiB, and 64 KiB pages).
+            final long batchRows = Math.max(40L, Files.PAGE_SIZE / (Long.BYTES * 10L));
+            int commits = 0;
             long rows = 0;
-            for (int i = 0; i < 45; i++) {
-                final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:" + String.format("%02d", i)
-                        + ":00'::TIMESTAMP), " + (i * 1000L) + " + x, " + ARRAY_20
-                        + ", ('varchar-payload-long-' || x)::VARCHAR, 'string-payload-' || x FROM long_sequence(40)";
+            while (commits < 45 || (commits < 120 && (
+                    columnFileLength(token, 0, "a.d") <= Files.ceilPageSize(rows * ARRAY_20_BYTES)
+                            || columnFileLength(token, 0, "ts.d") <= Files.ceilPageSize(rows * Long.BYTES)))) {
+                final long commitRows = commits == 0 ? 40L : batchRows;
+                final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:"
+                        + String.format("%02d:%02d", commits / 2, (commits % 2) * 30)
+                        + "'::TIMESTAMP), " + (commits * 10_000L) + " + x, " + ARRAY_20
+                        + ", ('varchar-payload-long-' || x)::VARCHAR, 'string-payload-' || x FROM long_sequence(" + commitRows + ")";
                 execute("INSERT INTO t " + sql);
                 execute("INSERT INTO ref " + sql);
                 drainWalQueue();
-                rows += 40;
+                commits++;
+                rows += commitRows;
             }
             Assert.assertTrue("expected preallocated slack on a.d",
                     columnFileLength(token, 0, "a.d") > Files.ceilPageSize(rows * ARRAY_20_BYTES));
@@ -1708,6 +2312,73 @@ public class CompositePreallocationTest extends AbstractCairoTest {
         });
     }
 
+    private void assertPartialEnospcReclaimsTail(boolean isMixedIo) throws Exception {
+        final PartialEnospcFacade ff = new PartialEnospcFacade();
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, true);
+            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "16M");
+            node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, isMixedIo);
+            engine.resetFrameFactory();
+
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE TABLE ref (ts TIMESTAMP, v LONG, a DOUBLE[]) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final TableToken token = engine.verifyTableName("t");
+            ff.setPathNeedle(Files.SEPARATOR + token.getDirName() + Files.SEPARATOR + "2026-01-01T10");
+
+            final long pageSize = Files.PAGE_SIZE;
+            final long minStep = Math.max(pageSize, 64 * 1024L);
+            final long rowsPerFixedPage = pageSize / Long.BYTES;
+
+            // Commit 1 creates the partition; commit 2 populates the cache at exact page boundaries across all 4 files.
+            final String batch1 = "SELECT dateadd('u', x::INT, '2026-01-01T10:00:00'::TIMESTAMP), x, ARRAY[1.0] FROM long_sequence(" + (rowsPerFixedPage - 1) + ")";
+            execute("INSERT INTO t " + batch1);
+            execute("INSERT INTO ref " + batch1);
+            drainWalQueue();
+            final String batch2 = "VALUES ('2026-01-01T10:05:00'::TIMESTAMP, 999_999, ARRAY[1.0])";
+            execute("INSERT INTO t " + batch2);
+            execute("INSERT INTO ref " + batch2);
+            drainWalQueue();
+
+            // On 16 KiB and 64 KiB page systems, advance preallocStep until the next speculative step exceeds 5 * pageSize.
+            long step = minStep;
+            int minute = 10;
+            while (step <= 5 * pageSize) {
+                final long fillRows = step / Long.BYTES;
+                final String fill = "SELECT dateadd('u', x::INT, '2026-01-01T10:" + String.format("%02d", minute)
+                        + ":00'::TIMESTAMP), " + (minute * 100_000L) + " + x, ARRAY[1.0] FROM long_sequence(" + fillRows + ")";
+                execute("INSERT INTO t " + fill);
+                execute("INSERT INTO ref " + fill);
+                drainWalQueue();
+                minute += 5;
+                step <<= 1;
+            }
+
+            final long tsBefore = columnFileLength(token, 0, "ts.d");
+            final long vBefore = columnFileLength(token, 0, "v.d");
+            final long aiBefore = columnFileLength(token, 0, "a.i");
+            final long adBefore = columnFileLength(token, 0, "a.d");
+
+            // 1-row commit crosses all 4 file boundaries (exact need = 4 * pageSize, budget = 5 * pageSize < nextStep).
+            final long budget = 5 * pageSize;
+            final String trigger = "VALUES ('2026-01-01T10:50:00'::TIMESTAMP, 1_000_000, ARRAY[1.0])";
+            execute("INSERT INTO t " + trigger);
+            execute("INSERT INTO ref " + trigger);
+            ff.arm(budget);
+            drainWalQueue();
+            ff.disarm();
+
+            Assert.assertFalse("mixedIo=" + isMixedIo + " commit should not suspend table", engine.getTableSequencerAPI().isSuspended(token));
+            Assert.assertEquals(4, ff.getEnospcCount());
+            Assert.assertEquals(4, ff.getTruncateCalls());
+            Assert.assertEquals(pageSize, ff.getFreeBytes());
+            Assert.assertEquals(tsBefore + pageSize, columnFileLength(token, 0, "ts.d"));
+            Assert.assertEquals(vBefore + pageSize, columnFileLength(token, 0, "v.d"));
+            Assert.assertEquals(aiBefore + pageSize, columnFileLength(token, 0, "a.i"));
+            Assert.assertEquals(adBefore + pageSize, columnFileLength(token, 0, "a.d"));
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+        });
+    }
+
     private void assertPartitionHasNoExcessSlack(TableToken token, int partitionIndex) {
         final FilesFacade ff = configuration.getFilesFacade();
         try (TableReader reader = engine.getReader(token); Path path = new Path()) {
@@ -1808,11 +2479,27 @@ public class CompositePreallocationTest extends AbstractCairoTest {
         execute("INSERT INTO ref " + select);
     }
 
+    private void insertNullArrayBatch(String table, String refTable, String baseTs, long rows) throws Exception {
+        final String select = "SELECT dateadd('u', x::INT, '" + baseTs + "'::TIMESTAMP), NULL::DOUBLE[] FROM long_sequence(" + rows + ")";
+        execute("INSERT INTO " + table + " " + select);
+        execute("INSERT INTO " + refTable + " " + select);
+    }
+
     private void insertSmallArrayBatch(String baseTs, long seqOffset, long rows) throws Exception {
         final String select = "SELECT dateadd('u', x::int, '" + baseTs + "'::TIMESTAMP), "
                 + seqOffset + " + x, ARRAY[1.0,2.0,3.0,4.0] FROM long_sequence(" + rows + ")";
         execute("INSERT INTO t " + select);
         execute("INSERT INTO ref " + select);
+    }
+
+    private void insertVarcharBatch(String baseTs, String value, long rows) throws Exception {
+        insertVarcharBatch("t", "ref", baseTs, value, rows);
+    }
+
+    private void insertVarcharBatch(String table, String refTable, String baseTs, String value, long rows) throws Exception {
+        final String select = "SELECT dateadd('u', x::INT, '" + baseTs + "'::TIMESTAMP), '" + value + "' FROM long_sequence(" + rows + ")";
+        execute("INSERT INTO " + table + " " + select);
+        execute("INSERT INTO " + refTable + " " + select);
     }
 
     private String nonDedupSelect(int batch) {
@@ -1824,6 +2511,182 @@ public class CompositePreallocationTest extends AbstractCairoTest {
                 + "CASE WHEN x % 4 = 0 THEN NULL WHEN x % 4 = 1 THEN ''::VARCHAR ELSE ('varchar-payload-' || x)::VARCHAR END, "
                 + "CASE WHEN x % 10 = 0 THEN NULL ELSE " + ARRAY_20 + " END, "
                 + "'sym' || (x % 7), x::DOUBLE FROM long_sequence(40)";
+    }
+
+    private long warmFixColumnPrealloc(ContiguousFileFixFrameColumn col, long curRows, long pageSize, long minStep) {
+        final long rowsFor1Page = pageSize / Long.BYTES;
+        long curStep = minStep;
+        while (curStep <= 2 * pageSize) {
+            curRows += curStep / Long.BYTES;
+            col.reserve(0, curRows, 0, false);
+            curStep <<= 1;
+        }
+        // Reserve one extra page, advance usedBytes via appendNulls, then trimUnusedReservation() so
+        // mapAddr is unmapped (Windows forbids truncating a mapped file) while preallocStep stays warm.
+        col.reserve(0, curRows + rowsFor1Page, 0, false);
+        col.appendNulls(0, curRows, CommitMode.NOSYNC);
+        col.trimUnusedReservation();
+        return curRows;
+    }
+
+    private static class PartialEnospcFacade extends TestFilesFacadeImpl {
+        static final int ERRNO_ENOSPC = Os.isWindows() ? 112 : 28;
+        private final AtomicInteger enospcCount = new AtomicInteger();
+        private final AtomicReference<String> fileSuffix = new AtomicReference<>();
+        private final ThreadLocal<Integer> forcedErrno = new ThreadLocal<>();
+        private final AtomicLong freeBytes = new AtomicLong(Long.MAX_VALUE);
+        private final AtomicBoolean isArmed = new AtomicBoolean();
+        private final AtomicBoolean isFailLength = new AtomicBoolean();
+        private final AtomicBoolean isFailTruncate = new AtomicBoolean();
+        private final AtomicReference<String> pathNeedle = new AtomicReference<>();
+        private final AtomicInteger retryErrnoOverride = new AtomicInteger(-1);
+        private final ConcurrentHashMap<Long, String> trackedFds = new ConcurrentHashMap<>();
+        private final AtomicInteger truncateCalls = new AtomicInteger();
+        private final AtomicInteger truncateErrnoOverride = new AtomicInteger(-1);
+
+        @Override
+        public synchronized boolean allocate(long fd, long allocatedSize, long size) {
+            final String path = trackedFds.get(fd);
+            if (path != null && isArmed.get()) {
+                final long currentLen = Files.length(fd);
+                final long need = size - currentLen;
+                if (need > 0) {
+                    final long avail = freeBytes.get();
+                    if (need > avail) {
+                        final long partial = (avail / Files.PAGE_SIZE) * Files.PAGE_SIZE;
+                        if (partial > 0 && Files.allocate(fd, currentLen, currentLen + partial)) {
+                            freeBytes.addAndGet(-partial);
+                        }
+                        final int count = enospcCount.incrementAndGet();
+                        final int override = retryErrnoOverride.get();
+                        forcedErrno.set(override >= 0 && count > 1 ? override : ERRNO_ENOSPC);
+                        return false;
+                    }
+                    forcedErrno.remove();
+                    if (!Files.allocate(fd, allocatedSize, size)) {
+                        return false;
+                    }
+                    freeBytes.addAndGet(-need);
+                }
+                forcedErrno.remove();
+                return true;
+            }
+            forcedErrno.remove();
+            return Files.allocate(fd, allocatedSize, size);
+        }
+
+        @Override
+        public synchronized boolean allocate(long fd, long size) {
+            return allocate(fd, 0, size);
+        }
+
+        @Override
+        public boolean close(long fd) {
+            trackedFds.remove(fd);
+            return super.close(fd);
+        }
+
+        @Override
+        public int errno() {
+            final Integer e = isArmed.get() ? forcedErrno.get() : null;
+            return e != null ? e : super.errno();
+        }
+
+        @Override
+        public long length(long fd) {
+            if (isArmed.get() && isFailLength.get() && trackedFds.containsKey(fd)) {
+                throw CairoException.critical(5).put("Checking file size failed");
+            }
+            return super.length(fd);
+        }
+
+        @Override
+        public long openRW(LPSZ name, int opts) {
+            final long fd = super.openRW(name, opts);
+            final String needle = pathNeedle.get();
+            if (fd > 0 && needle != null && Utf8s.containsAscii(name, needle)) {
+                final String p = Utf8s.stringFromUtf8Bytes(name);
+                final String suffix = fileSuffix.get();
+                if (suffix != null ? p.endsWith(suffix) : (p.endsWith(".d") || p.endsWith(".i"))) {
+                    trackedFds.put(fd, p);
+                }
+            }
+            return fd;
+        }
+
+        @Override
+        public synchronized boolean truncate(long fd, long size) {
+            final String path = trackedFds.get(fd);
+            if (path != null && isArmed.get()) {
+                truncateCalls.incrementAndGet();
+                if (isFailTruncate.get()) {
+                    forcedErrno.set(5);
+                    return false;
+                }
+                forcedErrno.remove();
+                final long currentLen = Files.length(fd);
+                final boolean isTruncated = Files.truncate(fd, size);
+                if (isTruncated && size < currentLen) {
+                    freeBytes.addAndGet(currentLen - size);
+                }
+                final int override = truncateErrnoOverride.get();
+                if (override >= 0) {
+                    forcedErrno.set(override);
+                }
+                return isTruncated;
+            }
+            forcedErrno.remove();
+            return Files.truncate(fd, size);
+        }
+
+        synchronized void arm(long budgetBytes) {
+            freeBytes.set(budgetBytes);
+            enospcCount.set(0);
+            truncateCalls.set(0);
+            forcedErrno.remove();
+            isArmed.set(true);
+        }
+
+        synchronized void disarm() {
+            isArmed.set(false);
+            forcedErrno.remove();
+        }
+
+        int getEnospcCount() {
+            return enospcCount.get();
+        }
+
+        long getFreeBytes() {
+            return freeBytes.get();
+        }
+
+        int getTruncateCalls() {
+            return truncateCalls.get();
+        }
+
+        void setFailLength(boolean isFailLength) {
+            this.isFailLength.set(isFailLength);
+        }
+
+        void setFailTruncate(boolean isFailTruncate) {
+            this.isFailTruncate.set(isFailTruncate);
+        }
+
+        void setFileSuffix(String suffix) {
+            fileSuffix.set(suffix);
+        }
+
+        void setPathNeedle(String needle) {
+            pathNeedle.set(needle);
+        }
+
+        void setRetryErrnoOverride(int retryErrno) {
+            retryErrnoOverride.set(retryErrno);
+        }
+
+        void setTruncateErrnoOverride(int truncateErrno) {
+            truncateErrnoOverride.set(truncateErrno);
+        }
     }
 
     private static class PartitionSyscallFacade extends WindowsMappedTruncateFacade {

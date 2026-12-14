@@ -75,9 +75,12 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     // See ContiguousFileFixFrameColumn#isAllocatedBytesKnown.
     private boolean isAllocatedAuxBytesKnown;
     private boolean isAllocatedDataBytesKnown;
+    // See ContiguousFileFixFrameColumn#isPartialTrimPending, one per file.
+    private boolean isAuxPartialTrimPending;
     // See ContiguousFileFixFrameColumn#isSyncPending, one per file.
     private boolean isAuxSyncPending;
     private boolean isCommittedDataBytesKnown;
+    private boolean isDataPartialTrimPending;
     private boolean isDataSyncPending;
     // Set by reserve(): a dedup merge can write more data than the reservation was sized for, see appendData.
     private boolean isDedup;
@@ -275,18 +278,20 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
             if (auxFd != -1) {
                 if (isTrimOnClose) {
                     // After the munmaps above; see ContiguousFileFixFrameColumn#close.
-                    ContiguousFileFixFrameColumn.trimUnused(ff, auxFd, allocatedAuxBytes, usedAuxBytes, columnIndex);
+                    ContiguousFileFixFrameColumn.trimUnused(ff, auxFd, allocatedAuxBytes, usedAuxBytes, isAuxPartialTrimPending, columnIndex);
                 }
                 ff.close(auxFd);
                 auxFd = -1;
             }
             if (dataFd != -1) {
                 if (isTrimOnClose) {
-                    ContiguousFileFixFrameColumn.trimUnused(ff, dataFd, allocatedDataBytes, usedDataBytes, columnIndex);
+                    ContiguousFileFixFrameColumn.trimUnused(ff, dataFd, allocatedDataBytes, usedDataBytes, isDataPartialTrimPending, columnIndex);
                 }
                 ff.close(dataFd);
                 dataFd = -1;
             }
+            isAuxPartialTrimPending = false;
+            isDataPartialTrimPending = false;
             isTrimOnClose = false;
             committedRowCount = -1;
             isCommittedDataBytesKnown = false;
@@ -506,6 +511,8 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
         allocatedDataBytes = 0;
         isAllocatedAuxBytesKnown = false;
         isAllocatedDataBytesKnown = false;
+        isAuxPartialTrimPending = false;
+        isDataPartialTrimPending = false;
         isDedup = false;
         usedAuxBytes = 0;
         usedDataBytes = 0;
@@ -553,6 +560,8 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
         usedDataBytes = 0;
         isAllocatedAuxBytesKnown = false;
         isAllocatedDataBytesKnown = false;
+        isAuxPartialTrimPending = false;
+        isDataPartialTrimPending = false;
         isTrimOnClose = false;
         committedRowCount = -1;
         isCommittedDataBytesKnown = false;
@@ -631,12 +640,18 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
         if (isReadOnly) {
             return false;
         }
-        if (auxFd != -1 && isAllocatedAuxBytesKnown && allocatedAuxBytes > Files.ceilPageSize(usedAuxBytes)) {
+        if (auxFd != -1 && isAllocatedAuxBytesKnown
+                && (allocatedAuxBytes > Files.ceilPageSize(usedAuxBytes) || isAuxPartialTrimPending)) {
             return true;
         }
-        if (dataFd != -1 && isAllocatedDataBytesKnown && allocatedDataBytes > Files.ceilPageSize(usedDataBytes)) {
-            ensureCommittedDataBytesKnown();
-            return allocatedDataBytes > Files.ceilPageSize(usedDataBytes);
+        if (dataFd != -1 && isAllocatedDataBytesKnown) {
+            if (isDataPartialTrimPending) {
+                return true;
+            }
+            if (allocatedDataBytes > Files.ceilPageSize(usedDataBytes)) {
+                ensureCommittedDataBytesKnown();
+                return allocatedDataBytes > Files.ceilPageSize(usedDataBytes);
+            }
         }
         return false;
     }
@@ -649,27 +664,29 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
             }
             if (auxFd != -1 && isAllocatedAuxBytesKnown) {
                 final long trimmedAux = Files.ceilPageSize(usedAuxBytes);
-                if (allocatedAuxBytes > trimmedAux) {
+                if (allocatedAuxBytes > trimmedAux || isAuxPartialTrimPending) {
                     if (auxMapAddr != 0) {
                         ff.munmap(auxMapAddr, auxMapSize, MEMORY_TAG);
                         auxMapAddr = 0;
                         auxMapSize = 0;
                     }
-                    if (ContiguousFileFixFrameColumn.trimUnused(ff, auxFd, allocatedAuxBytes, usedAuxBytes, columnIndex)) {
-                        allocatedAuxBytes = trimmedAux;
+                    if (ContiguousFileFixFrameColumn.trimUnused(ff, auxFd, allocatedAuxBytes, usedAuxBytes, isAuxPartialTrimPending, columnIndex)) {
+                        allocatedAuxBytes = Math.min(allocatedAuxBytes, trimmedAux);
+                        isAuxPartialTrimPending = false;
                     }
                 }
             }
             if (dataFd != -1 && isAllocatedDataBytesKnown) {
                 final long trimmedData = Files.ceilPageSize(usedDataBytes);
-                if (allocatedDataBytes > trimmedData) {
+                if (allocatedDataBytes > trimmedData || isDataPartialTrimPending) {
                     if (dataMapAddr != 0) {
                         ff.munmap(dataMapAddr, dataMapSize, MEMORY_TAG);
                         dataMapAddr = 0;
                         dataMapSize = 0;
                     }
-                    if (ContiguousFileFixFrameColumn.trimUnused(ff, dataFd, allocatedDataBytes, usedDataBytes, columnIndex)) {
-                        allocatedDataBytes = trimmedData;
+                    if (ContiguousFileFixFrameColumn.trimUnused(ff, dataFd, allocatedDataBytes, usedDataBytes, isDataPartialTrimPending, columnIndex)) {
+                        allocatedDataBytes = Math.min(allocatedDataBytes, trimmedData);
+                        isDataPartialTrimPending = false;
                     }
                 }
             }
@@ -773,13 +790,24 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
      */
     private void allocateAux(long size) {
         final long exactSize = Files.ceilPageSize(size);
-        if (maxPreallocSize > Files.PAGE_SIZE) {
-            final long nextStep = ContiguousFileFixFrameColumn.nextPreallocStep(auxPreallocStep, maxPreallocSize);
-            final long targetSize = ContiguousFileFixFrameColumn.nextAllocationSize(allocatedAuxBytes, exactSize, nextStep);
-            allocatedAuxBytes = ContiguousFileFixFrameColumn.allocateRange(ff, auxFd, allocatedAuxBytes, exactSize, targetSize);
-            auxPreallocStep = allocatedAuxBytes == targetSize ? nextStep : 0;
-        } else {
-            allocatedAuxBytes = ContiguousFileFixFrameColumn.allocateRange(ff, auxFd, allocatedAuxBytes, exactSize, exactSize);
+        try {
+            if (maxPreallocSize > Files.PAGE_SIZE) {
+                final long nextStep = ContiguousFileFixFrameColumn.nextPreallocStep(auxPreallocStep, maxPreallocSize);
+                final long targetSize = ContiguousFileFixFrameColumn.nextAllocationSize(allocatedAuxBytes, exactSize, nextStep);
+                final long result = ContiguousFileFixFrameColumn.allocateRange(ff, auxFd, allocatedAuxBytes, exactSize, targetSize);
+                if (result < 0) {
+                    allocatedAuxBytes = -result;
+                    isAuxPartialTrimPending = true;
+                } else {
+                    allocatedAuxBytes = result;
+                }
+                auxPreallocStep = allocatedAuxBytes == targetSize ? nextStep : 0;
+            } else {
+                allocatedAuxBytes = ContiguousFileFixFrameColumn.allocateRange(ff, auxFd, allocatedAuxBytes, exactSize, exactSize);
+            }
+        } catch (CairoException e) {
+            isAuxPartialTrimPending = true;
+            throw e;
         }
     }
 
@@ -788,13 +816,24 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
      */
     private void allocateData(long size) {
         final long exactSize = Files.ceilPageSize(size);
-        if (maxPreallocSize > Files.PAGE_SIZE) {
-            final long nextStep = ContiguousFileFixFrameColumn.nextPreallocStep(dataPreallocStep, maxPreallocSize);
-            final long targetSize = ContiguousFileFixFrameColumn.nextAllocationSize(allocatedDataBytes, exactSize, nextStep);
-            allocatedDataBytes = ContiguousFileFixFrameColumn.allocateRange(ff, dataFd, allocatedDataBytes, exactSize, targetSize);
-            dataPreallocStep = allocatedDataBytes == targetSize ? nextStep : 0;
-        } else {
-            allocatedDataBytes = ContiguousFileFixFrameColumn.allocateRange(ff, dataFd, allocatedDataBytes, exactSize, exactSize);
+        try {
+            if (maxPreallocSize > Files.PAGE_SIZE) {
+                final long nextStep = ContiguousFileFixFrameColumn.nextPreallocStep(dataPreallocStep, maxPreallocSize);
+                final long targetSize = ContiguousFileFixFrameColumn.nextAllocationSize(allocatedDataBytes, exactSize, nextStep);
+                final long result = ContiguousFileFixFrameColumn.allocateRange(ff, dataFd, allocatedDataBytes, exactSize, targetSize);
+                if (result < 0) {
+                    allocatedDataBytes = -result;
+                    isDataPartialTrimPending = true;
+                } else {
+                    allocatedDataBytes = result;
+                }
+                dataPreallocStep = allocatedDataBytes == targetSize ? nextStep : 0;
+            } else {
+                allocatedDataBytes = ContiguousFileFixFrameColumn.allocateRange(ff, dataFd, allocatedDataBytes, exactSize, exactSize);
+            }
+        } catch (CairoException e) {
+            isDataPartialTrimPending = true;
+            throw e;
         }
     }
 
