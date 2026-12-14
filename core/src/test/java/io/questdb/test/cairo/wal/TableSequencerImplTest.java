@@ -282,6 +282,59 @@ public class TableSequencerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOpenClosesTxnLogWhenItsSizeCannotBeReadV1() throws Exception {
+        // V2 maps the log's header at a fixed size, so only V1 reads the size of the log it maps
+        final AtomicBoolean isSizeCheckFailing = new AtomicBoolean();
+        final AtomicLong txnLogFd = new AtomicLong(-1);
+        final AtomicBoolean isTxnLogClosed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                if (fd > -1 && fd == txnLogFd.get()) {
+                    isTxnLogClosed.set(true);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long length(long fd) {
+                if (fd > -1 && fd == txnLogFd.get()) {
+                    throw CairoException.critical(5).put("Checking file size failed");
+                }
+                return super.length(fd);
+            }
+
+            @Override
+            public long openRWExisting(LPSZ name) {
+                final long fd = super.openRWExisting(name);
+                if (fd > -1 && isSizeCheckFailing.get() && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                    txnLogFd.set(fd);
+                    isTxnLogClosed.set(false);
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            final TableToken tableToken = createWalTable(testName.getMethodName());
+            engine.clear();
+
+            isSizeCheckFailing.set(true);
+            final CairoException ex = Assert.assertThrows(
+                    CairoException.class,
+                    () -> engine.getTableSequencerAPI().openSequencer(tableToken)
+            );
+            isSizeCheckFailing.set(false);
+            TestUtils.assertContains(ex.getFlyweightMessage(), "Checking file size failed");
+            Assert.assertTrue("the failed open must close the log it opened", isTxnLogClosed.get());
+            txnLogFd.set(-1);
+
+            addIntColumn(tableToken, "c1");
+            assertSequencerMetadata(tableToken, 1, new String[]{"c1"}, new String[0]);
+            assertMaxStructureVersion(tableToken, 1);
+        });
+    }
+
+    @Test
     public void testOpenFailsClosedWhenSequencerMetaVersionIsUnsupportedV1() throws Exception {
         testOpenFailsClosedWhenSequencerMetaVersionIsUnsupported();
     }
