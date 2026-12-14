@@ -86,7 +86,7 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
                     MemoryTag.NATIVE_O3
             );
             this.txnReader = new TxReader(configuration.getFilesFacade());
-            this.txnSectionCache = new DurableEpochManifest.TxnSectionCache();
+            this.txnSectionCache = new DurableEpochManifest.TxnSectionCache(MemoryTag.NATIVE_O3);
             this.deltaWriter = configuration.newPartitionDeltaWriter();
         } catch (Throwable th) {
             close();
