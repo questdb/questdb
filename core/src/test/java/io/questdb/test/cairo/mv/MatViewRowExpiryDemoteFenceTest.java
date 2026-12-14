@@ -35,7 +35,6 @@ import io.questdb.cairo.mv.MatViewStateStore;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.CairoTestConfiguration;
-import io.questdb.test.tools.LogCapture;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Before;
@@ -270,9 +269,7 @@ public class MatViewRowExpiryDemoteFenceTest extends AbstractCairoTest {
             final long seqTxnBeforeSweep = engine.getTableSequencerAPI().lastTxn(viewToken);
             setCurrentMicros(0);
 
-            final LogCapture logCapture = new LogCapture();
             try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
-                logCapture.start();
                 walWriterFailure = () -> {
                     if (isReadOnlyRefusal) {
                         final CairoException refusal = CairoException.readOnlyAccess();
@@ -290,19 +287,13 @@ public class MatViewRowExpiryDemoteFenceTest extends AbstractCairoTest {
                     Assert.assertFalse(readOnly.get());
                     Assert.assertEquals("read-only refusal must stop at the first partition",
                             (i + 1) * failuresPerSweep, walWriterFailureCount);
+                    Assert.assertEquals("only a genuine failure may count as a cleanup failure",
+                            isReadOnlyRefusal ? 0 : walWriterFailureCount, job.getCleanupFailureCount());
                     Assert.assertEquals(seqTxnBeforeSweep, engine.getTableSequencerAPI().lastTxn(viewToken));
                     setCurrentMicros(i * 1_000_000L + 999_999L);
                     Assert.assertFalse(job.runNow());
                     Assert.assertEquals((i + 1) * failuresPerSweep, walWriterFailureCount);
                 }
-                logCapture.drain();
-                if (isReadOnlyRefusal) {
-                    logCapture.assertNotLogged("row-expiry partition cleanup failed");
-                    logCapture.assertNotLogged("row-expiry cleanup failed");
-                } else {
-                    logCapture.assertLogged("injected cleanup authorization failure");
-                }
-
                 walWriterFailure = null;
                 setCurrentMicros(2_000_000L);
                 if (!isReadOnlyRefusal) {
@@ -316,7 +307,6 @@ public class MatViewRowExpiryDemoteFenceTest extends AbstractCairoTest {
             } finally {
                 walWriterFailure = null;
                 readOnly.set(false);
-                logCapture.stop();
             }
 
             execute("ALTER MATERIALIZED VIEW mv DROP EXPIRE");

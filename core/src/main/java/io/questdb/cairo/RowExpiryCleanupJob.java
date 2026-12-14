@@ -133,7 +133,9 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
     // retrying, but never more often than this once the exponential backoff has grown to the cap.
     private static final long FAILURE_BACKOFF_CAP_MICROS = 600_000_000L;
     private static final long GLOBAL_CHECK_INTERVAL_MICROS = 1_000_000L;
-    private static final Log LOG = LogFactory.getLog(RowExpiryCleanupJob.class);
+    // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(RowExpiryCleanupJob.class);
     private static final long NO_LAST_RUN = Long.MIN_VALUE;
     private final BytecodeAssembler asm = new BytecodeAssembler();
     private final MicrosecondClock clock;
