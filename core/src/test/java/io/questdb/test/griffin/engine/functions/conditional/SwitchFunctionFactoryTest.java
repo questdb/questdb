@@ -980,6 +980,48 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDecimalKeyBeyondPrecision() throws Exception {
+        // A key with more digits than the column's precision equals no value, as with '=', though
+        // its bits fit the column's storage: the switch leaves it out, and two such keys that are
+        // equal make no duplicate branch.
+        assertMemoryLeak(() -> {
+            // the column's type, its largest value, a key just over it, the same key spelled
+            // otherwise, and how '=' lists that key in the plan
+            final String[][] typeMaxAndOver = {
+                    {"DECIMAL(1,0)", "9", "10", "10L", "10"},
+                    {"DECIMAL(19,0)", "9999999999999999999m", "10000000000000000000m", "10000000000000000000.0m", "10000000000000000000"},
+                    {"DECIMAL(20,2)", "999999999999999999.99m", "1000000000000000000", "1000000000000000000.0m", "1000000000000000000.00"},
+                    {"DECIMAL(39,0)", "9".repeat(39) + "m", "1" + "0".repeat(39) + "m", "1" + "0".repeat(39) + ".0m", "1" + "0".repeat(39)}
+            };
+            for (String[] row : typeMaxAndOver) {
+                final String max = row[1];
+                final String over = row[2];
+                execute("CREATE TABLE t AS (SELECT x, CASE x WHEN 1 THEN " + max + " WHEN 2 THEN -" + max + " END::" + row[0] + " d FROM long_sequence(3))");
+                assertQuery("SELECT x, CASE d WHEN " + max + " THEN 'max' WHEN " + over + " THEN 'over' WHEN -" + over + " THEN '-over'"
+                        + " WHEN " + row[3] + " THEN 'over again' WHEN -" + max + " THEN 'min' ELSE 'other' END k, d = " + over + " eq FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlan("""
+                                VirtualRecord
+                                  functions: [x,case(['max','min','other',switch(d,#max,'max',-#max,'min','other')]),d=#over]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                                """
+                                .replace("#max", max.replace("m", ""))
+                                .replace("#over", row[4]))
+                        .returns("""
+                                x\tk\teq
+                                1\tmax\tfalse
+                                2\tmin\tfalse
+                                3\tother\tfalse
+                                """);
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    @Test
     public void testDecimalKeyDuplicateBranch() throws Exception {
         // a key that '=' finds equal to an earlier one could never match, at any scale or type
         assertMemoryLeak(() -> {

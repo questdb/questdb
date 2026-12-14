@@ -342,7 +342,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
      * Loads a key of a DECIMAL operand at the operand's scale, where equal decimals have equal bits.
      *
      * @return false when no value of the operand's type equals the key: it has more fractional
-     * digits than the operand's scale, or does not fit the operand's storage
+     * digits than the operand's scale, or more digits than the operand's precision
      */
     private static boolean loadDecimalKey(Function key, int operandType, Decimal256 sink, Decimal128 decimal128) {
         DecimalUtil.load(sink, decimal128, key, null);
@@ -351,7 +351,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
         } catch (NumericException e) {
             return false;
         }
-        return sink.isNull() || sink.fitsInStorageSizePow2(ColumnType.pow2SizeOf(operandType));
+        return sink.comparePrecision(ColumnType.getDecimalPrecision(operandType));
     }
 
     private static KeyFinder newKeyFinder(int operandType) {
