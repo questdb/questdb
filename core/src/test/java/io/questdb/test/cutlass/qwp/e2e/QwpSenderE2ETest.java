@@ -4124,6 +4124,28 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
     }
 
     @Test
+    public void testMatViewBackfillWithStrictSchemaMode() throws Exception {
+        runInContext((port) -> {
+            // schema_mode=strict writes only to a table it can describe. DESCRIBE answers a view with its schema, so
+            // a strict sender backfills the frozen zone as it writes to a table.
+            createBackfillableView("TIMESTAMP");
+            AtomicReference<SenderError> firstError = new AtomicReference<>();
+            try (QwpWebSocketSender sender = connectWs(port, err -> firstError.compareAndSet(null, err), 1, Sender.SchemaMode.STRICT)) {
+                sender.table("v").symbol("sym", "a").doubleColumn("price", 7.0)
+                        .at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 10_000));
+            }
+            Assert.assertNull(firstError.get());
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testMatViewBackfillWriteDuringRefreshLimitStatementIsRetried() throws Exception {
         runInContext((port) -> {
             // The view's sequencer holds the SET REFRESH LIMIT before the statement records it in the view's state. A
@@ -5154,6 +5176,14 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
             // it. The view takes no backfill, and the server still refuses the row as a terminal SCHEMA_MISMATCH.
             createViewWithoutLimit("TIMESTAMP");
             final long viewSeqTxn = seqTxn("v");
+            try (QwpWebSocketSender sender = connectWs(port)) {
+                // The sender knows the view's DOUBLE column, so it refuses text that does not parse locally.
+                LineSenderSchemaException error = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.table("v").symbol("sym", "a").stringColumn("price", "not a number")
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
+            }
             assertServerRejection(port, "v",
                     (s, t) -> s.table(t).symbol("sym", "a").stringColumn("price", "4.5")
                             .at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS),
