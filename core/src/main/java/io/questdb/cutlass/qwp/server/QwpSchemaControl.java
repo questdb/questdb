@@ -328,8 +328,11 @@ public final class QwpSchemaControl {
             return writeResult(address, requestId, e.isAuthorizationError() ? RESULT_DENIED : RESULT_UNAVAILABLE);
         }
         if (token.getType() != TableToken.Type.TABLE) {
-            // QWP refuses writes to views, materialized views, and live views;
-            // report them as undescribable without reading view metadata.
+            // QWP refuses writes to views and live views. It accepts writes to a
+            // materialized view only as backfill into the frozen zone of a view
+            // with a REFRESH LIMIT. Report every non-table as undescribable
+            // without reading view metadata: clients then send legacy rows, and
+            // the server's own checks accept or refuse them.
             return writeResult(address, requestId, RESULT_TOO_LARGE);
         }
         try (TableRecordMetadata metadata = engine.getLegacyMetadata(token)) {
