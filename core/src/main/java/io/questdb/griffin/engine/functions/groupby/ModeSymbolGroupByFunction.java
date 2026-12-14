@@ -213,6 +213,11 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     }
 
     @Override
+    public void setEmpty(MapValue mapValue) {
+        mapValue.putLong(valueIndex, 0L);
+    }
+
+    @Override
     public void setNull(MapValue mapValue) {
         mapValue.putLong(valueIndex, LONG_NULL);
     }
