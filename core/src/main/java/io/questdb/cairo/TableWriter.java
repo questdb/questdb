@@ -44,6 +44,7 @@ import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.idx.PostingSealPurgeSink;
 import io.questdb.cairo.mv.MatViewDefinition;
+import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AsyncWriterCommand;
 import io.questdb.cairo.sql.PartitionFormat;
@@ -185,6 +186,8 @@ import static io.questdb.tasks.TableWriterTask.*;
 public class TableWriter implements TableWriterAPI, MetadataService, PostingSealPurgeSink, Closeable {
     // Sink slot 8 when the write left the partition's geometry alone.
     public static final long NO_GEOMETRY_REF = 0L;
+    // A row that discards every value written to it.
+    public static final Row NOOP_ROW = new NoOpRow();
     public static final int O3_BLOCK_DATA = 2;
     public static final int O3_BLOCK_MERGE = 3;
     public static final int O3_BLOCK_NONE = -1;
@@ -273,7 +276,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      */
     private static final Runnable NOOP = () -> {
     };
-    private static final Row NOOP_ROW = new NoOpRow();
     // Zero symbol counts, for a _txn record published before the symbol maps are emptied, see truncate0(). Never
     // modified.
     private static final ObjList<SymbolCountProvider> NO_SYMBOL_COUNTS = new ObjList<>();
@@ -535,6 +537,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private BlockFileWriter blockFileWriter;
     private int columnCount;
     private long commitRowCount;
+    // Highest and lowest partition timestamps whose ATTACH PARTITION or UPDATE published a _txn commit
+    // since the last clearCommittedChangedPartitionTimestamps() call; LONG_NULL when none published.
+    private long committedChangedPartitionTimestampHi = Numbers.LONG_NULL;
+    private long committedChangedPartitionTimestampLo = Numbers.LONG_NULL;
     private long committedMasterRef;
     // Rows partition compaction has copied over this writer's lifetime, isolating what reclamation cost.
     private long compactionWrittenRows;
@@ -920,6 +926,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 // The lost _txn record is intact: a reader may already have registered its txn with the scoreboard.
                 // Republish the previous transaction's state under that txn so readers can open before the next commit.
                 txWriter.commit(denseSymbolMapWriters);
+                engine.getTableDiskSizeCache().evict(tableToken);
             }
             this.slaveTxReader = new TxReader(ff);
             commandQueue = new RingQueue<>(
@@ -1533,11 +1540,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
         }
 
+        final long attachPartitionNameTxn = getTxn();
         Path detachedPath = Path.PATH.get().of(configuration.getDbRoot()).concat(tableToken);
         setPathForNativePartition(detachedPath, timestampType, partitionBy, timestamp, -1L);
         detachedPath.put(configuration.getAttachPartitionSuffix()).$();
         // final name of partition folder after attachment
-        setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, timestamp, getTxn());
+        setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, timestamp, attachPartitionNameTxn);
         if (ff.exists(path.$())) {
             // No committed partition bears the current txn, so an earlier failed attempt of this attach left the
             // directory. Skipping the attach would lose it, and a later partition could reuse the name. The source
@@ -1566,7 +1574,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         int detachedRootLen = detachedPath.size();
         boolean forceRenamePartitionDir = partitionSize < 0;
         boolean checkPassed = false;
-        boolean isSoftLink;
+        boolean isSoftLink = false;
+        boolean isRenamed = false;
+        boolean isParquetMetaGenerated = false;
         boolean keepsAttachable = false;
         long parquetFileSize = -1L;
         try {
@@ -1624,7 +1634,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 final boolean isCopied = forceRenamePartitionDir && configuration.attachPartitionCopy() && !isSoftLink; // soft links are read-only, no copy involved
                 // A rename moves the source whole or not at all. A copy or a link builds the destination file by file,
                 // so its failure has a partial destination to remove.
-                final boolean isRenamed = !isCopied && !defersPartitionMoves();
+                isRenamed = !isCopied && !defersPartitionMoves();
                 if (isRenamed) {
                     if (ff.rename(detachedPath.trimTo(detachedRootLen).$(), path.$()) == FILES_RENAME_OK) {
                         LOG.info().$("renamed partition dir [from=").$(detachedPath).$(", to=").$(path).I$();
@@ -1635,7 +1645,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 }
 
                 final int partitionPathLen = path.size();
-                boolean isParquetMetaGenerated = false;
                 try {
                     if (isCopied) {
                         // Copy partition if configured to do so, and it's not CSV import
@@ -1769,6 +1778,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
         }
 
+        final long committedTxnBefore = txWriter.getCommittedTxn();
         try {
             // find out lo, hi ranges of partition attached as well as size
             assert timestamp <= attachMinTimestamp && attachMinTimestamp <= attachMaxTimestamp;
@@ -1777,7 +1787,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             boolean appendPartitionAttached = size() == 0 || txWriter.getNextPartitionTimestamp(nextMaxTimestamp) > txWriter.getNextPartitionTimestamp(txWriter.getMaxTimestamp());
 
             txWriter.beginPartitionSizeUpdate();
-            txWriter.updatePartitionSizeByTimestamp(timestamp, partitionSize, getTxn());
+            txWriter.updatePartitionSizeByTimestamp(timestamp, partitionSize, attachPartitionNameTxn);
             txWriter.finishPartitionSizeUpdate(nextMinTimestamp, nextMaxTimestamp);
             if (isSoftLink) {
                 txWriter.setPartitionReadOnlyByTimestamp(timestamp, true);
@@ -1801,7 +1811,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
             columnVersionWriter.commit();
             txWriter.setColumnVersion(columnVersionWriter.getVersion());
-            commitTxWriter();
+            try {
+                commitTxWriter();
+            } finally {
+                if (txWriter.getCommittedTxn() != committedTxnBefore) {
+                    recordCommittedChangedPartitionTimestamps(timestamp, timestamp);
+                }
+            }
             if (keepsAttachable) {
                 attachablesAfterSavePoint.add(timestamp, getTxn());
             }
@@ -1822,15 +1838,46 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 configureAppendPosition();
             }
         } catch (Throwable e) {
+            boolean isPartitionDirReverted = true;
+            if (txWriter.getCommittedTxn() == committedTxnBefore) {
+                // _txn never published this attach; revert the partition directory before
+                // rollback() runs purgeUnusedPartitions() so a renamed .attachable moves back
+                // instead of purgeUnusedPartitions() deleting it, and remove any copied or
+                // linked destination directory.
+                setPathForNativePartition(
+                        path.trimTo(pathSize),
+                        timestampType,
+                        partitionBy,
+                        timestamp,
+                        attachPartitionNameTxn
+                );
+                final int partitionPathLen = path.size();
+                detachedPath.of(configuration.getDbRoot()).concat(tableToken);
+                setPathForNativePartition(detachedPath, timestampType, partitionBy, timestamp, -1L);
+                detachedPath.put(configuration.getAttachPartitionSuffix()).$();
+                try {
+                    if (isParquetMetaGenerated) {
+                        removeFileOrLog(ff, path.concat(PARQUET_METADATA_FILE_NAME).$());
+                        path.trimTo(partitionPathLen);
+                    }
+                    isPartitionDirReverted = attachPartitionRevertDir(isRenamed, isSoftLink, detachedPath);
+                } finally {
+                    path.trimTo(pathSize);
+                }
+            }
             if (engine.isDataSyncFailureFatal(e)) {
                 distressed = true;
                 engine.handleDataSyncFailure(e);
             }
-            // This is pretty serious; after partition copied, there are no OS operations to fail.
-            // Do full rollback to clean up the state
             LOG.critical().$("failed on attaching partition to the table and rolling back [tableName=").$(tableToken)
                     .$(", error=").$(e).I$();
-            rollback();
+            if (isRenamed && !isPartitionDirReverted) {
+                // Rename back failed while the destination holds the only copy of the partition;
+                // skip rollback() so purgeUnusedPartitions() does not delete it.
+                distressed = true;
+            } else {
+                rollback();
+            }
             throw e;
         }
         return AttachDetachStatus.OK;
@@ -1843,6 +1890,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     public void bumpPartitionTableVersion() {
         txWriter.bumpPartitionTableVersion();
         commitTxWithStorageVersionSync();
+    }
+
+    public void clearCommittedChangedPartitionTimestamps() {
+        committedChangedPartitionTimestampLo = Numbers.LONG_NULL;
+        committedChangedPartitionTimestampHi = Numbers.LONG_NULL;
     }
 
     @Override
@@ -3906,6 +3958,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return columnVersionWriter;
     }
 
+    public long getCommittedChangedPartitionTimestampHi() {
+        return committedChangedPartitionTimestampHi;
+    }
+
+    public long getCommittedChangedPartitionTimestampLo() {
+        return committedChangedPartitionTimestampLo;
+    }
+
+    public long getCommittedTxn() {
+        return txWriter.getCommittedTxn();
+    }
+
     public long getCompactionWrittenRows() {
         return compactionWrittenRows;
     }
@@ -5243,6 +5307,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    public void recordCommittedChangedPartitionTimestamps(long partitionTimestampLo, long partitionTimestampHi) {
+        assert partitionTimestampLo != Numbers.LONG_NULL;
+        assert partitionTimestampHi != Numbers.LONG_NULL;
+        assert partitionTimestampLo <= partitionTimestampHi;
+        if (committedChangedPartitionTimestampLo == Numbers.LONG_NULL) {
+            committedChangedPartitionTimestampLo = partitionTimestampLo;
+            committedChangedPartitionTimestampHi = partitionTimestampHi;
+        } else {
+            committedChangedPartitionTimestampLo = Math.min(committedChangedPartitionTimestampLo, partitionTimestampLo);
+            committedChangedPartitionTimestampHi = Math.max(committedChangedPartitionTimestampHi, partitionTimestampHi);
+        }
+    }
+
     @Override
     public boolean removePartition(long timestamp) {
         partitionRemoveCandidates.clear();
@@ -5553,6 +5630,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 periodDelay,
                 periodDelayUnit
         );
+        updateMatViewDefinition(newDefinition);
+    }
+
+    /**
+     * Applies {@code ALTER MATERIALIZED VIEW ... AS}: derives the view's new definition from the current one, which the
+     * caller looked up to check the event against, with the base table name and the SQL text replaced, and writes it.
+     * The view's own designated timestamp type stands for the base table's, which the statement requires to match, so
+     * the base table is never opened.
+     */
+    public void setMatViewSql(@NotNull MatViewDefinition oldDefinition, @NotNull String baseTableName, @NotNull String matViewSql, long seqTxn) {
+        assert tableToken.isMatView();
+        final MatViewDefinition newDefinition = oldDefinition.updateSql(baseTableName, matViewSql, metadata.getTimestampType(), seqTxn);
         updateMatViewDefinition(newDefinition);
     }
 
@@ -5882,6 +5971,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
         }
         commitSeqTxn(seqTxn);
+        if (tableToken.isMatView()) {
+            // RESUME WAL FROM TXN skipped the view's WAL past seqTxn, definition events included: the refreshes that
+            // deferred on one run with the definition the view keeps, and RESUME WAL wakes them once it lifted the
+            // suspension, see MatViewState.recordAppliedDefinitionSeqTxn().
+            final MatViewState viewState = engine.getMatViewStateStore().getViewState(tableToken);
+            if (viewState != null) {
+                viewState.recordSkippedColumnMappingDefinition(seqTxn);
+                viewState.recordAppliedDefinitionSeqTxn(seqTxn);
+                // a SET REFRESH LIMIT skipped here never applies, see MatViewState.isBackfillOpening()
+                viewState.recordWalAppliedSeqTxn(seqTxn);
+            }
+        }
     }
 
     @TestOnly
@@ -7627,23 +7728,27 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
-    private void attachPartitionRevertDir(boolean isRenamed, boolean isSoftLink, Path detachedPath) {
+    private boolean attachPartitionRevertDir(boolean isRenamed, boolean isSoftLink, Path detachedPath) {
         if (isRenamed) {
             if (ff.rename(path.$(), detachedPath.$()) != FILES_RENAME_OK) {
                 final String nextStep = tableToken.isWal() ? "RESUME WAL" : "attach again";
                 LOG.critical().$("could not restore detached partition dir, rename it by hand, then ").$(nextStep)
                         .$(" [errno=").$(ff.errno()).$(", from=").$(path).$(", to=").$(detachedPath).I$();
+                return false;
             }
         } else if (isSoftLink) {
             // This attempt's soft link to the source: unlink it, never touch its target
             if (ff.unlink(path.$()) != 0 && ff.isSoftLink(path.$())) {
                 LOG.error().$("could not remove partition dir soft link [errno=").$(ff.errno()).$(", path=").$(path).I$();
+                return false;
             }
         } else if (!ff.unlinkOrRemove(path, LOG) && ff.exists(path.$())) {
             // A copied or hard-linked destination is this attempt's own directory: it did not exist before it, and
             // the source is untouched. unlinkOrRemove never removes through a link.
             LOG.error().$("could not remove partition dir copy [errno=").$(ff.errno()).$(", path=").$(path).I$();
+            return false;
         }
+        return true;
     }
 
     private boolean attachPartitionStampParquetSeqTxn(int partitionPathLen, long parquetFileSize, long seqTxn) {
@@ -21622,6 +21727,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         checkPreviousTxnFiles(isTxnTorn, txn, previousColumnVersion);
         txWriter.rollbackTornLiveArea();
+        engine.getTableDiskSizeCache().evict(tableToken);
         LOG.critical().$(isTxnTorn ? "rolled back torn _txn to the previous transaction [table=" : "rolled back _txn past a commit _cv cannot serve [table=")
                 .$(tableToken)
                 .$(", lostTxn=").$(txn)
@@ -25184,7 +25290,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
-    private static class NoOpRow implements Row {
+    // A row that discards the values. Public so that a row which checks some of the values before it discards them,
+    // as the cast error replay of materialized view refresh does, overrides only the methods that take those.
+    public static class NoOpRow implements Row {
         @Override
         public void append() {
             // no-op

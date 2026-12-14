@@ -173,6 +173,11 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         }
     }
 
+    @TestOnly
+    public UnorderedPageFrameSequence<AsyncGroupByAtom> getFrameSequence() {
+        return frameSequence;
+    }
+
     @Override
     public int getScanDirection() {
         return base.getScanDirection();
@@ -259,6 +264,9 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         // navigateTo() decodes the frame and can throw, so it must sit inside the try that
         // releases the slot, see PerWorkerLocks.acquireSlot().
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
             // A frame whose row count is inexact reports its decoded count once decoded.
             frameRowCount = frameMemory.getRowCount();
@@ -280,6 +288,9 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             }
 
             atom.maybeEnableSharding(fragment);
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();
@@ -453,6 +464,9 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         final int slotId = atom.maybeAcquire(workerId, stealingFrameSequence == frameSequence, circuitBreaker);
         final AsyncFilterContext filterCtx = atom.getFilterContext();
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             record = filterCtx.filter(record, frameSequence.getPageFrameAddressCache(), slotId, frameIndex);
             atom.resetLocalStats(slotId);
             final DirectLongList rows = filterCtx.getFilteredRows(slotId);
@@ -473,6 +487,9 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
                 aggregateFilteredSharded(record, rows, baseRowId, functionUpdater, fragment, mapSink);
             }
             atom.maybeEnableSharding(fragment);
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 filterCtx.getMemoryPool(slotId).releaseDecodedFrameBuffers();

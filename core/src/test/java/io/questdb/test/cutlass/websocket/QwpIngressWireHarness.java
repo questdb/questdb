@@ -440,6 +440,29 @@ final class QwpIngressWireHarness {
     }
 
     /**
+     * One-row table block with schema [{@code v} LONG] and no designated timestamp column: the server gives the row
+     * its own time.
+     */
+    static byte[] tableBlockWithoutTimestamp(String table, long v) {
+        final byte[] name = table.getBytes(StandardCharsets.UTF_8);
+        assert name.length < 128;
+        byte[] block = new byte[1 + name.length + 5 + 9];
+        int i = 0;
+        block[i++] = (byte) name.length;
+        System.arraycopy(name, 0, block, i, name.length);
+        i += name.length;
+        block[i++] = 1; // rowCount
+        block[i++] = 1; // columnCount
+        block[i++] = 1; // column name length
+        block[i++] = 'v';
+        block[i++] = QwpConstants.TYPE_LONG;
+        block[i++] = 0; // no null bitmap
+        i = writeLeLong(block, i, v);
+        assert i == block.length;
+        return block;
+    }
+
+    /**
      * One-row table block like {@link #tableBlock} but with {@code v} declared as VARCHAR.
      */
     static byte[] varcharTableBlock(String table, String value, long tsMicros) {
