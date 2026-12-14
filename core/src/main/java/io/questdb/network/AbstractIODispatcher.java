@@ -295,6 +295,7 @@ public abstract class AbstractIODispatcher<C extends IOContext<C>> extends Synch
         long cursor;
         while ((cursor = sequence.next()) < 0 && !closed) {
             sequence.getBarrier().getWaitStrategy().signal();
+            Os.pause();
         }
         return cursor;
     }
