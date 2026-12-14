@@ -27,8 +27,11 @@ package io.questdb.test.cairo;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.DefaultDdlListener;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
@@ -796,6 +799,37 @@ public class CreateTableTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("s1\ts2\ts3\n");
         assertColumnsIndexed("new", "s1");
+    }
+
+    @Test
+    public void testCreateTableBusyDdlListenerTableFailsAsBusy() throws Exception {
+        // a table that the DDL listener writes to for the new table is busy: the CREATE fails as busy,
+        // not as a table that exists, and leaves the name free
+        assertMemoryLeak(() -> {
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewCreated(SecurityContext securityContext, TableToken tableToken, int tableKind) {
+                    throw EntryUnavailableException.instance("listener table");
+                }
+            });
+            try {
+                for (String create : CREATES_OF_T) {
+                    assertExceptionNoLeakCheck(create, create.indexOf(" t ") + 1, "table busy [reason=listener table]");
+                    assertNull(engine.getTableTokenIfExists("t"));
+                }
+            } finally {
+                engine.setDdlListener(DefaultDdlListener.INSTANCE);
+            }
+            execute("CREATE TABLE t (x INT)");
+            assertQuery("SELECT count() FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+        });
     }
 
     @Test
