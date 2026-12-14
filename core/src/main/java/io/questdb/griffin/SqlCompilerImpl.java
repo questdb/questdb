@@ -6787,14 +6787,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return countModel;
     }
 
-    // Drops the table that CREATE TABLE AS SELECT created when the copy of its rows fails, and tells the DDL listener of
-    // the drop as GenericDropOperation tells it of a DROP statement: the listener heard of the creation of the table,
-    // and one that keeps state by name would otherwise keep that state for the next table of the name. The drop frees
-    // the name, and the pair of calls around it lets the listener hold back such a table until it has removed the
-    // state. A failure of the listener is added to that of the copy, which the caller throws: the table is dropped all
-    // the same. The name needs no unlock: CairoEngine.createTable() registered it before the copy, which ends its lock,
-    // so once the drop frees the name, a lock of it can only be that of a CREATE in another session.
-    private void dropTableOfFailedCreateAsSelect(TableToken tableToken, Throwable copyFailure) {
+    // Drops the table that CREATE TABLE AS SELECT created when the copy of its rows fails, and tells the DDL listener the
+    // creation is rolled back, between the pair of calls GenericDropOperation makes around a DROP statement: the
+    // listener heard of the creation of the table, and one that keeps state by name would otherwise keep the state the
+    // creation added for the next table of the name. The drop frees the name, and the pair of calls lets the listener
+    // hold back such a table until it has taken that state back. A failure of the listener is added to that of the
+    // copy, which the caller throws: the table is dropped all the same. The name needs no unlock:
+    // CairoEngine.createTable() registered it before the copy, which ends its lock, so once the drop frees the name, a
+    // lock of it can only be that of a CREATE in another session.
+    private void dropTableOfFailedCreateAsSelect(SecurityContext securityContext, TableToken tableToken, Throwable copyFailure) {
         final DdlListener ddlListener = engine.getDdlListener(tableToken);
         final String tableName = tableToken.getTableName();
         boolean isDropStarted = false;
@@ -6807,7 +6808,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         try {
             engine.dropTableOrViewOrMatView(path, tableToken);
             try {
-                ddlListener.onTableOrViewOrMatViewDropped(tableToken);
+                ddlListener.onTableOrViewOrMatViewCreateRolledBack(securityContext, tableToken);
             } catch (Throwable th) {
                 copyFailure.addSuppressed(th);
             }
@@ -7166,7 +7167,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                     LOG.error().$("could not create table as select [message=").$safe(e instanceof FlyweightMessageContainer
                                             ? ((FlyweightMessageContainer) e).getFlyweightMessage() : e.getMessage()).I$();
                                 }
-                                dropTableOfFailedCreateAsSelect(tableToken, e);
+                                dropTableOfFailedCreateAsSelect(executionContext.getSecurityContext(), tableToken, e);
                                 throw e;
                             }
                         } finally {

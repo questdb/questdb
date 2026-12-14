@@ -36,10 +36,12 @@ package io.questdb.cairo;
  * around the teardown of a live view that exists, once it has stopped the refresh of the view, see
  * {@link CairoEngine#dropLiveView(CharSequence, SecurityContext)}.
  * <p>
- * These {@code CREATE} statements drop the object they have created when they fail after that, which
- * the listener hears of as of a {@code DROP} statement: {@code CREATE TABLE AS SELECT} when the copy
- * of the rows fails, and {@code CREATE VIEW} or {@code CREATE MATERIALIZED VIEW} when the engine
- * refuses to register the view, as it refuses a materialized view that would close a dependency loop.
+ * These {@code CREATE} statements drop the object they have created when they fail after that:
+ * {@code CREATE TABLE AS SELECT} when the copy of the rows fails, and {@code CREATE VIEW} or
+ * {@code CREATE MATERIALIZED VIEW} when the engine refuses to register the view, as it refuses a
+ * materialized view that would close a dependency loop. The listener hears of such a drop between the
+ * pair of calls of a {@code DROP} statement, through
+ * {@link #onTableOrViewOrMatViewCreateRolledBack(SecurityContext, TableToken)}.
  */
 public interface DdlListener {
 
@@ -73,6 +75,26 @@ public interface DdlListener {
      * @param newColumnName the new column name
      */
     void onColumnRenamed(TableToken tableToken, CharSequence oldColumnName, CharSequence newColumnName);
+
+    /**
+     * Called when a {@code CREATE} statement drops the table, view or materialized view it has created, and reported
+     * through {@link #onTableOrViewOrMatViewCreated(SecurityContext, TableToken, int)}, because it failed after that,
+     * see {@link DdlListener}; also when the creation fails right after it has reported it. The drop of a
+     * {@code CREATE} statement that registered the name comes between the pair of calls of a {@code DROP} statement,
+     * see {@link #onTableOrViewOrMatViewDropStarted(CharSequence)}.
+     * <p>
+     * Unlike {@link #onTableOrViewOrMatViewDropped(TableToken)}, which reports a {@code DROP} statement, this undoes
+     * the creation: a listener takes back what it did when it heard of the creation, and keeps the state that
+     * predates the creation, such as permissions granted under the name ahead of it, which a {@code DROP} statement
+     * removes. The default treats the drop as that of a {@code DROP} statement.
+     *
+     * @param securityContext the security context the creation passed to
+     *                        {@link #onTableOrViewOrMatViewCreated(SecurityContext, TableToken, int)}
+     * @param tableToken      the table token of the dropped table, view or materialized view
+     */
+    default void onTableOrViewOrMatViewCreateRolledBack(SecurityContext securityContext, TableToken tableToken) {
+        onTableOrViewOrMatViewDropped(tableToken);
+    }
 
     /**
      * Called when a table, view or materialized view is created.
@@ -121,8 +143,9 @@ public interface DdlListener {
     }
 
     /**
-     * Called when a table, view or materialized view is dropped, also when a failed {@code CREATE} statement
-     * drops the object it created, see {@link DdlListener}.
+     * Called when a table, view or materialized view is dropped. A failed {@code CREATE} statement that drops the
+     * object it created calls {@link #onTableOrViewOrMatViewCreateRolledBack(SecurityContext, TableToken)} instead,
+     * see {@link DdlListener}.
      * <p>
      * {@code DROP ALL} also calls this method once per successfully dropped entity, skipping
      * system tables and tables that could not be locked. Tables that fail to drop are collected

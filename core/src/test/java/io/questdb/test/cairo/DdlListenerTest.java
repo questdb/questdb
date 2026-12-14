@@ -438,13 +438,33 @@ public class DdlListenerTest extends AbstractCairoTest {
     @Test
     public void testDdlListenerHearsOfTheDropOfAFailedCreateTableAsSelect() throws Exception {
         // CREATE TABLE AS SELECT tells the listener of the table it creates before it copies the rows, and drops the table
-        // when the copy fails. The listener hears of that drop as it hears of a DROP statement, between the same pair of
-        // calls, so that one that keeps state by name forgets the table rather than hand the state to the next table of
-        // the name.
+        // when the copy fails. The listener hears that the creation is rolled back, with the context of the creation,
+        // between the pair of calls of a DROP statement, so that one that keeps state by name takes back what the
+        // creation added rather than hand it to the next table of the name. A listener that does not tell a rolled back
+        // creation from a DROP statement hears of a drop.
         assertMemoryLeak(() -> {
             final StringSink calls = new StringSink();
-            engine.setDdlListener(newCreateAndDropRecorder(calls, null));
             for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                calls.clear();
+                engine.setDdlListener(newCreateAndDropRecorder(calls, null, false));
+                assertExceptionNoLeakCheck(
+                        "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
+                                + "TIMESTAMP(ts) PARTITION BY DAY " + walMode,
+                        13,
+                        "designated timestamp column cannot be NULL"
+                );
+                assertEquals(
+                        """
+                                created x
+                                started x
+                                dropped x
+                                finished x
+                                """,
+                        calls
+                );
+                Assert.assertNull(engine.getTableTokenIfExists("x"));
+
+                engine.setDdlListener(newCreateAndDropRecorder(calls, null));
                 calls.clear();
                 // the second row has no designated timestamp
                 assertExceptionNoLeakCheck(
@@ -464,11 +484,11 @@ public class DdlListenerTest extends AbstractCairoTest {
                         """
                                 created x
                                 started x
-                                dropped x
+                                rolled back x
                                 finished x
                                 created y
                                 started y
-                                dropped y
+                                rolled back y
                                 finished y
                                 """,
                         calls
@@ -493,7 +513,7 @@ public class DdlListenerTest extends AbstractCairoTest {
         // fails takes nothing, so no finish follows it.
         assertMemoryLeak(() -> {
             final StringSink calls = new StringSink();
-            for (String failingCall : new String[]{"started", "dropped", "finished"}) {
+            for (String failingCall : new String[]{"started", "rolled back", "finished"}) {
                 engine.setDdlListener(newCreateAndDropRecorder(calls, failingCall));
                 for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
                     calls.clear();
@@ -515,12 +535,12 @@ public class DdlListenerTest extends AbstractCairoTest {
                                     ? """
                                     created x
                                     started x
-                                    dropped x
+                                    rolled back x
                                     """
                                     : """
                                     created x
                                     started x
-                                    dropped x
+                                    rolled back x
                                     finished x
                                     """,
                             calls
@@ -657,8 +677,8 @@ public class DdlListenerTest extends AbstractCairoTest {
     public void testDdlListenerHearsOfTheDropOfARefusedMaterializedView() throws Exception {
         // CREATE MATERIALIZED VIEW tells the listener of the view it creates before the engine registers the view, and
         // drops the view when the engine refuses it, as it refuses a view that would close a dependency loop. The
-        // listener hears of that drop as it hears of a DROP statement, and a failure of the listener is added to the
-        // refusal, which the statement reports.
+        // listener hears that the creation is rolled back, between the pair of calls of a DROP statement, and a failure
+        // of the listener is added to the refusal, which the statement reports.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE MATERIALIZED VIEW a AS (SELECT ts, avg(x) AS x FROM base SAMPLE BY 1h) PARTITION BY DAY");
@@ -667,7 +687,7 @@ public class DdlListenerTest extends AbstractCairoTest {
             drainWalQueue();
 
             final StringSink calls = new StringSink();
-            for (String failingCall : new String[]{null, "started", "dropped", "finished"}) {
+            for (String failingCall : new String[]{null, "started", "rolled back", "finished"}) {
                 engine.setDdlListener(newCreateAndDropRecorder(calls, failingCall));
                 calls.clear();
                 try {
@@ -687,12 +707,12 @@ public class DdlListenerTest extends AbstractCairoTest {
                                 ? """
                                 created A
                                 started A
-                                dropped A
+                                rolled back A
                                 """
                                 : """
                                 created A
                                 started A
-                                dropped A
+                                rolled back A
                                 finished A
                                 """,
                         calls
@@ -1681,11 +1701,32 @@ public class DdlListenerTest extends AbstractCairoTest {
     }
 
     // Records the creations and the drops the listener hears of, and throws after recording the call that failingCall
-    // names, if any: started, dropped or finished.
+    // names, if any: started, dropped, rolled back or finished. A rollback of a creation is recorded with the context of
+    // the creation it rolls back.
     private static DdlListener newCreateAndDropRecorder(StringSink calls, @Nullable String failingCall) {
+        return newCreateAndDropRecorder(calls, failingCall, true);
+    }
+
+    // isRollbackHeard false leaves onTableOrViewOrMatViewCreateRolledBack() to its default.
+    private static DdlListener newCreateAndDropRecorder(StringSink calls, @Nullable String failingCall, boolean isRollbackHeard) {
         return new DefaultDdlListener() {
+            private SecurityContext creationContext;
+
+            @Override
+            public void onTableOrViewOrMatViewCreateRolledBack(SecurityContext securityContext, TableToken tableToken) {
+                if (!isRollbackHeard) {
+                    super.onTableOrViewOrMatViewCreateRolledBack(securityContext, tableToken);
+                    return;
+                }
+                record(
+                        securityContext == creationContext ? "rolled back" : "rolled back in another context",
+                        tableToken.getTableName()
+                );
+            }
+
             @Override
             public void onTableOrViewOrMatViewCreated(SecurityContext securityContext, TableToken tableToken, int tableKind) {
+                creationContext = securityContext;
                 record("created", tableToken.getTableName());
             }
 
