@@ -47,6 +47,8 @@ import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlExecutionResource;
+import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.IntFunction;
@@ -5886,6 +5888,29 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                         }
                     }
                 }
+            }
+
+            // 11. SqlExecutionResources.releaseFrom(0, null) nulls backing ObjList slots beyond setPos(0)
+            //     so recycled QueryRegistry.Entry objects do not retain closed probe resources on the heap.
+            final SqlExecutionResources probeResources = new SqlExecutionResources();
+            final AtomicBoolean resourceCleared = new AtomicBoolean(false);
+            final SqlExecutionResource syntheticResource = new SqlExecutionResource() {
+                @Override
+                public void clear() {
+                    resourceCleared.set(true);
+                }
+            };
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                ctx.setExecutionResources(probeResources);
+                Assert.assertTrue(syntheticResource.registerWith(ctx));
+                Assert.assertEquals(1, probeResources.resourceCount());
+                Assert.assertNull(probeResources.releaseFrom(0, null));
+                Assert.assertTrue(resourceCleared.get());
+                Assert.assertEquals(0, probeResources.resourceCount());
+                Assert.assertTrue(probeResources.hasOnlyNullsBeyondSizeForTesting());
+                probeResources.close();
+                Assert.assertTrue(probeResources.hasOnlyNullsBeyondSizeForTesting());
+                ctx.setExecutionResources(null);
             }
         });
     }

@@ -90,14 +90,21 @@ public final class SqlExecutionResources implements QuietCloseable {
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    @TestOnly
+    public boolean hasOnlyNullsBeyondSizeForTesting() {
+        return resources.hasOnlyNullsBeyondSizeForTesting();
+    }
+
     public void registerPageFrameSequence(AbstractPageFrameSequence sequence) {
         activePageFrameSequences.add(sequence);
     }
 
     public @Nullable Throwable releaseFrom(int from, @Nullable Throwable failure) {
         for (int i = resources.size() - 1; i >= from; i--) {
+            final SqlExecutionResource resource = resources.getQuick(i);
+            resources.setQuick(i, null);
             try {
-                resources.getQuick(i).release(this);
+                resource.release(this);
             } catch (Throwable th) {
                 failure = Misc.foldCleanupFailure(failure, th);
             }
