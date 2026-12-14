@@ -28,10 +28,14 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.test.griffin.fuzz.FuzzColumn;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
+import io.questdb.test.griffin.fuzz.types.DecimalType;
+import io.questdb.test.griffin.fuzz.types.DoubleArrayType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnTypes;
 import io.questdb.test.griffin.fuzz.types.IntType;
+import io.questdb.test.griffin.fuzz.types.Long256Type;
 import io.questdb.test.griffin.fuzz.types.LongType;
+import io.questdb.test.griffin.fuzz.types.UuidType;
 
 /**
  * Builds typed {@link FuzzExpr} trees over a fixed column list. The
@@ -229,20 +233,20 @@ public final class ExpressionGenerator {
      * {@link #generateCaseOperand}; the rest take the searched form with {@code lhs > rhs}
      * conditions. A third of the simple forms have five to eight branches instead, more keys than
      * {@code switch()} compares one by one before it looks a DOUBLE operand up by hash. The keys
-     * of the simple form are distinct
-     * INT literals around -1, the default empty-slot key of the hash maps behind {@code switch()}.
-     * They never become bind variables: {@code switch()} accepts only constant keys, so a bound
-     * key would fail the bind form alone.
+     * of the simple form are distinct, see {@link #generateCaseKey}. They never become bind
+     * variables: {@code switch()} accepts only constant keys, so a bound key would fail the bind
+     * form alone.
      */
     private FuzzExpr generateCase(ColumnKind target, int depth) {
-        final FuzzExpr operand = rnd.nextBoolean() ? generateCaseOperand(depth) : null;
+        final CaseOperand operand = rnd.nextBoolean() ? generateCaseOperand(depth) : null;
         final ObjList<FuzzExpr> whens = new ObjList<>();
         final ObjList<FuzzExpr> thens = new ObjList<>();
+        final ObjList<String> keys = new ObjList<>();
         int key = rnd.nextInt(4) - 2;
         final int branchCount = operand != null && rnd.nextInt(3) == 0 ? 5 + rnd.nextInt(4) : 1 + rnd.nextInt(2);
         for (int i = 0; i < branchCount; i++) {
             if (operand != null) {
-                whens.add(new ConstantExpr(ColumnKind.NUMERIC, Integer.toString(key)));
+                whens.add(generateCaseKey(operand.keyType(), key, keys));
                 key += 1 + rnd.nextInt(3);
             } else {
                 whens.add(new CaseExpr.GreaterThan(
@@ -253,15 +257,101 @@ public final class ExpressionGenerator {
             thens.add(generateOfKind(target, depth));
         }
         final FuzzExpr elseValue = rnd.nextBoolean() ? generateOfKind(target, depth) : null;
-        return new CaseExpr(target, operand, whens, thens, elseValue);
+        return new CaseExpr(target, operand != null ? operand.operand() : null, whens, thens, elseValue);
     }
 
     /**
-     * The operand of a simple CASE: a function call, a cast, a column or a constant, which can
-     * be negative or NULL. {@code round(x) * -1.0} gives a DOUBLE that the integer keys can
+     * A key of the simple CASE, distinct under {@code =} from the {@code earlierKeys}. A numeric
+     * operand gets the INT literal {@code key}; the keys run upwards from around -1, the default
+     * empty-slot key of the hash maps behind {@code switch()}. An operand that {@code switch()}
+     * matches as {@code =} does gets a key that {@code switch()} converts as {@code =} does:
+     * <ul>
+     *     <li>DECIMAL: {@code key}, or the fraction {@code key.5m} that no integer key equals;</li>
+     *     <li>LONG256: {@code key + 2}, which an integer cast to LONG256 can hold, as a LONG256
+     *     literal or as text;</li>
+     *     <li>UUID: a UUID as text, which is NULL now and then;</li>
+     *     <li>DOUBLE[]: an array of either dimensionality, or {@code ARRAY[]}; never NULL, which
+     *     {@code =} does not compare with an array.</li>
+     * </ul>
+     */
+    private ConstantExpr generateCaseKey(FuzzColumnType operandType, int key, ObjList<String> earlierKeys) {
+        if (operandType == null) {
+            return new ConstantExpr(ColumnKind.NUMERIC, Integer.toString(key));
+        }
+        String literal;
+        do {
+            literal = switch (operandType.getKind()) {
+                case DECIMAL -> rnd.nextBoolean() ? Integer.toString(key) : key + ".5m";
+                case LONG256 -> String.format(rnd.nextBoolean() ? "0x%02x" : "'0x%02x'", key + 2);
+                case UUID -> UuidType.INSTANCE.randomLiteral(rnd);
+                default -> rnd.nextInt(4) == 0 ? "ARRAY[]" : DoubleArrayType.random(rnd).randomLiteral(rnd);
+            };
+        } while (earlierKeys.contains(literal));
+        earlierKeys.add(literal);
+        return new ConstantExpr(operandType.getKind(), literal);
+    }
+
+    /**
+     * The operand of a simple CASE, with the type of the keys it takes: a numeric operand from
+     * {@link #generateNumericCaseOperand}, or one time in three an operand that {@code switch()}
+     * matches as {@code =} does:
+     * <ul>
+     *     <li>a numeric operand cast to DECIMAL or LONG256, which takes the values of integer keys.
+     *     Before the cast to a DECIMAL type with fewer than 18 integer digits, the remainder of
+     *     the operand's division by the type's range keeps the cast from failing on most rows;</li>
+     *     <li>a DECIMAL, UUID, LONG256 or DOUBLE[] column, half of the time cast to its own type.
+     *     The plain spelling turns a CASE whose WHEN conditions compare a column with constants
+     *     into {@code switch()}, but compares a cast with {@code =}.</li>
+     * </ul>
+     */
+    private CaseOperand generateCaseOperand(int depth) {
+        if (rnd.nextInt(3) == 0) {
+            switch (rnd.nextInt(3)) {
+                case 0 -> {
+                    final DecimalType type = DecimalType.random(rnd);
+                    FuzzExpr operand = generateNumericCaseOperand(depth + 1);
+                    if (type.getIntegerDigits() < 18) {
+                        final String range = "1" + "0".repeat(type.getIntegerDigits());
+                        operand = new ArithmeticExpr(operand, "%", new ConstantExpr(ColumnKind.NUMERIC, range));
+                    }
+                    return new CaseOperand(new CastExpr(operand, type, rnd.nextBoolean()), type);
+                }
+                case 1 -> {
+                    return new CaseOperand(
+                            new CastExpr(generateNumericCaseOperand(depth + 1), Long256Type.INSTANCE, rnd.nextBoolean()),
+                            Long256Type.INSTANCE
+                    );
+                }
+                default -> {
+                    final ObjList<FuzzColumn> keyed = new ObjList<>();
+                    for (int i = 0, n = columns.size(); i < n; i++) {
+                        final FuzzColumn column = columns.getQuick(i);
+                        switch (column.getType().getKind()) {
+                            case DECIMAL, UUID, LONG256, ARRAY -> keyed.add(column);
+                            default -> {
+                            }
+                        }
+                    }
+                    if (keyed.size() > 0) {
+                        final FuzzColumn column = keyed.getQuick(rnd.nextInt(keyed.size()));
+                        final FuzzExpr ref = new ColumnRefExpr(rnd, column, qualifier);
+                        return new CaseOperand(
+                                rnd.nextBoolean() ? new CastExpr(ref, column.getType(), rnd.nextBoolean()) : ref,
+                                column.getType()
+                        );
+                    }
+                }
+            }
+        }
+        return new CaseOperand(generateNumericCaseOperand(depth), null);
+    }
+
+    /**
+     * A numeric operand of a simple CASE: a function call, a cast, a column or a constant, which
+     * can be negative or NULL. {@code round(x) * -1.0} gives a DOUBLE that the integer keys can
      * match, -0.0 among them.
      */
-    private FuzzExpr generateCaseOperand(int depth) {
+    private FuzzExpr generateNumericCaseOperand(int depth) {
         if (depth < maxDepth) {
             switch (rnd.nextInt(6)) {
                 case 0 -> {
@@ -271,7 +361,7 @@ public final class ExpressionGenerator {
                     return new FunctionCallExpr("length", ColumnKind.NUMERIC, generateOfKind(ColumnKind.STRING_LIKE, depth + 1));
                 }
                 case 2 -> {
-                    return new FunctionCallExpr("abs", ColumnKind.NUMERIC, generateCaseOperand(depth + 1));
+                    return new FunctionCallExpr("abs", ColumnKind.NUMERIC, generateNumericCaseOperand(depth + 1));
                 }
                 case 3 -> {
                     return new CastExpr(generateOfKind(ColumnKind.NUMERIC, depth + 1), LongType.INSTANCE, rnd.nextBoolean());
@@ -358,6 +448,12 @@ public final class ExpressionGenerator {
             return null;
         }
         return matches.get(rnd.nextInt(matches.size()));
+    }
+
+    /**
+     * The operand of a simple CASE and the type of its keys, null for INT keys.
+     */
+    private record CaseOperand(FuzzExpr operand, FuzzColumnType keyType) {
     }
 
     private static final class FunctionSpec {
