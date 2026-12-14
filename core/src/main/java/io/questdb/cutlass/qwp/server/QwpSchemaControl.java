@@ -332,10 +332,9 @@ public final class QwpSchemaControl {
             // undescribable without reading view metadata.
             return writeResult(address, requestId, RESULT_TOO_LARGE);
         }
-        // A materialized view takes QWP backfill into the frozen zone of a view
-        // with a REFRESH LIMIT. Describe every materialized view, whether it takes
-        // writes now or not: ALTER ... SET REFRESH LIMIT changes that without
-        // changing the schema, and the write path refuses each row it must.
+        // QWP backfills materialized views that have a REFRESH LIMIT. Describe the
+        // others too: the limit can change without a schema change, and the write
+        // path refuses their rows.
         try (TableRecordMetadata metadata = engine.getLegacyMetadata(token)) {
             long hi = address + Math.min(limit, schemaLimit);
             long p = address + KNOWN_PAYLOAD_PREFIX;

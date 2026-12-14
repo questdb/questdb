@@ -4126,8 +4126,7 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
     @Test
     public void testMatViewBackfillWithStrictSchemaMode() throws Exception {
         runInContext((port) -> {
-            // schema_mode=strict writes only to a table it can describe. DESCRIBE answers a view with its schema, so
-            // a strict sender backfills the frozen zone as it writes to a table.
+            // schema_mode=strict refuses a table it cannot describe, so this backfill needs DESCRIBE to answer views.
             createBackfillableView("TIMESTAMP");
             AtomicReference<SenderError> firstError = new AtomicReference<>();
             try (QwpWebSocketSender sender = connectWs(port, err -> firstError.compareAndSet(null, err), 1, Sender.SchemaMode.STRICT)) {
@@ -4198,9 +4197,8 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
     @Test
     public void testMatViewBackfillAfterAddColumnUsesFeedbackSchema() throws Exception {
         runInContext((port) -> {
-            // Once ALTER MATERIALIZED VIEW ... ADD COLUMN changes the view, the ack of the next backfill carries the
-            // view's schema. The sender types the new column from that feedback: it refuses an INT overflow before
-            // the row leaves the client and stores a value that fits.
+            // The ack after ADD COLUMN carries the view's new schema, so the sender refuses an INT overflow for qty
+            // locally.
             createBackfillableView("TIMESTAMP");
             try (QwpWebSocketSender sender = connectWs(port)) {
                 // The frozen clock keeps the snapshot within the age limit, so only feedback can refresh it.
@@ -4367,8 +4365,7 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
     @Test
     public void testMatViewBackfillConvertsTextWithViewSchema() throws Exception {
         runInContext((port) -> {
-            // A schema-aware sender learns the view's columns from DESCRIBE, as it does for a table: it converts text
-            // into the view's DOUBLE column, and refuses text that does not parse before the row leaves the client.
+            // The sender converts text to the view's DOUBLE column and refuses unparseable text locally.
             createBackfillableView("TIMESTAMP");
             try (QwpWebSocketSender sender = connectWs(port)) {
                 LineSenderSchemaException error = Assert.assertThrows(
@@ -5172,12 +5169,10 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
     @Test
     public void testMatViewWithoutRefreshLimitRefusedWithKnownSchema() throws Exception {
         runInContext((port) -> {
-            // DESCRIBE answers a view without REFRESH LIMIT with its schema too, so the sender encodes the row against
-            // it. The view takes no backfill, and the server still refuses the row as a terminal SCHEMA_MISMATCH.
+            // The sender knows the schema of a view without REFRESH LIMIT, but only the server can refuse the write.
             createViewWithoutLimit("TIMESTAMP");
             final long viewSeqTxn = seqTxn("v");
             try (QwpWebSocketSender sender = connectWs(port)) {
-                // The sender knows the view's DOUBLE column, so it refuses text that does not parse locally.
                 LineSenderSchemaException error = Assert.assertThrows(
                         LineSenderSchemaException.class,
                         () -> sender.table("v").symbol("sym", "a").stringColumn("price", "not a number")

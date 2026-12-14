@@ -68,9 +68,6 @@ public class QwpSchemaControlTest extends AbstractCairoTest {
 
     @Test
     public void testDescribeAndFeedbackMaterializedView() throws Exception {
-        // QWP backfills the frozen zone of a materialized view with a REFRESH LIMIT. DESCRIBE
-        // answers every materialized view with its schema, whether it takes writes now or not:
-        // ALTER ... SET REFRESH LIMIT changes that, and the write path decides each row.
         Assume.assumeTrue("materialized views need a WAL base table", isWal);
         assertMemoryLeak(() -> {
             createTable("base_t");
@@ -78,21 +75,20 @@ public class QwpSchemaControlTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             TableToken token = engine.verifyTableName("schema_race");
             Assert.assertFalse(engine.isBackfillableMatView(token));
-            QwpSchemaResponse withoutLimit = describe(AllowAllSecurityContext.INSTANCE);
-            assertKnownSchema(withoutLimit, token, "n", ColumnType.LONG, "ts", ColumnType.TIMESTAMP);
+            assertKnownSchema(describe(AllowAllSecurityContext.INSTANCE), token, "n:LONG,ts:TIMESTAMP", 1);
             assertFeedback(64, BUFFER_SIZE, 64, QwpSchemaProtocol.RESULT_KNOWN);
 
             execute("ALTER MATERIALIZED VIEW schema_race SET REFRESH LIMIT 1 HOUR");
             drainWalAndMatViewQueues();
             Assert.assertTrue(engine.isBackfillableMatView(token));
             QwpSchemaResponse withLimit = describe(AllowAllSecurityContext.INSTANCE);
-            assertKnownSchema(withLimit, token, "n", ColumnType.LONG, "ts", ColumnType.TIMESTAMP);
+            assertKnownSchema(withLimit, token, "n:LONG,ts:TIMESTAMP", 1);
             assertFeedback(64, BUFFER_SIZE, 64, QwpSchemaProtocol.RESULT_KNOWN);
 
             execute("ALTER MATERIALIZED VIEW schema_race ADD COLUMN extra DOUBLE");
             drainWalAndMatViewQueues();
             QwpSchemaResponse added = describe(AllowAllSecurityContext.INSTANCE);
-            assertKnownSchema(added, token, "n", ColumnType.LONG, "ts", ColumnType.TIMESTAMP, "extra", ColumnType.DOUBLE);
+            assertKnownSchema(added, token, "n:LONG,ts:TIMESTAMP,extra:DOUBLE", 1);
             Assert.assertTrue(added.getMetadataVersion() > withLimit.getMetadataVersion());
 
             SecurityContext denied = new AllowAllSecurityContext() {
@@ -433,15 +429,18 @@ public class QwpSchemaControlTest extends AbstractCairoTest {
         }
     }
 
-    private void assertKnownSchema(QwpSchemaResponse response, TableToken token, Object... columns) {
+    private void assertKnownSchema(QwpSchemaResponse response, TableToken token, String expectedColumns, int expectedDesignatedIndex) {
         Assert.assertEquals(QwpSchemaProtocol.RESULT_KNOWN, response.getResult());
         Assert.assertEquals(token.getTableId(), response.getTableId());
-        Assert.assertEquals(columns.length / 2, response.getColumnCount());
-        for (int i = 0, n = columns.length / 2; i < n; i++) {
-            Assert.assertEquals(columns[2 * i], response.getColumnName(i));
-            Assert.assertEquals(((Number) columns[2 * i + 1]).intValue(), response.getColumnType(i));
+        StringSink columns = new StringSink();
+        for (int i = 0, n = response.getColumnCount(); i < n; i++) {
+            if (i > 0) {
+                columns.put(',');
+            }
+            columns.put(response.getColumnName(i)).put(':').put(ColumnType.nameOf(response.getColumnType(i)));
         }
-        Assert.assertEquals(1, response.getDesignatedIndex());
+        Assert.assertEquals(expectedColumns, columns.toString());
+        Assert.assertEquals(expectedDesignatedIndex, response.getDesignatedIndex());
     }
 
     private void assertReservedFeedback(String first, String middle, String last, int middleNameBytes) throws Exception {
