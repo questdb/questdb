@@ -439,7 +439,7 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
             ff.close(fd);
             throw th;
         }
-        // owns the fd from here on, and closes it when the mapping fails
+        // txnMem owns the fd from here on, and closes it when the mapping fails
         txnMem.of(ff, fd, false, null, EXTEND_SEGMENT_SIZE, size, MemoryTag.MMAP_TX_LOG);
     }
 
