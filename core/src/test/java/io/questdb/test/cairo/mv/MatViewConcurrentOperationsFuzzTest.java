@@ -1129,13 +1129,27 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
         }
 
         @Override
+        protected void onAbandoned() {
+            error = new AssertionError("fiber statement was abandoned: " + sql);
+        }
+
+        // runs after the runtime frees the task's slot: the thread's next launch cannot find the runtime saturated
+        @Override
+        protected void onDone() {
+            doneLatch.countDown();
+        }
+
+        @Override
+        protected void onError(Throwable th) {
+            error = th;
+        }
+
+        @Override
         protected boolean runStep() {
             try {
                 engine.execute(sql, context);
             } catch (Throwable th) {
                 error = th;
-            } finally {
-                doneLatch.countDown();
             }
             return true;
         }
