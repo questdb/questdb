@@ -60,10 +60,10 @@ import org.jetbrains.annotations.TestOnly;
 public final class NullExtensionFilterRecordCursorFactory extends AbstractRecordCursorFactory {
     private final NullExtensionFilterRecordCursor cursor = new NullExtensionFilterRecordCursor();
     private final int entryCount;
-    private final boolean isUnconditional;
     private final OuterJoinRecordSource outerJoinSource;
     private final int ownedFrom;
     private final @Nullable NullExtensionProbeState probeState;
+    private final int unconditionalWhereOrder;
     private RecordCursorFactory base;
     private int ownedTo;
 
@@ -71,7 +71,7 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
             @NotNull RecordCursorFactory base,
             @NotNull OuterJoinRecordSource outerJoinSource
     ) {
-        this(base, outerJoinSource, null, 0, true, 0, 0);
+        this(base, outerJoinSource, null, 0, 0, 0, 0);
     }
 
     public NullExtensionFilterRecordCursorFactory(
@@ -79,18 +79,21 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
             @NotNull OuterJoinRecordSource outerJoinSource,
             @Nullable NullExtensionProbeState probeState,
             int entryCount,
-            boolean isUnconditional,
+            int unconditionalWhereOrder,
             int ownedFrom,
             int ownedTo
     ) {
         super(base.getMetadata());
-        assert probeState != null ? (isUnconditional || probeState.hasFilterEntry(entryCount)) : (isUnconditional && entryCount == 0 && ownedFrom == ownedTo);
+        assert unconditionalWhereOrder >= 0;
+        assert probeState != null
+                ? (unconditionalWhereOrder < Integer.MAX_VALUE || probeState.hasFilterEntry(entryCount))
+                : (unconditionalWhereOrder < Integer.MAX_VALUE && entryCount == 0 && ownedFrom == ownedTo);
         assert ownedFrom >= 0 && ownedTo >= ownedFrom;
         this.base = base;
         this.outerJoinSource = outerJoinSource;
         this.probeState = probeState;
         this.entryCount = entryCount;
-        this.isUnconditional = isUnconditional;
+        this.unconditionalWhereOrder = unconditionalWhereOrder;
         this.ownedFrom = ownedFrom;
         this.ownedTo = ownedTo;
     }
@@ -119,7 +122,7 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
         }
         final boolean isScopeOwner = probeState.beginEvaluation();
         try {
-            final boolean isFiltering = probeState.shouldFilter(executionContext, entryCount, isUnconditional);
+            final boolean isFiltering = probeState.shouldFilter(executionContext, entryCount, unconditionalWhereOrder);
             final RecordCursor baseCursor = base.getCursor(executionContext);
             if (!isFiltering) {
                 return baseCursor;
@@ -154,7 +157,7 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
 
     @Override
     public void toPlan(PlanSink sink) {
-        if (!isUnconditional && probeState != null) {
+        if (unconditionalWhereOrder == Integer.MAX_VALUE && probeState != null) {
             sink.type("Conditional Null-Extension Filter");
             sink.meta("guard");
             probeState.guardsToPlan(entryCount, sink);

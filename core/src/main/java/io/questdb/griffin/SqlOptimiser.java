@@ -821,6 +821,7 @@ public class SqlOptimiser implements Mutable {
     private IntHashSet scanFilterGuardedCandidates = new IntHashSet(SCAN_FILTER_COPY_SCRATCH_CAPACITY);
     private IntHashSet scanFilterGuardedTables = new IntHashSet(SCAN_FILTER_COPY_SCRATCH_CAPACITY);
     private IntIntHashMap scanFilterNullRejectorByTable = new IntIntHashMap(SCAN_FILTER_COPY_SCRATCH_CAPACITY, 0.5, -1);
+    private IntHashSet scanFilterWhereGuardedCandidates = new IntHashSet(SCAN_FILTER_COPY_SCRATCH_CAPACITY);
     private IntHashSet scanFilteredTables = new IntHashSet(SCAN_FILTER_COPY_SCRATCH_CAPACITY);
     // The number of getSetOperationColumnType() calls, memo hits included, over the life of the optimiser. It
     // counts on entry, before any work. clear() keeps it, so tests read the delta around a type query or a compile.
@@ -2482,6 +2483,29 @@ public class SqlOptimiser implements Mutable {
             if (jm.getConstWhereClause() != null
                     || jm.getOuterJoinExpressionClause() != null
                     || jm.getPostJoinWhereClause() != null
+                    || jm.isConditionalNullExtensionMatched()
+                    || jm.getConditionalScanFilter() != null) {
+                return -2;
+            }
+            if (jm.getWhereClause() != null) {
+                guardTable = guardTable == -1 || guardTable == j ? j : -2;
+                if (guardTable == -2) {
+                    return -2;
+                }
+            }
+        }
+        return guardTable;
+    }
+
+    private static int preExistingWhereTableGuard(IQueryModel model) {
+        if (model.getConstWhereClause() != null) {
+            return -2;
+        }
+        int guardTable = -1;
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        for (int j = 0, m = joinModels.size(); j < m; j++) {
+            final IQueryModel jm = joinModels.getQuick(j);
+            if (jm.getPostJoinWhereClause() != null
                     || jm.isConditionalNullExtensionMatched()
                     || jm.getConditionalScanFilter() != null) {
                 return -2;
@@ -4713,14 +4737,21 @@ public class SqlOptimiser implements Mutable {
         // every scan-filter copy candidate sees them as an earlier guard, and inspect pre-existing
         // clauses that processJoinConditions / analyseEquals already attached to join models.
         boolean hasPreWhereGuard = false;
+        int maxPreWhereOnGuardExecPos = preExistingOnGuardMaxExecPos(parent);
         for (int i = 0; i < pc; i++) {
             final ExpressionNode filterNode = filterNodes.getQuick(i);
             IntHashSet indexes = intHashSetPool.next();
             literalCollector.resetCounts();
             traversalAlgo.traverse(filterNode, literalCollector.to(indexes));
             final int modelOnJoinIndex = modelOnJoinIndexAfterNullingBoundary(filterNode, indexes);
-            if (modelOnJoinIndex >= 0 || filterNode.innerPredicate) {
+            if (modelOnJoinIndex >= 0) {
                 hasPreWhereGuard = true;
+                maxPreWhereOnGuardExecPos = Math.max(maxPreWhereOnGuardExecPos, nullingExecPosByModel.getQuick(modelOnJoinIndex));
+            } else if (filterNode.innerPredicate) {
+                hasPreWhereGuard = true;
+                for (int j = 0, m = indexes.size(); j < m; j++) {
+                    maxPreWhereOnGuardExecPos = Math.max(maxPreWhereOnGuardExecPos, nullingExecPosByModel.getQuick(indexes.get(j)));
+                }
             }
             modelOnJoinIndexes.add(modelOnJoinIndex);
             postFilterTableRefs.add(indexes);
@@ -4729,6 +4760,9 @@ public class SqlOptimiser implements Mutable {
         // -1 = none seen, >= 0 = all seen reference only that single table,
         // -2 = multiple tables, 0-table constant, pre-WHERE ON/barrier filter, or a held post-join filter.
         int whereGuardTable = hasPreWhereGuard ? -2 : preExistingGuardTable(parent);
+        // Tracks earlier WHERE-only predicates (ignoring join ON / outerJoinExpression clauses, whose
+        // execution positions are tracked separately in maxPreWhereOnGuardExecPos).
+        int pureWhereGuardTable = preExistingWhereTableGuard(parent);
         for (int i = 0; i < pc; i++) {
             final ExpressionNode filterNode = filterNodes.getQuick(i);
             if (modelOnJoinIndexes.getQuick(i) >= 0 || filterNode.innerPredicate) {
@@ -4742,13 +4776,21 @@ public class SqlOptimiser implements Mutable {
                 final int tableIndex = indexes.get(0);
                 final boolean isGuarded = (whereGuardTable != -1 && whereGuardTable != tableIndex)
                         || scanFilterGuardedTables.contains(tableIndex);
+                final boolean isWhereGuarded = (pureWhereGuardTable != -1 && pureWhereGuardTable != tableIndex)
+                        || scanFilterGuardedTables.contains(tableIndex);
                 addScanFilterCopyCandidate(parent, i, tableIndex, filterNode, isGuarded, sqlExecutionContext);
+                if (isWhereGuarded && scanFilterCopyCandidates.contains(i)) {
+                    scanFilterWhereGuardedCandidates.add(i);
+                }
                 whereGuardTable = whereGuardTable == -1 || whereGuardTable == tableIndex ? tableIndex : -2;
+                pureWhereGuardTable = pureWhereGuardTable == -1 || pureWhereGuardTable == tableIndex ? tableIndex : -2;
             } else if (indexes.size() == 1) {
                 final int otherTable = indexes.get(0);
                 whereGuardTable = whereGuardTable == -1 || whereGuardTable == otherTable ? otherTable : -2;
+                pureWhereGuardTable = pureWhereGuardTable == -1 || pureWhereGuardTable == otherTable ? otherTable : -2;
             } else {
                 whereGuardTable = -2;
+                pureWhereGuardTable = -2;
             }
         }
         clearNullRejectionStateByNode();
@@ -4832,6 +4874,15 @@ public class SqlOptimiser implements Mutable {
                                 final IQueryModel tableModel = parent.getJoinModels().getQuick(tableIndex);
                                 final byte copyKind = scanFilterCopyKind(parent, tableIndex, nullingJoinIndex);
                                 final ExpressionNode copy = copyConjunctBeforeNullingJoin(node, copyKind, -1, isGuarded);
+                                final byte nullExtGuard;
+                                if (scanFilterWhereGuardedCandidates.contains(k)) {
+                                    nullExtGuard = ExpressionNode.NULL_EXT_GUARD_WHERE;
+                                } else if (hasIntermediateNullingJoinBefore(parent, tableIndex, nullingJoinIndex, maxPreWhereOnGuardExecPos)) {
+                                    nullExtGuard = ExpressionNode.NULL_EXT_GUARD_LATER_ON;
+                                } else {
+                                    nullExtGuard = ExpressionNode.NULL_EXT_GUARD_NONE;
+                                }
+                                copy.nullExtProbeGuard = (byte) Math.max(node.nullExtProbeGuard, nullExtGuard);
                                 addConditionalScanFilter(tableModel, copy);
                                 markConditionalNullExtensionJoins(parent, tableIndex, nullingJoinIndex);
                             }
@@ -5708,6 +5759,7 @@ public class SqlOptimiser implements Mutable {
         scanFilterCopyCandidates = clearOrResetIntHashSet(scanFilterCopyCandidates);
         scanFilterGuardedCandidates = clearOrResetIntHashSet(scanFilterGuardedCandidates);
         scanFilterGuardedTables = clearOrResetIntHashSet(scanFilterGuardedTables);
+        scanFilterWhereGuardedCandidates = clearOrResetIntHashSet(scanFilterWhereGuardedCandidates);
         scanFilteredTables = clearOrResetIntHashSet(scanFilteredTables);
         final int mapSize = scanFilterNullRejectorByTable.size();
         if (mapSize >= SCAN_FILTER_COPY_SCRATCH_CAPACITY) {
@@ -6509,10 +6561,12 @@ public class SqlOptimiser implements Mutable {
             IQueryModel model,
             ObjList<ExpressionNode> nodes,
             int initialGuardTable,
+            int initialWhereGuardTable,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         clearScanFilterCopyScratch();
         int whereGuardTable = initialGuardTable;
+        int pureWhereGuardTable = initialWhereGuardTable;
         for (int i = 0, n = nodes.size(); i < n; i++) {
             final ExpressionNode node = nodes.getQuick(i);
             literalCollectorAIndexes.clear();
@@ -6522,6 +6576,7 @@ public class SqlOptimiser implements Mutable {
             traversalAlgo.traverse(node, literalCollector.lhs());
             if (literalCollectorAIndexes.size() != 1) {
                 whereGuardTable = -2;
+                pureWhereGuardTable = -2;
                 continue;
             }
             final int tableIndex = literalCollectorAIndexes.get(0);
@@ -6530,9 +6585,15 @@ public class SqlOptimiser implements Mutable {
                     && masterNullingJoinIndexInOrder(tableIndex) >= 0) {
                 final boolean isGuarded = (whereGuardTable != -1 && whereGuardTable != tableIndex)
                         || scanFilterGuardedTables.contains(tableIndex);
+                final boolean isWhereGuarded = (pureWhereGuardTable != -1 && pureWhereGuardTable != tableIndex)
+                        || scanFilterGuardedTables.contains(tableIndex);
                 addScanFilterCopyCandidate(model, i, tableIndex, node, isGuarded, sqlExecutionContext);
+                if (isWhereGuarded && scanFilterCopyCandidates.contains(i)) {
+                    scanFilterWhereGuardedCandidates.add(i);
+                }
             }
             whereGuardTable = whereGuardTable == -1 || whereGuardTable == tableIndex ? tableIndex : -2;
+            pureWhereGuardTable = pureWhereGuardTable == -1 || pureWhereGuardTable == tableIndex ? tableIndex : -2;
         }
     }
 
@@ -7359,7 +7420,49 @@ public class SqlOptimiser implements Mutable {
         copy.scanFilterOriginExecPos = -1;
         copy.isNullExtensionFilter = false;
         copy.isScanFilterCopyGuarded = node.isScanFilterCopyGuarded || isGuarded;
+        copy.nullExtProbeGuard = node.nullExtProbeGuard;
         return copy;
+    }
+
+    private boolean hasIntermediateNullingJoinBefore(
+            IQueryModel parent,
+            int tableIndex,
+            int anchorIndex,
+            int maxOnGuardExecPos
+    ) {
+        if (maxOnGuardExecPos < 0) {
+            return false;
+        }
+        assert isNullingExecOrderValid;
+        final int tableExecPos = nullingExecPosByModel.getQuick(tableIndex);
+        final int anchorExecPos = nullingExecPosByModel.getQuick(anchorIndex);
+        final int limit = Math.min(maxOnGuardExecPos, anchorExecPos);
+        if (limit <= tableExecPos + 1) {
+            return false;
+        }
+        final ObjList<IQueryModel> joinModels = parent.getJoinModels();
+        final IntList ordered = parent.getOrderedJoinModels();
+        for (int p = tableExecPos + 1; p < limit; p++) {
+            if (isMasterNullingJoinType(joinModels.getQuick(ordered.getQuick(p)).getJoinType())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int preExistingOnGuardMaxExecPos(IQueryModel model) {
+        if (!isNullingExecOrderValid) {
+            return -1;
+        }
+        int maxExecPos = -1;
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        for (int j = 0, m = joinModels.size(); j < m; j++) {
+            final IQueryModel jm = joinModels.getQuick(j);
+            if (jm.getOuterJoinExpressionClause() != null || jm.getConstWhereClause() != null) {
+                maxExecPos = Math.max(maxExecPos, nullingExecPosByModel.getQuick(j));
+            }
+        }
+        return maxExecPos;
     }
 
     // Classifies how the table at tableIndex is consumed ahead of its outermost master-nulling join at
@@ -13673,7 +13776,9 @@ public class SqlOptimiser implements Mutable {
                     // refresh the per-level anchors; this traversal is separate from optimiseJoins
                     precomputeNullingJoinAnchors(model);
                     int movedGuardTable = preExistingGuardTable(model);
-                    collectScanFilterCopyCandidates(model, nodes, movedGuardTable, sqlExecutionContext);
+                    final int movedWhereGuardTable = preExistingWhereTableGuard(model);
+                    final int movedMaxOnGuardExecPos = preExistingOnGuardMaxExecPos(model);
+                    collectScanFilterCopyCandidates(model, nodes, movedGuardTable, movedWhereGuardTable, sqlExecutionContext);
                     // Tracks join models that retain an earlier conjunct on their parent wrapper so any
                     // subsequent scan-filter copy pushed past it into nested / union branches stays guarded.
                     long stayedAtParentMask = 0L;
@@ -13715,6 +13820,7 @@ public class SqlOptimiser implements Mutable {
                                     && node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE
                                     && movedGuardTable != -1) {
                                 node.isScanFilterCopyGuarded = true;
+                                node.nullExtProbeGuard = ExpressionNode.NULL_EXT_GUARD_WHERE;
                             }
                             // keep condition with this model
                             addWhereNode(model, node);
@@ -13732,6 +13838,7 @@ public class SqlOptimiser implements Mutable {
                                     && node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE
                                     && movedGuardTable != -1) {
                                 node.isScanFilterCopyGuarded = true;
+                                node.nullExtProbeGuard = ExpressionNode.NULL_EXT_GUARD_WHERE;
                             }
                             int anchorIndex = lastReferencedModelInExecOrder(tempIntList);
                             if (!node.innerPredicate) {
@@ -13762,6 +13869,7 @@ public class SqlOptimiser implements Mutable {
                                     && node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE
                                     && movedGuardTable != -1) {
                                 node.isScanFilterCopyGuarded = true;
+                                node.nullExtProbeGuard = ExpressionNode.NULL_EXT_GUARD_WHERE;
                             }
                             final int nullingJoinIndex = node.innerPredicate ? -1 : masterNullingJoinIndexInOrder(tableIndex);
                             final int anchorIndex = nullingJoinIndex >= 0 ? nullingJoinIndex : tableIndex;
@@ -13776,6 +13884,7 @@ public class SqlOptimiser implements Mutable {
                                 && movedGuardTable != -1
                                 && movedGuardTable != tableIndex) {
                             node.isScanFilterCopyGuarded = true;
+                            node.nullExtProbeGuard = ExpressionNode.NULL_EXT_GUARD_WHERE;
                         }
 
                         // A master WHERE predicate (not an inner-join ON conjunct that was pushed here)
@@ -13817,10 +13926,22 @@ public class SqlOptimiser implements Mutable {
                                 node = copy;
                             } else if (conditionalScanFilteredTables.contains(tableIndex)) {
                                 markConditionalNullExtensionJoins(model, tableIndex, nullingJoinIndex);
-                                addConditionalScanFilter(
-                                        parent,
-                                        copyConjunctBeforeNullingJoin(node, scanFilterCopyKind(model, tableIndex, nullingJoinIndex), -1, isGuarded)
+                                final ExpressionNode copy = copyConjunctBeforeNullingJoin(
+                                        node,
+                                        scanFilterCopyKind(model, tableIndex, nullingJoinIndex),
+                                        -1,
+                                        isGuarded
                                 );
+                                final byte nullExtGuard;
+                                if (scanFilterWhereGuardedCandidates.contains(i)) {
+                                    nullExtGuard = ExpressionNode.NULL_EXT_GUARD_WHERE;
+                                } else if (hasIntermediateNullingJoinBefore(model, tableIndex, nullingJoinIndex, movedMaxOnGuardExecPos)) {
+                                    nullExtGuard = ExpressionNode.NULL_EXT_GUARD_LATER_ON;
+                                } else {
+                                    nullExtGuard = ExpressionNode.NULL_EXT_GUARD_NONE;
+                                }
+                                copy.nullExtProbeGuard = (byte) Math.max(node.nullExtProbeGuard, nullExtGuard);
+                                addConditionalScanFilter(parent, copy);
                                 movedGuardTable = movedGuardTable == -1 || movedGuardTable == tableIndex ? tableIndex : -2;
                                 continue;
                             } else {
@@ -13906,6 +14027,7 @@ public class SqlOptimiser implements Mutable {
                                 pushedNode.innerPredicate = false;
                                 if (isParentGuarded && pushedNode.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
                                     pushedNode.isScanFilterCopyGuarded = true;
+                                    pushedNode.nullExtProbeGuard = ExpressionNode.NULL_EXT_GUARD_WHERE;
                                 }
                                 addWhereNode(nested, pushedNode);
                                 // the predicate just landed on a nested join sub-query whose join
@@ -13933,6 +14055,7 @@ public class SqlOptimiser implements Mutable {
                                     ExpressionNode wrapped = wrapInAndOffset(node, parent);
                                     if (isParentGuarded && wrapped.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
                                         wrapped.isScanFilterCopyGuarded = true;
+                                        wrapped.nullExtProbeGuard = ExpressionNode.NULL_EXT_GUARD_WHERE;
                                     }
                                     addWhereNode(nested, wrapped);
                                 } else {
@@ -23349,6 +23472,7 @@ public class SqlOptimiser implements Mutable {
                 clone.innerPredicate = false;
                 if (isParentGuarded && clone.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
                     clone.isScanFilterCopyGuarded = true;
+                    clone.nullExtProbeGuard = ExpressionNode.NULL_EXT_GUARD_WHERE;
                 }
                 traversalAlgo.traverse(clone, literalCheckingVisitor.of(parent.getAliasToColumnMap()));
                 traversalAlgo.traverse(clone, literalRewritingVisitor.of(parent.getAliasToColumnNameMap()));
@@ -24066,6 +24190,7 @@ public class SqlOptimiser implements Mutable {
         wrapper.scanFilterCopyKind = predicate.scanFilterCopyKind;
         wrapper.scanFilterCopyId = predicate.scanFilterCopyId;
         wrapper.isScanFilterCopyGuarded = predicate.isScanFilterCopyGuarded;
+        wrapper.nullExtProbeGuard = predicate.nullExtProbeGuard;
         hasOptimiserAndOffsets = true;
 
         // Unit as constant char (quoted to match dateadd format)

@@ -77,12 +77,15 @@ public final class NullExtensionProbeState {
     private final ObjList<Function> entryOwnedProbes = new ObjList<>();
     private final ObjList<RecordCursorFactory> entryPlanFactories = new ObjList<>();
     private final IntList entryStates = new IntList();
-    // Indices of non-THROWING_ONLY entries sorted by entryMaxWhereOrder ascending.
+    // Indices of non-THROWING_ONLY entries sorted by entryMaxWhereOrder ascending, built lazily when tLen > 0.
     private final IntList filterEvalOrder = new IntList();
     // Indices of potentially-throwing entries sorted by entryMinWhereOrder ascending.
     private final IntList throwingEvalOrder = new IntList();
     private int evaluatedFastUpTo;
-    private int firstFilterEntry;
+    private int evaluatedThrowUpTo;
+    private int filterEvalOrderBuiltUpTo;
+    private int firstCachedFilterEntry;
+    private int firstFilterEntryIdx = Integer.MAX_VALUE;
     private boolean isEvaluating;
     private boolean isLevelAborted;
 
@@ -91,21 +94,28 @@ public final class NullExtensionProbeState {
             int minWhereOrder,
             int maxWhereOrder
     ) {
-        assert minWhereOrder >= 0 && maxWhereOrder >= minWhereOrder && maxWhereOrder < Integer.MAX_VALUE;
-        final int idx = entryGuards.size();
-        final boolean isNonThrowing = guard.isProbeNonThrowing();
-        entryGuards.add(guard);
-        entryOwnedProbes.add(null);
-        entryOwnedNullRecords.add(null);
-        entryPlanFactories.add(null);
-        entryMinWhereOrder.add(minWhereOrder);
-        entryMaxWhereOrder.add(maxWhereOrder);
-        entryFlags.add(isNonThrowing ? FLAG_NON_THROWING : 0);
-        entryStates.add(ConditionalScanFilterRecordCursorFactory.PROBE_UNSET);
-        insertSorted(filterEvalOrder, entryMaxWhereOrder, idx);
-        if (!isNonThrowing) {
-            insertSorted(throwingEvalOrder, entryMinWhereOrder, idx);
-        }
+        addEntry(guard, null, null, null, guard.isProbeNonThrowing(), false, minWhereOrder, maxWhereOrder);
+    }
+
+    public void addGuardWithFilterProbe(
+            @NotNull ConditionalScanFilterRecordCursorFactory guard,
+            @Nullable Function filterProbe,
+            @Nullable Record nullRecord,
+            boolean isNonThrowing,
+            boolean isThrowingOnly,
+            int minWhereOrder,
+            int maxWhereOrder
+    ) {
+        addEntry(
+                guard,
+                filterProbe,
+                nullRecord,
+                filterProbe != null ? guard : null,
+                isNonThrowing,
+                isThrowingOnly,
+                minWhereOrder,
+                maxWhereOrder
+        );
     }
 
     public void addPrunedProbe(
@@ -117,38 +127,19 @@ public final class NullExtensionProbeState {
             int minWhereOrder,
             int maxWhereOrder
     ) {
-        assert !isThrowingOnly || !isNonThrowing;
-        assert isThrowingOnly || planFactory != null;
-        assert minWhereOrder >= 0 && maxWhereOrder >= minWhereOrder && maxWhereOrder < Integer.MAX_VALUE;
-        final int idx = entryGuards.size();
-        final int flags = (isNonThrowing ? FLAG_NON_THROWING : 0) | (isThrowingOnly ? FLAG_THROWING_ONLY : 0);
-        entryGuards.add(null);
-        entryOwnedProbes.add(probeFilter);
-        entryOwnedNullRecords.add(nullRecord);
-        entryPlanFactories.add(planFactory);
-        entryMinWhereOrder.add(minWhereOrder);
-        entryMaxWhereOrder.add(maxWhereOrder);
-        entryFlags.add(flags);
-        entryStates.add(ConditionalScanFilterRecordCursorFactory.PROBE_UNSET);
-        if (!isThrowingOnly) {
-            insertSorted(filterEvalOrder, entryMaxWhereOrder, idx);
-        }
-        if (!isNonThrowing) {
-            insertSorted(throwingEvalOrder, entryMinWhereOrder, idx);
-        }
+        addEntry(null, probeFilter, nullRecord, planFactory, isNonThrowing, isThrowingOnly, minWhereOrder, maxWhereOrder);
     }
 
     public boolean beginEvaluation() {
         if (isEvaluating) {
             return false;
         }
+        assert allEntryStatesUnset();
         isEvaluating = true;
         isLevelAborted = false;
         evaluatedFastUpTo = 0;
-        firstFilterEntry = Integer.MAX_VALUE;
-        for (int i = 0, n = entryStates.size(); i < n; i++) {
-            entryStates.setQuick(i, ConditionalScanFilterRecordCursorFactory.PROBE_UNSET);
-        }
+        evaluatedThrowUpTo = 0;
+        firstCachedFilterEntry = Integer.MAX_VALUE;
         return true;
     }
 
@@ -176,7 +167,8 @@ public final class NullExtensionProbeState {
         isEvaluating = false;
         isLevelAborted = false;
         evaluatedFastUpTo = 0;
-        firstFilterEntry = Integer.MAX_VALUE;
+        evaluatedThrowUpTo = 0;
+        firstCachedFilterEntry = Integer.MAX_VALUE;
     }
 
     public int getEntryCount() {
@@ -193,24 +185,21 @@ public final class NullExtensionProbeState {
                 sink.val(" or ");
             }
             emitted = true;
-            final ConditionalScanFilterRecordCursorFactory guard = entryGuards.getQuick(i);
-            if (guard != null) {
-                sink.val(guard.getProbeFilter(), guard);
-            } else {
+            final Function ownedProbe = entryOwnedProbes.getQuick(i);
+            if (ownedProbe != null) {
                 final RecordCursorFactory planFactory = entryPlanFactories.getQuick(i);
                 assert planFactory != null;
-                sink.val(entryOwnedProbes.getQuick(i), planFactory);
+                sink.val(ownedProbe, planFactory);
+            } else {
+                final ConditionalScanFilterRecordCursorFactory guard = entryGuards.getQuick(i);
+                assert guard != null;
+                sink.val(guard.getProbeFilter(), guard);
             }
         }
     }
 
     public boolean hasFilterEntry(int entryCount) {
-        for (int i = 0; i < entryCount; i++) {
-            if ((entryFlags.getQuick(i) & FLAG_THROWING_ONLY) == 0) {
-                return true;
-            }
-        }
-        return false;
+        return firstFilterEntryIdx < entryCount;
     }
 
     public boolean hasPotentiallyThrowingEntry() {
@@ -220,7 +209,7 @@ public final class NullExtensionProbeState {
     public boolean shouldFilter(
             SqlExecutionContext executionContext,
             int entryCount,
-            boolean isUnconditional
+            int unconditionalWhereOrder
     ) {
         assert isEvaluating;
         if (isLevelAborted) {
@@ -228,7 +217,7 @@ public final class NullExtensionProbeState {
         }
         final int tLen = throwingEvalOrder.size();
         if (tLen == 0) {
-            if (isUnconditional || firstFilterEntry < entryCount) {
+            if (unconditionalWhereOrder < Integer.MAX_VALUE || firstCachedFilterEntry < entryCount) {
                 return true;
             }
             for (int i = evaluatedFastUpTo; i < entryCount; i++) {
@@ -239,29 +228,29 @@ public final class NullExtensionProbeState {
                     return false;
                 }
                 if (state == ConditionalScanFilterRecordCursorFactory.PROBE_FILTER) {
-                    if (i < firstFilterEntry) {
-                        firstFilterEntry = i;
-                    }
                     return true;
                 }
             }
             return false;
         }
 
+        if (filterEvalOrderBuiltUpTo < entryGuards.size()) {
+            buildFilterEvalOrder();
+        }
         final int fLen = filterEvalOrder.size();
         int fPos = 0;
-        int tPos = 0;
         while (true) {
             int nextThrowOrder = Integer.MAX_VALUE;
-            while (tPos < tLen) {
-                final int tIdx = throwingEvalOrder.getQuick(tPos);
-                final int tState = entryStates.getQuick(tIdx);
-                assert tState != ConditionalScanFilterRecordCursorFactory.PROBE_THREW;
-                if (tState == ConditionalScanFilterRecordCursorFactory.PROBE_UNSET) {
-                    nextThrowOrder = entryMinWhereOrder.getQuick(tIdx);
-                    break;
-                }
-                tPos++;
+            if (evaluatedThrowUpTo < tLen) {
+                final int tIdx = throwingEvalOrder.getQuick(evaluatedThrowUpTo);
+                assert entryStates.getQuick(tIdx) == ConditionalScanFilterRecordCursorFactory.PROBE_UNSET;
+                nextThrowOrder = entryMinWhereOrder.getQuick(tIdx);
+            }
+
+            if (unconditionalWhereOrder < nextThrowOrder
+                    || (firstCachedFilterEntry < entryCount
+                    && entryMaxWhereOrder.getQuick(firstCachedFilterEntry) < nextThrowOrder)) {
+                return true;
             }
 
             int nextFilterIdx = -1;
@@ -288,7 +277,7 @@ public final class NullExtensionProbeState {
                 fPos++;
             }
 
-            if (!isUnconditional && nextFilterIdx < 0) {
+            if (unconditionalWhereOrder == Integer.MAX_VALUE && nextFilterIdx < 0) {
                 return false;
             }
             if (nextFilterIdx >= 0 && nextFilterOrder < nextThrowOrder) {
@@ -304,21 +293,14 @@ public final class NullExtensionProbeState {
                 continue;
             }
 
-            if (tPos < tLen) {
-                final int tIdx = throwingEvalOrder.getQuick(tPos);
-                final byte state = evaluateEntry(tIdx, executionContext);
-                if (state == ConditionalScanFilterRecordCursorFactory.PROBE_THREW) {
-                    abortLevel();
-                    return false;
-                }
-                tPos++;
-                continue;
+            assert evaluatedThrowUpTo < tLen;
+            final int tIdx = throwingEvalOrder.getQuick(evaluatedThrowUpTo);
+            final byte state = evaluateEntry(tIdx, executionContext);
+            if (state == ConditionalScanFilterRecordCursorFactory.PROBE_THREW) {
+                abortLevel();
+                return false;
             }
-
-            // Every throwing entry has been evaluated (nextThrowOrder == Integer.MAX_VALUE), so any
-            // remaining filter entry (maxWhereOrder < Integer.MAX_VALUE) already ran above.
-            assert isUnconditional;
-            return true;
+            evaluatedThrowUpTo++;
         }
     }
 
@@ -333,8 +315,20 @@ public final class NullExtensionProbeState {
         entryMaxWhereOrder.setPos(from);
         entryFlags.setPos(from);
         entryStates.setPos(from);
-        removeEntriesFrom(filterEvalOrder, from);
         removeEntriesFrom(throwingEvalOrder, from);
+        if (filterEvalOrderBuiltUpTo > from) {
+            removeEntriesFrom(filterEvalOrder, from);
+            filterEvalOrderBuiltUpTo = from;
+        }
+        if (firstFilterEntryIdx >= from) {
+            firstFilterEntryIdx = Integer.MAX_VALUE;
+            for (int i = 0; i < from; i++) {
+                if ((entryFlags.getQuick(i) & FLAG_THROWING_ONLY) == 0) {
+                    firstFilterEntryIdx = i;
+                    break;
+                }
+            }
+        }
         return failure;
     }
 
@@ -374,16 +368,86 @@ public final class NullExtensionProbeState {
         }
     }
 
+    private void addEntry(
+            @Nullable ConditionalScanFilterRecordCursorFactory guard,
+            @Nullable Function ownedProbe,
+            @Nullable Record ownedNullRecord,
+            @Nullable RecordCursorFactory planFactory,
+            boolean isNonThrowing,
+            boolean isThrowingOnly,
+            int minWhereOrder,
+            int maxWhereOrder
+    ) {
+        assert !isThrowingOnly || !isNonThrowing;
+        assert guard != null || ownedProbe != null;
+        assert ownedProbe == null || ownedNullRecord != null;
+        assert isThrowingOnly || guard != null || planFactory != null;
+        assert minWhereOrder >= 0 && maxWhereOrder >= minWhereOrder && maxWhereOrder < Integer.MAX_VALUE;
+        final int idx = entryGuards.size();
+        final int flags = (isNonThrowing ? FLAG_NON_THROWING : 0) | (isThrowingOnly ? FLAG_THROWING_ONLY : 0);
+        entryGuards.add(guard);
+        entryOwnedProbes.add(ownedProbe);
+        entryOwnedNullRecords.add(ownedNullRecord);
+        entryPlanFactories.add(planFactory);
+        entryMinWhereOrder.add(minWhereOrder);
+        entryMaxWhereOrder.add(maxWhereOrder);
+        entryFlags.add(flags);
+        entryStates.add(ConditionalScanFilterRecordCursorFactory.PROBE_UNSET);
+        if (!isThrowingOnly && idx < firstFilterEntryIdx) {
+            firstFilterEntryIdx = idx;
+        }
+        if (!isNonThrowing) {
+            insertSorted(throwingEvalOrder, entryMinWhereOrder, idx);
+        }
+    }
+
+    private boolean allEntryStatesUnset() {
+        for (int i = 0, n = entryStates.size(); i < n; i++) {
+            if (entryStates.getQuick(i) != ConditionalScanFilterRecordCursorFactory.PROBE_UNSET) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void buildFilterEvalOrder() {
+        for (int i = filterEvalOrderBuiltUpTo, n = entryGuards.size(); i < n; i++) {
+            if ((entryFlags.getQuick(i) & FLAG_THROWING_ONLY) == 0) {
+                insertSorted(filterEvalOrder, entryMaxWhereOrder, i);
+            }
+        }
+        filterEvalOrderBuiltUpTo = entryGuards.size();
+    }
+
     private byte evaluateEntry(int idx, SqlExecutionContext executionContext) {
         final ConditionalScanFilterRecordCursorFactory guard = entryGuards.getQuick(idx);
-        final byte state = guard != null
-                ? guard.evaluateAndCacheProbe(executionContext)
-                : ConditionalScanFilterRecordCursorFactory.evaluateProbe(
-                        entryOwnedProbes.getQuick(idx),
+        final Function ownedProbe = entryOwnedProbes.getQuick(idx);
+        final byte state;
+        if (guard != null) {
+            final byte guardState = guard.evaluateAndCacheProbe(executionContext);
+            if (guardState == ConditionalScanFilterRecordCursorFactory.PROBE_FILTER && ownedProbe != null) {
+                state = ConditionalScanFilterRecordCursorFactory.evaluateProbe(
+                        ownedProbe,
                         entryOwnedNullRecords.getQuick(idx),
                         executionContext
                 );
+            } else {
+                state = guardState;
+            }
+        } else {
+            assert ownedProbe != null;
+            state = ConditionalScanFilterRecordCursorFactory.evaluateProbe(
+                    ownedProbe,
+                    entryOwnedNullRecords.getQuick(idx),
+                    executionContext
+            );
+        }
         entryStates.setQuick(idx, state);
+        if (state == ConditionalScanFilterRecordCursorFactory.PROBE_FILTER
+                && (entryFlags.getQuick(idx) & FLAG_THROWING_ONLY) == 0
+                && idx < firstCachedFilterEntry) {
+            firstCachedFilterEntry = idx;
+        }
         return state;
     }
 }
