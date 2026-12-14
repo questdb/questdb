@@ -4784,30 +4784,31 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
         // pass opens the sequencer of every table with a save point before the load.
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         final AtomicBoolean isCounting = new AtomicBoolean();
-        final AtomicInteger txnLogOpens = new AtomicInteger();
-        final StringSink txnLogFile = new StringSink();
+        final AtomicInteger sequencerOpens = new AtomicInteger();
+        // A sequencer open is the only read-write open of its log's metadata index.
+        final StringSink txnLogIndexFile = new StringSink();
         final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
             @Override
             public long openRW(LPSZ name, int opts) {
-                if (isCounting.get() && txnLogFile.length() > 0 && Utf8s.endsWithAscii(name, txnLogFile)) {
-                    txnLogOpens.incrementAndGet();
+                if (isCounting.get() && txnLogIndexFile.length() > 0 && Utf8s.endsWithAscii(name, txnLogIndexFile)) {
+                    sequencerOpens.incrementAndGet();
                 }
                 return super.openRW(name, opts);
             }
         };
         assertMemoryLeak(ff, () -> {
             createBaseWithRefreshedView("MANUAL");
-            txnLogFile.put(viewToken().getDirName()).put(Files.SEPARATOR).put(WalUtils.SEQ_DIR).put(Files.SEPARATOR).put(WalUtils.TXNLOG_FILE_NAME);
+            txnLogIndexFile.put(viewToken().getDirName()).put(Files.SEPARATOR).put(WalUtils.SEQ_DIR).put(Files.SEPARATOR).put(WalUtils.TXNLOG_FILE_NAME_META_INX);
             Assert.assertEquals(engine.getTableSequencerAPI().lastTxn(viewToken()), engine.getTableSequencerAPI().getTxnTracker(viewToken()).getWriterTxn());
             restartEngineCountingBoot(isCounting, (restarted, context) -> {
-                Assert.assertEquals(0, txnLogOpens.get());
+                Assert.assertEquals(0, sequencerOpens.get());
                 Assert.assertEquals(-1, viewState(restarted).getPendingDefinitionSeqTxn());
             });
             execute(ALTER_PREFIX + "SET REFRESH LIMIT 1 HOUR");
             final long lastTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
             Assert.assertEquals(lastTxn - 1, engine.getTableSequencerAPI().getTxnTracker(viewToken()).getWriterTxn());
             restartEngineCountingBoot(isCounting, (restarted, context) -> {
-                Assert.assertEquals(1, txnLogOpens.get());
+                Assert.assertEquals(1, sequencerOpens.get());
                 Assert.assertEquals(-1, viewState(restarted).getPendingDefinitionSeqTxn());
             });
         });

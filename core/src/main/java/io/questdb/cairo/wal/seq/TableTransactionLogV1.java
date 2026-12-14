@@ -318,7 +318,7 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
     public long open(Path path) {
         if (!txnMem.isOpen()) {
             txnMem.close(false);
-            openTxnLog(path, path.size());
+            mapExistingTxnLog(path);
         }
 
         final long publishedTxn = txnMem.getLong(MAX_TXN_OFFSET_64);
@@ -421,6 +421,17 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
         }
         final long record = txnMem.addressOf(offset);
         return isTornRecord(txn, record, record - RECORD_SIZE);
+    }
+
+    // A purge can remove the log after its version was read: an open that recreated it would read as an empty log.
+    private void mapExistingTxnLog(Path path) {
+        final int rootLen = path.size();
+        try {
+            final long fd = TableTransactionLog.openExistingTxnLog(ff, path);
+            txnMem.of(ff, fd, false, null, EXTEND_SEGMENT_SIZE, ff.length(fd), MemoryTag.MMAP_TX_LOG);
+        } finally {
+            path.trimTo(rootLen);
+        }
     }
 
     // Every record up to the tail is on disk.

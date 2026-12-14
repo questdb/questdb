@@ -232,22 +232,6 @@ public class TableTransactionLog implements Closeable {
         return formatVersion;
     }
 
-    /**
-     * Opens the log to read it. The open never creates the file: a missing log reports so, rather than coming back
-     * as an empty file that then reads as a broken one.
-     */
-    private static long openExistingTxnLog(FilesFacade ff, Path path) {
-        final long fd = ff.openRWExisting(path.concat(TXNLOG_FILE_NAME).$());
-        if (fd < 0) {
-            final int errno = ff.errno();
-            if (Files.isErrnoFileDoesNotExist(errno)) {
-                throw CairoException.critical(errno).put("could not open, file does not exist [file=").put(path).put(']');
-            }
-            throw CairoException.critical(errno).put("could not open read-write [file=").put(path).put(']');
-        }
-        return fd;
-    }
-
     private static long openFileRO(final FilesFacade ff, final Path path, final String fileName, boolean bypassFdCache) {
         return bypassFdCache ? TableUtils.openRONoCache(ff, path, fileName, LOG) : TableUtils.openRO(ff, path, fileName, LOG);
     }
@@ -288,6 +272,22 @@ public class TableTransactionLog implements Closeable {
             tlStructChangeCursor.set(instance = new TableMetadataChangeLogImpl());
         }
         return instance;
+    }
+
+    /**
+     * Opens the log. The open never creates the file: a missing log reports so, rather than coming back as an empty
+     * or zero-filled file that then reads as a broken or an empty one.
+     */
+    static long openExistingTxnLog(FilesFacade ff, Path path) {
+        final long fd = ff.openRWExisting(path.concat(TXNLOG_FILE_NAME).$());
+        if (fd < 0) {
+            final int errno = ff.errno();
+            if (Files.isErrnoFileDoesNotExist(errno)) {
+                throw CairoException.critical(errno).put("could not open, file does not exist [file=").put(path).put(']');
+            }
+            throw CairoException.critical(errno).put("could not open read-write [file=").put(path).put(']');
+        }
+        return fd;
     }
 
     long addEntry(long structureVersion, int walId, int segmentId, int segmentTxn, long timestamp, long txnMinTimestamp, long txnMaxTimestamp, long txnRowCount) {
