@@ -5396,10 +5396,15 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 try (TableReader lvReader = engine.getReader(instance.getLiveViewToken())) {
                     barrier.await(REFRESH_TICK_WAIT_NANOS, TimeUnit.NANOSECONDS);
                     final AtomicReference<Thread> pinner = new AtomicReference<>();
+                    long clockedBaseSeqTxn = Numbers.LONG_NULL;
                     while (isRunning.get() && errors.isEmpty()) {
-                        // A fraction of FLUSH EVERY per tick, so a flush lands every few ticks
-                        // and the ticks between leave the lead resident for the fault to discard.
-                        setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS / 6);
+                        // A fraction of FLUSH EVERY per tick that drains a commit or waits out a retry:
+                        // idle ticks, however many a slow host runs, must not flush every lead.
+                        final long baseSeqTxn = engine.getTableSequencerAPI().lastTxn(baseToken);
+                        if (baseSeqTxn != clockedBaseSeqTxn || nextRefreshRetryMicros() != Numbers.LONG_NULL) {
+                            clockedBaseSeqTxn = baseSeqTxn;
+                            setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS / 6);
+                        }
                         drainWalQueue();
                         // Armed for these turns alone: the base's own apply and the final oracle
                         // read the same files, and must never meet the fault. Either fault
