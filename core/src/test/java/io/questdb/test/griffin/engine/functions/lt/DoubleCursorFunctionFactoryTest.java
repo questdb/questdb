@@ -3046,4 +3046,151 @@ public class DoubleCursorFunctionFactoryTest extends AbstractCursorFunctionFacto
             mapValue.putLong(valueIndex, Numbers.LONG_NULL);
         }
     }
+
+
+    @Test
+    public void testSharedCursorInitFailureKeepsCachedFactoryReusable__pr7674() throws Exception {
+        // When a shared consumer opens the serial not-keyed group by before the primary consumer
+        // (it sits on the build side of the enclosing join), getSharedCursor opens and initializes
+        // the owner functions, evaluating the scalar sub-query. If either the consumer's enclosing
+        // LATERAL init or GroupByUtils.initSharedFunctions() then throws, rollback must close the
+        // owner cursor so the next execution of the cached factory re-initializes the owner
+        // functions instead of serving the previous failed execution's stale scalar state.
+        runWithPool((compiler, ctx) -> {
+            execute(compiler, "create table src (ts timestamp)", ctx);
+            execute(compiler, "insert into src values (5000)", ctx);
+            execute(
+                    compiler,
+                    "create table t as (" +
+                            "  select x::double price, timestamp_sequence(0, 1000000) ts" +
+                            "  from long_sequence(10000)" +
+                            ") timestamp(ts) partition by day",
+                    ctx
+            );
+            execute(compiler, "create table rates (min_amount double, rate double)", ctx);
+            execute(compiler, "insert into rates values (1000.0, 0.1)", ctx);
+
+            // Part 1: LATERAL filter init throws after getSharedCursor opened the owner and ran
+            // the scalar sub-query. Unwinding closes the shared cursor and releases the unclaimed
+            // owner cursor.
+            final String query = "SELECT o.s, sub1.rate " +
+                    "FROM (SELECT sum(case when price::string::double > (SELECT test_timestamp_counter(ts)::long FROM src) then 1 else 0 end) s FROM t) o " +
+                    "JOIN LATERAL (SELECT rate FROM rates WHERE test_fault() AND min_amount <= o.s) sub1";
+            ctx.setParallelGroupByEnabled(false);
+            try {
+                assertQuery(query)
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .assertsPlanContaining("(Shared)", "GroupBy vectorized: false");
+
+                try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    TestFaultFunctionFactory.armToFailAfterInits(0);
+                    try {
+                        factory.getCursor(ctx).close();
+                        Assert.fail("injected init failure expected");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getMessage(), "test_fault: injected init failure");
+                    } finally {
+                        TestFaultFunctionFactory.disarm();
+                    }
+                    Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+                    Assert.assertEquals(
+                            "owner scalar sub-query must have initialized before the LATERAL filter failed",
+                            1,
+                            TestTimestampCounterFactory.COUNTER.get()
+                    );
+                    Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
+
+                    // Update src so serving the previous execution's stale cached scalar (5000)
+                    // would return s = 5000 instead of the fresh s = 3000.
+                    execute(compiler, "update src set ts = 7000", ctx);
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        TestUtils.assertCursor("s\trate\n3000\t0.1\n", cursor, factory.getMetadata(), true, sink);
+                    }
+                    Assert.assertEquals("scalar sub-query must re-execute after a failed LATERAL open", 1, TestTimestampCounterFactory.COUNTER.get());
+                    Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
+                }
+
+                // Part 2: GroupByUtils.initSharedFunctions() itself throws inside
+                // GroupByNotKeyedRecordCursorFactory.getSharedCursor() after openOwner() evaluated
+                // the scalar sub-query. The catch block must close the owner cursor so reopening
+                // the cached factory observes updated scalar state.
+                final RecordCursorFactory baseFactory = compiler.compile("SELECT price FROM t", ctx).getRecordCursorFactory();
+                final RecordCursorFactory scalarFactory = compiler.compile("SELECT test_timestamp_counter(ts)::long FROM src", ctx).getRecordCursorFactory();
+                final ObjList<Function> gtArgs = new ObjList<>(2);
+                gtArgs.add(DoubleColumn.newInstance(0));
+                gtArgs.add(new CursorFunction(scalarFactory));
+                final IntList gtArgPositions = new IntList(2);
+                gtArgPositions.add(0);
+                gtArgPositions.add(0);
+                final Function gtFunc = new GtDoubleCursorFunctionFactory().newInstance(0, gtArgs, gtArgPositions, configuration, ctx);
+
+                final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+                final ScalarPredicateCountGroupByFunction ownerCount = new ScalarPredicateCountGroupByFunction(gtFunc);
+                ownerCount.initValueTypes(valueTypes);
+// [pr7674-only]                 final FailingInitSharedGroupByFunction ownerProbe = new FailingInitSharedGroupByFunction();
+// [pr7674-only]                 ownerProbe.initValueTypes(valueTypes);
+
+                final ScalarPredicateCountGroupByFunction sharedCount = new ScalarPredicateCountGroupByFunction(null);
+                sharedCount.initSharedFrom(ownerCount);
+// [pr7674-only]                 final FailingInitSharedGroupByFunction sharedProbe = new FailingInitSharedGroupByFunction();
+// [pr7674-only]                 sharedProbe.initSharedFrom(ownerProbe);
+
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("s", ColumnType.LONG));
+                metadata.add(new TableColumnMetadata("c", ColumnType.LONG));
+
+                final ObjList<GroupByFunction> ownerFunctions = new ObjList<>(2);
+                ownerFunctions.add(ownerCount);
+// [pr7674-only]                 ownerFunctions.add(ownerProbe);
+                final ObjList<Function> sharedFuncs = new ObjList<>(2);
+                sharedFuncs.add(sharedCount);
+// [pr7674-only]                 sharedFuncs.add(sharedProbe);
+                final ObjList<ObjList<Function>> sharedRecordFunctions = new ObjList<>(1);
+                sharedRecordFunctions.add(sharedFuncs);
+
+                try (GroupByNotKeyedRecordCursorFactory factory = new GroupByNotKeyedRecordCursorFactory(
+                        new BytecodeAssembler(),
+                        configuration,
+                        baseFactory,
+                        metadata,
+                        ownerFunctions,
+                        valueTypes.getColumnCount(),
+                        sharedRecordFunctions
+                )) {
+                    TestTimestampCounterFactory.COUNTER.set(0);
+// [pr7674-only]                     sharedProbe.isFailNextInitShared = true;
+                    try {
+                        factory.getSharedCursor(ctx, 1).close();
+                        Assert.fail("injected initShared failure expected");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getMessage(), "injected initShared failure");
+                    } finally {
+// [pr7674-only]                         sharedProbe.isFailNextInitShared = false;
+                    }
+                    Assert.assertEquals(
+                            "owner scalar sub-query must have initialized before initShared() failed",
+                            1,
+                            TestTimestampCounterFactory.COUNTER.get()
+                    );
+                    Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
+
+                    // Update src from 7000 to 8000 so stale owner state would produce 3000 instead of 2000.
+                    execute(compiler, "update src set ts = 8000", ctx);
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    try (RecordCursor sharedCursor = factory.getSharedCursor(ctx, 1);
+                         RecordCursor primaryCursor = factory.getCursor(ctx)) {
+                        TestUtils.assertCursor("s\tc\n2000\t10000\n", sharedCursor, factory.getMetadata(), true, sink);
+                        TestUtils.assertCursor("s\tc\n2000\t10000\n", primaryCursor, factory.getMetadata(), true, sink);
+                    }
+                    Assert.assertEquals("scalar sub-query must re-execute once after a failed initShared()", 1, TestTimestampCounterFactory.COUNTER.get());
+                    Assert.assertEquals(0, ctx.getCairoEngine().getBusyReaderCount());
+                }
+            } finally {
+                ctx.setParallelGroupByEnabled(true);
+            }
+        });
+    }
 }

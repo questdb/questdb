@@ -1032,4 +1032,44 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
 
     private record EvalStats(long rows, long evals, boolean isFast, boolean isTailWindow) {
     }
+
+
+    @Test
+    public void testToleranceCutoffDoesNotPoisonEarlierFrames() throws Exception {
+        assertMemoryLeak(() -> {
+// [pr7674-only]             setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 100);
+            execute("CREATE TABLE s (id INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO s VALUES
+                      (1, 999, '2021-01-01T00:00:00.000000Z'),
+                      (2, 0,   '2021-01-02T00:00:00.000000Z'),
+                      (3, 0,   '2021-01-02T12:00:00.000000Z'),
+                      (4, 0,   '2021-01-03T00:01:00.000000Z'),
+                      (5, 0,   '2021-01-03T00:02:00.000000Z'),
+                      (6, 0,   '2021-01-03T00:03:00.000000Z')
+                    """);
+            execute("CREATE TABLE m (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO m VALUES
+                      (10, '2021-01-01T00:05:00.000000Z'),
+                      (20, '2021-01-02T12:05:00.000000Z'),
+                      (30, '2021-01-03T00:01:30.000000Z'),
+                      (31, '2021-01-03T00:02:30.000000Z'),
+                      (32, '2021-01-03T00:03:30.000000Z')
+                    """);
+
+            // Day-2 rows hit TOLERANCE 1d cutoff (row 30) and per-pass passNoMatch (rows 31, 32).
+            // Earlier backward frame day 0 MUST still find match (10, 1, 999).
+            assertQuery("SELECT m.id, s.id, s.v FROM m ASOF JOIN (SELECT * FROM s WHERE v = 999) s TOLERANCE 1d WHERE s.v > 0 LIMIT -10")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Filtered AsOf Join Fast")
+                    .withPlanContaining("tail-window: true")
+                    .returns("""
+                            id\tid1\tv
+                            10\t1\t999
+                            """);
+        });
+    }
 }

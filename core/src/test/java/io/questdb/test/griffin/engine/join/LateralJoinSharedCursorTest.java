@@ -5736,4 +5736,128 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             Misc.free(delegate);
         }
     }
+
+
+    @Test
+    public void testSharedKeyedGroupBySymbolAggregateReexecutionAndTruncate() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (grp INT, sym SYMBOL, label STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE fills (order_id INT, qty INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO orders VALUES
+                    (1, 'AAPL', 'AAPL', '2024-01-01T00:00:01.000000Z'),
+                    (1, 'MSFT', 'MSFT', '2024-01-01T00:00:02.000000Z'),
+                    (1, 'MSFT', 'MSFT', '2024-01-01T00:00:03.000000Z')
+                    """);
+            execute("INSERT INTO fills VALUES (1, 50, '2024-01-01T00:00:01.000000Z'), (2, 100, '2024-01-01T00:00:02.000000Z')");
+
+            final String staticSql = """
+                    SELECT o.grp, l.qty, l.ofs, l.oms
+                    FROM (SELECT grp, first(sym) AS fs, mode(sym) AS ms FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.fs AS ofs, o.ms AS oms FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """;
+            final String dynamicSql = """
+                    SELECT o.grp, l.qty, l.ofs, l.oms
+                    FROM (SELECT grp, first(label::SYMBOL) AS fs, mode(label::SYMBOL) AS ms FROM orders GROUP BY grp) o
+                    LEFT JOIN LATERAL (SELECT f.qty, o.fs AS ofs, o.ms AS oms FROM fills f WHERE f.order_id = o.grp) l
+                    ORDER BY o.grp, l.qty
+                    """;
+            assertQuery(staticSql).noLeakCheck().assertsPlanContaining("(Shared)");
+            assertQuery(dynamicSql).noLeakCheck().assertsPlanContaining("(Shared)");
+            try (RecordCursorFactory staticFactory = select(staticSql);
+                 RecordCursorFactory dynamicFactory = select(dynamicSql)) {
+                final String expected1 = """
+                        grp\tqty\tofs\toms
+                        1\t50\tAAPL\tMSFT
+                        """;
+                new QueryAssertion(engine, staticFactory).withContext(sqlExecutionContext).returns(expected1);
+                new QueryAssertion(engine, dynamicFactory).withContext(sqlExecutionContext).returns(expected1);
+
+                // Append new symbol on the same reader (reuses static view via isViewOfSameReader)
+                execute("INSERT INTO orders VALUES (2, 'IBM', 'IBM', '2024-01-01T00:01:01.000000Z')");
+                final String expected2 = """
+                        grp\tqty\tofs\toms
+                        1\t50\tAAPL\tMSFT
+                        2\t100\tIBM\tIBM
+                        """;
+                new QueryAssertion(engine, staticFactory).withContext(sqlExecutionContext).returns(expected2);
+                new QueryAssertion(engine, dynamicFactory).withContext(sqlExecutionContext).returns(expected2);
+
+                // Truncate + release readers forces a new SymbolMapReaderImpl on re-execution
+                execute("TRUNCATE TABLE orders");
+                engine.releaseAllReaders();
+                execute("INSERT INTO orders VALUES (1, 'NVDA', 'NVDA', '2024-01-02T00:00:01.000000Z'), (2, 'AMD', 'AMD', '2024-01-02T00:00:02.000000Z')");
+                final String expected3 = """
+                        grp\tqty\tofs\toms
+                        1\t50\tNVDA\tNVDA
+                        2\t100\tAMD\tAMD
+                        """;
+                new QueryAssertion(engine, staticFactory).withContext(sqlExecutionContext).returns(expected3);
+                new QueryAssertion(engine, dynamicFactory).withContext(sqlExecutionContext).returns(expected3);
+            }
+
+            // Direct static view identity and flyweight-isolation check across same reader vs new reader after truncate.
+            try (RecordCursorFactory baseFactory = select("orders")) {
+                try (RecordCursor cursor1 = baseFactory.getCursor(sqlExecutionContext);
+                     FirstSymbolGroupByFunction firstPrimary = new FirstSymbolGroupByFunction(new SymbolColumn(1, true));
+                     FirstSymbolGroupByFunction firstShared = new FirstSymbolGroupByFunction(new SymbolColumn(1, false));
+                     FirstSymbolGroupByFunction firstShared2 = new FirstSymbolGroupByFunction(new SymbolColumn(1, false));
+                     ModeSymbolGroupByFunction modePrimary = new ModeSymbolGroupByFunction(configuration, new SymbolColumn(1, true));
+                     ModeSymbolGroupByFunction modeShared = new ModeSymbolGroupByFunction(configuration, new SymbolColumn(1, false))) {
+                    firstShared.initSharedFrom(firstPrimary);
+                    firstShared2.initSharedFrom(firstPrimary);
+                    modeShared.initSharedFrom(modePrimary);
+                    firstPrimary.init(cursor1, sqlExecutionContext);
+                    modePrimary.init(cursor1, sqlExecutionContext);
+// [pr7674-only]                     firstShared.initShared(firstPrimary, cursor1, sqlExecutionContext);
+// [pr7674-only]                     firstShared2.initShared(firstPrimary, cursor1, sqlExecutionContext);
+// [pr7674-only]                     modeShared.initShared(modePrimary, cursor1, sqlExecutionContext);
+
+                    final SymbolTable firstView1 = firstShared.getOwnSymbolTable();
+// [pr7674-only]                     final SymbolTable modeView1 = modeShared.getOwnSymbolTable();
+                    Assert.assertTrue(firstShared.isSymbolTableStatic());
+                    Assert.assertTrue(modeShared.isSymbolTableStatic());
+                    Assert.assertSame(firstPrimary.getStaticSymbolTable(), firstShared.getStaticSymbolTable());
+                    Assert.assertSame(modePrimary.getStaticSymbolTable(), modeShared.getStaticSymbolTable());
+                    Assert.assertTrue(SymbolMapReaderImpl.isViewOfSameReader(firstView1, firstPrimary.getStaticSymbolTable()));
+// [pr7674-only]                     Assert.assertTrue(SymbolMapReaderImpl.isViewOfSameReader(modeView1, modePrimary.getStaticSymbolTable()));
+
+                    // Independent views prevent flyweight clobbering in BOTH FirstSymbol and ModeSymbol
+                    // (reverting view allocation in either class alone overwrites the first flyweight).
+                    final CharSequence firstSharedVal1 = firstShared.valueOf(0);
+                    final CharSequence firstSharedVal2 = firstShared2.valueOf(1);
+                    Assert.assertEquals("NVDA", firstSharedVal1.toString());
+                    Assert.assertEquals("AMD", firstSharedVal2.toString());
+                    final CharSequence modePrimaryVal = modePrimary.valueOf(0);
+                    final CharSequence modeSharedVal = modeShared.valueOf(1);
+                    Assert.assertEquals("NVDA", modePrimaryVal.toString());
+                    Assert.assertEquals("AMD", modeSharedVal.toString());
+
+                    // Re-init against the same reader reuses the exact view instance.
+// [pr7674-only]                     firstShared.initShared(firstPrimary, cursor1, sqlExecutionContext);
+// [pr7674-only]                     modeShared.initShared(modePrimary, cursor1, sqlExecutionContext);
+                    Assert.assertSame(firstView1, firstShared.getOwnSymbolTable());
+// [pr7674-only]                     Assert.assertSame(modeView1, modeShared.getOwnSymbolTable());
+                    cursor1.close();
+
+                    // Truncate + release readers replaces the reader, forcing fresh views.
+                    execute("TRUNCATE TABLE orders");
+                    engine.releaseAllReaders();
+                    execute("INSERT INTO orders VALUES (1, 'INTC', 'INTC', '2024-01-03T00:00:01.000000Z')");
+                    try (RecordCursor cursor2 = baseFactory.getCursor(sqlExecutionContext)) {
+                        firstPrimary.init(cursor2, sqlExecutionContext);
+                        modePrimary.init(cursor2, sqlExecutionContext);
+// [pr7674-only]                         firstShared.initShared(firstPrimary, cursor2, sqlExecutionContext);
+// [pr7674-only]                         firstShared2.initShared(firstPrimary, cursor2, sqlExecutionContext);
+// [pr7674-only]                         modeShared.initShared(modePrimary, cursor2, sqlExecutionContext);
+                        Assert.assertNotSame(firstView1, firstShared.getOwnSymbolTable());
+// [pr7674-only]                         Assert.assertNotSame(modeView1, modeShared.getOwnSymbolTable());
+                        Assert.assertEquals("INTC", firstShared.valueOf(0).toString());
+                        Assert.assertEquals("INTC", modeShared.valueOf(0).toString());
+                    }
+                }
+            }
+        });
+    }
 }

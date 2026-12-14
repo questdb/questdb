@@ -10537,4 +10537,70 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         }
         return sb.toString();
     }
+
+
+    @Test
+    public void testSetOperationColumnTypeCostGrowsLinearlyWithNesting() throws Exception {
+        // Each caller that types a column of a set operation, see getQueryColumnType(), types a, which reads b, c
+        // and e of the level below, at the same cost: a type query on a column of nestedComputedUnion(d) costs a
+        // number of calls and parses linear in d, and the SQL above the union, the same at every depth, decides
+        // how many type queries a compile runs. Typing each read again made them grow 4 times per level.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (a INT, b INT, c INT, e INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE a (k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE b (k INT, x INT)");
+            execute("CREATE TABLE c (k INT)");
+            for (int d = 10; d <= 12; d++) {
+                execute("CREATE VIEW v" + d + " AS (" + nestedComputedUnion(d, "t", true) + ')');
+            }
+            final String[] shapes = {
+                    // the scan filter copy of assignFilters() and moveWhereInsideSubQueries()
+                    "SELECT * FROM ({union}) u RIGHT JOIN a ON a.k = u.k WHERE u.a > 0",
+                    // the NULL record of the filter
+                    "SELECT * FROM ({union}) u FULL JOIN a ON a.k = u.k WHERE u.a = 1",
+                    // collectNullRejectedJoins()
+                    "SELECT * FROM a ASOF JOIN (({union}) TIMESTAMP(ts)) u WHERE u.a > 0",
+                    "SELECT * FROM a LT JOIN (({union}) TIMESTAMP(ts)) u WHERE u.a < 0",
+                    // addTransitiveFilters()
+                    "SELECT * FROM ({union}) u RIGHT JOIN c ON c.k = u.a WHERE u.a = 5",
+                    // the NULL rejection of the key that the INNER join implies
+                    "SELECT * FROM c LEFT JOIN ({union}) u ON c.k = u.a JOIN b ON b.k = u.a AND b.k = c.k WHERE u.a > 0",
+                    // a CTE and a view
+                    "WITH u AS ({union}) SELECT * FROM u RIGHT JOIN a ON a.k = u.k WHERE u.a > 0",
+                    "SELECT * FROM v{depth} u RIGHT JOIN a ON a.k = u.k WHERE u.a > 0"
+            };
+// [pr7674-only]             try (SetOperationTypeCompiler compiler = new SetOperationTypeCompiler(engine)) {
+// [pr7674-only]                 for (String shape : shapes) {
+// [pr7674-only]                     final long[] calls = new long[3];
+// [pr7674-only]                     final long[] parses = new long[3];
+// [pr7674-only]                     for (int i = 0; i < 3; i++) {
+// [pr7674-only]                         final int depth = 10 + i;
+// [pr7674-only]                         final String query = shape.replace("{union}", nestedComputedUnion(depth, "t", true))
+// [pr7674-only]                                 .replace("{depth}", Integer.toString(depth));
+// [pr7674-only]                         final long callsBefore = compiler.getSetOperationColumnTypeCalls();
+// [pr7674-only]                         final long parsesBefore = compiler.getVirtualColumnTypeCalls();
+// [pr7674-only]                         try (RecordCursorFactory ignore = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+// [pr7674-only]                             calls[i] = compiler.getSetOperationColumnTypeCalls() - callsBefore;
+// [pr7674-only]                             parses[i] = compiler.getVirtualColumnTypeCalls() - parsesBefore;
+// [pr7674-only]                         }
+// [pr7674-only]                         assertEquals(query, 16, compiler.getSetOperationColumnTypesCapacity());
+// [pr7674-only]                         assertEquals(query, 16, compiler.getSetOperationColumnTypeModelsCapacity());
+// [pr7674-only]                     }
+// [pr7674-only]                     final String counts = shape + ": calls " + Arrays.toString(calls) + ", parses " + Arrays.toString(parses);
+// [pr7674-only]                     assertTrue(counts, calls[1] > calls[0]);
+// [pr7674-only]                     assertTrue(counts, parses[1] > parses[0]);
+// [pr7674-only]                     assertEquals(counts, calls[1] - calls[0], calls[2] - calls[1]);
+// [pr7674-only]                     assertEquals(counts, parses[1] - parses[0], parses[2] - parses[1]);
+// [pr7674-only]                 }
+// [pr7674-only]             }
+            // the optimisations that the types allow still apply at depth: the copy of the filter on the scan of u,
+            // and the filter on c that the key implies
+            assertQuery("SELECT * FROM (" + nestedComputedUnion(12, "t", true) + ") u RIGHT JOIN a ON a.k = u.k WHERE u.a > 0")
+                    .noLeakCheck()
+                    .assertsPlanContaining("filter: 0<a");
+            assertQuery("SELECT * FROM (" + nestedComputedUnion(12, "t", true) + ") u RIGHT JOIN c ON c.k = u.a WHERE u.a = 5")
+                    .noLeakCheck()
+                    .assertsPlanContaining("filter: k=5");
+        });
+    }
 }

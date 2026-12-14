@@ -1615,4 +1615,340 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             PageFrameSequence.setReducedCheckHookForTesting(null);
         }
     }
+
+
+    @Test
+    public void testCircuitBreakerCancellationAndRuntimeFilterError() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 5);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 5);
+// [pr7674-only]         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 5);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+        assertMemoryLeak(() -> {
+            // 10_000_000_000L us = 10_000 s per row -> 100 rows span 12 DAY partitions so row 10 is in an early partition.
+            execute("CREATE TABLE t AS (SELECT x::INT id, (x % 10)::INT k, (x % 3)::INT g, 1.0 a,"
+                    + " CASE WHEN x = 10 THEN 'bad' ELSE '0.5' END s,"
+                    + " timestamp_sequence(0, 10_000_000_000L) ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE w AS (SELECT x::INT k FROM long_sequence(5))");
+
+            // Runtime implicit-cast error in an early partition BEFORE the tail window does NOT trigger
+            // because tail-windowing stops after collecting the tail rows.
+            final String sql = "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.a > t.s LIMIT -2";
+            assertTailWindowQuery(sql, """
+                    id\tk
+                    94\t4
+                    95\t5
+                    """);
+
+            // Runtime implicit-cast error in the tail partition throws ImplicitCastException cleanly without leaking.
+            execute("CREATE TABLE tbad AS (SELECT x::INT id, (x % 5 + 1)::INT k, 1.0 a,"
+                    + " CASE WHEN x = 99 THEN 'bad' ELSE '0.5' END s,"
+                    + " timestamp_sequence(0, 10_000_000_000L) ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
+            try {
+                assertQuery("SELECT tbad.id, w.k FROM tbad JOIN w ON tbad.k = w.k WHERE tbad.a > tbad.s LIMIT -2")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("");
+                Assert.fail("Expected ImplicitCastException");
+            } catch (ImplicitCastException expected) {
+                // expected
+            }
+
+            // Circuit breaker cancellation mid-Phase-1 on both AsyncTailWindow and PageFrameTailWindow.
+            for (String query : new String[]{
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.g >= 0 LIMIT -15",
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -15"
+            }) {
+                final AtomicInteger checks = new AtomicInteger();
+                final SqlExecutionCircuitBreaker cancellingBreaker = new SqlExecutionCircuitBreaker() {
+                    @Override
+                    public void cancel() {
+                    }
+
+                    @Override
+                    public boolean checkIfTripped() {
+                        return checks.incrementAndGet() > 3;
+                    }
+
+                    @Override
+                    public void clearCancelledFlag(AtomicBoolean expected) {
+                    }
+
+                    @Override
+                    public AtomicBoolean getCancelledFlag() {
+                        return null;
+                    }
+
+                    @Override
+                    public long getFd() {
+                        return -1;
+                    }
+
+                    @Override
+                    public int getState() {
+                        return checkIfTripped() ? STATE_CANCELLED : STATE_OK;
+                    }
+
+                    @Override
+                    public int getState(long millis, long fd) {
+                        return getState();
+                    }
+
+                    @Override
+                    public long getTimeout() {
+                        return -1;
+                    }
+
+                    @Override
+                    public boolean isThreadSafe() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean isTimerSet() {
+                        return false;
+                    }
+
+                    @Override
+                    public void resetTimer() {
+                    }
+
+                    @Override
+                    public void setCancelledFlag(AtomicBoolean cancelledFlag) {
+                    }
+
+                    @Override
+                    public void statefulThrowExceptionIfTripped() {
+                        if (checkIfTripped()) {
+                            throw CairoException.queryCancelled();
+                        }
+                    }
+
+                    @Override
+                    public void statefulThrowExceptionIfTrippedNoThrottle() {
+                        statefulThrowExceptionIfTripped();
+                    }
+
+                    @Override
+                    public void unsetTimer() {
+                    }
+                };
+                try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                    ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, cancellingBreaker);
+                    try (RecordCursorFactory factory = engine.select(query, ctx)) {
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            while (cursor.hasNext()) {
+                                // consume until cancelled
+                            }
+                            Assert.fail("Expected query cancellation for: " + query);
+                        }
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isCancellation() || e.isInterruption());
+                    }
+                }
+            }
+            Assert.assertEquals(0, engine.getBusyReaderCount());
+        });
+    }
+
+
+    @Test
+    public void testFuzzNegativeLimitsAndNegativeRanges() throws Exception {
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 2);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2);
+// [pr7674-only]         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 1);
+        assertMemoryLeak(() -> {
+            for (int t = 0; t < 4; t++) {
+                execute("CREATE TABLE f" + t + " (id INT, k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO f" + t + " SELECT x::INT, "
+                        + "CASE WHEN (x + " + t + ") % 5 = 0 THEN NULL ELSE ((x * " + (t + 2) + ") % 4) END, "
+                        + "CASE WHEN (x + " + t + ") % 4 = 0 THEN NULL ELSE ((x * 3 + " + t + ") % 6) END, "
+                        + "timestamp_sequence('2024-01-01T20:00:00.000000Z'::TIMESTAMP + " + (t * 500_000L) + ", 2_000_000_000L) "
+                        + "FROM long_sequence(" + (6 + t * 2) + ")");
+            }
+
+            final int callerJit = sqlExecutionContext.getJitMode();
+            final boolean callerParallel = sqlExecutionContext.isParallelFilterEnabled();
+            final StringSink expectedSink = new StringSink();
+            try {
+                for (int i = 0; i < FUZZ_QUERIES; i++) {
+                    final int t0 = rnd.nextInt(4);
+                    int t1 = rnd.nextInt(4);
+                    if (t1 == t0) {
+                        t1 = (t0 + 1) % 4;
+                    }
+                    final StringBuilder sql = new StringBuilder("SELECT f").append(t0).append(".id, f").append(t1).append(".v FROM f").append(t0);
+                    final int joinKind = rnd.nextInt(5);
+                    switch (joinKind) {
+                        case 0 ->
+                                sql.append(" JOIN f").append(t1).append(" ON f").append(t0).append(".k = f").append(t1).append(".k");
+                        case 1 ->
+                                sql.append(" LEFT JOIN f").append(t1).append(" ON f").append(t0).append(".k = f").append(t1).append(".k");
+                        case 2 -> sql.append(" ASOF JOIN f").append(t1);
+                        case 3 -> sql.append(" LT JOIN f").append(t1);
+                        default -> sql.append(" CROSS JOIN f").append(t1);
+                    }
+                    final boolean hasMasterFilter = rnd.nextBoolean();
+                    final boolean hasPostFilter = rnd.nextBoolean();
+                    if (hasMasterFilter || hasPostFilter) {
+                        sql.append(" WHERE ");
+                        if (hasMasterFilter) {
+                            sql.append("f").append(t0).append(".v > ").append(rnd.nextInt(4));
+                        }
+                        if (hasMasterFilter && hasPostFilter) {
+                            sql.append(" AND ");
+                        }
+                        if (hasPostFilter) {
+                            sql.append("f").append(t1).append(".v > ").append(rnd.nextInt(4));
+                        }
+                    }
+                    if (joinKind <= 1 && rnd.nextInt(4) == 0) {
+                        sql.append(" ORDER BY f").append(t0).append(".ts DESC");
+                    }
+
+                    final boolean isRange = rnd.nextBoolean();
+                    final int lo = -(1 + rnd.nextInt(10));
+                    final int hi = isRange ? -(rnd.nextInt(10)) : 0;
+                    final String limitClause = isRange ? " LIMIT " + lo + ", " + hi : " LIMIT " + lo;
+
+                    sqlExecutionContext.setJitMode(rnd.nextBoolean() ? SqlJitMode.JIT_MODE_ENABLED : SqlJitMode.JIT_MODE_DISABLED);
+                    sqlExecutionContext.setParallelFilterEnabled(rnd.nextBoolean());
+
+                    final List<String> allRows = queryRows(sql.toString());
+                    final int normLo = isRange ? Math.min(lo, hi) : lo;
+                    final int normHi = isRange ? Math.max(lo, hi) : 0;
+                    final int start = Math.max(0, allRows.size() + normLo);
+                    final int end = Math.max(start, Math.min(allRows.size(), allRows.size() + normHi));
+                    final CharSequence expected = formatExpected(expectedSink, "id\tv", allRows, start, end);
+                    final String limitedSql = sql + limitClause;
+                    try (RecordCursorFactory factory = select(limitedSql);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursorTwoPass(expected, cursor, factory.getMetadata());
+                    } catch (AssertionError e) {
+                        throw new AssertionError("query=" + limitedSql + ": " + e.getMessage(), e);
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(callerJit);
+                sqlExecutionContext.setParallelFilterEnabled(callerParallel);
+            }
+        });
+    }
+
+
+    @Test
+    public void testSparseTailEmptyAndRuntimeConstGate() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 2);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2);
+// [pr7674-only]         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 1);
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            execute("CREATE TABLE empty_t (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE empty_w (k INT)");
+
+            // Empty master table.
+            assertTailWindowQuery("SELECT e.id, w.k FROM empty_t e JOIN w ON e.k = w.k WHERE e.x > 1 LIMIT -2", "id\tk\n");
+            assertTailWindowQuery("SELECT e.id, w.k FROM empty_t e JOIN w ON e.k = w.k LIMIT -2", "id\tk\n");
+
+            // Empty slave table.
+            assertTailWindowQuery("SELECT t.id, e.k FROM t JOIN empty_w e ON t.k = e.k WHERE t.x > 1 LIMIT -2", "id\tk\n");
+            assertTailWindowQuery("SELECT t.id, e.k FROM t JOIN empty_w e ON t.k = e.k LIMIT -2", "id\tk\n");
+
+            // Filter matches 0 rows; join matches 0 rows.
+            assertTailWindowQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 999 LIMIT -2", "id\tk\n");
+            assertTailWindowQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 AND w.k = 999 LIMIT -2", "id\tk\n");
+
+            // Match only in the very first frame (scans all frames backwards to find row 1).
+            execute("CREATE TABLE first_only (k INT)");
+            execute("INSERT INTO first_only VALUES (1)");
+            assertTailWindowQuery("SELECT t.id, f.k FROM t JOIN first_only f ON t.k = f.k WHERE t.x > 1 LIMIT -2", "id\tk\n1\t1\n");
+
+            // RuntimeConstGate ABOVE and BELOW the anchor, toggling false -> true -> false on one factory.
+            for (String gateSql : new String[]{
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE $1 = 1 AND t.x > 1 LIMIT -2",
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE $1 = 1 LIMIT -2"
+            }) {
+                try (RecordCursorFactory factory = select(gateSql)) {
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, 0);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursor("id\tk\n", cursor, factory.getMetadata(), true);
+                    }
+                    bindVariableService.setInt(0, 1);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursor(
+                                gateSql.contains("t.x > 1")
+                                        ? "id\tk\n7\t10\n8\t12\n"
+                                        : "id\tk\n7\t10\n8\t12\n",
+                                cursor,
+                                factory.getMetadata(),
+                                true
+                        );
+                    }
+                    bindVariableService.setInt(0, 0);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursor("id\tk\n", cursor, factory.getMetadata(), true);
+                    }
+                }
+            }
+            bindVariableService.clear();
+        });
+    }
+
+
+    @Test
+    public void testOuterSortHalfCloseRampDisabledAndFilterErrors() throws Exception {
+// [pr7674-only]         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 0);
+        assertMemoryLeak(() -> {
+            createBaseTables();
+
+            // Outer ORDER BY over tail-windowed LIMIT -N exercises cursor replay, symbol tables, and sorting.
+            for (String innerSql : new String[]{
+                    "SELECT t.id, t.sym, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -3",
+                    "SELECT t.id, t.sym, w.k FROM t JOIN w ON t.k = w.k LIMIT -3"
+            }) {
+                assertQuery("SELECT id, sym, k FROM (" + innerSql + ") ORDER BY k DESC, id ASC")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining("tail-window: true")
+                        .returns("""
+                                id\tsym\tk
+                                8\tr\t12
+                                6\tq\t11
+                                7\tp\t10
+                                """);
+            }
+
+            // halfClose() on both AsyncJitFiltered and AsyncFiltered after opening tailWindowCursor
+            // frees records cleanly without leaking on subsequent close().
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                    continue;
+                }
+                sqlExecutionContext.setJitMode(jitMode);
+                try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2")) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        assertCursor("id\tk\n7\t10\n8\t12\n", cursor, factory.getMetadata(), true);
+                    }
+// [pr7674-only]                     final RecordCursorFactory anchor = jitMode == SqlJitMode.JIT_MODE_ENABLED
+// [pr7674-only]                             ? findFactory(factory, AsyncJitFilteredRecordCursorFactory.class)
+// [pr7674-only]                             : findFactory(factory, AsyncFilteredRecordCursorFactory.class);
+// [pr7674-only]                     Assert.assertNotNull(anchor);
+// [pr7674-only]                     anchor.halfClose();
+                }
+            }
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+
+            // Runtime CairoException in async filter propagates cleanly without leaking.
+            execute("CREATE TABLE treg (id INT, k INT, len INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO treg VALUES (1, 10, -1, '2024-01-05T01:00:00.000000Z'), (2, 10, 1, '2024-01-05T02:00:00.000000Z')");
+            try {
+                assertQuery("SELECT treg.id, w.k FROM treg JOIN w ON treg.k = w.k WHERE substring('abc', 1, treg.len) = 'a' LIMIT -2")
+                        .noLeakCheck().noRandomAccess().returns("");
+                Assert.fail("Expected CairoException for negative substring length");
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "negative substring length");
+            }
+        });
+    }
 }

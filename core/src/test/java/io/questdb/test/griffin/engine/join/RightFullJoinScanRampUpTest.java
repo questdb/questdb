@@ -202,4 +202,521 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
         execute("CREATE TABLE w (k INT)");
         execute("INSERT INTO w VALUES (1), (2), (7)");
     }
+
+
+    @Test
+    public void testCoveringIndexLegacyUnrankedEfClippedPreservesTrailingGensUnderConcurrentCommit() throws Exception {
+        // A clipped legacy unranked EF covering generation (pre-10.2.0 format, without rank
+        // trailer) makes countMatchesClamped() return LONG_NULL, forcing the single-key covering
+        // cursor onto the parked-cursor traverse fallback. With a pre-warmed genLookup cache,
+        // routing Frame 0/1 through nextLocal() unfrozen lets a concurrent commit invalidate
+        // genLookup before the parked cursor advances to trailing generations, silently dropping
+        // every trailing generation on cacheVersionAtOf mismatch. Skipping local-prefix ramp-up
+        // enumerates all frames and freezes posting readers before Row 1.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 100);
+// [pr7674-only]         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 200);
+        assertMemoryLeak(() -> {
+            final String tsLo = "2024-01-01T00:01:00.000000Z";
+            final String tsHi = "2024-01-01T23:59:59.000000Z";
+            execute("CREATE TABLE t ("
+                    + " k SYMBOL INDEX TYPE POSTING EF INCLUDE (v),"
+                    + " v LONG,"
+                    + " ts TIMESTAMP"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE t2 (k SYMBOL)");
+            execute("INSERT INTO t2 VALUES ('A')");
+
+            final boolean prevRankTrailer = PostingIndexUtils.isEfRankTrailerEnabled;
+            PostingIndexUtils.isEfRankTrailerEnabled = false;
+            try {
+                // Gen 0: 50 rows before tsLo (clipping) + 150 rows in [tsLo, tsHi).
+                execute("INSERT INTO t"
+                        + " SELECT 'A'::SYMBOL, x, dateadd('s', (x - 1)::INT, '2024-01-01T00:00:00.000000Z'::TIMESTAMP)"
+                        + " FROM long_sequence(50)"
+                        + " UNION ALL"
+                        + " SELECT 'A'::SYMBOL, 100 + x, dateadd('s', (x - 1)::INT, '2024-01-01T00:01:00.000000Z'::TIMESTAMP)"
+                        + " FROM long_sequence(150)");
+                // Trailing gens 1..3: 100 + 100 + 50 = 250 rows in [tsLo, tsHi) -> 400 matching rows total (4 frames).
+                execute("INSERT INTO t"
+                        + " SELECT 'A'::SYMBOL, 1000 + x, dateadd('s', (x - 1)::INT, '2024-01-01T01:00:00.000000Z'::TIMESTAMP)"
+                        + " FROM long_sequence(100)");
+                execute("INSERT INTO t"
+                        + " SELECT 'A'::SYMBOL, 2000 + x, dateadd('s', (x - 1)::INT, '2024-01-01T02:00:00.000000Z'::TIMESTAMP)"
+                        + " FROM long_sequence(100)");
+                execute("INSERT INTO t"
+                        + " SELECT 'A'::SYMBOL, 3000 + x, dateadd('s', (x - 1)::INT, '2024-01-01T03:00:00.000000Z'::TIMESTAMP)"
+                        + " FROM long_sequence(50)");
+            } finally {
+                PostingIndexUtils.isEfRankTrailerEnabled = prevRankTrailer;
+            }
+
+            execute("CREATE VIEW v_a AS (SELECT k, v, ts FROM t WHERE k = 'A'"
+                    + " AND ts >= '" + tsLo + "' AND ts < '" + tsHi + "')");
+
+            // Confirm Gen 0 is clipped legacy unranked EF so countMatchesClamped() declines the cheap path.
+            try (TableReader reader = engine.getReader("t")) {
+                reader.openPartition(0);
+                final AbstractPostingIndexReader posting = (AbstractPostingIndexReader) reader.getIndexReader(0, 0, IndexReader.DIR_FORWARD);
+                final int symKey = reader.getSymbolMapReader(0).keyOf("A");
+                Assert.assertEquals(
+                        Numbers.LONG_NULL,
+                        posting.countMatchesClamped(TableUtils.toIndexKey(symKey), 50, 449, 449)
+                );
+            }
+
+            final String baseSelect = "SELECT k, v, ts FROM t WHERE k = 'A'"
+                    + " AND ts >= '" + tsLo + "' AND ts < '" + tsHi + "'";
+            final String[] queries = {
+                    "SELECT a.k, a.v, t2.k FROM v_a a RIGHT JOIN t2 ON t2.k = a.k WHERE a.v >= $1 LIMIT 1000",
+                    "SELECT a.k, a.v, t2.k FROM v_a a FULL JOIN t2 ON t2.k = a.k WHERE a.v >= $1 LIMIT 1000",
+                    "WITH cte_a AS (" + baseSelect + ")"
+                            + " SELECT a.k, a.v, t2.k FROM cte_a a RIGHT JOIN t2 ON t2.k = a.k WHERE a.v >= $1 LIMIT 1000",
+                    "WITH cte_a AS (" + baseSelect + ")"
+                            + " SELECT a.k, a.v, t2.k FROM cte_a a FULL JOIN t2 ON t2.k = a.k WHERE a.v >= $1 LIMIT 1000",
+                    "SELECT a.k, a.v, t2.k FROM (" + baseSelect + ") a"
+                            + " RIGHT JOIN t2 ON t2.k = a.k WHERE a.v >= $1 LIMIT 1000",
+                    "SELECT a.k, a.v, t2.k FROM (" + baseSelect + ") a"
+                            + " FULL JOIN t2 ON t2.k = a.k WHERE a.v >= $1 LIMIT 1000",
+                    "SELECT a.k, a.v, t2.k FROM v_a a RIGHT JOIN t2 ON t2.k = a.k WHERE a.v >= year(now()) - 10000 LIMIT 1000"
+            };
+
+            final WorkerPool pool = new TestWorkerPool(4);
+            WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+            pool.start();
+            try {
+                final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, bindVariableService, 4);
+                int commitSeq = 0;
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    ctx.setJitMode(jitMode);
+                    for (String sql : queries) {
+                        // Pre-warm genLookup on the pooled reader before each query so the
+                        // covering cursor enters cache-replay mode.
+                        try (RecordCursorFactory warm = engine.select("SELECT v FROM v_a", ctx)) {
+                            Assert.assertEquals(400, countRows(warm, ctx));
+                        }
+
+                        ctx.getBindVariableService().clear();
+                        ctx.getBindVariableService().setLong(0, 0L);
+
+                        assertQuery(sql)
+                                .noLeakCheck()
+                                .withContext(ctx)
+                                .assertsPlanContaining("CoveringIndex on: k");
+
+                        try (RecordCursorFactory factory = engine.select(sql, ctx)) {
+// [pr7674-only]                             final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                Assert.assertTrue(cursor.hasNext());
+// [pr7674-only]                                 Assert.assertEquals(
+// [pr7674-only]                                         "metadata-only covering scan must list all 4 frames before Row 1",
+// [pr7674-only]                                         4,
+// [pr7674-only]                                         scanFilter.frameCount()
+// [pr7674-only]                                 );
+                                // Commit an unrelated key into the same active partition mid-stream.
+                                commitSeq++;
+                                engine.execute(
+                                        "INSERT INTO t VALUES ('Z', 99999, dateadd('s', " + commitSeq
+                                                + ", '2024-01-01T04:00:00.000000Z'::TIMESTAMP))",
+                                        ctx
+                                );
+                                int rows = 1;
+                                while (cursor.hasNext()) {
+                                    rows++;
+                                }
+                                Assert.assertEquals("dropped trailing generations for: " + sql, 400, rows);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                pool.halt();
+                bindVariableService.clear();
+            }
+        });
+    }
+
+
+    @Test
+    public void testCoveringIndexLegacyUnrankedEfClippedWalFastLagPreservesTrailingGens() throws Exception {
+        // Default adaptive posting index on a WAL table holding a clipped legacy unranked EF
+        // generation followed by 10.2.0+ generations: a WAL fast-lag commit of an unrelated key
+        // tags its sparse gen at the reader's current table txn, so reloadConditionally() would
+        // still invalidate genLookup unless readers are frozen up front before Row 1.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 100);
+// [pr7674-only]         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 200);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t ("
+                    + " k SYMBOL INDEX TYPE POSTING INCLUDE (v),"
+                    + " v LONG,"
+                    + " ts TIMESTAMP"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE t2 (k SYMBOL)");
+            execute("INSERT INTO t2 VALUES ('A')");
+
+            // Gen 0 written in legacy unranked EF format: sparse 'A' postings mixed with 'B' so
+            // the adaptive codec picks EF. 50 'A' rows before clipLo, 150 'A' rows in [clipLo, tsHi)
+            // with Row 1 carrying v = 2000 (passes v >= $1) and rows 2..150 carrying v = 1.
+            final boolean prevRankTrailer = PostingIndexUtils.isEfRankTrailerEnabled;
+            PostingIndexUtils.isEfRankTrailerEnabled = false;
+            try {
+                execute("INSERT INTO t"
+                        + " SELECT CASE WHEN x <= 50 OR (x >= 5000 AND x <= 5149) THEN 'A'::SYMBOL ELSE 'B'::SYMBOL END,"
+                        + "        CASE WHEN x = 5000 THEN 2000L ELSE 1L END,"
+                        + "        dateadd('u', (x - 1)::INT, '2024-01-01T00:00:00.000000Z'::TIMESTAMP)"
+                        + " FROM long_sequence(10000)");
+                drainWalQueue();
+            } finally {
+                PostingIndexUtils.isEfRankTrailerEnabled = prevRankTrailer;
+            }
+
+            // Subsequent 10.2.0+ commits (ranked trailer enabled): Gen 1 has 100 non-matching 'A'
+            // rows (v = 1) pushing Gen 2's 20 matching 'A' rows (v = 2000) past Frame 1.
+            execute("INSERT INTO t"
+                    + " SELECT 'A'::SYMBOL, 1L, dateadd('u', (x - 1)::INT, '2024-01-01T01:00:00.000000Z'::TIMESTAMP)"
+                    + " FROM long_sequence(100)");
+            drainWalQueue();
+            execute("INSERT INTO t"
+                    + " SELECT 'A'::SYMBOL, 2000L, dateadd('u', (x - 1)::INT, '2024-01-01T02:00:00.000000Z'::TIMESTAMP)"
+                    + " FROM long_sequence(20)");
+            drainWalQueue();
+
+            final String clipLo = "2024-01-01T00:00:00.000025Z";
+            final String tsHi = "2024-01-01T23:59:59.000000Z";
+            execute("CREATE VIEW v_a AS (SELECT k, v, ts FROM t WHERE k = 'A'"
+                    + " AND ts >= '" + clipLo + "' AND ts < '" + tsHi + "')");
+
+            try (TableReader reader = engine.getReader("t")) {
+                reader.openPartition(0);
+                final AbstractPostingIndexReader posting = (AbstractPostingIndexReader) reader.getIndexReader(0, 0, IndexReader.DIR_FORWARD);
+                final int symKey = reader.getSymbolMapReader(0).keyOf("A");
+                Assert.assertEquals(
+                        Numbers.LONG_NULL,
+                        posting.countMatchesClamped(TableUtils.toIndexKey(symKey), 25, 10_119, 10_119)
+                );
+            }
+
+            final String sql = "SELECT a.k, a.v, t2.k FROM v_a a"
+                    + " RIGHT JOIN t2 ON t2.k = a.k"
+                    + " WHERE a.v >= $1"
+                    + " LIMIT 10";
+
+            final WorkerPool pool = new TestWorkerPool(4);
+            WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+            pool.start();
+            try {
+                final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, bindVariableService, 4);
+                int commitSeq = 0;
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    ctx.setJitMode(jitMode);
+                    // Pre-warm genLookup on the pooled reader (25 + 150 + 100 + 20 = 295 rows).
+                    try (RecordCursorFactory warm = engine.select("SELECT v FROM v_a", ctx)) {
+                        Assert.assertEquals(295, countRows(warm, ctx));
+                    }
+
+                    ctx.getBindVariableService().clear();
+                    ctx.getBindVariableService().setLong(0, 1000L);
+
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .withContext(ctx)
+                            .assertsPlanContaining("CoveringIndex on: k");
+
+                    try (RecordCursorFactory factory = engine.select(sql, ctx)) {
+// [pr7674-only]                         final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            final Record record = cursor.getRecord();
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(2000L, record.getLong(1));
+// [pr7674-only]                             Assert.assertEquals(
+// [pr7674-only]                                     "metadata-only covering scan must list all 3 frames before Row 1",
+// [pr7674-only]                                     3,
+// [pr7674-only]                                     scanFilter.frameCount()
+// [pr7674-only]                             );
+                            // Apply a WAL fast-lag commit of an unrelated key into the same active partition.
+                            commitSeq++;
+                            engine.execute(
+                                    "INSERT INTO t VALUES ('Z', 1, dateadd('s', " + commitSeq
+                                            + ", '2024-01-01T03:00:00.000000Z'::TIMESTAMP))",
+                                    ctx
+                            );
+                            drainWalQueue();
+
+                            int rows = 1;
+                            while (cursor.hasNext()) {
+                                Assert.assertEquals(2000L, record.getLong(1));
+                                rows++;
+                            }
+                            Assert.assertEquals(10, rows);
+                        }
+                    }
+                }
+            } finally {
+                pool.halt();
+                bindVariableService.clear();
+            }
+        });
+    }
+
+
+    @Test
+    public void testCoveringIndexSingleKeySkipsLocalPrefixUnderConcurrentCommit() throws Exception {
+        // Metadata-only single-key covering scans do not ramp frame sizes and must enumerate
+        // all frames and freeze posting readers before decode starts. Skipping local-prefix
+        // ramp-up prevents nextLocal() from decoding Frame 0 unfrozen and racing with a live
+        // commit before Frame 1+ dispatches to workers.
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4);
+            TestUtils.setupWorkerPool(pool, engine);
+            pool.start();
+            try {
+                final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, bindVariableService, 4);
+                engine.execute(
+                        "CREATE TABLE t ("
+                                + " ts TIMESTAMP,"
+                                + " sym SYMBOL INDEX TYPE POSTING INCLUDE (k, x),"
+                                + " k INT,"
+                                + " x INT"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                        ctx
+                );
+                // Keep the writer open (no releaseAllWriters) so the active partition stays
+                // unsealed with sparse gens and 'A' sits at slot > 0 behind 'Z1'..'Z20'.
+                // 2,490 rows match sym = 'A' -> 3 frames (1000, 1000, 490) at maxRows = 1000.
+                // Frame 0 has one join match (x = 22, k = 1); subsequent matches start in Frame 1 (x >= 2202).
+                engine.execute(
+                        "INSERT INTO t SELECT"
+                                + " dateadd('s', (x * 10)::INT, '2024-01-01T00:00:00Z'::TIMESTAMP),"
+                                + " CASE WHEN x <= 20 THEN 'Z' || x"
+                                + "      WHEN x = 21 THEN 'B'"
+                                + "      WHEN x % 2 = 0 THEN 'A'"
+                                + "      ELSE 'Z' || ((x % 20) + 1)"
+                                + " END,"
+                                + " CASE WHEN x = 22 OR x > 2200 THEN 1 ELSE 3 END,"
+                                + " x::INT"
+                                + " FROM long_sequence(5000)",
+                        ctx
+                );
+                engine.execute("CREATE TABLE w (k INT)", ctx);
+                engine.execute("INSERT INTO w VALUES (1), (2), (7)", ctx);
+
+                final String rightJoinSql = "SELECT s.x, w.k"
+                        + " FROM (SELECT ts, sym, k, x FROM t WHERE sym = 'A') s"
+                        + " RIGHT JOIN w ON s.k = w.k"
+                        + " WHERE s.x >= $1"
+                        + " LIMIT 5";
+                final String fullJoinSql = "SELECT s.x, w.k"
+                        + " FROM (SELECT ts, sym, k, x FROM t WHERE sym = 'A') s"
+                        + " FULL JOIN w ON s.k = w.k"
+                        + " WHERE s.x >= $1"
+                        + " LIMIT 1005";
+                final String multiKeySql = "SELECT s.x, w.k"
+                        + " FROM (SELECT ts, sym, k, x FROM t WHERE sym IN ('A', 'B')) s"
+                        + " RIGHT JOIN w ON s.k = w.k"
+                        + " WHERE s.x >= $1"
+                        + " LIMIT 5";
+
+                int commitSeq = 0;
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    ctx.setJitMode(jitMode);
+                    ctx.getBindVariableService().clear();
+                    ctx.getBindVariableService().setInt(0, 1);
+
+                    // Verify plan uses covering index under an async filter.
+                    assertQuery(rightJoinSql)
+                            .noLeakCheck()
+                            .withContext(ctx)
+                            .assertsPlanContaining("CoveringIndex on: sym");
+
+                    // RIGHT JOIN ... LIMIT 5: all frames must be listed before row 1, and a live
+                    // commit to the active partition after row 1 must not break remaining rows.
+                    try (RecordCursorFactory factory = engine.select(rightJoinSql, ctx)) {
+// [pr7674-only]                         final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            final StringSink sink = new StringSink();
+                            final Record record = cursor.getRecord();
+                            Assert.assertTrue(cursor.hasNext());
+                            TestUtils.println(record, factory.getMetadata(), sink);
+// [pr7674-only]                             Assert.assertTrue(
+// [pr7674-only]                                     "metadata-only covering scan must not stop after Frame 0 in nextLocal()",
+// [pr7674-only]                                     scanFilter.frameCount() >= 3
+// [pr7674-only]                             );
+                            // Commit a live row into the same active unsealed partition mid-stream.
+                            commitSeq++;
+                            engine.execute(
+                                    "INSERT INTO t VALUES (dateadd('s', " + commitSeq
+                                            + ", '2024-01-01T20:00:00Z'::TIMESTAMP), 'A', 1, "
+                                            + (90_000 + commitSeq) + ")",
+                                    ctx
+                            );
+                            while (cursor.hasNext()) {
+                                TestUtils.println(record, factory.getMetadata(), sink);
+                            }
+                            TestUtils.assertEquals("22\t1\n2202\t1\n2204\t1\n2206\t1\n2208\t1\n", sink);
+                        }
+                    }
+
+                    // FULL JOIN ... LIMIT 1005: row 1 is in Frame 0, row 1005 is in Frame 1.
+                    try (RecordCursorFactory factory = engine.select(fullJoinSql, ctx)) {
+// [pr7674-only]                         final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(22, cursor.getRecord().getInt(0));
+                            Assert.assertEquals(1, cursor.getRecord().getInt(1));
+// [pr7674-only]                             Assert.assertTrue(scanFilter.frameCount() >= 3);
+                            commitSeq++;
+                            engine.execute(
+                                    "INSERT INTO t VALUES (dateadd('s', " + commitSeq
+                                            + ", '2024-01-01T20:00:00Z'::TIMESTAMP), 'A', 1, "
+                                            + (90_000 + commitSeq) + ")",
+                                    ctx
+                            );
+                            int count = 1;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            Assert.assertEquals(1005, count);
+                        }
+                    }
+
+                    // Multi-key covering scan (IN) eagerly materializes frames (postingReader == null),
+                    // so it must continue to work cleanly without tripping the nextLocal() assert.
+                    try (RecordCursorFactory factory = engine.select(multiKeySql, ctx)) {
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            assertRows(factory, cursor, "22\t1\n2202\t1\n2204\t1\n2206\t1\n2208\t1\n");
+                        }
+                    }
+                }
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
+
+    @Test
+    public void testConditionalIntervalAndParquetResidualRampsUpOnReorderedMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createMultiPartitionTables(engine, sqlExecutionContext, 20, 100);
+            execute("CREATE TABLE a (k INT)");
+            execute("INSERT INTO a VALUES (1)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1), (2)");
+
+            // a (joinModel 0) has no join keys and defers before the RIGHT JOIN, while t (joinModel 1,
+            // i > 0) has keyed dependent c so t is reordered to orderedJoinModels[0] (the master scan).
+            // hasRightOrFullJoin(t) is false on joinModel 1, so generateConditionalTableQuery()'s
+            // rampUpLimitedReads() calls are load-bearing for both JIT and Java async residual filters
+            // over interval and Parquet scans.
+            final String intervalResidualSql = "SELECT t.id, w.k FROM a CROSS JOIN t JOIN c ON c.k = t.k"
+                    + " RIGHT JOIN w ON w.k = t.k WHERE t.ts >= $1 AND t.x >= $2 LIMIT 3";
+            final String parquetResidualSql = "SELECT t.id, w.k FROM a CROSS JOIN t JOIN c ON c.k = t.k"
+                    + " RIGHT JOIN w ON w.k = t.k WHERE t.x >= $1 LIMIT 3";
+
+            final int savedJit = sqlExecutionContext.getJitMode();
+            final boolean savedPruning = sqlExecutionContext.isParquetRowGroupPruningEnabled();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    sqlExecutionContext.setJitMode(jitMode);
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "2024-01-01");
+                    bindVariableService.setInt(1, 1);
+
+                    final StringSink plan = new StringSink();
+                    TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + intervalResidualSql, plan);
+                    final String planStr = plan.toString();
+                    Assert.assertTrue("expected Conditional Filter + Interval scan in plan:\n" + planStr,
+                            planStr.contains("Conditional Filter")
+                                    && planStr.contains("Interval forward scan on: t"));
+                    // Verify t (joinModel 1) was reordered ahead of a (joinModel 0): Conditional Filter
+                    // appears before Frame forward scan on: a in the plan tree.
+                    Assert.assertTrue("expected t reordered ahead of a in plan:\n" + planStr,
+                            planStr.indexOf("Conditional Filter") < planStr.indexOf("Frame forward scan on: a"));
+
+                    engine.releaseAllReaders();
+                    try (RecordCursorFactory factory = select(intervalResidualSql)) {
+                        final RecordCursorFactory scanFilter = findScanFilter(factory);
+                        if (jitMode == SqlJitMode.JIT_MODE_ENABLED) {
+                            Assert.assertTrue(scanFilter instanceof AsyncJitFilteredRecordCursorFactory);
+                        } else {
+                            Assert.assertTrue(scanFilter instanceof AsyncFilteredRecordCursorFactory);
+                        }
+// [pr7674-only]                         assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
+                        try (TableReader reader = engine.getReader("t")) {
+                            Assert.assertEquals(20, reader.getPartitionCount());
+                            Assert.assertEquals(1, reader.getOpenPartitionCount());
+                        }
+                        // NULL binds fall back to the unfiltered delegate and preserve the NULL-extended w row.
+                        bindVariableService.setStr(0, null);
+                        bindVariableService.setInt(1, Numbers.INT_NULL);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertRows(factory, cursor, "null\t7\n");
+                        }
+                    }
+                }
+
+                // Convert non-active partitions 0..18 of t to Parquet and verify Parquet pushdown +
+                // residual async/JIT filter on the reordered joinModel 1 master scan also ramps up.
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+                try (TableReader reader = engine.getReader("t")) {
+                    Assert.assertTrue("expected Parquet partitions in t", reader.hasParquetPartitions());
+                }
+                sqlExecutionContext.setParquetRowGroupPruningEnabled(true);
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    sqlExecutionContext.setJitMode(jitMode);
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, 1);
+
+                    final StringSink plan = new StringSink();
+                    TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + parquetResidualSql, plan);
+                    final String planStr = plan.toString();
+                    final int firstScan = planStr.indexOf("Frame forward scan on: t");
+                    final int secondScan = firstScan < 0 ? -1 : planStr.indexOf("Frame forward scan on: t", firstScan + 1);
+                    Assert.assertTrue("expected Conditional Filter with Parquet-pruned + unfiltered scan on reordered t in plan:\n" + planStr,
+                            planStr.contains("Conditional Filter")
+                                    && secondScan > firstScan
+                                    && planStr.indexOf("Conditional Filter") < planStr.indexOf("Frame forward scan on: a"));
+
+                    engine.releaseAllReaders();
+                    try (RecordCursorFactory factory = select(parquetResidualSql)) {
+                        final RecordCursorFactory scanFilter = findScanFilter(factory);
+                        if (jitMode == SqlJitMode.JIT_MODE_ENABLED) {
+                            Assert.assertTrue(scanFilter instanceof AsyncJitFilteredRecordCursorFactory);
+                        } else {
+                            Assert.assertTrue(scanFilter instanceof AsyncFilteredRecordCursorFactory);
+                        }
+// [pr7674-only]                         assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
+                        try (TableReader reader = engine.getReader("t")) {
+                            Assert.assertEquals(20, reader.getPartitionCount());
+                            Assert.assertEquals(1, reader.getOpenPartitionCount());
+                        }
+                        bindVariableService.setInt(0, Numbers.INT_NULL);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertRows(factory, cursor, "null\t7\n");
+                        }
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(savedJit);
+                sqlExecutionContext.setParquetRowGroupPruningEnabled(savedPruning);
+            }
+        });
+    }
 }

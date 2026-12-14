@@ -255,4 +255,41 @@ public class ForwardRefOuterJoinMemoTest extends AbstractCairoTest {
             }
         });
     }
+
+
+    @Test
+    public void testNonEquiOuterJoinWithAmbiguousUncheckedOnAndKeylessFilteredInnerJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, shared INT)");
+            execute("CREATE TABLE b (k INT, shared INT)");
+            execute("CREATE TABLE r (k INT, y INT)");
+            execute("CREATE TABLE c (k INT, y INT)");
+            execute("INSERT INTO a VALUES (1, 10)");
+            execute("INSERT INTO b VALUES (1, 20)");
+            execute("INSERT INTO r VALUES (1, 15), (2, 5)");
+            execute("INSERT INTO c VALUES (1, 5), (2, 0)");
+
+            // `r` is a non-equi RIGHT JOIN whose ON clause references unqualified `shared` present in both `a` and `b`.
+            // `c` is a keyless filtered INNER JOIN (homogenized to JOIN_CROSS with no dependents), so Loop 2 sees no
+            // consumer after `r` and does not probe `r` with isForwardReferencingOuterJoin(). Loop 3 must use
+            // collectReferencedJoinModels() with tempIntHashSet (not isForwardReferencingOuterJoin() and not
+            // intHashSetPool.next()), so it neither throws Ambiguous column nor inflates intHashSetPool.
+            final String sql = "SELECT a.k, r.k rk, c.y FROM a LEFT JOIN b ON a.k = b.k RIGHT JOIN r ON r.y > shared JOIN c ON c.y > 0 AND c.y < 10 ORDER BY 1, 2, 3";
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+// [pr7674-only]                 final long before = compiler.getForwardRefOuterJoinChecksForTesting();
+                Misc.free(compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory());
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getForwardRefOuterJoinChecksForTesting() - before);
+// [pr7674-only]                 Assert.assertTrue("expected bounded intHashSetPool pos, got " + compiler.getIntHashSetPoolPosForTesting(),
+// [pr7674-only]                         compiler.getIntHashSetPoolPosForTesting() <= 16);
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getOrderingEdgeListSizeForTesting());
+            }
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .returns("""
+                            k\trk\ty
+                            null\t2\t5
+                            1\t1\t5
+                            """);
+        });
+    }
 }

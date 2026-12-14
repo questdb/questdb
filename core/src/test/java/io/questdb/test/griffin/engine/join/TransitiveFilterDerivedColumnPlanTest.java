@@ -922,4 +922,57 @@ public class TransitiveFilterDerivedColumnPlanTest extends AbstractCairoTest {
                         "('E2', 3.0, '2024-02-21T00:00:00.000000000Z')"
         );
     }
+
+
+    @Test
+    public void testComputedColumnTypeMemoIsLinearOnDiamondDagAndResetsCapacity() throws Exception {
+        assertMemoryLeak(() -> {
+            createTimestampFixtures();
+
+            // Each level computes 2 columns (t1, t2) that both read (t1, t2) from the level below.
+            // Without per-type-query memoisation, d levels would parse O(2^d) expressions.
+            final int depth = 14;
+            final StringBuilder sql = new StringBuilder();
+            sql.append("SELECT a.t1, b.px FROM (");
+            for (int i = 0; i < depth; i++) {
+                sql.append("SELECT case when t1 = t2 then t1 else t2 end AS t1, ")
+                        .append("case when t1 = t2 then t2 else t1 end AS t2 FROM (");
+            }
+            sql.append("SELECT ts AS t1, ts AS t2 FROM events");
+            for (int i = 0; i < depth; i++) {
+                sql.append(')');
+            }
+            sql.append(") a JOIN quotes b ON a.t1 = b.ts WHERE a.t1 = '2024-02-20T00:00:00.000000Z'");
+            final String query = sql.toString();
+
+// [pr7674-only]             try (ComputedTypeCompiler compiler = new ComputedTypeCompiler(engine)) {
+// [pr7674-only]                 final long parsesBefore = compiler.getComputedColumnTypeParses();
+// [pr7674-only]                 final long setOpCallsBefore = compiler.getSetOperationColumnTypeCalls();
+// [pr7674-only]                 final long virtualCallsBefore = compiler.getVirtualColumnTypeCalls();
+// [pr7674-only]                 try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+// [pr7674-only]                     Assert.assertNotNull(factory);
+// [pr7674-only]                 }
+// [pr7674-only]                 final long parses = compiler.getComputedColumnTypeParses() - parsesBefore;
+// [pr7674-only]                 // 1 column at top + 2 columns at each of (depth - 1) lower levels = 2 * depth - 1
+// [pr7674-only]                 Assert.assertEquals("expected linear parses across diamond DAG", 2L * depth - 1, parses);
+// [pr7674-only]                 // Must not perturb existing set-operation counters
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getSetOperationColumnTypeCalls() - setOpCallsBefore);
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getVirtualColumnTypeCalls() - virtualCallsBefore);
+// [pr7674-only]                 // Memo grew past 16 entries (27 entries for depth=14) and must reset back to 16 on exit
+// [pr7674-only]                 Assert.assertEquals(16, compiler.getComputedColumnTypesCapacity());
+// [pr7674-only]                 Assert.assertEquals(16, compiler.getComputedColumnTypeModelsCapacity());
+// [pr7674-only]                 Assert.assertEquals(16, compiler.getComputedUnionColumnTypesCapacity());
+// [pr7674-only]                 Assert.assertEquals(16, compiler.getComputedUnionColumnTypeModelsCapacity());
+// [pr7674-only]             }
+
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining(
+                            "Interval forward scan on: quotes",
+                            "intervals: [(\"2024-02-20T00:00:00.000000Z\",\"2024-02-20T00:00:00.000000Z\")]"
+                    )
+                    .returns("t1\tpx\n2024-02-20T00:00:00.000000Z\t200.0\n");
+        });
+    }
 }

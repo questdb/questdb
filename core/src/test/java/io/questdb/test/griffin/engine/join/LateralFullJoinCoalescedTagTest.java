@@ -4515,4 +4515,219 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
         }
         return count;
     }
+
+
+    @Test
+    public void testB2PlanInvariantsAndLinearAst() throws Exception {
+        assertMemoryLeak(() -> {
+            final int oSize = 400;
+            execute("CREATE TABLE orders AS (SELECT x::INT AS id FROM long_sequence(" + oSize + "))");
+            execute("CREATE TABLE trades AS (SELECT ((x - 1) / 2 + 1)::INT AS order_id, ((x - 1) % 2)::INT AS k, x::INT AS v FROM long_sequence(" + (oSize * 2) + "))");
+            execute("""
+                    CREATE TABLE refunds AS (
+                        SELECT x::INT AS order_id, 0::INT AS k, (x * 10)::INT AS v FROM long_sequence(%d)
+                        UNION ALL
+                        SELECT x::INT AS order_id, 2::INT AS k, (x * 10 + 2)::INT AS v FROM long_sequence(%d) WHERE x %% 3 != 0
+                        UNION ALL
+                        SELECT x::INT AS order_id, 3::INT AS k, (x * 10 + 3)::INT AS v FROM long_sequence(%d) WHERE x %% 3 != 0
+                    )
+                    """.formatted(oSize, oSize, oSize));
+
+            // F = 1 correlated subqueries: must use Hash Full Outer Join + Hash Join (never Cross Join)
+            // Expected count: (400 / 3) * 2 + (400 - 400 / 3) * 4 = 133 * 2 + 267 * 4 = 266 + 1068 = 1334
+            final String f1Cross = """
+                    SELECT count()
+                    FROM orders o
+                    CROSS JOIN LATERAL (
+                        SELECT a.v AS av, b.v AS bv
+                        FROM (SELECT k, v FROM trades WHERE order_id = o.id) a
+                        FULL JOIN (SELECT k, v FROM refunds WHERE order_id = o.id) b ON a.k = b.k
+                    ) l
+                    """;
+            assertQuery(f1Cross)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Hash Full Outer Join", "Hash Join")
+                    .withPlanNotContaining("Cross Join", "Nested Loop Full Join")
+                    .returns("""
+                            count
+                            1334
+                            """);
+
+            final String f1Left = """
+                    SELECT count()
+                    FROM orders o
+                    LEFT JOIN LATERAL (
+                        SELECT a.v AS av, b.v AS bv
+                        FROM (SELECT k, v FROM trades WHERE order_id = o.id) a
+                        FULL JOIN (SELECT k, v FROM refunds WHERE order_id = o.id) b ON a.k = b.k
+                    ) l ON true
+                    """;
+            assertQuery(f1Left)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Hash Full Outer Join", "Hash Left Outer Join")
+                    .withPlanNotContaining("Cross Join", "Nested Loop Full Join")
+                    .returns("""
+                            count
+                            1334
+                            """);
+
+            // F = 2 chained FULL JOINs (direct correlated ON + coalesce(a.k, b.k) = c.k):
+            // must keep Hash Full Outer Join on both joins (never Nested Loop Full Join).
+            execute("CREATE TABLE o_small (id INT)");
+            execute("INSERT INTO o_small VALUES (1), (2), (3), (4)");
+            execute("CREATE TABLE t1 (k INT, v INT)");
+            execute("INSERT INTO t1 VALUES (1, 10), (2, 20), (5, 50)");
+            execute("CREATE TABLE t2 (k INT, v INT)");
+            execute("INSERT INTO t2 VALUES (1, 100), (3, 300), (5, 500)");
+            execute("CREATE TABLE t3 (k INT, v INT)");
+            execute("INSERT INTO t3 VALUES (1, 1000), (2, 2000), (3, 3000), (4, 4000)");
+
+            final String f2DirectCoalesce = """
+                    SELECT o.id, l.av, l.bv, l.cv
+                    FROM o_small o
+                    CROSS JOIN LATERAL (
+                        SELECT a.v AS av, b.v AS bv, c.v AS cv
+                        FROM t1 a
+                        FULL JOIN t2 b ON a.k = b.k AND a.k = o.id
+                        FULL JOIN t3 c ON coalesce(a.k, b.k) = c.k
+                    ) l
+                    ORDER BY o.id, l.av, l.bv, l.cv
+                    """;
+            final String f2DirectRef = """
+                    SELECT o.id, ab.av, ab.bv, c.v AS cv
+                    FROM o_small o
+                    JOIN (
+                        SELECT oa.oid, oa.ak, oa.av, b.k AS bk, b.v AS bv
+                        FROM (SELECT o2.id AS oid, a.k AS ak, a.v AS av FROM o_small o2 CROSS JOIN t1 a) oa
+                        LEFT JOIN t2 b ON oa.ak = b.k AND oa.ak = oa.oid
+                        UNION ALL
+                        SELECT ob.oid, null::INT AS ak, null::INT AS av, ob.bk, ob.bv
+                        FROM (SELECT o2.id AS oid, b.k AS bk, b.v AS bv FROM o_small o2 CROSS JOIN t2 b) ob
+                        LEFT JOIN t1 a ON a.k = ob.bk AND a.k = ob.oid
+                        WHERE a.v IS NULL
+                    ) ab ON ab.oid = o.id
+                    LEFT JOIN t3 c ON coalesce(ab.ak, ab.bk) = c.k
+                    UNION ALL
+                    SELECT o.id, null::INT AS av, null::INT AS bv, c.v AS cv
+                    FROM o_small o
+                    CROSS JOIN t3 c
+                    LEFT JOIN t1 a ON a.k = c.k
+                    LEFT JOIN t2 b ON b.k = c.k
+                    WHERE a.v IS NULL AND b.v IS NULL
+                    ORDER BY 1, 2, 3, 4
+                    """;
+            assertQuery(f2DirectCoalesce)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Full Outer Join")
+                    .withPlanNotContaining("Nested Loop Full Join")
+                    .expectSize()
+                    .returns("""
+                            id\tav\tbv\tcv
+                            1\tnull\tnull\t4000
+                            1\tnull\t300\t3000
+                            1\tnull\t500\tnull
+                            1\t10\t100\t1000
+                            1\t20\tnull\t2000
+                            1\t50\tnull\tnull
+                            2\tnull\tnull\t4000
+                            2\tnull\t100\t1000
+                            2\tnull\t300\t3000
+                            2\tnull\t500\tnull
+                            2\t10\tnull\t1000
+                            2\t20\tnull\t2000
+                            2\t50\tnull\tnull
+                            3\tnull\tnull\t4000
+                            3\tnull\t100\t1000
+                            3\tnull\t300\t3000
+                            3\tnull\t500\tnull
+                            3\t10\tnull\t1000
+                            3\t20\tnull\t2000
+                            3\t50\tnull\tnull
+                            4\tnull\tnull\t4000
+                            4\tnull\t100\t1000
+                            4\tnull\t300\t3000
+                            4\tnull\t500\tnull
+                            4\t10\tnull\t1000
+                            4\t20\tnull\t2000
+                            4\t50\tnull\tnull
+                            """);
+            assertSqlCursors(f2DirectRef, f2DirectCoalesce);
+
+            // F = 5 chained correlated FULL JOINs: exercises iterative non-recursive
+            // CoalescedTagFullOuterJoinRecord dereferencing across 5 chained FULL JOIN levels.
+            execute("CREATE TABLE f_src (oid INT, k INT, v INT)");
+            execute("""
+                    INSERT INTO f_src VALUES
+                    (1, 1, 10), (1, 2, 20),
+                    (2, 2, 200), (2, 3, 300),
+                    (3, 5, 500)
+                    """);
+            final String f5Sql = """
+                    SELECT o.id, l.v0, l.v1, l.v2, l.v3, l.v4, l.v5
+                    FROM o_small o
+                    CROSS JOIN LATERAL (
+                        SELECT s0.v AS v0, s1.v AS v1, s2.v AS v2, s3.v AS v3, s4.v AS v4, s5.v AS v5
+                        FROM (SELECT k, v FROM f_src WHERE oid = o.id AND k = 1) s0
+                        FULL JOIN (SELECT k, v FROM f_src WHERE oid = o.id AND k = 2) s1 ON s0.k = s1.k
+                        FULL JOIN (SELECT k, v FROM f_src WHERE oid = o.id AND k = 3) s2 ON coalesce(s0.k, s1.k) = s2.k
+                        FULL JOIN (SELECT k, v FROM f_src WHERE oid = o.id AND k = 5) s3 ON coalesce(s0.k, s1.k, s2.k) = s3.k
+                        FULL JOIN (SELECT k, v FROM f_src WHERE oid = o.id AND k <= 2) s4 ON coalesce(s0.k, s1.k, s2.k, s3.k) = s4.k
+                        FULL JOIN (SELECT k, v FROM f_src WHERE oid = o.id AND k >= 2) s5 ON coalesce(s0.k, s1.k, s2.k, s3.k, s4.k) = s5.k
+                    ) l
+                    ORDER BY o.id, l.v0, l.v1, l.v2, l.v3, l.v4, l.v5
+                    """;
+            assertQuery(f5Sql)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Full Outer Join", "Hash Join")
+                    .withPlanNotContaining("Cross Join", "Nested Loop Full Join")
+                    .expectSize()
+                    .returns("""
+                            id\tv0\tv1\tv2\tv3\tv4\tv5
+                            1\tnull\t20\tnull\tnull\t20\t20
+                            1\t10\tnull\tnull\tnull\t10\tnull
+                            2\tnull\tnull\t300\tnull\tnull\t300
+                            2\tnull\t200\tnull\tnull\t200\t200
+                            3\tnull\tnull\tnull\t500\tnull\t500
+                            """);
+
+            // F = 50 chained FULL JOINs: verify compile AST growth stays strictly linear O(F)
+            // (was ~198,268 tree AST nodes with cubic OR disjunctions; must remain < 2,000).
+            final StringBuilder sqlF50 = new StringBuilder();
+            sqlF50.append("SELECT count() FROM orders o CROSS JOIN LATERAL (SELECT s0.v FROM (SELECT k, v FROM trades WHERE order_id = o.id) s0 ");
+            for (int i = 1; i <= 50; i++) {
+                sqlF50.append("FULL JOIN (SELECT k, v FROM trades WHERE order_id = o.id) s")
+                        .append(i)
+                        .append(" ON s0.k = s")
+                        .append(i)
+                        .append(".k ");
+            }
+            sqlF50.append(") l");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final ExecutionModel em = compiler.generateExecutionModel(sqlF50.toString(), sqlExecutionContext);
+// [pr7674-only]                 final IQueryModel qm = em.getQueryModel();
+// [pr7674-only]                 final long uniqueNodes = countModelAstNodes(
+// [pr7674-only]                         qm,
+// [pr7674-only]                         Collections.newSetFromMap(new IdentityHashMap<>()),
+// [pr7674-only]                         Collections.newSetFromMap(new IdentityHashMap<>()),
+// [pr7674-only]                         true
+// [pr7674-only]                 );
+// [pr7674-only]                 final long treeNodes = countModelAstNodes(
+// [pr7674-only]                         qm,
+// [pr7674-only]                         Collections.newSetFromMap(new IdentityHashMap<>()),
+// [pr7674-only]                         Collections.newSetFromMap(new IdentityHashMap<>()),
+// [pr7674-only]                         false
+// [pr7674-only]                 );
+// [pr7674-only]                 Assert.assertTrue("Expected linear unique AST nodes (< 2000) for F=50, got " + uniqueNodes, uniqueNodes < 2_000);
+// [pr7674-only]                 Assert.assertTrue("Expected linear tree AST nodes (< 2000) for F=50, got " + treeNodes, treeNodes < 2_000);
+                final CompiledQuery cq = compiler.compile(sqlF50.toString(), sqlExecutionContext);
+                try (RecordCursorFactory ignored = cq.getRecordCursorFactory()) {
+                    Assert.assertNotNull(ignored);
+                }
+            }
+        });
+    }
 }

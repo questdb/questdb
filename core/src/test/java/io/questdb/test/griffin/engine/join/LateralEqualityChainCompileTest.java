@@ -693,4 +693,382 @@ public class LateralEqualityChainCompileTest extends AbstractCairoTest {
         sql.append(", ").append(uVal == null ? "NULL" : uVal).append(')');
         execute(sql.toString());
     }
+
+
+    @Test
+    public void testDeepAndChainIterativeWalk() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 7), (2, NULL)");
+            createWideTable("t_deep", 16);
+            execute("INSERT INTO t_deep VALUES (10, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 99)");
+            execute("INSERT INTO t_deep VALUES (11, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 99)");
+
+            // Build a 1,500-conjunct left-leaning AND chain to verify iterative traversal (no StackOverflowError)
+            // and union-find duplicate-edge handling (ra == rb).
+            final int totalEqualities = 1_500;
+            final StringBuilder sql = new StringBuilder(
+                    "SELECT o.id, l.tid, l.n FROM o JOIN LATERAL (SELECT t.id tid, count(*) n FROM t_deep t WHERE "
+            );
+            for (int i = 0; i < totalEqualities; i++) {
+                if (i > 0) {
+                    sql.append(" AND ");
+                }
+                final int col = i % 16;
+                sql.append("t.c").append(col).append(" = t.c").append(col + 1);
+            }
+            sql.append(" AND t.c0 = o.k AND t.c16 = o.k GROUP BY t.id) l ORDER BY 1, 2");
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+// [pr7674-only]                 final long scansBefore = compiler.getLateralEquatedColumnScansForTesting();
+                Misc.free(compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory());
+// [pr7674-only]                 Assert.assertEquals(totalEqualities, compiler.getLateralEquatedColumnScansForTesting() - scansBefore);
+// [pr7674-only]                 Assert.assertEquals(INITIAL_EQUATED_CAPACITY, compiler.getLateralEquatedColumnCapacityForTesting());
+                compiler.clear();
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+            }
+
+            assertOuterTableScanCount(sql.toString(), "o", 1);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            2\t11\t1
+                            """);
+        });
+    }
+
+
+    @Test
+    public void testLinearScanScalingAndLazyBuild() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, NULL), (3, 9)");
+
+            // 1. Single correlated equality: mapped already equals equivalent.token, so the
+            //    equality union-find is never built (0 scans).
+            createWideTable("t_lazy", 20);
+            execute("INSERT INTO t_lazy VALUES (10, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 99)");
+            final StringBuilder lazySql = new StringBuilder(
+                    "SELECT o.id, l.tid, l.n FROM o JOIN LATERAL (SELECT t.id tid, count(*) n FROM t_lazy t WHERE "
+            );
+            for (int i = 0; i < 20; i++) {
+                if (i > 0) {
+                    lazySql.append(" AND ");
+                }
+                lazySql.append("t.c").append(i).append(" = t.c").append(i + 1);
+            }
+            lazySql.append(" AND t.c0 = o.k GROUP BY t.id) l ORDER BY 1, 2");
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+// [pr7674-only]                 final long before = compiler.getLateralEquatedColumnScansForTesting();
+                Misc.free(compiler.compile(lazySql, sqlExecutionContext).getRecordCursorFactory());
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getLateralEquatedColumnScansForTesting() - before);
+            }
+            assertQuery(lazySql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            """);
+
+            // 2. Scaling E = R in {50, 100, 200, 400}: both reverse-ordered connected chains and
+            //    disconnected worst-endpoint chains must scan exactly E equalities (O(E), not O(R * E^2)).
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (int e : new int[]{50, 100, 200, 400}) {
+                    final String tbl = "t_" + e;
+                    createWideTable(tbl, e);
+
+                    final String connRevSql = buildSingleTableChainSql(tbl, e, e, true, true, true);
+// [pr7674-only]                     final long beforeConn = compiler.getLateralEquatedColumnScansForTesting();
+                    Misc.free(compiler.compile(connRevSql, sqlExecutionContext).getRecordCursorFactory());
+// [pr7674-only]                     Assert.assertEquals("connected reverse chain scans at E=" + e, e, compiler.getLateralEquatedColumnScansForTesting() - beforeConn);
+
+                    final String worstDisconnSql = buildWorstEndpointSql(tbl, e, e, true);
+// [pr7674-only]                     final long beforeWorst = compiler.getLateralEquatedColumnScansForTesting();
+                    Misc.free(compiler.compile(worstDisconnSql, sqlExecutionContext).getRecordCursorFactory());
+// [pr7674-only]                     Assert.assertEquals("disconnected worst-endpoint scans at E=" + e, e, compiler.getLateralEquatedColumnScansForTesting() - beforeWorst);
+                }
+
+                // 3. Two-table INNER JOIN ON reverse chain (E=400, R=400, GROUP BY) scans exactly 400 equalities
+                //    and eliminates the outer-ref join.
+                createWideTable("a_200", 200);
+                createWideTable("b_200", 200);
+                final String twoTableSql = buildTwoTableJoinChainSql("a_200", "b_200", 200);
+// [pr7674-only]                 final long beforeTwo = compiler.getLateralEquatedColumnScansForTesting();
+                Misc.free(compiler.compile(twoTableSql, sqlExecutionContext).getRecordCursorFactory());
+// [pr7674-only]                 Assert.assertEquals(400, compiler.getLateralEquatedColumnScansForTesting() - beforeTwo);
+                assertOuterTableScanCount(twoTableSql, "o", 1);
+            }
+
+            // 4. Verify connected chain eliminates outer-ref join while disconnected chain keeps it,
+            //    and both return exact rows matching independent SQL.
+            insertWideRow("t_50", 10, 50, 1, 1);
+            insertWideRow("t_50", 11, 50, 1, 99);
+            insertWideRow("t_50", 12, 50, null, null);
+            final String conn50 = buildSingleTableChainSql("t_50", 50, 50, true, true, true) + " ORDER BY 1, 2";
+            assertOuterTableScanCount(conn50, "o", 1);
+            assertQuery(conn50)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            1\t11\t1
+                            2\t12\t1
+                            """);
+
+            final String disconn50 = buildWorstEndpointSql("t_50", 50, 50, true) + " ORDER BY 1, 2";
+            assertOuterTableScanCount(disconn50, "o", 2);
+            assertQuery(disconn50)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            2\t12\t1
+                            """);
+        });
+    }
+
+
+    @Test
+    public void testScratchCapacityShrinkAndErrorPathCleanup() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1)");
+            createWideTable("t_wide", 400);
+            execute("CREATE TABLE t_small (id INT, c0 INT, c1 INT, c2 INT)");
+            execute("INSERT INTO t_small VALUES (10, 1, 1, 1)");
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+// [pr7674-only]                 Assert.assertEquals(INITIAL_EQUATED_CAPACITY, compiler.getLateralEquatedColumnCapacityForTesting());
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                // 1. Wide E=400 query grows equatedColumnIds and equatedColumnParents past initial capacity;
+                //    clearEquatedColumns() must shrink both back immediately and hold 0 references.
+                final String wideSql = buildSingleTableChainSql("t_wide", 400, 400, true, true, true);
+                Misc.free(compiler.compile(wideSql, sqlExecutionContext).getRecordCursorFactory());
+// [pr7674-only]                 Assert.assertEquals(INITIAL_EQUATED_CAPACITY, compiler.getLateralEquatedColumnCapacityForTesting());
+                compiler.clear();
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                // 2. Small E=2 query on the same compiler reuses the shrunk buffers in place without reallocating.
+                final String smallSql = """
+                        SELECT o.id, l.tid, l.n
+                        FROM o
+                        JOIN LATERAL (
+                            SELECT t.id tid, count(*) n
+                            FROM t_small t
+                            WHERE t.c1 = t.c2 AND t.c0 = t.c1 AND t.c0 = o.k AND t.c2 = o.k
+                            GROUP BY t.id
+                        ) l
+                        """;
+// [pr7674-only]                 final long scansBefore = compiler.getLateralEquatedColumnScansForTesting();
+                Misc.free(compiler.compile(smallSql, sqlExecutionContext).getRecordCursorFactory());
+// [pr7674-only]                 Assert.assertEquals(2, compiler.getLateralEquatedColumnScansForTesting() - scansBefore);
+// [pr7674-only]                 Assert.assertEquals(INITIAL_EQUATED_CAPACITY, compiler.getLateralEquatedColumnCapacityForTesting());
+                compiler.clear();
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+
+                // 3. Error paths: unknown table prefix (index < 0) and unknown column (column == null)
+                //    in getInnerTableColumnType() throw SqlException and leave 0 retained references.
+                final String unknownTableSql = """
+                        SELECT o.id, l.tid
+                        FROM o
+                        JOIN LATERAL (
+                            SELECT t.id tid, count(*) n
+                            FROM t_small t
+                            WHERE ghost.c0 = t.c0 AND t.c0 = o.k AND t.c1 = o.k
+                            GROUP BY t.id
+                        ) l
+                        """;
+                try {
+                    Misc.free(compiler.compile(unknownTableSql, sqlExecutionContext).getRecordCursorFactory());
+                    Assert.fail("Expected SqlException for unknown table prefix");
+                } catch (SqlException e) {
+                    Assert.assertTrue(e.getMessage(), e.getMessage().contains("Invalid table name or alias"));
+                }
+                compiler.clear();
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+// [pr7674-only]                 Assert.assertEquals(INITIAL_EQUATED_CAPACITY, compiler.getLateralEquatedColumnCapacityForTesting());
+
+                final String unknownColumnSql = """
+                        SELECT o.id, l.tid
+                        FROM o
+                        JOIN LATERAL (
+                            SELECT t.id tid, count(*) n
+                            FROM t_small t
+                            WHERE t.no_such_col = t.c0 AND t.c0 = o.k AND t.c1 = o.k
+                            GROUP BY t.id
+                        ) l
+                        """;
+                try {
+                    Misc.free(compiler.compile(unknownColumnSql, sqlExecutionContext).getRecordCursorFactory());
+                    Assert.fail("Expected SqlException for unknown column");
+                } catch (SqlException e) {
+                    Assert.assertTrue(e.getMessage(), e.getMessage().contains("Invalid column"));
+                }
+                compiler.clear();
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+// [pr7674-only]                 Assert.assertEquals(INITIAL_EQUATED_CAPACITY, compiler.getLateralEquatedColumnCapacityForTesting());
+
+                // 4. Compiler remains healthy and produces exact results after errors.
+                Misc.free(compiler.compile(smallSql, sqlExecutionContext).getRecordCursorFactory());
+                compiler.clear();
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getScratchReferenceCountForTesting());
+            }
+
+            assertQuery("""
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t_small t
+                        WHERE t.c1 = t.c2 AND t.c0 = t.c1 AND t.c0 = o.k AND t.c2 = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            """);
+        });
+    }
+
+
+    @Test
+    public void testUnionFindSizeMergesPathSplittingCyclesAndCaseInsensitivity() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("CREATE TABLE t (id INT, c0 INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, d0 INT, d1 INT, u INT)");
+            execute("INSERT INTO o VALUES (1, 5), (2, NULL)");
+            execute("INSERT INTO t VALUES (10, 5, 5, 5, 5, 5, 5, 5, 5, 5), (11, 5, 5, 5, 5, 5, 5, 9, 9, 9), (12, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)");
+
+            // Exercises:
+            // - union-by-size in both directions (sizeA <= sizeB and sizeA > sizeB):
+            //   {c0, c1} (size 2, c1 -> c0) merged with {c2, c3, c4, c5} (size 4, root c2) gives c1 -> c0 -> c2
+            // - cycle edge c5 = c0 (ra == rb)
+            // - path splitting (gp >= 0) when probing depth-2 leaf t.c1 <-> t.c5
+            // - case-insensitive column tokens (t.C1, t.c5, t.C2)
+            final String connectedCycleSql = """
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t
+                        WHERE t.c0 = t.c1
+                          AND t.c2 = t.c3 AND t.c3 = t.c4 AND t.c4 = t.c5
+                          AND t.c0 = t.C2
+                          AND t.c5 = t.C0
+                          AND t.C1 = o.k AND t.c5 = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """;
+            assertOuterTableScanCount(connectedCycleSql, "o", 1);
+            assertQuery(connectedCycleSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            1\t11\t1
+                            2\t12\t1
+                            """);
+
+            // Disjoint component: {c0, c1} and {d0, d1} are both in the union-find but have different roots (rootA != rootB).
+            final String disjointRootsSql = """
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t
+                        WHERE t.c0 = t.c1 AND t.d0 = t.d1
+                          AND t.c0 = o.k AND t.d0 = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """;
+            assertOuterTableScanCount(disjointRootsSql, "o", 2);
+            assertQuery(disjointRootsSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            2\t12\t1
+                            """);
+
+            // Missing first operand (idA < 0: u not in any equality, mapped = c0 is in equality).
+            final String missingFirstSql = """
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t
+                        WHERE t.c0 = t.c1
+                          AND t.u = o.k AND t.c0 = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """;
+            assertOuterTableScanCount(missingFirstSql, "o", 2);
+            assertQuery(missingFirstSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            2\t12\t1
+                            """);
+
+            // Missing second operand (idA >= 0: c0 is in equality, mapped = u is not in any equality).
+            final String missingSecondSql = """
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t
+                        WHERE t.c0 = t.c1
+                          AND t.c0 = o.k AND t.u = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """;
+            assertOuterTableScanCount(missingSecondSql, "o", 2);
+            assertQuery(missingSecondSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            2\t12\t1
+                            """);
+
+            // All equalities are self-equalities (skipped) -> buildLayerEqualityClasses() returns false (equalityState = -1),
+            // and multiple mismatching conjuncts reuse equalityState = -1 without rescanning.
+            final String selfOnlySql = """
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t
+                        WHERE t.c0 = t.c0 AND t.c1 = t.C1
+                          AND t.c0 = o.k AND t.c1 = o.k AND t.u = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """;
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+// [pr7674-only]                 final long before = compiler.getLateralEquatedColumnScansForTesting();
+                Misc.free(compiler.compile(selfOnlySql, sqlExecutionContext).getRecordCursorFactory());
+// [pr7674-only]                 Assert.assertEquals(0, compiler.getLateralEquatedColumnScansForTesting() - before);
+            }
+            assertOuterTableScanCount(selfOnlySql, "o", 2);
+            assertQuery(selfOnlySql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            2\t12\t1
+                            """);
+        });
+    }
 }

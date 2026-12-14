@@ -1300,4 +1300,64 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
             return types.get(join).equals("RIGHT JOIN") || types.get(join).equals("FULL JOIN");
         }
     }
+
+
+    @Test
+    public void testFlatJoinWhereWithLimitReturnsRowsOfFlatJoinWhere() throws Exception {
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        // The scan ahead of a RIGHT or FULL join under a LIMIT n or a LIMIT lo, hi either starts with
+        // one-row page frames and grows them, or reads each partition of the small tables as one frame.
+        final int rampStartRows = rnd.nextInt(2);
+        LOG.info().$("page frame ramp-up [startRows=").$(rampStartRows).I$();
+// [pr7674-only]         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, rampStartRows);
+        assertMemoryLeak(() -> {
+            createTables();
+            final StringSink rows = new StringSink();
+            final StringSink limitRows = new StringSink();
+            int checkedCount = 0;
+            for (int i = 0; i < LIMIT_QUERY_COUNT; i++) {
+                final String flat = generateQueries(rnd, false, false, true, rnd.nextBoolean())[0];
+                final String limit = generateLimit(rnd);
+                String binds = "";
+                if (flat.contains("$1")) {
+                    final int first = WHERE_BIND_VALUES[rnd.nextInt(WHERE_BIND_VALUES.length)];
+                    final int second = WHERE_BIND_VALUES[rnd.nextInt(WHERE_BIND_VALUES.length)];
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, first);
+                    if (flat.contains("$2")) {
+                        bindVariableService.setInt(1, second);
+                    }
+                    binds = ", $1=" + first + ", $2=" + second;
+                }
+                final String message = "flat=" + flat + limit + binds;
+                try {
+                    rows.clear();
+                    printSql(flat, rows);
+                } catch (Throwable e) {
+                    // the flat form can write a time-series join after an outer join, see isUnsupportedReference()
+                    if (e instanceof SqlException sqlException && isUnsupportedReference(flat, NESTED, sqlException)) {
+                        continue;
+                    }
+                    throw new AssertionError("query failed [" + message + ", error=" + e + ']', e);
+                }
+                try {
+                    limitRows.clear();
+                    printSql(flat + limit, limitRows);
+                } catch (Throwable e) {
+                    throw new AssertionError("query with LIMIT failed, although the query runs [" + message + ", error=" + e + ']', e);
+                }
+                final List<String> all = rowList(rows);
+                final List<String> limited = rowList(limitRows);
+                Assert.assertEquals(message, limitedRowCount(limit, all.size()), limited.size());
+                // any rows of the query, each no more often than the query returns it
+                for (int j = 0, n = limited.size(); j < n; j++) {
+                    Assert.assertTrue(message + ", row=" + limited.get(j), all.remove(limited.get(j)));
+                }
+                checkedCount++;
+            }
+            // most flat forms run; a change that made them fail with an error that isUnsupportedReference()
+            // accepts would check few LIMIT queries and pass
+            Assert.assertTrue("only " + checkedCount + " of " + LIMIT_QUERY_COUNT + " queries were checked", checkedCount * 2 >= LIMIT_QUERY_COUNT);
+        });
+    }
 }

@@ -906,4 +906,221 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBeforeFactory);
         Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBeforeFactory);
     }
+
+
+    @Test
+    public void testParallelWhereAndGroupByBindJsonExtractParsesOnceAndDeflatesInInit() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 8);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 8);
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tb AS (
+                        SELECT
+                            x::int x,
+                            (x % 4)::int k,
+                            (1_704_067_200_000_000L + (x - 1) * 1_000_000L)::timestamp ts2,
+                            (1_704_067_200_000_000L + (x - 1) * 1_000_000L)::timestamp ts
+                        FROM long_sequence(64)
+                    ) TIMESTAMP(ts) PARTITION BY NONE
+                    """);
+            execute("CREATE TABLE tb_empty (x INT, ts2 TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY NONE");
+
+            final String doc192k = buildBindDoc(196_608, 42, true, "2024-01-01T00:00:05.000000Z", "not_a_byte");
+            final String doc192kAlt = buildBindDoc(196_608, 7, false, "2024-01-01T00:00:02.000000Z", "12");
+
+            final TestWorkerPool pool4 = new TestWorkerPool(4);
+            TestUtils.setupWorkerPool(pool4, engine);
+            pool4.start();
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 4)
+                    .with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null)) {
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, new Utf8String(doc192k));
+
+                // 2 MiB fits one 192 KiB JSON parse (~1.2 MiB peak) but rejects 5x parallel parses (~5.9 MiB).
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L * 1024 * 1024);
+                try {
+                    for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                        ctx.setJitMode(jitMode);
+
+// [pr7674-only]                         assertBindQueryParsesOnceAndDeflatesInInit(
+// [pr7674-only]                                 ctx,
+// [pr7674-only]                                 "SELECT x FROM tb WHERE x = json_extract($1, '$.a')::int",
+// [pr7674-only]                                 "Async",
+// [pr7674-only]                                 "x\n42\n",
+// [pr7674-only]                                 true,
+// [pr7674-only]                                 false
+// [pr7674-only]                         );
+// [pr7674-only]                         assertBindQueryParsesOnceAndDeflatesInInit(
+// [pr7674-only]                                 ctx,
+// [pr7674-only]                                 "SELECT x FROM tb_empty WHERE x = json_extract($1, '$.a')::int",
+// [pr7674-only]                                 "Async",
+// [pr7674-only]                                 "x\n",
+// [pr7674-only]                                 true,
+// [pr7674-only]                                 false
+// [pr7674-only]                         );
+// [pr7674-only]                         assertBindQueryParsesOnceAndDeflatesInInit(
+// [pr7674-only]                                 ctx,
+// [pr7674-only]                                 "SELECT x FROM tb WHERE ts2 = json_extract($1, '$.ts')::timestamp",
+// [pr7674-only]                                 "Async",
+// [pr7674-only]                                 "x\n6\n",
+// [pr7674-only]                                 true,
+// [pr7674-only]                                 false
+// [pr7674-only]                         );
+// [pr7674-only]                         assertBindQueryParsesOnceAndDeflatesInInit(
+// [pr7674-only]                                 ctx,
+// [pr7674-only]                                 "SELECT x FROM tb WHERE x = json_extract($1, '$.a')::int + 1",
+// [pr7674-only]                                 "Async",
+// [pr7674-only]                                 "x\n43\n",
+// [pr7674-only]                                 true,
+// [pr7674-only]                                 false
+// [pr7674-only]                         );
+// [pr7674-only]                         assertBindQueryParsesOnceAndDeflatesInInit(
+// [pr7674-only]                                 ctx,
+// [pr7674-only]                                 "SELECT x FROM tb WHERE x < 0 AND json_extract($1, '$.b')::boolean",
+// [pr7674-only]                                 "Async",
+// [pr7674-only]                                 "x\n",
+// [pr7674-only]                                 true,
+// [pr7674-only]                                 false
+// [pr7674-only]                         );
+                    }
+
+                    ctx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+// [pr7674-only]                     assertBindQueryParsesOnceAndDeflatesInInit(
+// [pr7674-only]                             ctx,
+// [pr7674-only]                             "SELECT CASE WHEN x < 0 THEN json_extract($1, '$.a')::int ELSE 0 END r FROM tb LIMIT 3",
+// [pr7674-only]                             null,
+// [pr7674-only]                             "r\n0\n0\n0\n",
+// [pr7674-only]                             true,
+// [pr7674-only]                             true
+// [pr7674-only]                     );
+// [pr7674-only]                     assertBindQueryParsesOnceAndDeflatesInInit(
+// [pr7674-only]                             ctx,
+// [pr7674-only]                             "SELECT k, sum(x + json_extract($1, '$.a')::int) s FROM tb GROUP BY k ORDER BY k",
+// [pr7674-only]                             "Async Group By",
+// [pr7674-only]                             """
+// [pr7674-only]                                     k\ts
+// [pr7674-only]                                     0\t1216
+// [pr7674-only]                                     1\t1168
+// [pr7674-only]                                     2\t1184
+// [pr7674-only]                                     3\t1200
+// [pr7674-only]                                     """,
+// [pr7674-only]                             false,
+// [pr7674-only]                             true
+// [pr7674-only]                     );
+
+                    // Rebind a single compiled parallel WHERE factory across OK -> deferred ERR -> OK.
+                    try (RecordCursorFactory factory = select(
+                            "SELECT x FROM tb WHERE x = 100 AND json_extract($1, '$.s')::decimal(4, 0) > 0m",
+                            ctx
+                    )) {
+                        bindVariableService.setVarchar(0, new Utf8String(doc192kAlt));
+// [pr7674-only]                         long parsersBefore = SimdJsonParser.getTotalOpenCount();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            assertCursorTwoPass("x\n", cursor, factory.getMetadata());
+                        }
+// [pr7674-only]                         Assert.assertEquals(1L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+
+                        // Deferred ImplicitCastException on unreached branch: owner parses once, workers skip eval.
+                        bindVariableService.setVarchar(0, new Utf8String(doc192k));
+// [pr7674-only]                         parsersBefore = SimdJsonParser.getTotalOpenCount();
+// [pr7674-only]                         final long openParsersBefore = SimdJsonParser.getOpenCount();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            assertCursorTwoPass("x\n", cursor, factory.getMetadata());
+                        }
+// [pr7674-only]                         Assert.assertEquals(1L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+// [pr7674-only]                         Assert.assertEquals(openParsersBefore, SimdJsonParser.getOpenCount());
+
+                        // Back to OK on the same compiled factory.
+                        bindVariableService.setVarchar(0, new Utf8String(doc192kAlt));
+// [pr7674-only]                         parsersBefore = SimdJsonParser.getTotalOpenCount();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            assertCursorTwoPass("x\n", cursor, factory.getMetadata());
+                        }
+// [pr7674-only]                         Assert.assertEquals(1L, SimdJsonParser.getTotalOpenCount() - parsersBefore);
+                    }
+
+                    // Reached deferred error across parallel workers throws ImplicitCastException and leaks nothing.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16L * 1024 * 1024);
+                    bindVariableService.setVarchar(0, new Utf8String(doc192k));
+                    try (RecordCursorFactory factory = select(
+                            "SELECT x FROM tb WHERE x > 0 AND json_extract($1, '$.s')::decimal(4, 0) > 0m",
+                            ctx
+                    )) {
+// [pr7674-only]                         final long openParsersBefore = SimdJsonParser.getOpenCount();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            //noinspection StatementWithEmptyBody
+                            while (cursor.hasNext()) {
+                            }
+                            Assert.fail("expected ImplicitCastException on reached parallel bind cast");
+                        } catch (ImplicitCastException expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "not_a_byte");
+                        }
+// [pr7674-only]                         Assert.assertEquals(openParsersBefore, SimdJsonParser.getOpenCount());
+                    }
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2L * 1024 * 1024);
+
+                    // Correlated LATERAL re-init with folded bind json_extract returns exact rows and leaks nothing.
+                    bindVariableService.setVarchar(0, new Utf8String(doc192k));
+                    assertQuery("""
+                            SELECT o.x, s.cnt
+                            FROM (SELECT x FROM tb WHERE x <= 3) o
+                            CROSS JOIN LATERAL (
+                                SELECT count() cnt
+                                FROM tb i
+                                WHERE i.x <= o.x + json_extract($1, '$.a')::int
+                            ) s
+                            ORDER BY o.x
+                            """)
+                            .withContext(ctx)
+                            .noLeakCheck()
+                            .returns("""
+                                    x\tcnt
+                                    1\t43
+                                    2\t44
+                                    3\t45
+                                    """);
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+            } finally {
+                pool4.halt();
+            }
+
+            // 16 workers with a 950 KiB JSON bind doc under a 16 MiB query memory limit:
+            // previously needed 17 * ~6.5 MiB (~110 MiB) and OOM'd; now parses once (~6.5 MiB peak, 0 while open).
+            final String doc950k = buildBindDoc(972_800, 42, true, "2024-01-01T00:00:05.000000Z", "12");
+            final TestWorkerPool pool16 = new TestWorkerPool(16);
+            TestUtils.setupWorkerPool(pool16, engine);
+            pool16.start();
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 16)
+                    .with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null)) {
+                ctx.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, new Utf8String(doc950k));
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16L * 1024 * 1024);
+                try {
+// [pr7674-only]                     assertBindQueryParsesOnceAndDeflatesInInit(
+// [pr7674-only]                             ctx,
+// [pr7674-only]                             "SELECT x FROM tb WHERE ts2 = json_extract($1, '$.ts')::timestamp",
+// [pr7674-only]                             "Async",
+// [pr7674-only]                             "x\n6\n",
+// [pr7674-only]                             true,
+// [pr7674-only]                             false
+// [pr7674-only]                     );
+// [pr7674-only]                     assertBindQueryParsesOnceAndDeflatesInInit(
+// [pr7674-only]                             ctx,
+// [pr7674-only]                             "SELECT x FROM tb_empty WHERE ts2 = json_extract($1, '$.ts')::timestamp",
+// [pr7674-only]                             "Async",
+// [pr7674-only]                             "x\n",
+// [pr7674-only]                             true,
+// [pr7674-only]                             false
+// [pr7674-only]                     );
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+            } finally {
+                pool16.halt();
+            }
+        });
+    }
 }

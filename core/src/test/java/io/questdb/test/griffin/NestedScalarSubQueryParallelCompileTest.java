@@ -1173,4 +1173,554 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             executeWithPool(pool, runnable);
         });
     }
+
+
+    @Test
+    public void testCompositeNonArityFunctionsBorrowSubQueries() throws Exception {
+        withParallelPool((engine, compiler, ctx) -> {
+            createStandardTables(engine, ctx, 20);
+            engine.execute(
+                    """
+                            CREATE TABLE wal_t (
+                                id INT,
+                                ts TIMESTAMP
+                            ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                            """,
+                    ctx
+            );
+            engine.execute("INSERT INTO wal_t VALUES (1, '2024-01-01T00:00:00.000000Z')", ctx);
+            drainWalQueue(engine);
+
+            // 1. JsonExtractFunction wrapping a scalar sub-query in its json argument
+            TestCloseCounterFunctionFactory.reset();
+            final String jsonSql = """
+                    SELECT count()
+                    FROM t
+                    WHERE s ~ 'a'
+                      AND json_extract(
+                              CASE WHEN id <= (SELECT max(id) FROM t WHERE test_close_counter('json_sq') = 'json_sq' AND id <= 10)
+                                   THEN j ELSE '{"a":999}'::varchar END,
+                              '$.a'
+                          )::int <= 5
+                    """;
+            assertParallelQuery(engine, compiler, ctx, jsonSql).noRandomAccess().expectSize().returns("count\n5\n");
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("json_sq"));
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("json_sq"));
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+
+            // 2. GeoDistanceMetersFunctionFactory: ConstPoint1GeoDistanceFunction and GeoDistanceFunction
+            TestCloseCounterFunctionFactory.reset();
+            final String geoConstSql = """
+                    SELECT count()
+                    FROM t
+                    WHERE s ~ 'a'
+                      AND geo_distance_meters(0.0, 0.0, CASE WHEN id <= (SELECT max(id) FROM t WHERE test_close_counter('geo_c') = 'geo_c' AND id <= 10) THEN 0.0 ELSE 1.0 END, 0.0) = 0.0
+                    """;
+            assertParallelQuery(engine, compiler, ctx, geoConstSql).noRandomAccess().expectSize().returns("count\n10\n");
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("geo_c"));
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("geo_c"));
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+
+            TestCloseCounterFunctionFactory.reset();
+            final String geoGenSql = """
+                    SELECT count()
+                    FROM t
+                    WHERE s ~ 'a'
+                      AND geo_distance_meters(lat, 0.0, CASE WHEN id <= (SELECT max(id) FROM t WHERE test_close_counter('geo_g') = 'geo_g' AND id <= 10) THEN lat ELSE lat + 1.0 END, 0.0) = 0.0
+                    """;
+            assertParallelQuery(engine, compiler, ctx, geoGenSql).noRandomAccess().expectSize().returns("count\n10\n");
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("geo_g"));
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("geo_g"));
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+
+            // 3. CancelQueryFunctionFactory wrapping a scalar sub-query (negative query id returns false without side effect)
+            TestCloseCounterFunctionFactory.reset();
+            final String cancelSql = """
+                    SELECT count()
+                    FROM t
+                    WHERE s ~ 'a'
+                      AND NOT cancel_query(CASE WHEN id <= (SELECT max(id) FROM t WHERE test_close_counter('cancel_sq') = 'cancel_sq' AND id <= 10) THEN -1L ELSE -1L END)
+                    """;
+            assertParallelQuery(engine, compiler, ctx, cancelSql).noRandomAccess().expectSize().returns("count\n20\n");
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("cancel_sq"));
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("cancel_sq"));
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+
+            // 4. WaitWalFunction.WithSeqTxn wrapping a runtime-constant expression containing a scalar sub-query
+            TestCloseCounterFunctionFactory.reset();
+            final String waitWalSql = """
+                    SELECT count()
+                    FROM t
+                    WHERE s ~ 'a'
+                      AND wait_wal_table('wal_t', CASE WHEN NOT (SELECT max(id) <= 0 FROM t WHERE test_close_counter('wal_sq') = 'wal_sq') THEN 0L ELSE 0L END)
+                    """;
+            assertParallelQuery(engine, compiler, ctx, waitWalSql).noRandomAccess().expectSize().returns("count\n20\n");
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("wal_sq"));
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("wal_sq"));
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+
+            // 5. TimestampSequenceFunction (UnaryFunction) and TimestampSequenceVariableFunction (BinaryFunction).
+            TestCloseCounterFunctionFactory.reset();
+            final String tsSeqConstStartSql = """
+                    SELECT count()
+                    FROM t
+                    WHERE ts2 >= timestamp_sequence(
+                        0::timestamp,
+                        CASE WHEN NOT (SELECT max(id) <= 0 FROM t WHERE test_close_counter('ts_seq_u') = 'ts_seq_u') THEN 1L ELSE 1L END
+                    )
+                    """;
+            assertParallelQuery(engine, compiler, ctx, tsSeqConstStartSql).noRandomAccess().expectSize().returns("count\n20\n");
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("ts_seq_u"));
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("ts_seq_u"));
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+
+            TestCloseCounterFunctionFactory.reset();
+            final String tsSeqVarStartSql = """
+                    SELECT count()
+                    FROM t
+                    WHERE ts2 >= timestamp_sequence(
+                        CASE WHEN NOT (SELECT max(id) <= 0 FROM t WHERE test_close_counter('ts_seq_b1') = 'ts_seq_b1') THEN 0::timestamp ELSE 0::timestamp END,
+                        CASE WHEN NOT (SELECT max(id) <= 0 FROM t WHERE test_close_counter('ts_seq_b2') = 'ts_seq_b2') THEN 1L ELSE 1L END
+                    )
+                    """;
+            assertParallelQuery(engine, compiler, ctx, tsSeqVarStartSql).noRandomAccess().expectSize().returns("count\n20\n");
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("ts_seq_b1"));
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("ts_seq_b1"));
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("ts_seq_b2"));
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("ts_seq_b2"));
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+
+            // 6. Verify isConstant(), isEquivalentTo(), and toPlan() overrides on the updated composite functions:
+            // JsonExtractFunction with constant json+path must NOT constant-fold before init() runs.
+            assertParallelQuery(engine, compiler, ctx, "SELECT json_extract('{\"a\":7}'::varchar, '$.a')::int")
+                    .expectSize()
+                    .returns("json_extract\n7\n");
+            // JsonExtractFunction.toPlan() keeps json_extract() format.
+            assertParallelQuery(engine, compiler, ctx, "SELECT json_extract(j, '$.a')::int FROM t")
+                    .assertsPlanContaining("json_extract()");
+            // JsonExtractFunction.isEquivalentTo(): same args & type, different targetType (int vs long),
+            // different path, different json, and non-JsonExtractFunction sibling in GROUP BY CSE.
+            assertParallelQuery(
+                    engine,
+                    compiler,
+                    ctx,
+                    """
+                            SELECT
+                                sum(json_extract(j, '$.a')::int),
+                                min(json_extract(j, '$.a')::int),
+                                sum(json_extract(j, '$.a')::long),
+                                sum(json_extract(j, '$.b')::int),
+                                sum(json_extract('{"a":2}'::varchar, '$.a')::int),
+                                sum(id)
+                            FROM t
+                            """
+            )
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("sum\tmin\tsum1\tsum2\tsum3\tsum4\n210\t1\t210\tnull\t40\t210\n");
+            // CancelQueryFunctionFactory and WaitWalFunction.WithSeqTxn: isConstant() == false & isEquivalentTo().
+            assertParallelQuery(
+                    engine,
+                    compiler,
+                    ctx,
+                    "SELECT cancel_query(999999999L), cancel_query(999999999L), wait_wal_table('wal_t', 0L), wait_wal_table('wal_t', 0L), count() FROM t"
+            )
+                    .expectSize()
+                    .returns("cancel_query\tcancel_query1\twait_wal_table\twait_wal_table1\tcount\nfalse\tfalse\ttrue\ttrue\t20\n");
+
+            // Direct equivalence checks via public constructors and FunctionParser (no reflection).
+            final VarcharConstant jsonA = new VarcharConstant("{\"a\":1}");
+            final VarcharConstant jsonB = new VarcharConstant("{\"a\":2}");
+            final VarcharConstant pathA = new VarcharConstant("$.a");
+            final VarcharConstant pathB = new VarcharConstant("$.b");
+            final JsonExtractFunction jfBase = new JsonExtractFunction(ColumnType.INT, jsonA, pathA, 128);
+            final JsonExtractFunction jfSame = new JsonExtractFunction(ColumnType.INT, jsonA, pathA, 128);
+            final JsonExtractFunction jfDiffType = new JsonExtractFunction(ColumnType.LONG, jsonA, pathA, 128);
+            final JsonExtractFunction jfDiffMax = new JsonExtractFunction(ColumnType.INT, jsonA, pathA, 256);
+            final JsonExtractFunction jfDiffJson = new JsonExtractFunction(ColumnType.INT, jsonB, pathA, 128);
+            final JsonExtractFunction jfDiffPath = new JsonExtractFunction(ColumnType.INT, jsonA, pathB, 128);
+            try {
+// [pr7674-only]                 Assert.assertTrue(jfBase.isEquivalentTo(jfBase));
+// [pr7674-only]                 Assert.assertTrue(jfBase.isEquivalentTo(jfSame));
+// [pr7674-only]                 Assert.assertFalse(jfBase.isEquivalentTo(jfDiffType));
+// [pr7674-only]                 Assert.assertFalse(jfBase.isEquivalentTo(jfDiffMax));
+// [pr7674-only]                 Assert.assertFalse(jfBase.isEquivalentTo(jfDiffJson));
+// [pr7674-only]                 Assert.assertFalse(jfBase.isEquivalentTo(jfDiffPath));
+// [pr7674-only]                 Assert.assertFalse(jfBase.isEquivalentTo(null));
+// [pr7674-only]                 Assert.assertFalse(jfBase.isEquivalentTo(IntConstant.ZERO));
+            } finally {
+                Misc.free(jfBase);
+                Misc.free(jfSame);
+                Misc.free(jfDiffType);
+                Misc.free(jfDiffMax);
+                Misc.free(jfDiffJson);
+                Misc.free(jfDiffPath);
+            }
+
+            final FunctionParser fp = new FunctionParser(engine.getConfiguration(), engine.getFunctionFactoryCache());
+            final QueryModel dummyModel = QueryModel.FACTORY.newInstance();
+            Function cancel1 = null;
+            Function cancel2 = null;
+            Function wait1 = null;
+            Function wait2 = null;
+            Function tsSeqU1 = null;
+            Function tsSeqU2 = null;
+            Function tsSeqB1 = null;
+            Function tsSeqB2 = null;
+            final GenericRecordMetadata emptyMetadata = new GenericRecordMetadata();
+            try (SqlCompilerImpl exprCompiler = new SqlCompilerImpl(engine)) {
+                cancel1 = fp.parseFunction(exprCompiler.testParseExpression("cancel_query(999999999L)", dummyModel), emptyMetadata, ctx);
+                cancel2 = fp.parseFunction(exprCompiler.testParseExpression("cancel_query(999999999L)", dummyModel), emptyMetadata, ctx);
+// [pr7674-only]                 Assert.assertTrue(cancel1.isEquivalentTo(cancel1));
+// [pr7674-only]                 Assert.assertFalse(cancel1.isEquivalentTo(cancel2));
+                Assert.assertFalse(cancel1.isStableWithinExecution());
+
+                wait1 = fp.parseFunction(exprCompiler.testParseExpression("wait_wal_table('wal_t', 0L)", dummyModel), emptyMetadata, ctx);
+                wait2 = fp.parseFunction(exprCompiler.testParseExpression("wait_wal_table('wal_t', 0L)", dummyModel), emptyMetadata, ctx);
+// [pr7674-only]                 Assert.assertTrue(wait1.isEquivalentTo(wait1));
+// [pr7674-only]                 Assert.assertFalse(wait1.isEquivalentTo(wait2));
+                Assert.assertFalse(wait1.isStableWithinExecution());
+
+                tsSeqU1 = fp.parseFunction(exprCompiler.testParseExpression("timestamp_sequence(0::timestamp, 1L)", dummyModel), emptyMetadata, ctx);
+                tsSeqU2 = fp.parseFunction(exprCompiler.testParseExpression("timestamp_sequence(0::timestamp, 1L)", dummyModel), emptyMetadata, ctx);
+// [pr7674-only]                 Assert.assertTrue(tsSeqU1.isEquivalentTo(tsSeqU1));
+// [pr7674-only]                 Assert.assertFalse(tsSeqU1.isEquivalentTo(tsSeqU2));
+                Assert.assertFalse(tsSeqU1.isConstant());
+                Assert.assertFalse(tsSeqU1.isRuntimeConstant());
+                Assert.assertFalse(tsSeqU1.isStableWithinExecution());
+                Assert.assertFalse(tsSeqU1.isThreadSafe());
+                tsSeqU1.toTop();
+
+                tsSeqB1 = fp.parseFunction(exprCompiler.testParseExpression("timestamp_sequence(now(), 1L)", dummyModel), emptyMetadata, ctx);
+                tsSeqB2 = fp.parseFunction(exprCompiler.testParseExpression("timestamp_sequence(now(), 1L)", dummyModel), emptyMetadata, ctx);
+// [pr7674-only]                 Assert.assertTrue(tsSeqB1.isEquivalentTo(tsSeqB1));
+// [pr7674-only]                 Assert.assertFalse(tsSeqB1.isEquivalentTo(tsSeqB2));
+                Assert.assertFalse(tsSeqB1.isConstant());
+                Assert.assertFalse(tsSeqB1.isRuntimeConstant());
+                Assert.assertFalse(tsSeqB1.isStableWithinExecution());
+                Assert.assertFalse(tsSeqB1.isThreadSafe());
+                tsSeqB1.toTop();
+            } finally {
+                Misc.free(cancel1);
+                Misc.free(cancel2);
+                Misc.free(wait1);
+                Misc.free(wait2);
+                Misc.free(tsSeqU1);
+                Misc.free(tsSeqU2);
+                Misc.free(tsSeqB1);
+                Misc.free(tsSeqB2);
+            }
+        });
+    }
+
+
+    @Test
+    public void testDeadBranchSubQueryHitsCompileBudgetWithoutLeak() throws Exception {
+        withParallelPool((engine, compiler, ctx) -> {
+            createStandardTables(engine, ctx, 20);
+            try (SqlCompilerImpl compilerImpl = new SqlCompilerImpl(engine)) {
+// [pr7674-only]                 compilerImpl.setMaxSubQueryCompilesForTesting(12);
+                // Constant-folded dead branch: owner drops the subquery so workers must recompile it,
+                // exercising the unborrowed-miss path and verifying the compile budget aborts cleanly.
+                final StringBuilder sql = new StringBuilder();
+                final int depth = 5;
+                for (int i = 0; i < depth; i++) {
+                    sql.append("SELECT max(id) FROM t WHERE s ~ 'a' OR (false AND id < (");
+                }
+                sql.append("SELECT max(id) FROM t WHERE alloc(64) = 42");
+                for (int i = 0; i < depth; i++) {
+                    sql.append("))");
+                }
+                try {
+                    compilerImpl.compile(sql, ctx);
+                    Assert.fail("expected sub-query compilation limit exceeded");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "sub-query compilation limit exceeded [limit=12]");
+                }
+// [pr7674-only]                 compilerImpl.setMaxSubQueryCompilesForTesting(4_096);
+                // Compiler stays clean and functional after budget error.
+                assertParallelQuery(engine, compilerImpl, ctx, "SELECT count() FROM t")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n20\n");
+            }
+        });
+    }
+
+
+    @Test
+    public void testDeepNestedWhereSubQueriesAllocateLinearExpressionNodes() throws Exception {
+        withParallelPool((engine, compiler, ctx) -> {
+            createStandardTables(engine, ctx, 50);
+            final SqlExecutionContextImpl serialCtx = new SqlExecutionContextImpl(engine, 0)
+                    .with(AllowAllSecurityContext.INSTANCE, null, null, -1, null);
+
+            final String[] shapes = {"in_sym", "eq_scalar_limit1", "eq_scalar_max", "eq_scalar_max_nts"};
+            try (SqlCompilerImpl compilerImpl = new SqlCompilerImpl(engine)) {
+                for (String shape : shapes) {
+                    for (int mode = 0; mode < 2; mode++) {
+                        final SqlExecutionContext runCtx = mode == 0 ? serialCtx : ctx;
+                        final String sql20 = buildWideNestedWhereQuery(shape, 20, 20);
+                        final int pos20;
+                        try (RecordCursorFactory ignored = compilerImpl.compile(sql20, runCtx).getRecordCursorFactory()) {
+// [pr7674-only]                             pos20 = compilerImpl.getSqlNodePoolPosForTesting();
+                        }
+
+                        final String sql60 = buildWideNestedWhereQuery(shape, 60, 20);
+                        final int pos60;
+                        final int cap60;
+                        try (RecordCursorFactory ignored = compilerImpl.compile(sql60, runCtx).getRecordCursorFactory()) {
+// [pr7674-only]                             pos60 = compilerImpl.getSqlNodePoolPosForTesting();
+// [pr7674-only]                             cap60 = compilerImpl.getSqlNodePoolCapacityForTesting();
+                        }
+
+                        // Tripling nesting depth (20 -> 60) must grow sqlNodePool linearly (~3x),
+                        // never quadratically (~9x).
+// [pr7674-only]                         Assert.assertTrue(
+// [pr7674-only]                                 "quadratic expression node growth for " + shape + " mode=" + mode
+// [pr7674-only]                                         + " [pos20=" + pos20 + ", pos60=" + pos60 + ']',
+// [pr7674-only]                                 pos60 <= pos20 * 4
+// [pr7674-only]                         );
+// [pr7674-only]                         Assert.assertTrue(
+// [pr7674-only]                                 "oversized sqlNodePool capacity for " + shape + " mode=" + mode + " [cap60=" + cap60 + ']',
+// [pr7674-only]                                 cap60 <= 65_536
+// [pr7674-only]                         );
+                    }
+                }
+            }
+
+            // Verify exact results for parallel operators whose dead restoreWhereClause calls were removed:
+            // AsyncGroupByNotKeyed, AsyncGroupBy with HAVING, AsyncGroupingSets, and AsyncTopK over stolen filter.
+            assertParallelQuery(
+                    engine,
+                    compiler,
+                    ctx,
+                    "SELECT count() FROM (" + buildWideNestedWhereQuery("eq_scalar_max", 8, 5) + ")"
+            ).noRandomAccess().expectSize().returns("count\n1\n");
+            assertParallelQuery(
+                    engine,
+                    compiler,
+                    ctx,
+                    "SELECT count() FROM (" + buildWideNestedWhereQuery("eq_scalar_max_nts", 8, 5) + ")"
+            ).noRandomAccess().expectSize().returns("count\n1\n");
+            assertParallelQuery(
+                    engine,
+                    compiler,
+                    ctx,
+                    """
+                            SELECT count(), max(id)
+                            FROM (
+                                SELECT sym, count() c, max(id) id
+                                FROM t
+                                WHERE s ~ 'a' AND id <= (SELECT max(id) FROM t WHERE s ~ 'a' AND id <= 20)
+                                GROUP BY sym
+                            )
+                            WHERE c >= 10
+                            """
+            ).noRandomAccess().expectSize().returns("count\tmax\n2\t20\n");
+            assertParallelQuery(
+                    engine,
+                    compiler,
+                    ctx,
+                    """
+                            SELECT count(), sum(c)
+                            FROM (
+                                SELECT sym, count() c
+                                FROM t
+                                WHERE s ~ 'a' AND id <= (SELECT max(id) FROM t WHERE s ~ 'a' AND id <= 20)
+                                GROUP BY GROUPING SETS ((sym), ())
+                            )
+                            """
+            ).noRandomAccess().expectSize().returns("count\tsum\n3\t40\n");
+            assertParallelQuery(
+                    engine,
+                    compiler,
+                    ctx,
+                    """
+                            SELECT id
+                            FROM t
+                            WHERE s ~ 'a' AND id <= (SELECT max(id) FROM t WHERE s ~ 'a' AND id <= 20)
+                            ORDER BY id DESC
+                            LIMIT 1
+                            """
+            ).expectSize().returns("id\n20\n");
+        });
+    }
+
+
+    @Test
+    public void testSqlNodePoolCapacityResetsImmediatelyOnCompileFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pool_fail_t (id INT, s STRING)");
+            final StringBuilder widePrefix = new StringBuilder("SELECT id FROM pool_fail_t WHERE id IN (0");
+            for (int i = 1; i <= 17_000; i++) {
+                widePrefix.append(',').append(i);
+            }
+            widePrefix.append(')');
+
+            final String wideOptimiseFail = widePrefix + " AND missing_col = 1";
+            final String wideCodegenFail = widePrefix + " AND s ~ '['";
+            final String wideTrailingTokenFail = widePrefix + "; trailing_junk";
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                // Small failing query does not exceed maxRetainedExpressionNodes.
+                try {
+                    compiler.compile("SELECT missing_col FROM pool_fail_t", sqlExecutionContext);
+                    Assert.fail("expected invalid column");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column");
+                }
+// [pr7674-only]                 Assert.assertTrue(compiler.getSqlNodePoolCapacityForTesting() <= 16_384);
+
+                // compile() failure in optimiser, codegen, and trailing-token check must reset immediately.
+                for (String sql : new String[]{wideOptimiseFail, wideCodegenFail, wideTrailingTokenFail}) {
+                    try {
+                        compiler.compile(sql, sqlExecutionContext);
+                        Assert.fail("expected compile failure for: " + sql.substring(sql.length() - 32));
+                    } catch (SqlException expected) {
+// [pr7674-only]                         Assert.assertTrue(
+// [pr7674-only]                                 "expected sqlNodePool capacity to reset immediately after compile() failure, was "
+// [pr7674-only]                                         + compiler.getSqlNodePoolCapacityForTesting(),
+// [pr7674-only]                                 compiler.getSqlNodePoolCapacityForTesting() <= 16_384
+// [pr7674-only]                         );
+                    }
+                }
+
+                // compileBatch() failure resets immediately; valid batch still succeeds.
+                try {
+                    compiler.compileBatch(wideOptimiseFail, sqlExecutionContext, null);
+                    Assert.fail("expected compileBatch failure");
+                } catch (SqlException expected) {
+// [pr7674-only]                     Assert.assertTrue(compiler.getSqlNodePoolCapacityForTesting() <= 16_384);
+                }
+                compiler.compileBatch("SELECT 1", sqlExecutionContext, new BatchCallback() {
+                    @Override
+                    public void postCompile(SqlCompiler c, CompiledQuery cq, CharSequence queryText) {
+                        Misc.free(cq.getRecordCursorFactory());
+                    }
+
+                    @Override
+                    public boolean preCompile(SqlCompiler c, CharSequence queryText) {
+                        return true;
+                    }
+                });
+
+                // generateExecutionModel() failure resets immediately; valid model still succeeds.
+                try {
+                    compiler.generateExecutionModel(wideOptimiseFail, sqlExecutionContext);
+                    Assert.fail("expected generateExecutionModel failure");
+                } catch (SqlException expected) {
+// [pr7674-only]                     Assert.assertTrue(compiler.getSqlNodePoolCapacityForTesting() <= 16_384);
+                }
+                Assert.assertNotNull(compiler.generateExecutionModel("SELECT 1", sqlExecutionContext));
+
+                // generateViewExecutionModel() failure resets immediately; valid view model still succeeds.
+                final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> deps = new LowerCaseCharSequenceObjHashMap<>();
+                try {
+                    compiler.generateViewExecutionModel(wideOptimiseFail, sqlExecutionContext, deps);
+                    Assert.fail("expected generateViewExecutionModel failure");
+                } catch (SqlException expected) {
+// [pr7674-only]                     Assert.assertTrue(compiler.getSqlNodePoolCapacityForTesting() <= 16_384);
+                }
+                Assert.assertNotNull(compiler.generateViewExecutionModel("SELECT 1", sqlExecutionContext, deps));
+
+                // Compiler remains fully usable after failure resets.
+                assertQuery("SELECT 42")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("42\n42\n");
+            }
+        });
+    }
+
+
+    @Test
+    public void testSubQueryCompileLimitEnforcedCleanly() throws Exception {
+        withParallelPool((engine, compiler, ctx) -> {
+            createStandardTables(engine, ctx, 20);
+            try (SqlCompilerImpl compilerImpl = new SqlCompilerImpl(engine)) {
+// [pr7674-only]                 compilerImpl.setMaxSubQueryCompilesForTesting(3);
+                try {
+                    compilerImpl.compile(buildNestedGroupByQuery(4, false), ctx);
+                    Assert.fail("expected sub-query compilation limit exceeded");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "sub-query compilation limit exceeded [limit=3]");
+                }
+                // Depth 3 fits right at the limit (3 nested subqueries); table has 20 rows so 20 - 3 = 17.
+                assertParallelQuery(engine, compilerImpl, ctx, buildNestedGroupByQuery(3, false))
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("max\n17\n");
+            }
+        });
+    }
+
+
+    @Test
+    public void testUnborrowedDeadBranchProjectionDisablesNestedParallelism() throws Exception {
+        withParallelPool((engine, compiler, ctx) -> {
+            createStandardTables(engine, ctx, 10);
+            // With 4 workers, 9 nested levels of (borrowed subquery + constant-folded dead-branch
+            // unborrowed subquery) in a GROUP BY projection would take 5^9 = 1,953,125 compiles if
+            // worker projection cloning kept nested parallel flags enabled. Disabling nested
+            // parallel flags in compilePerWorkerInnerProjectionFunctions() bounds the dead branch
+            // to O(W * D^2) serial worker compiles while keeping the outer owner plan parallel.
+            TestCloseCounterFunctionFactory.reset();
+            final StringBuilder sql = new StringBuilder();
+            final int depth = 9;
+            for (int i = 0; i < depth; i++) {
+                sql.append("SELECT sum(CASE WHEN (s ~ 'a' AND id <= (SELECT max(id + length(test_close_counter('live")
+                        .append(i)
+                        .append("')) - ")
+                        .append(("live" + i).length())
+                        .append(") FROM t WHERE id <= 10)) OR (false AND id < (");
+            }
+            sql.append("SELECT max(id + length(test_close_counter('dead_leaf')) - 9) FROM t WHERE id <= 5");
+            for (int i = 0; i < depth; i++) {
+                sql.append(")) THEN id ELSE 0 END) FROM t");
+            }
+            try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                TestUtils.assertContains(planToString(factory, ctx), "Async Group By");
+                assertFactory(factory)
+                        .withContext(ctx)
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("sum\n55\n");
+            }
+            // Each level's live branch is borrowed by its workers and only recompiled when an
+            // ancestor's worker walks the dead branch serially: at most 1 + W * (depth - i) times.
+            // Owner chain compiles dead_leaf once (before constant folding discards the dead RHS),
+            // and each level's W workers descend the dead branch serially once: 1 + W * depth = 37 (not 5^9).
+            Assert.assertEquals(1 + 4 * depth, TestCloseCounterFunctionFactory.created("dead_leaf"));
+            Assert.assertEquals(1 + 4 * depth, TestCloseCounterFunctionFactory.closeCalls("dead_leaf"));
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+            // All five parallel flags must be restored after worker projection cloning.
+            Assert.assertTrue(ctx.isParallelFilterEnabled());
+            Assert.assertTrue(ctx.isParallelGroupByEnabled());
+            Assert.assertTrue(ctx.isParallelTopKEnabled());
+            Assert.assertTrue(ctx.isParallelHorizonJoinEnabled());
+            Assert.assertTrue(ctx.isParallelWindowJoinEnabled());
+
+            // Mid-worker compile failure inside compilePerWorkerInnerProjectionFunctions() must
+            // also restore all five parallel flags and leave no borrow state active.
+            try (SqlCompilerImpl compilerImpl = new SqlCompilerImpl(engine)) {
+// [pr7674-only]                 compilerImpl.setMaxSubQueryCompilesForTesting(12);
+                try {
+                    compilerImpl.compile(sql, ctx);
+                    Assert.fail("expected sub-query compilation limit exceeded");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "sub-query compilation limit exceeded [limit=12]");
+                }
+                Assert.assertTrue(ctx.isParallelFilterEnabled());
+                Assert.assertTrue(ctx.isParallelGroupByEnabled());
+                Assert.assertTrue(ctx.isParallelTopKEnabled());
+                Assert.assertTrue(ctx.isParallelHorizonJoinEnabled());
+                Assert.assertTrue(ctx.isParallelWindowJoinEnabled());
+
+// [pr7674-only]                 compilerImpl.setMaxSubQueryCompilesForTesting(4_096);
+                assertParallelQuery(engine, compilerImpl, ctx, "SELECT id FROM t WHERE id = 1").returns("id\n1\n");
+            }
+        });
+    }
 }
