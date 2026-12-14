@@ -42,10 +42,12 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
+import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.griffin.engine.functions.constants.Long256Constant;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.griffin.engine.functions.eq.EqBinaryFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.EqDoubleArrayFunctionFactory;
 import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
@@ -89,6 +91,9 @@ public class SwitchFunctionFactory implements FunctionFactory {
         int n = args.size();
         final Function keyFunction = args.getQuick(0);
         final boolean isNullOperand = ColumnType.isNull(keyFunction.getType());
+        if (ArrayConstant.isUntypedEmpty(keyFunction)) {
+            assignDoubleArrayType(keyFunction, sqlExecutionContext);
+        }
 
         Function elseBranch;
         final int elseBranchPosition;
@@ -120,7 +125,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
                 nullKeyIndex = i;
             }
 
-            if (isEqualityKeyed ? !isEqualityKey(keyArgType, keyType) : !ColumnType.isConvertibleFrom(keyArgType, keyType)) {
+            if (isEqualityKeyed ? !isEqualityKey(keyFunc, keyType) : !ColumnType.isConvertibleFrom(keyArgType, keyType)) {
                 throw SqlException.position(argPositions.getQuick(i))
                         .put("type mismatch [expected=").put(ColumnType.nameOf(keyType))
                         .put(", actual=").put(ColumnType.nameOf(keyArgType))
@@ -240,6 +245,14 @@ public class SwitchFunctionFactory implements FunctionFactory {
         }
     }
 
+    // '=' types the ARRAY[] literal as a DOUBLE array of its own dimensionality
+    private static void assignDoubleArrayType(Function array, SqlExecutionContext sqlExecutionContext) throws SqlException {
+        array.assignType(
+                ColumnType.encodeArrayType(ColumnType.DOUBLE, ColumnType.decodeArrayDimensionality(array.getType())),
+                sqlExecutionContext.getBindVariableService()
+        );
+    }
+
     private static byte getByte(Function function, Record record) {
         return function.getByte(record);
     }
@@ -272,8 +285,9 @@ public class SwitchFunctionFactory implements FunctionFactory {
         return function.getStrA(record);
     }
 
-    // the key types that '=' compares with a value of the operand's type as a value of that type
-    private static boolean isEqualityKey(int keyType, int operandType) {
+    // the keys that '=' compares with a value of the operand's type as a value of that type
+    private static boolean isEqualityKey(Function key, int operandType) {
+        final int keyType = key.getType();
         if (ColumnType.isNull(keyType)) {
             return true;
         }
@@ -284,7 +298,9 @@ public class SwitchFunctionFactory implements FunctionFactory {
             case ColumnType.INTERVAL -> ColumnType.tagOf(keyType) == ColumnType.INTERVAL;
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
                  ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> DecimalUtil.getImplicitCastType(keyType) != 0;
-            case ColumnType.ARRAY -> ColumnType.isArray(keyType);
+            // '=' compares a DOUBLE array with a DOUBLE array, or with the ARRAY[] literal it types as one
+            case ColumnType.ARRAY -> ColumnType.isArray(keyType)
+                    && (ColumnType.decodeArrayElementType(keyType) == ColumnType.DOUBLE || ArrayConstant.isUntypedEmpty(key));
             default -> keyType == operandType;
         };
     }
@@ -384,8 +400,9 @@ public class SwitchFunctionFactory implements FunctionFactory {
     /**
      * Converts a key to the operand's type as '=' does to compare the two.
      *
-     * @return the key, when it is NULL or has the operand's type; else a constant of the operand's
-     * type; or null when '=' finds the key unequal to every value of the operand's type
+     * @return the key, when it is NULL, has the operand's type or is an array that '=' compares
+     * with the operand; else a constant of the operand's type; or null when '=' finds the key
+     * unequal to every value of the operand's type
      */
     private static Function toOperandKey(
             Function key,
@@ -445,8 +462,15 @@ public class SwitchFunctionFactory implements FunctionFactory {
                         ? DecimalUtil.createNullDecimalConstant(precision, scale)
                         : DecimalUtil.createDecimalConstant(decimal, precision, scale);
             }
+            case ColumnType.ARRAY:
+                if (ArrayConstant.isUntypedEmpty(key)) {
+                    assignDoubleArrayType(key, sqlExecutionContext);
+                }
+                // an operand whose dimensionality is not known until a bind variable is bound, as in
+                // 'a + $1', compares with the key at run time
+                return EqDoubleArrayFunctionFactory.isAlwaysUnequal(operandType, key.getType()) ? null : key;
             default:
-                // an INTERVAL or ARRAY of another type equals no value
+                // an INTERVAL of another type equals no value
                 return null;
         }
     }

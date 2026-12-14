@@ -25,6 +25,11 @@
 package io.questdb.test.griffin.engine.functions.conditional;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.arr.DirectArray;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.std.DoubleList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -104,6 +109,60 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testArrayKeyEmptyArray() throws Exception {
+        // '=' types the ARRAY[] literal as a DOUBLE array of its own dimensionality, so it equals
+        // every empty DOUBLE[], whether ARRAY[], a text cast or a slice made it, and no DOUBLE[][]
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, a DOUBLE[], m DOUBLE[][])");
+            execute("""
+                    INSERT INTO t VALUES
+                      (1, ARRAY[], '{}'::double[][]),
+                      (2, '{}'::double[], ARRAY[[1.0]]),
+                      (3, ARRAY[]::double[], NULL),
+                      (4, ARRAY[1.0, 2.0][2:2], '{}'::double[][]),
+                      (5, ARRAY[1.0], ARRAY[[1.0]]),
+                      (6, NULL, NULL)""");
+            assertQuery("""
+                    SELECT x,
+                        CASE a WHEN ARRAY[] THEN 'empty' WHEN ARRAY[1.0] THEN 'one' WHEN NULL THEN 'null' ELSE 'other' END ka,
+                        a = ARRAY[] eq_a,
+                        CASE m WHEN ARRAY[] THEN 'flat' WHEN '{}'::double[][] THEN 'empty' WHEN NULL THEN 'null' ELSE 'other' END km,
+                        m = ARRAY[] eq_m_flat, m = '{}'::double[][] eq_m
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tka\teq_a\tkm\teq_m_flat\teq_m
+                            1\tempty\ttrue\tempty\tfalse\ttrue
+                            2\tempty\ttrue\tother\tfalse\tfalse
+                            3\tempty\ttrue\tnull\tfalse\tfalse
+                            4\tempty\ttrue\tempty\tfalse\ttrue
+                            5\tone\tfalse\tother\tfalse\tfalse
+                            6\tnull\tfalse\tnull\tfalse\tfalse
+                            """);
+            for (String key : new String[]{"ARRAY[]", "'{}'::double[]", "ARRAY[]::double[]", "ARRAY[1.0, 2.0][2:2]"}) {
+                assertQuery("SELECT x FROM t WHERE CASE a WHEN " + key + " THEN true ELSE false END")
+                        .noLeakCheck()
+                        .returns("""
+                                x
+                                1
+                                2
+                                3
+                                4
+                                """);
+            }
+            // an ARRAY[] operand takes the DOUBLE[] type too
+            assertQuery("SELECT CASE ARRAY[] WHEN ARRAY[1.0] THEN 'one' WHEN ARRAY[] THEN 'empty' END k, ARRAY[] = ARRAY[] eq")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\teq
+                            empty\ttrue
+                            """);
+        });
+    }
+
+    @Test
     public void testArrayKeyMatchesAsEquals() throws Exception {
         // '=' compares DOUBLE arrays element by element within the DOUBLE tolerance, so the first key
         // equal to the value picks the branch. An array of other dimensions equals no value.
@@ -124,6 +183,46 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             4\tother\tfalse
                             5\tnull\tfalse
                             """);
+        });
+    }
+
+    @Test
+    public void testArrayKeyWeakDimensions() throws Exception {
+        // An undefined $1 leaves 'a + $1' without dimensionality until it is bound, so switch()
+        // keeps the keys of every dimensionality and compares them at run time, as '=' does
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, a DOUBLE[])");
+            execute("INSERT INTO t VALUES (1, ARRAY[1.0, 2.0]), (2, ARRAY[5.0, 5.0]), (3, NULL)");
+            bindVariableService.clear();
+            try (
+                    RecordCursorFactory factory = select("""
+                            SELECT x,
+                                CASE a + $1 WHEN ARRAY[[2.0, 4.0]] THEN 'matrix' WHEN ARRAY[] THEN 'empty'
+                                    WHEN ARRAY[2.0, 4.0] THEN 'match' ELSE 'other' END k,
+                                a + $1 = ARRAY[2.0, 4.0] eq
+                            FROM t""");
+                    DirectArray first = doubleArray(1.0, 2.0);
+                    DirectArray second = doubleArray(-3.0, -1.0)
+            ) {
+                bindVariableService.setArray(0, first);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("""
+                            x\tk\teq
+                            1\tmatch\ttrue
+                            2\tother\tfalse
+                            3\tother\tfalse
+                            """, cursor, factory.getMetadata(), true);
+                }
+                bindVariableService.setArray(0, second);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("""
+                            x\tk\teq
+                            1\tother\tfalse
+                            2\tmatch\ttrue
+                            3\tother\tfalse
+                            """, cursor, factory.getMetadata(), true);
+                }
+            }
         });
     }
 
@@ -1543,6 +1642,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     {"l", "0x01", "'0x01'", "0"},
                     {"g", "#spx", "'spxz'", "0"},
                     {"a", "ARRAY[1.0]", "ARRAY[1.00000000001]", "5"},
+                    {"a", "ARRAY[]", "'{}'::double[]", "4"},
                     {"b", "NULL", "NULL", "0"},
                     {"to_long128(1, 0)", "to_long128(1, 0)", "to_long128(1, 0)", "0"},
                     {"interval(1::timestamp, 2::timestamp)", "interval(1::timestamp, 2::timestamp)", "interval(1::timestamp, 2::timestamp)", "0"}
@@ -1597,19 +1697,24 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     public void testEqualityKeyTypeMismatch() throws Exception {
         // '=' does not compare these keys with the operand as values of the operand's type
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (u UUID, l LONG256, g GEOHASH(3c), a DOUBLE[], b BINARY)");
+            execute("CREATE TABLE t (u UUID, l LONG256, g GEOHASH(3c), a DOUBLE[], m DOUBLE[][], b BINARY)");
             final String[][] operandKeyAndMessage = {
                     {"u", "1", "type mismatch [expected=UUID, actual=INT]"},
                     {"l", "1.5", "type mismatch [expected=LONG256, actual=DOUBLE]"},
                     {"g", "1", "type mismatch [expected=GEOHASH(3c), actual=INT]"},
                     {"a", "1.0", "type mismatch [expected=DOUBLE[], actual=DOUBLE]"},
+                    // '=' types only the ARRAY[] literal, and finds no operator for an untyped ARRAY[[]]
+                    {"a", "ARRAY[[]]", "type mismatch [expected=DOUBLE[], actual=unknown]"},
+                    {"m", "ARRAY[[]]", "type mismatch [expected=DOUBLE[][], actual=unknown]"},
                     {"b", "'x'", "type mismatch [expected=BINARY, actual=CHAR]"},
                     {"to_long128(1, 0)", "1", "type mismatch [expected=LONG128, actual=INT]"}
             };
             for (String[] row : operandKeyAndMessage) {
                 final String sql = "SELECT CASE " + row[0] + " WHEN " + row[1] + " THEN 1 END FROM t";
-                assertQuery(sql).fails(sql.lastIndexOf(" WHEN ") + 6, row[2]);
+                // an array key reports the position of its '['
+                assertQuery(sql).fails(sql.lastIndexOf(" WHEN ") + 6 + Math.max(row[1].indexOf('['), 0), row[2]);
             }
+            assertQuery("SELECT m = ARRAY[[]] FROM t").fails(9, "there is no matching operator `=` with the argument types: DOUBLE[][] = unknown");
             // text too short for the operand's precision fails as it does with '='
             final String sql = "SELECT CASE g WHEN 'sp' THEN 1 END FROM t";
             assertQuery(sql).fails(sql.indexOf("'sp'"), "string is too short to cast to chosen GEOHASH precision [len=2, precision=15]");
@@ -3333,5 +3438,17 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
 
     private static String decimalKeyLiteral(BigDecimal key) {
         return key.scale() == 0 ? key.toPlainString() : key.toPlainString() + "m";
+    }
+
+    private static DirectArray doubleArray(double... values) {
+        final DirectArray array = new DirectArray();
+        array.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1));
+        array.setDimLen(0, values.length);
+        array.applyShape();
+        final MemoryA mem = array.startMemoryA();
+        for (double value : values) {
+            mem.putDouble(value);
+        }
+        return array;
     }
 }
