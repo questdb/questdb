@@ -2923,9 +2923,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
-     * {@code ALTER TABLE ... CONVERT PARTITION TO NATIVE}: a standalone, durable conversion that changes no row, so
-     * the native partition keeps the seqTxn stamp its parquet form's {@code _pm} records, by which a remote copy the
-     * UPLOADED bit vouches for is keyed.
+     * {@code ALTER TABLE ... CONVERT PARTITION TO NATIVE}: a standalone, durable conversion. It rewrites the partition
+     * under a new seqTxn stamp, which no remote copy holds, so it clears the UPLOADED bit: cold storage uploads the
+     * partition again.
      */
     @Override
     public boolean convertPartitionParquetToNative(long partitionTimestamp) {
@@ -2933,9 +2933,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
-     * When {@code doCommit} is true, commits the conversion and runs post-commit housekeeping before returning, as the
-     * no-arg variant does, but stamps the native partition as a structural command's write: a standalone, durable
-     * conversion within a command that stamps the partition itself.
+     * When {@code doCommit} is true, commits the conversion and runs post-commit housekeeping before
+     * returning, as the no-arg variant does, but keeps the UPLOADED bit. This is a standalone, durable
+     * conversion.
      * <p>
      * When {@code doCommit} is false, performs the partition rewrite and updates in-memory
      * {@code txWriter} state, but does not commit and does not run post-commit housekeeping.
@@ -2955,10 +2955,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
-     * As {@link #convertPartitionParquetToNative(long, boolean)}; with {@code keepsStamp}, for a conversion that changes
-     * no row, the native partition keeps the seqTxn stamp its parquet form's {@code _pm} records.
+     * As {@link #convertPartitionParquetToNative(long, boolean)}; with {@code clearsUploaded}, it also clears the
+     * partition's UPLOADED bit.
      */
-    public boolean convertPartitionParquetToNative(long partitionTimestamp, boolean doCommit, boolean keepsStamp) {
+    public boolean convertPartitionParquetToNative(long partitionTimestamp, boolean doCommit, boolean clearsUploaded) {
         assert metadata.getTimestampIndex() > -1;
         assert PartitionBy.isPartitioned(partitionBy);
 
@@ -3016,9 +3016,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // physical timestamps so converting a parquet prefix does not close the active native tail.
         boolean lastPartitionConverted = lastPartitionTimestamp == partitionTimestamp;
         long partitionNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
-        final long parquetSeqTxn = keepsStamp && tableToken.isWal()
-                ? readParquetSeqTxnQuietly(partitionTimestamp, partitionNameTxn, txWriter.getPartitionParquetFileSize(partitionIndex))
-                : -1;
         int newPartitionDirLen = 0;
         boolean isTxnWriteStarted = false;
         try {
@@ -3045,10 +3042,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // used to update txn and bump recordStructureVersion
             txWriter.updatePartitionSizeAndTxnByRawIndex(partitionIndex * LONGS_PER_TX_ATTACHED_PARTITION, parquetRowCount);
             long partitionSeqTxn;
-            if (parquetSeqTxn > 0) {
-                // A conversion that changes no row keeps the parquet partition's stamp, read above.
-                partitionSeqTxn = parquetSeqTxn;
-            } else if (walApplySeqTxn > 0) {
+            if (walApplySeqTxn > 0) {
                 // parquet -> native on the WAL data-apply path: stamp the apply seqTxn instead of -1.
                 partitionSeqTxn = walApplySeqTxn;
             } else if (tableToken.isWal()) {
@@ -3064,6 +3058,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             txWriter.setPartitionDedupSorted(partitionTimestamp, isConvertedPartitionDedupSorted(partitionTimestamp, parquetRowCount));
             // The old dir's data.parquet is deleted below, so generated must not outlive it.
             txWriter.setPartitionParquetGenerated(partitionIndex, false);
+            if (clearsUploaded) {
+                txWriter.setPartitionRemote(partitionIndex, false);
+            }
             txWriter.bumpPartitionTableVersion();
             if (doCommit) {
                 // produceNativeFromParquet sets the column tops the decoded rows imply. Persist
@@ -19673,35 +19670,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             if (parquetAddr != 0) {
                 ff.munmap(parquetAddr, parquetSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
             }
-        }
-    }
-
-    /**
-     * The seqTxn stamp a parquet partition's {@code _pm} records; -1 when it records none, or no {@code _pm}
-     * reads, as the conversion to native works without one.
-     */
-    private long readParquetSeqTxnQuietly(long partitionTimestamp, long partitionNameTxn, long parquetFileSize) {
-        setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
-        path.concat(PARQUET_METADATA_FILE_NAME);
-        try {
-            ParquetMetaFileReader.openAndMapRO(ff, path.$(), parquetMetaReader);
-            if (parquetMetaReader.getAddr() == 0 || !parquetMetaReader.resolveFooter(parquetFileSize)) {
-                return -1;
-            }
-            return parquetMetaReader.getResolvedSeqTxn();
-        } catch (CairoException e) {
-            LOG.info().$("parquet partition stamp does not read, converting under the current seqTxn [path=").$(path)
-                    .$(", msg=").$safe(e.getFlyweightMessage())
-                    .I$();
-            return -1;
-        } finally {
-            final long parquetMetaAddr = parquetMetaReader.getAddr();
-            final long parquetMetaSize = parquetMetaReader.getFileSize();
-            parquetMetaReader.clear();
-            if (parquetMetaAddr != 0) {
-                ff.munmap(parquetMetaAddr, parquetMetaSize, MemoryTag.MMAP_PARQUET_METADATA_READER);
-            }
-            path.trimTo(pathSize);
         }
     }
 
