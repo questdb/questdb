@@ -1025,7 +1025,8 @@ public class QueryRunner {
         if (succeeding.failure != null || succeeding.rowsRead != 0) {
             return false;
         }
-        return erroring.failure instanceof ImplicitCastException;
+        return erroring.failure instanceof ImplicitCastException
+                || (erroring.failure instanceof SqlException && succeeding.hasEmptyTable);
     }
 
     /**
@@ -1706,7 +1707,13 @@ public class QueryRunner {
         // out-of-range cast literal. The erroring side's compiler reached
         // that subtree and threw on the constant fold. Both sides agree the
         // query has zero valid rows; the diff is purely planner-fold-order,
-        // not a data divergence.
+        // not a data divergence. The same short circuit skips the whole
+        // filter: a contradiction on an indexed SYMBOL ('sym = 5 AND sym = 42')
+        // folds only where the column is indexed, and the code generator
+        // returns an Empty table without compiling the rest of the WHERE, so
+        // a filter the compiler rejects (SqlException) fails only the side
+        // that has no index. That asymmetry needs the Empty table in the
+        // succeeding side's plan as its proof.
         if (isUnsatisfiableShortCircuitAsymmetry(a, b) || isUnsatisfiableShortCircuitAsymmetry(b, a)) {
             return Result.skipped("unsatisfiable-shortcircuit " + exceptionClass);
         }
@@ -2012,7 +2019,8 @@ public class QueryRunner {
             if (Chars.indexOf(plan, 0, plan.length(), "Hash Join Group By Build Choice") >= 0) {
                 buildChoiceRuns++;
             }
-            return Outcome.ok(rowsRead, planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
+            return Outcome.ok(rowsRead, Chars.indexOf(plan, 0, plan.length(), "Empty table") >= 0,
+                    planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
                     hasFusedEmptyInnerBuild,
                     Chars.indexOf(plan, 0, plan.length(), "Stream Group By") >= 0, fpColumnMask);
         } catch (CursorCheckException e) {
@@ -2384,10 +2392,13 @@ public class QueryRunner {
      * the outcome rather than on the runner so a reconcile always intersects the
      * masks of the two runs it is actually comparing. {@code isOverflowPastLimit}
      * is true when the run threw a decimal overflow from a WINDOW JOIN row past its
-     * LIMIT, see {@link #isCleanWithSerialWindowJoin}.
+     * LIMIT, see {@link #isCleanWithSerialWindowJoin}. {@code hasEmptyTable} is true
+     * when the plan holds an {@code Empty table}, which the code generator returns
+     * without compiling the rest of that scan, its WHERE filter included.
      */
     record Outcome(
             int rowsRead,
+            boolean hasEmptyTable,
             boolean hasIndex,
             boolean hasPushedLimit,
             boolean hasEarlyExitGroupBy,
@@ -2408,15 +2419,15 @@ public class QueryRunner {
         }
 
         static Outcome error(Throwable t, String message, boolean usesParquet, boolean hasFusedHashJoin, boolean isOverflowPastLimit) {
-            return new Outcome(0, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
+            return new Outcome(0, false, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
         }
 
         static Outcome ok(int rowsRead, boolean hasIndex, boolean hasPushedLimit, boolean hasEarlyExitGroupBy, boolean hasBlockingAggregation, boolean usesParquet) {
-            return new Outcome(rowsRead, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, false, EMPTY_FP_MASK, null, null, null);
+            return new Outcome(rowsRead, false, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, false, EMPTY_FP_MASK, null, null, null);
         }
 
-        static Outcome ok(int rowsRead, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
-            return new Outcome(rowsRead, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, false, fpColumnMask, null, null, null);
+        static Outcome ok(int rowsRead, boolean hasEmptyTable, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
+            return new Outcome(rowsRead, hasEmptyTable, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, false, fpColumnMask, null, null, null);
         }
     }
 

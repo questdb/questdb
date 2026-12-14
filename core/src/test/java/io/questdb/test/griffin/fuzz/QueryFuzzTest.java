@@ -1593,6 +1593,45 @@ public class QueryFuzzTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testUnsatisfiableIndexedWhereToleratesFilterOnlyShadowCompiles() throws Exception {
+        // The contradiction on the indexed SYMBOL folds the primary's WHERE to an Empty table, so its
+        // compiler never reaches length(), which the shadow, with no index, compiles and rejects.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE short_primary (sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE short_shadow (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String rows = " VALUES ('a', '2024-01-01T00:00:00.000000Z'), ('b', '2024-01-01T01:00:00.000000Z')";
+            execute("INSERT INTO short_primary" + rows);
+            execute("INSERT INTO short_shadow" + rows);
+            final String where = " WHERE sym = 'a' AND sym = 'b' AND length() > 0";
+
+            assertQuery("SELECT * FROM short_primary" + where)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlan("Empty table\n")
+                    .returns("sym\tts\n");
+            assertException("SELECT * FROM short_shadow" + where, 61, "function `length` requires arguments");
+
+            final ObjList<FuzzTable> tables = new ObjList<>();
+            tables.add(new FuzzTable("short_primary", new ObjList<>(), "ts",
+                    FuzzTableFactory.ParquetMode.NONE, null, null,
+                    new FuzzTable("short_shadow", new ObjList<>(), "ts")));
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext,
+                    false, true, false, false, null, true, tables, QUERY_POOL_NAME + '_');
+            final QueryRunner.Result result = runner.run(new GeneratedQuery("SELECT * FROM short_primary" + where, true));
+            Assert.assertTrue(result.getFailure() != null ? result.getFailure().getMessage() : "", result.isSkipped());
+            Assert.assertEquals("unsatisfiable-shortcircuit SqlException", result.getSkipReason());
+
+            // without an Empty table in the plan of the side that returned no rows, the asymmetry is a divergence
+            final SqlException rejected = SqlException.$(0, "rejected");
+            final QueryRunner.Outcome erroring = QueryRunner.Outcome.error(rejected, "rejected", false);
+            final QueryRunner.Outcome scanned = QueryRunner.Outcome.ok(0, false, false, false, false, false, false, new boolean[0]);
+            final RowSetDigest empty = new RowSetDigest();
+            Assert.assertTrue(runner.reconcilePair("q", scanned, erroring, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
+            Assert.assertTrue(runner.reconcilePair("q", erroring, scanned, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
+        });
+    }
+
     private static ObjList<FuzzTable> createTables(Rnd rnd, FuzzConfig config, SqlExecutionContext sqlExecutionContext) throws SqlException {
         final FuzzTableFactory factory = new FuzzTableFactory(config);
         final ObjList<FuzzTable> tables = new ObjList<>();
