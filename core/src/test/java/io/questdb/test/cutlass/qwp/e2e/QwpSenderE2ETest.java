@@ -4174,6 +4174,46 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
     }
 
     @Test
+    public void testMatViewBackfillAfterAddColumnUsesFeedbackSchema() throws Exception {
+        runInContext((port) -> {
+            // Once ALTER MATERIALIZED VIEW ... ADD COLUMN changes the view, the ack of the next backfill carries the
+            // view's schema. The sender types the new column from that feedback: it refuses an INT overflow before
+            // the row leaves the client and stores a value that fits.
+            createBackfillableView("TIMESTAMP");
+            try (QwpWebSocketSender sender = connectWs(port)) {
+                // The frozen clock keeps the snapshot within the age limit, so only feedback can refresh it.
+                sender.setNanoClockForTesting(() -> 0L);
+                sender.table("v").symbol("sym", "a").doubleColumn("price", 5.0)
+                        .at(parseFloorPartialTimestamp("2024-09-10T06:00"), ChronoUnit.MICROS);
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 10_000));
+
+                execute("ALTER MATERIALIZED VIEW v ADD COLUMN qty INT");
+                drainWalAndMatViewQueues();
+                sender.table("v").symbol("sym", "a").doubleColumn("price", 6.0)
+                        .at(parseFloorPartialTimestamp("2024-09-10T07:00"), ChronoUnit.MICROS);
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 10_000));
+
+                LineSenderSchemaException error = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.table("v").symbol("sym", "a").longColumn("qty", 3_000_000_000L)
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
+                sender.table("v").symbol("sym", "a").doubleColumn("price", 8.0).longColumn("qty", 42)
+                        .at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 10_000));
+            }
+            assertViewRows("""
+                    sym\tprice\tts\tqty
+                    a\t5.0\t2024-09-10T06:00:00.000000Z\tnull
+                    a\t6.0\t2024-09-10T07:00:00.000000Z\tnull
+                    a\t8.0\t2024-09-10T08:00:00.000000Z\t42
+                    a\t1.0\t2024-09-10T09:00:00.000000Z\tnull
+                    a\t2.0\t2024-09-10T12:00:00.000000Z\tnull
+                    """);
+        });
+    }
+
+    @Test
     public void testMatViewBackfillAtNowInTimestampedBlockRefused() throws Exception {
         runInContext((port) -> {
             // One block of a frozen-zone row at a client timestamp and a row without a timestamp, which takes the
@@ -4299,6 +4339,31 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
                             a\t1.0\t2024-09-10T09:00:00.000000Z
                             a\t2.0\t2024-09-10T12:00:00.000000Z
                             """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillConvertsTextWithViewSchema() throws Exception {
+        runInContext((port) -> {
+            // A schema-aware sender learns the view's columns from DESCRIBE, as it does for a table: it converts text
+            // into the view's DOUBLE column, and refuses text that does not parse before the row leaves the client.
+            createBackfillableView("TIMESTAMP");
+            try (QwpWebSocketSender sender = connectWs(port)) {
+                LineSenderSchemaException error = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.table("v").symbol("sym", "a").stringColumn("price", "not a number")
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, error.getReason());
+                sender.table("v").symbol("sym", "a").stringColumn("price", "7.5")
+                        .at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 10_000));
+            }
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t7.5\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
         });
     }
 
@@ -5076,6 +5141,26 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
             assertViewRows("""
                     sym\tprice\tts
                     a\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewWithoutRefreshLimitRefusedWithKnownSchema() throws Exception {
+        runInContext((port) -> {
+            // DESCRIBE answers a view without REFRESH LIMIT with its schema too, so the sender encodes the row against
+            // it. The view takes no backfill, and the server still refuses the row as a terminal SCHEMA_MISMATCH.
+            createViewWithoutLimit("TIMESTAMP");
+            final long viewSeqTxn = seqTxn("v");
+            assertServerRejection(port, "v",
+                    (s, t) -> s.table(t).symbol("sym", "a").stringColumn("price", "4.5")
+                            .at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS),
+                    "cannot modify materialized view", "[view=v]");
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+            assertViewRows("""
+                    sym\tprice\tts
                     a\t1.0\t2024-09-10T09:00:00.000000Z
                     a\t2.0\t2024-09-10T12:00:00.000000Z
                     """);

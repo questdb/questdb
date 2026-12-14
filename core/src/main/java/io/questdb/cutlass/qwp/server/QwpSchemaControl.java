@@ -327,14 +327,15 @@ public final class QwpSchemaControl {
         } catch (CairoException e) {
             return writeResult(address, requestId, e.isAuthorizationError() ? RESULT_DENIED : RESULT_UNAVAILABLE);
         }
-        if (token.getType() != TableToken.Type.TABLE) {
-            // QWP refuses writes to views and live views. It accepts writes to a
-            // materialized view only as backfill into the frozen zone of a view
-            // with a REFRESH LIMIT. Report every non-table as undescribable
-            // without reading view metadata: clients then send legacy rows, and
-            // the server's own checks accept or refuse them.
+        if (token.getType() != TableToken.Type.TABLE && !token.isMatView()) {
+            // QWP refuses writes to views and live views; report them as
+            // undescribable without reading view metadata.
             return writeResult(address, requestId, RESULT_TOO_LARGE);
         }
+        // A materialized view takes QWP backfill into the frozen zone of a view
+        // with a REFRESH LIMIT. Describe every materialized view, whether it takes
+        // writes now or not: ALTER ... SET REFRESH LIMIT changes that without
+        // changing the schema, and the write path refuses each row it must.
         try (TableRecordMetadata metadata = engine.getLegacyMetadata(token)) {
             long hi = address + Math.min(limit, schemaLimit);
             long p = address + KNOWN_PAYLOAD_PREFIX;

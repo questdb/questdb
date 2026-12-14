@@ -43,6 +43,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TableModel;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -66,13 +67,52 @@ public class QwpSchemaControlTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDescribeAndFeedbackRejectNonTableTypes() throws Exception {
+    public void testDescribeAndFeedbackMaterializedView() throws Exception {
+        // QWP backfills the frozen zone of a materialized view with a REFRESH LIMIT. DESCRIBE
+        // answers every materialized view with its schema, whether it takes writes now or not:
+        // ALTER ... SET REFRESH LIMIT changes that, and the write path decides each row.
+        Assume.assumeTrue("materialized views need a WAL base table", isWal);
+        assertMemoryLeak(() -> {
+            createTable("base_t");
+            execute("CREATE MATERIALIZED VIEW schema_race AS SELECT count() AS n, ts FROM base_t SAMPLE BY 1h");
+            drainWalAndMatViewQueues();
+            TableToken token = engine.verifyTableName("schema_race");
+            Assert.assertFalse(engine.isBackfillableMatView(token));
+            QwpSchemaResponse withoutLimit = describe(AllowAllSecurityContext.INSTANCE);
+            assertKnownSchema(withoutLimit, token, "n", ColumnType.LONG, "ts", ColumnType.TIMESTAMP);
+            assertFeedback(64, BUFFER_SIZE, 64, QwpSchemaProtocol.RESULT_KNOWN);
+
+            execute("ALTER MATERIALIZED VIEW schema_race SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(engine.isBackfillableMatView(token));
+            QwpSchemaResponse withLimit = describe(AllowAllSecurityContext.INSTANCE);
+            assertKnownSchema(withLimit, token, "n", ColumnType.LONG, "ts", ColumnType.TIMESTAMP);
+            assertFeedback(64, BUFFER_SIZE, 64, QwpSchemaProtocol.RESULT_KNOWN);
+
+            execute("ALTER MATERIALIZED VIEW schema_race ADD COLUMN extra DOUBLE");
+            drainWalAndMatViewQueues();
+            QwpSchemaResponse added = describe(AllowAllSecurityContext.INSTANCE);
+            assertKnownSchema(added, token, "n", ColumnType.LONG, "ts", ColumnType.TIMESTAMP, "extra", ColumnType.DOUBLE);
+            Assert.assertTrue(added.getMetadataVersion() > withLimit.getMetadataVersion());
+
+            SecurityContext denied = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeInsert(TableToken tableToken) {
+                    throw CairoException.authorization().put("denied");
+                }
+            };
+            Assert.assertEquals(QwpSchemaProtocol.RESULT_DENIED, describe(denied).getResult());
+            assertFeedback(denied, 29, BUFFER_SIZE, -1, QwpSchemaProtocol.RESULT_DENIED);
+        });
+    }
+
+    @Test
+    public void testDescribeAndFeedbackRejectViewsAndLiveViews() throws Exception {
         assertMemoryLeak(() -> {
             createTable("base_t");
             String[][] cases = isWal
                     ? new String[][]{
                     {"VIEW", "CREATE VIEW schema_race AS SELECT n, ts FROM base_t"},
-                    {"MATERIALIZED VIEW", "CREATE MATERIALIZED VIEW schema_race AS SELECT ts, count() AS cnt FROM base_t SAMPLE BY 1h"},
                     {"LIVE VIEW", "CREATE LIVE VIEW schema_race FLUSH EVERY 1s START FROM NOW AS "
                                   + "SELECT n, ts, count(*) OVER (PARTITION BY n ORDER BY ts "
                                   + "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM base_t"}
@@ -391,6 +431,17 @@ public class QwpSchemaControlTest extends AbstractCairoTest {
         } finally {
             Unsafe.free(allocation, BUFFER_SIZE + 2 * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
         }
+    }
+
+    private void assertKnownSchema(QwpSchemaResponse response, TableToken token, Object... columns) {
+        Assert.assertEquals(QwpSchemaProtocol.RESULT_KNOWN, response.getResult());
+        Assert.assertEquals(token.getTableId(), response.getTableId());
+        Assert.assertEquals(columns.length / 2, response.getColumnCount());
+        for (int i = 0, n = columns.length / 2; i < n; i++) {
+            Assert.assertEquals(columns[2 * i], response.getColumnName(i));
+            Assert.assertEquals(((Number) columns[2 * i + 1]).intValue(), response.getColumnType(i));
+        }
+        Assert.assertEquals(1, response.getDesignatedIndex());
     }
 
     private void assertReservedFeedback(String first, String middle, String last, int middleNameBytes) throws Exception {
