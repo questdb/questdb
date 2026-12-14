@@ -52,6 +52,8 @@ public final class Nanos {
     public static final long MONTH_NANOS_APPROX = 30 * DAY_NANOS;
     public static final long SECOND_NANOS = 1_000_000_000L;
     public static final long WEEK_NANOS = 7 * DAY_NANOS;
+    // the Monday before the epoch, where the week grid starts
+    public static final long WEEK_ORIGIN = -3 * DAY_NANOS;
     public static final long YEAR_NANOS_NONLEAP = 365 * DAY_NANOS;
     private static final long YEAR_NANOS_LEAP = 366 * DAY_NANOS;
     public static final int EPOCH_YEAR_0 = getYear(0);
@@ -59,8 +61,6 @@ public final class Nanos {
     // the year of the smallest non-NULL value, whose start lies below the long range
     private static final int MIN_YEAR = getYear(Long.MIN_VALUE + 1);
     private static final long MIN_YEAR_END = yearNanos(MIN_YEAR + 1, CommonUtils.isLeapYear(MIN_YEAR + 1));
-    // the Monday before the epoch, where the week grid starts
-    private static final long WEEK_ORIGIN = -3 * DAY_NANOS;
 
     private Nanos() {
     }

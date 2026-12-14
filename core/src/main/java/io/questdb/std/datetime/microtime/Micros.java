@@ -56,6 +56,8 @@ public final class Micros {
     public static final long STARTUP_TIMESTAMP;
     public static final int WEEK_DAYS = 7;
     public static final long WEEK_MICROS = 7 * DAY_MICROS;
+    // the Monday before the epoch, where the week grid starts
+    public static final long WEEK_ORIGIN = -3 * DAY_MICROS;
     public static final long YEAR_10000 = 253_402_300_800_000_000L;
     public static final long YEAR_MICROS_NONLEAP = 365 * DAY_MICROS;
     private static final long[] MAX_MONTH_OF_YEAR_MICROS = new long[12];
@@ -66,8 +68,6 @@ public final class Micros {
     // the year of the smallest non-NULL value, whose start lies below the long range
     private static final int MIN_YEAR = getYear(Long.MIN_VALUE + 1);
     private static final long MIN_YEAR_END = yearMicros(MIN_YEAR + 1, CommonUtils.isLeapYear(MIN_YEAR + 1));
-    // the Monday before the epoch, where the week grid starts
-    private static final long WEEK_ORIGIN = -3 * DAY_MICROS;
 
     private Micros() {
     }

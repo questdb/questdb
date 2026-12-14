@@ -983,6 +983,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return engine;
     }
 
+    /**
+     * Returns the largest room, in values, that a list of the expression depth limit of the statement parser keeps.
+     */
+    @TestOnly
+    public int getExpressionDepthLimitCapacity() {
+        return parser.getExpressionDepthLimitCapacity();
+    }
+
     public FunctionFactoryCache getFunctionFactoryCache() {
         return functionParser.getFunctionFactoryCache();
     }
@@ -1228,6 +1236,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public long getWindowCallComparisonCount() {
         return planner.getWindowCallComparisonCount();
+    }
+
+    /**
+     * Returns the largest room, in values, that a list of the expression depth limit of the window parser keeps.
+     */
+    @TestOnly
+    public int getWindowDepthLimitCapacity() {
+        return parser.getWindowDepthLimitCapacity();
     }
 
     @TestOnly

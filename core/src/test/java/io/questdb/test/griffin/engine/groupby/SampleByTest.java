@@ -10335,6 +10335,59 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFromNullTimeZoneKeepsNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2021-03-01T12:00:00.000000Z', 1),
+                        ('2021-03-09T12:00:00.000000Z', 2),
+                        ('2021-03-16T12:00:00.000000Z', 4)
+                    """);
+            final String[] zones = {"America/New_York", "+02:00"};
+            final String[] strides = {"1w", "1d", "5h"};
+            final String[] fills = {"", " FILL(NONE)", " FILL(NULL)", " FILL(PREV)", " FILL(42)"};
+            for (String zone : zones) {
+                for (String stride : strides) {
+                    for (String fill : fills) {
+                        final String tail = fill + " ALIGN TO CALENDAR TIME ZONE '" + zone + "'";
+                        assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY " + stride + " FROM NULL" + tail)
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns("ts\ts\n");
+                        assertQuery("DECLARE @f := NULL SELECT ts, sum(v) s FROM t SAMPLE BY " + stride
+                                + " FROM @f" + tail)
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns("ts\ts\n");
+                        bindVariableService.clear();
+                        bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+                        assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY " + stride + " FROM $1" + tail)
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns("ts\ts\n");
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, null);
+                        assertQuery("SELECT ts, sum(v) s FROM t SAMPLE BY " + stride + " FROM $1" + tail)
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns("ts\ts\n");
+                        bindVariableService.clear();
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSampleByFromToSubDayTimeZoneLimitNotConvertedNullTo() throws Exception {
         // A NULL TO keeps no rows, see testSampleByToNullNoEndFill(), also under LIMIT.
         assertMemoryLeak(() -> {

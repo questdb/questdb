@@ -187,6 +187,155 @@ public class OuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIPv4SubnetOfZeroNetworkOnOuterJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, ip IPv4)");
+            execute("CREATE TABLE b (k INT)");
+            execute("""
+                    INSERT INTO a VALUES
+                    (1, '200.0.0.1'),
+                    (2, '10.0.0.1'),
+                    (3, NULL),
+                    (5, '10.0.0.5')
+                    """);
+            execute("INSERT INTO b VALUES (1), (2), (3), (4)");
+            // NULL ip reads as 0.0.0.0, which a subnet whose network bits are zero holds, so the NULL-extended row
+            // of key 4 passes such a filter. Key 1 matches a row that fails it: filtering a first would replace it
+            // with a NULL-extended row, which passes it too.
+            final String zeroNetwork = """
+                    x\tk
+                    2\t2
+                    3\t3
+                    null\t4
+                    """;
+            final String zeroNetworkFull = """
+                    x\tk
+                    5\tnull
+                    2\t2
+                    3\t3
+                    null\t4
+                    """;
+            final String nullOnly = """
+                    x\tk
+                    3\t3
+                    null\t4
+                    """;
+            final String everyRow = """
+                    x\tk
+                    1\t1
+                    2\t2
+                    3\t3
+                    null\t4
+                    """;
+            final String everyRowFull = """
+                    x\tk
+                    5\tnull
+                    1\t1
+                    2\t2
+                    3\t3
+                    null\t4
+                    """;
+            final String tenNetwork = """
+                    x\tk
+                    2\t2
+                    """;
+            final String tenNetworkFull = """
+                    x\tk
+                    5\tnull
+                    2\t2
+                    """;
+            final String[][] predicates = {
+                    {"a.ip << '0.0.0.0/1'", zeroNetwork, zeroNetworkFull},
+                    {"a.ip << '0.0.0.0/1'::VARCHAR", zeroNetwork, zeroNetworkFull},
+                    {"'0.0.0.0/1' >> a.ip", zeroNetwork, zeroNetworkFull},
+                    {"'0.0.0.0/1'::VARCHAR >> a.ip", zeroNetwork, zeroNetworkFull},
+                    {"a.ip <<= '0.0.0.0/8'", nullOnly, nullOnly},
+                    {"a.ip <<= '0.0.0.0/8'::VARCHAR", nullOnly, nullOnly},
+                    {"'0.0.0.0/8' >>= a.ip", nullOnly, nullOnly},
+                    {"'0.0.0.0/8'::VARCHAR >>= a.ip", nullOnly, nullOnly},
+                    {"a.ip << '0.0.0.0/8'", nullOnly, nullOnly},
+                    {"a.ip <<= '0.0.0.0'", nullOnly, nullOnly},
+                    {"a.ip << '0.0.0.0'", "x\tk\n", "x\tk\n"},
+                    {"a.ip << '0.0.0.0/0'", everyRow, everyRowFull},
+                    {"NOT (a.ip << '0.0.0.0/1')", "x\tk\n1\t1\n", "x\tk\n1\t1\n"},
+                    {"a.ip << '10.0.0.0/8'", tenNetwork, tenNetworkFull},
+                    {"'10.0.0.0/8'::VARCHAR >>= a.ip", tenNetwork, tenNetworkFull},
+                    {"a.ip << NULL::VARCHAR", "x\tk\n", "x\tk\n"},
+                    {"a.ip = '0.0.0.0'", nullOnly, nullOnly},
+                    {"a.ip >= '0.0.0.0'", nullOnly, nullOnly},
+                    {"a.ip < '11.0.0.0'", tenNetwork, tenNetworkFull}
+            };
+            final String[] joins = {"a RIGHT JOIN b", "b LEFT JOIN a", "a FULL JOIN b"};
+            for (String[] predicate : predicates) {
+                for (int i = 0; i < joins.length; i++) {
+                    final String join = joins[i];
+                    final String query = "SELECT a.x, b.k FROM " + join + " ON a.x = b.k WHERE " + predicate[0]
+                            + " ORDER BY b.k";
+                    assertQuery(query).noLeakCheck().inferRandomAccess().returns(predicate[i < 2 ? 1 : 2]);
+                    assertSqlCursors(
+                            "SELECT x, k FROM (SELECT a.x, b.k, " + predicate[0] + " m FROM " + join
+                                    + " ON a.x = b.k LIMIT 100) WHERE m ORDER BY k",
+                            query
+                    );
+                }
+            }
+            final String[][] bound = {
+                    {"a.ip << $1", "0.0.0.0/1", zeroNetwork, zeroNetworkFull},
+                    {"$1 >> a.ip", "0.0.0.0/1", zeroNetwork, zeroNetworkFull},
+                    {"a.ip <<= $1", "10.0.0.0/8", tenNetwork, tenNetworkFull}
+            };
+            for (String[] predicate : bound) {
+                for (int i = 0; i < joins.length; i++) {
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, predicate[1]);
+                    assertQuery("SELECT a.x, b.k FROM " + joins[i] + " ON a.x = b.k WHERE " + predicate[0]
+                            + " ORDER BY b.k")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .returns(predicate[i < 2 ? 2 : 3]);
+                }
+            }
+            bindVariableService.clear();
+            assertQuery("SELECT a.x, b.k FROM a RIGHT JOIN b ON a.x = b.k WHERE a.ip << '0.0.0.0/1' ORDER BY b.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort
+                              keys: [k]
+                                SelectedRecord
+                                    Filter filter: a.ip<<0'
+                                        Hash Right Outer Join Light
+                                          condition: b.k=a.x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: b
+                            """);
+            assertQuery("SELECT a.x, b.k FROM a RIGHT JOIN b ON a.x = b.k WHERE a.ip << '10.0.0.0/8' ORDER BY b.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort
+                              keys: [k]
+                                SelectedRecord
+                                    Filter filter: a.ip<<167772160'
+                                        Hash Right Outer Join Light
+                                          condition: b.k=a.x
+                                            Async Filter workers: 1
+                                              filter: ip<<167772160'
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: b
+                            """);
+        });
+    }
+
+    @Test
     public void testBetweenAndInListOverRuntimeValuesStayRuntimeOn() throws Exception {
         assertMemoryLeak(() -> {
             createRows();

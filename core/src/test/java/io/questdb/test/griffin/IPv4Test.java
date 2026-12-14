@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -2336,6 +2337,83 @@ public class IPv4Test extends AbstractCairoTest {
                             0.0.0.1\t0.0.0.1/24
                             0.0.0.2\t0.0.0.1/24
                             """);
+        });
+    }
+
+    @Test
+    public void testIPv4ContainsSubnetSpellingsAgree() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ips (id INT, ip IPv4)");
+            execute("""
+                    INSERT INTO ips VALUES
+                    (1, NULL),
+                    (2, '0.1.2.3'),
+                    (3, '10.0.0.0'),
+                    (4, '10.0.0.1'),
+                    (5, '200.0.0.1'),
+                    (6, '255.255.255.255')
+                    """);
+            // the text of a subnet, and the ids of the addresses a non-strict and a strict containment in it holds:
+            // the NULL address reads as 0.0.0.0, and no address is strictly in a single host
+            final String[][] subnets = {
+                    {"0.0.0.0/0", "1,2,3,4,5,6", "1,2,3,4,5,6"},
+                    {"255.255.255.255/0", "1,2,3,4,5,6", "1,2,3,4,5,6"},
+                    {"0.0.0.0/1", "1,2,3,4", "1,2,3,4"},
+                    {"0.0.0.0/8", "1,2", "1,2"},
+                    {"0.0.0.0", "1", ""},
+                    {"0.0.0.0/32", "1", ""},
+                    {"10.0.0.0/8", "3,4", "3,4"},
+                    {"10.0.0.1/8", "3,4", "3,4"},
+                    {"10.0.0.0", "3", ""},
+                    {"128.0.0.0/1", "5,6", "5,6"},
+                    {"255.255.255.254/31", "6", "6"},
+                    {"255.255.255.255", "6", ""},
+                    {null, "", ""},
+                    {"0.0.0.0/33", null, null}
+            };
+            execute("CREATE TABLE subnets (n INT, s STRING, v VARCHAR)");
+            for (int i = 0; i < subnets.length; i++) {
+                final String text = subnets[i][0];
+                final String literal = text == null ? "NULL" : "'" + text + "'";
+                execute("INSERT INTO subnets VALUES (" + i + ", " + literal + ", " + literal + ")");
+            }
+            final String[] operators = {"<<", "<<=", ">>", ">>="};
+            for (int i = 0; i < subnets.length; i++) {
+                final String text = subnets[i][0];
+                for (String operator : operators) {
+                    final String ids = subnets[i][operator.endsWith("=") ? 1 : 2];
+                    final String expected = ids == null || ids.isEmpty()
+                            ? "id\n"
+                            : "id\n" + ids.replace(',', '\n') + '\n';
+                    for (boolean isVarchar : new boolean[]{false, true}) {
+                        final String type = isVarchar ? "VARCHAR" : "STRING";
+                        if (ids != null) {
+                            final String constant = (text == null ? "NULL" : "'" + text + "'") + "::" + type;
+                            assertQuery("SELECT id FROM ips WHERE " + containment(operator, constant))
+                                    .noLeakCheck()
+                                    .returns(expected);
+                        }
+                        bindVariableService.clear();
+                        if (isVarchar) {
+                            bindVariableService.setVarchar(0, text == null ? null : new Utf8String(text));
+                        } else {
+                            bindVariableService.setStr(0, text);
+                        }
+                        final String bound = "SELECT id FROM ips WHERE " + containment(operator, "$1");
+                        if (ids != null) {
+                            assertQuery(bound).noLeakCheck().returns(expected);
+                        } else {
+                            assertQuery(bound).noLeakCheck().fails(bound.indexOf("$1"), "invalid argument: " + text);
+                        }
+                        bindVariableService.clear();
+                        assertQuery("SELECT id FROM ips CROSS JOIN subnets WHERE n = " + i + " AND "
+                                + containment(operator, isVarchar ? "v" : "s"))
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .returns(expected);
+                    }
+                }
+            }
         });
     }
 
@@ -6724,5 +6802,13 @@ public class IPv4Test extends AbstractCairoTest {
                     .noLeakCheck()
                     .fails(0, "invalid IPv4 format");
         });
+    }
+
+    /**
+     * The containment of the column ip in the subnet the text spells, with ip on the side the operator puts the
+     * address on.
+     */
+    private static String containment(String operator, String text) {
+        return operator.startsWith(">>") ? text + " " + operator + " ip" : "ip " + operator + " " + text;
     }
 }

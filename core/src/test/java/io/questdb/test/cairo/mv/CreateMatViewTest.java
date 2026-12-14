@@ -850,6 +850,97 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewGroupByTimestampFloorFromEpochOrigin() throws Exception {
+        // weeks from the epoch start on Thursday, and a zone behind UTC floors the first instants after it to the epoch
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            createTable(TABLE2, true, "timestamp_ns");
+            final String[][] refused = {
+                    {TABLE1, "timestamp_floor('1w', ts, '1970-01-01')", "'1970"},
+                    {TABLE2, "timestamp_floor('1w', ts, '1970-01-01')", "'1970"},
+                    {TABLE1, "timestamp_floor('1d', ts, 0::date)", "::"},
+                    {TABLE1, "timestamp_floor('2w', ts, '1970-01-01T00:00:00.000000Z'::timestamp)", "::"},
+                    {TABLE1, "timestamp_floor('1w', ts, 0::timestamp_ns, null, null)", "::"},
+                    {TABLE2, "timestamp_floor('3w', ts, 0::timestamp, '00:00', null)", "::"},
+                    {TABLE1, "timestamp_floor('1w', ts, '1970-01-01', '-00:00', 'UTC')", "'1970"},
+                    {TABLE1, "timestamp_floor_utc('1w', ts, '1970-01-01', null, null)", "'1970"},
+                    {TABLE1, "timestamp_floor_utc('1w', ts, '1970-01-01', '+00:00', 'Europe/Berlin')", "'1970"},
+                    {TABLE1, "timestamp_floor_utc('1w', ts, '1970-01-01', null, '+02:00')", "'1970"},
+                    {TABLE1, "timestamp_floor_utc('1d', ts, '1970-01-01', null, 'America/New_York')", "'1970"},
+                    {TABLE2, "timestamp_floor_utc('15m', ts, '1970-01-01', '00:00', '-05:00')", "'1970"},
+                    {TABLE1, "timestamp_floor_utc('1y', ts, '1970-01-01', null, '-00:01')", "'1970"},
+                    {TABLE1, "timestamp_floor_utc('3M', ts, '1970-01-01', null, 'America/Los_Angeles')", "'1970"}
+            };
+            for (String[] shape : refused) {
+                final String floor = shape[1];
+                assertTimestampFloorRejected(
+                        shape[0],
+                        "select " + floor + " ts, sum(v) s from " + shape[0] + " group by 1",
+                        shape[2],
+                        floor.substring(0, floor.indexOf('('))
+                                + "() in a materialized view does not support a from origin, use the offset argument"
+                );
+            }
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('1w', ts, '1970-01-01', 'abc', null) ts, sum(v) s from "
+                            + TABLE1 + " group by 1",
+                    "'abc'",
+                    "invalid offset: abc"
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor_utc('1d', ts, '1970-01-01', null, 'Mars/Phobos') ts, sum(v) s from "
+                            + TABLE1 + " group by 1",
+                    "'Mars",
+                    "invalid timezone: Mars/Phobos"
+            );
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByTimestampFloorFromEpochOriginDefinition() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            createTable(TABLE2, true, "timestamp_ns");
+            // the base table, the floor, and the interval, unit, time zone and offset of the view's grid
+            final String[][] accepted = {
+                    {TABLE1, "timestamp_floor('100U', ts, '1970-01-01')", "100", "U", null, null},
+                    {TABLE1, "timestamp_floor('500T', ts, '1970-01-01T00:00:00Z'::timestamp)", "500", "T", null, null},
+                    {TABLE1, "timestamp_floor('30s', ts, 0::timestamp_ns)", "30", "s", null, null},
+                    {TABLE1, "timestamp_floor('15m', ts, '1970-01-01', null, null)", "15", "m", null, null},
+                    {TABLE1, "timestamp_floor('2h', ts, '1970-01-01', '00:00', 'UTC')", "2", "h", "UTC", "00:00"},
+                    {TABLE1, "timestamp_floor('3d', ts, '1970-01-01')", "3", "d", null, null},
+                    {TABLE2, "timestamp_floor('7d', ts, '1970')", "7", "d", null, null},
+                    {TABLE1, "timestamp_floor('3M', ts, '1970-01-01')", "3", "M", null, null},
+                    {TABLE2, "timestamp_floor('2y', ts, 0::timestamp)", "2", "y", null, null},
+                    {TABLE1, "timestamp_floor('1w', ts, '1970-01-01', '01:00', null)", "1", "w", null, "01:00"},
+                    {TABLE1, "timestamp_floor('2w', ts, null)", "2", "w", null, null},
+                    {TABLE2, "timestamp_floor('1w', ts, null::timestamp)", "1", "w", null, null},
+                    {TABLE1, "timestamp_floor_utc('1h', ts, '1970-01-01', null, null)", "1", "h", null, null},
+                    {TABLE1, "timestamp_floor_utc('1h', ts, '1970-01-01', null, '+00:00')", "1", "h", "+00:00", null},
+                    {TABLE1, "timestamp_floor_utc('1d', ts, '1970-01-01', null, 'Europe/Berlin')", "1", "d",
+                            "Europe/Berlin", null},
+                    {TABLE1, "timestamp_floor_utc('1M', ts, '1970-01-01', '01:00', 'America/New_York')", "1", "M",
+                            "America/New_York", "01:00"},
+                    {TABLE2, "timestamp_floor_utc('1w', ts, '1970-01-01', '-01:00', '-05:00')", "1", "w", "-05:00",
+                            "-01:00"}
+            };
+            for (int i = 0; i < accepted.length; i++) {
+                final String[] shape = accepted[i];
+                final String query = "select " + shape[1] + " ts, sum(v) s from " + shape[0] + " group by 1";
+                final int interval = Integer.parseInt(shape[2]);
+                final char unit = shape[3].charAt(0);
+                final String name = "test" + i;
+                final int type = MatViewDefinition.REFRESH_TYPE_IMMEDIATE;
+                execute("create materialized view " + name + " as (" + query + ") partition by day");
+                assertMatViewDefinition(type, name, query, shape[0], interval, unit, shape[4], shape[5]);
+                assertMatViewDefinitionFile(type, name, query, shape[0], interval, unit, shape[4], shape[5]);
+            }
+        });
+    }
+
+    @Test
     public void testCreateMatViewGroupByTimestampFloorLocalTimeZone() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
@@ -974,12 +1065,15 @@ public class CreateMatViewTest extends AbstractCairoTest {
                             + TABLE1 + " group by 1) order by ts",
                     "select timestamp_floor('15m', t) ts, sum(s) s from (select timestamp_floor_utc('1d', ts, null, '+01:00', null) t, sum(v) s from "
                             + TABLE1 + " group by 1) order by ts",
-                    "select ts, sum(s) s from (select timestamp_floor('1h', ts) ts, sum(v) s from " + TABLE1 + " group by 1 order by 1) sample by 1d"
+                    "select ts, sum(s) s from (select timestamp_floor('1h', ts) ts, sum(v) s from "
+                            + TABLE1 + " group by 1 order by 1) sample by 1d",
+                    "select timestamp_floor('1d', t) ts, sum(s) s from (select timestamp_floor('1h', ts, '1970-01-01') t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts"
             };
-            final int[] intervals = {1, 1, 1, 1, 2, 1, 1};
-            final char[] units = {'d', 'd', 'd', 'd', 'h', 'd', 'd'};
-            final String[] timeZones = {null, null, null, "Europe/Berlin", null, null, null};
-            final String[] offsets = {null, null, null, null, "00:30", "+01:00", null};
+            final int[] intervals = {1, 1, 1, 1, 2, 1, 1, 1};
+            final char[] units = {'d', 'd', 'd', 'd', 'h', 'd', 'd', 'd'};
+            final String[] timeZones = {null, null, null, "Europe/Berlin", null, null, null, null};
+            final String[] offsets = {null, null, null, null, "00:30", "+01:00", null, null};
             for (int i = 0; i < queries.length; i++) {
                 execute("create materialized view test" + i + " as (" + queries[i] + ") partition by day");
                 assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test" + i, queries[i], TABLE1, intervals[i], units[i], timeZones[i], offsets[i]);
@@ -1013,6 +1107,13 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     "select timestamp_floor('1d', t) ts, sum(s) s from (select timestamp_floor('1h', ts, '2024-01-01T00:20:00.000000Z', null, null) t, sum(v) s from "
                             + TABLE1 + " group by 1) order by ts",
                     "'2024-01-01T00:20:00.000000Z'",
+                    "timestamp_floor() in a materialized view does not support a from origin, use the offset argument"
+            );
+            assertTimestampFloorRejected(
+                    TABLE1,
+                    "select timestamp_floor('2w', t) ts, sum(s) s from (select timestamp_floor('1w', ts, '1970-01-01') t, sum(v) s from "
+                            + TABLE1 + " group by 1) order by ts",
+                    "'1970-01-01'",
                     "timestamp_floor() in a materialized view does not support a from origin, use the offset argument"
             );
             assertTimestampFloorRejected(

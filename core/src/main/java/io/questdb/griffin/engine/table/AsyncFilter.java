@@ -66,8 +66,8 @@ public class AsyncFilter implements QuietCloseable {
     private boolean isFiltersInitialized;
 
     /**
-     * Takes the filter and bind variable resources of {@code resources}; a consumer of the filter of its page frames
-     * reads no count-only filter.
+     * Takes the filter and bind variable resources of {@code resources}, as the constructor it delegates to does; a
+     * consumer of the filter of its page frames reads no count-only filter.
      */
     public AsyncFilter(AsyncFilterResources resources, int slotCount) {
         this(
@@ -83,7 +83,9 @@ public class AsyncFilter implements QuietCloseable {
 
     /**
      * Takes the given resources, which {@link #close()} frees, and keeps statistics of their own for
-     * {@code slotCount} worker slots.
+     * {@code slotCount} worker slots. Frees the resources when it throws, and its caller frees none of them: it then
+     * calls {@link #close(Throwable)}, which also frees what a subclass assigned before calling this constructor. The
+     * constructor of each subclass follows the same contract.
      */
     public AsyncFilter(
             @Nullable CompiledFilter compiledFilter,

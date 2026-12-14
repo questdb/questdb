@@ -25,14 +25,17 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
+import io.questdb.jit.JitUtil;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 public class SqlGenerationFailureTest extends AbstractCairoTest {
@@ -57,8 +60,51 @@ public class SqlGenerationFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAsyncFilterAtomStats() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            final String sql = "SELECT v FROM t WHERE owned_long(length(v::STRING)) > 0";
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                assertQuery(sql).withCompiler(compiler).noLeakCheck().assertsPlanContaining("Async Filter workers:");
+                fixture.assertAllClosedOnce();
+                fixture.reset();
+                assertFailure(compiler, sql, GenerationFault.FILTER_STATS);
+                Assert.assertTrue("expected worker copies", fixture.longCount() > 1);
+                fixture.assertAllClosedOnce();
+                assertQuery(sql).withCompiler(compiler).noLeakCheck().returns("v\n10\n20\n");
+            }
+        });
+    }
+
+    @Test
     public void testAsyncFilterStats() throws Exception {
         assertOwnedFailure(GenerationFault.FILTER_STATS, "SELECT sum(v) FROM t WHERE owned_long(v) > 0");
+    }
+
+    @Test
+    public void testAsyncJitFilterAtomStats() throws Exception {
+        Assume.assumeTrue(JitUtil.isJitSupported());
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tj (s SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO tj VALUES
+                        ('a', 10, '2024-01-01'),
+                        ('b', 20, '2024-01-02'),
+                        ('a', 30, '2024-01-03')
+                    """);
+            drainWalQueue();
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            final String sql = "SELECT v FROM tj WHERE s = 'a'";
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                assertQuery(sql)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Async JIT Filter workers:");
+                assertFailure(compiler, sql, GenerationFault.FILTER_STATS);
+                assertQuery(sql).withCompiler(compiler).noLeakCheck().returns("v\n10\n30\n");
+            }
+        });
     }
 
     @Test

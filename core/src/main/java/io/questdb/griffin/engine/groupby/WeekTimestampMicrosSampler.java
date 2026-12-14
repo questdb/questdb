@@ -34,6 +34,8 @@ import org.jetbrains.annotations.NotNull;
 public class WeekTimestampMicrosSampler implements TimestampSampler {
     private final long bucket;
     private final int stepWeeks;
+    // the Monday 1969-12-29 of the time zone the calendar's weeks follow, in UTC
+    private long calendarOrigin = Micros.WEEK_ORIGIN;
     // the origin of the grid, LONG_NULL for the calendar's Monday weeks
     private long origin = Numbers.LONG_NULL;
 
@@ -89,7 +91,7 @@ public class WeekTimestampMicrosSampler implements TimestampSampler {
 
     @Override
     public long round(long value) {
-        return Micros.floorWW(value, stepWeeks, origin);
+        return CommonUtils.floorFromOrigin(value, bucket, calendarOrigin, origin);
     }
 
     /**
@@ -98,7 +100,19 @@ public class WeekTimestampMicrosSampler implements TimestampSampler {
      */
     @Override
     public void setOffset(long timestamp) {
-        this.origin = CommonUtils.originFromOffset(timestamp);
+        setOffset(timestamp, 0);
+    }
+
+    /**
+     * Aligns the weeks to the calendar offset in the local time of a time zone that runs {@code zoneOffset} ahead of
+     * UTC: a zero offset starts them on the local Monday, and any other anchors them at the local epoch shifted by the
+     * offset.
+     */
+    @Override
+    public void setOffset(long offset, long zoneOffset) {
+        final long localOrigin = CommonUtils.originFromOffset(offset);
+        this.origin = localOrigin != Numbers.LONG_NULL ? localOrigin - zoneOffset : Numbers.LONG_NULL;
+        this.calendarOrigin = Micros.WEEK_ORIGIN - zoneOffset;
     }
 
     @Override

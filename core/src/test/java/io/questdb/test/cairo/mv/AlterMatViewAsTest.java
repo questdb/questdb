@@ -2836,6 +2836,7 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                     "SELECT b.ts, b.sym, sum(b.price) AS price FROM (SELECT * FROM base WHERE price > 0) b JOIN other o ON (sym) SAMPLE BY 1h",
                     "SELECT b.ts, b.sym, sum(b.price + o.x) AS price FROM (base WHERE price > 0) b ASOF JOIN other o ON (sym) SAMPLE BY 1h",
                     "SELECT ts, sym, sum(price) AS price, max(ts2) AS last_ts2 FROM base SAMPLE BY 1h",
+                    "SELECT timestamp_floor('1h', ts, '1970-01-01') AS ts, sym, sum(price) AS price FROM base ORDER BY ts",
                     "SELECT ts, sym, sum(price) AS price FROM base SAMPLE BY 1h"
             };
             final StringSink expected = new StringSink();
@@ -2871,6 +2872,16 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             final String createFromOrigin = "CREATE MATERIALIZED VIEW parity WITH BASE base AS (" + fromOrigin + ") PARTITION BY DAY";
             assertExceptionNoLeakCheck(createFromOrigin, createFromOrigin.indexOf("'2024"), fromOriginError);
             Assert.assertNull(engine.getTableTokenIfExists("parity"));
+
+            // The epoch starts weeks on its Thursday, while the view refreshes the Monday weeks of the SQL it holds:
+            // ALTER refuses the epoch on a weekly view as CREATE does.
+            execute("CREATE MATERIALIZED VIEW wv AS ("
+                    + "SELECT timestamp_floor('1w', ts) AS ts, sym, sum(price) AS price FROM base) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            final String epochWeeks = "SELECT timestamp_floor('1w', ts, '1970-01-01') AS ts, sym, sum(price) AS price "
+                    + "FROM base ORDER BY ts";
+            final String alterEpochWeeks = "ALTER MATERIALIZED VIEW wv AS (" + epochWeeks + ")";
+            assertAlterRefused("wv", alterEpochWeeks, alterEpochWeeks.indexOf("'1970"), fromOriginError);
         });
     }
 

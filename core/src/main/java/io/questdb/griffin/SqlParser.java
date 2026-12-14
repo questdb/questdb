@@ -9900,7 +9900,7 @@ public class SqlParser {
         insertModelPool.clear();
         pivotQueryColumnPool.clear();
         expressionParser.clear();
-        expressionTreeBuilder.reset();
+        expressionTreeBuilder.clear();
         // each statement reads the limit, see CairoConfiguration.getSqlExpressionMaxDepth()
         final int maxExpressionDepth = configuration.getSqlExpressionMaxDepth();
         expressionParser.setMaxExpressionDepth(maxExpressionDepth);
@@ -10018,6 +10018,11 @@ public class SqlParser {
     }
 
     @TestOnly
+    int getExpressionDepthLimitCapacity() {
+        return expressionTreeBuilder.getDepthLimitCapacity();
+    }
+
+    @TestOnly
     int getViewLexerCapacity() {
         return viewLexers.getCapacity();
     }
@@ -10029,6 +10034,11 @@ public class SqlParser {
             max = Math.max(max, viewLexers.peekQuick(i).getPoolCapacity());
         }
         return max;
+    }
+
+    @TestOnly
+    int getWindowDepthLimitCapacity() {
+        return expressionParser.getWindowDepthLimitCapacity();
     }
 
     @TestOnly

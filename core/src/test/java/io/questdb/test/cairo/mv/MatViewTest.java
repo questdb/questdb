@@ -13744,6 +13744,47 @@ public class MatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimeZoneGridRefreshMatchesQueryAfterLateRows() throws Exception {
+        final String sampleBy = "SELECT ts, count() c, sum(x) s FROM t SAMPLE BY ";
+        final String floorUtc = "SELECT timestamp_floor_utc(";
+        final String aggregates = ") k, count() c, sum(x) s FROM t";
+        assertMemoryLeak(() -> {
+            assertZoneGridRefresh(sampleBy + "1w ALIGN TO CALENDAR TIME ZONE '+02:00'");
+            assertZoneGridRefresh(sampleBy + "1w ALIGN TO CALENDAR TIME ZONE '-05:00'");
+            assertZoneGridRefresh(sampleBy + "1w ALIGN TO CALENDAR TIME ZONE '+05:30'");
+            assertZoneGridRefresh(sampleBy + "2w ALIGN TO CALENDAR TIME ZONE '+02:00'");
+            assertZoneGridRefresh(sampleBy + "1w ALIGN TO CALENDAR TIME ZONE '+02:00' WITH OFFSET '01:00'");
+            assertZoneGridRefresh(sampleBy + "1w ALIGN TO CALENDAR TIME ZONE '+02:00' WITH OFFSET '02:00'");
+            assertZoneGridRefresh(sampleBy + "1w ALIGN TO CALENDAR TIME ZONE '-05:00' WITH OFFSET '-01:00'");
+            assertZoneGridRefresh(sampleBy + "1w ALIGN TO CALENDAR WITH OFFSET '01:00'");
+            assertZoneGridRefresh(sampleBy + "1w ALIGN TO CALENDAR TIME ZONE 'UTC'");
+            assertZoneGridRefresh(sampleBy + "1w ALIGN TO CALENDAR TIME ZONE 'Asia/Kolkata'");
+            assertZoneGridRefresh(sampleBy + "1w ALIGN TO CALENDAR TIME ZONE 'Asia/Tokyo'");
+            assertZoneGridRefresh(sampleBy + "1w ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'");
+            assertZoneGridRefresh(sampleBy + "1w ALIGN TO CALENDAR TIME ZONE 'America/New_York'");
+            assertZoneGridRefresh(sampleBy + "2w ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin' WITH OFFSET '01:00'");
+            assertZoneGridRefresh(floorUtc + "'1w', ts, null, null, '+02:00'" + aggregates);
+            assertZoneGridRefresh(floorUtc + "'1w', ts, null, '03:00', '-05:00'" + aggregates);
+            assertZoneGridRefresh(floorUtc + "'2w', ts, null, null, '+05:30'" + aggregates);
+            assertZoneGridRefresh(floorUtc + "'1w', ts, null, '02:00', '+02:00'" + aggregates);
+            assertZoneGridRefresh(floorUtc + "'1w', ts, null, null, 'Asia/Kolkata'" + aggregates);
+            assertZoneGridRefresh(floorUtc + "'1w', ts, null, '05:00', 'America/New_York'" + aggregates);
+            assertZoneGridRefresh("SELECT timestamp_floor('1w', ts, null, '01:00', null" + aggregates);
+            assertZoneGridRefresh("SELECT timestamp_floor('1w', ts, null, '00:00', 'UTC'" + aggregates);
+            assertZoneGridRefresh(sampleBy + "1d ALIGN TO CALENDAR TIME ZONE '+02:00'");
+            assertZoneGridRefresh(sampleBy + "3d ALIGN TO CALENDAR TIME ZONE '-05:00' WITH OFFSET '01:00'");
+            assertZoneGridRefresh(sampleBy + "1d ALIGN TO CALENDAR TIME ZONE 'America/New_York'");
+            assertZoneGridRefresh(sampleBy + "1M ALIGN TO CALENDAR TIME ZONE '+02:00'");
+            assertZoneGridRefresh(sampleBy + "1M ALIGN TO CALENDAR TIME ZONE '-05:00' WITH OFFSET '01:00'");
+            assertZoneGridRefresh(sampleBy + "1y ALIGN TO CALENDAR TIME ZONE '+05:30'");
+            assertZoneGridRefresh(sampleBy + "6h ALIGN TO CALENDAR TIME ZONE '+05:30' WITH OFFSET '00:07'");
+            assertZoneGridRefresh(sampleBy + "4h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'");
+            assertZoneGridRefresh(floorUtc + "'1d', ts, null, null, '+05:30'" + aggregates);
+            assertZoneGridRefresh(floorUtc + "'1M', ts, null, null, '-05:00'" + aggregates);
+        });
+    }
+
+    @Test
     public void testTimerJobStallLogged() throws Exception {
         // ServerMain assigns MatViewTimerJob behind MatViewRefreshJob on every worker of the mat
         // view pool, and a Worker runs its jobs in order, so a refresh drain that never returns
@@ -14519,6 +14560,87 @@ public class MatViewTest extends AbstractCairoTest {
                     "(1, '2024-03-31T00:40:00Z'), (2, '2024-03-31T01:10:00Z')",
                     "(3, '2024-03-31T00:50:00Z')",
                     "k\tc\ts\n2024-03-31T00:30:00.000000Z\t3\t6\n"
+            );
+        });
+    }
+
+    @Test
+    public void testTimestampFloorEpochOriginRefreshesExistingBucket() throws Exception {
+        // 3-day buckets start 19_722 days after the epoch, on 2023-12-31; 2-year buckets on even years since 1970;
+        // weeks with an offset on the epoch's weekday, Thursday, 2024-01-11, at the offset
+        assertMemoryLeak(() -> {
+            assertTimestampFloorRefresh(
+                    "SELECT timestamp_floor('3d', ts, '1970-01-01') k, count() c, sum(x) s FROM t GROUP BY 1",
+                    "(1, '2024-01-02T10:00:00Z'), (2, '2024-01-03T02:00:00Z')",
+                    "(4, '2023-12-31T00:00:00Z')",
+                    "k\tc\ts\n2023-12-31T00:00:00.000000Z\t2\t5\n2024-01-03T00:00:00.000000Z\t1\t2\n"
+            );
+            assertTimestampFloorRefresh(
+                    "SELECT timestamp_floor('1M', ts, '1970-01-01T00:00:00Z'::TIMESTAMP) k, count() c, sum(x) s FROM t",
+                    "(1, '2024-02-10T00:00:00Z'), (2, '2024-03-01T05:00:00Z')",
+                    "(4, '2024-02-29T23:59:59Z')",
+                    "k\tc\ts\n2024-02-01T00:00:00.000000Z\t2\t5\n2024-03-01T00:00:00.000000Z\t1\t2\n"
+            );
+            assertTimestampFloorRefresh(
+                    "SELECT timestamp_floor('2y', ts, 0::TIMESTAMP_NS) k, count() c, sum(x) s FROM t GROUP BY 1",
+                    "(1, '2024-06-01T00:00:00Z'), (2, '2026-01-01T00:00:00Z')",
+                    "(4, '2025-12-31T23:59:59Z')",
+                    "k\tc\ts\n2024-01-01T00:00:00.000000Z\t2\t5\n2026-01-01T00:00:00.000000Z\t1\t2\n"
+            );
+            assertTimestampFloorRefresh(
+                    "SELECT timestamp_floor('15m', ts::#TYPE, '1970-01-01', null, null) k, count() c, sum(x) s "
+                            + "FROM t ORDER BY k",
+                    "(1, '2024-01-02T10:14:59Z'), (2, '2024-01-02T10:15:00Z')",
+                    "(4, '2024-01-02T10:00:00Z')",
+                    "k\tc\ts\n2024-01-02T10:00:00.000000Z\t2\t5\n2024-01-02T10:15:00.000000Z\t1\t2\n"
+            );
+            assertTimestampFloorRefresh(
+                    "SELECT timestamp_floor('1w', ts, '1970-01-01', '01:00', null) k, count() c, sum(x) s FROM t",
+                    "(1, '2024-01-12T00:00:00Z'), (2, '2024-01-18T01:00:00Z')",
+                    "(4, '2024-01-11T01:00:00Z')",
+                    "k\tc\ts\n2024-01-11T01:00:00.000000Z\t2\t5\n2024-01-18T01:00:00.000000Z\t1\t2\n"
+            );
+            assertTimestampFloorRefresh(
+                    "SELECT timestamp_floor_utc('1d', ts, '1970-01-01', null, 'Europe/Berlin') k, count() c, sum(x) s "
+                            + "FROM t GROUP BY 1",
+                    "(1, '2024-01-02T05:00:00Z'), (2, '2024-01-02T23:30:00Z')",
+                    "(4, '2024-01-01T23:00:00Z')",
+                    "k\tc\ts\n2024-01-01T23:00:00.000000Z\t2\t5\n2024-01-02T23:00:00.000000Z\t1\t2\n"
+            );
+            // without the epoch origin that CREATE refuses, the late rows land in Monday weeks
+            assertTimestampFloorRefresh(
+                    "SELECT timestamp_floor('1w', ts, null) k, count() c, sum(x) s FROM t",
+                    "(1000, '2024-01-16T00:00:00Z')",
+                    "(100, '2024-01-12T00:00:00Z'), (5, '2024-01-13T00:00:00Z')",
+                    "k\tc\ts\n2024-01-08T00:00:00.000000Z\t2\t105\n2024-01-15T00:00:00.000000Z\t1\t1000\n"
+            );
+        });
+    }
+
+    @Test
+    public void testTimestampFloorFixedZoneWeeksRefreshExistingBucket() throws Exception {
+        // a zone a constant offset away from UTC starts weeks on the local Monday, or, with an offset, on the local
+        // Thursday at the offset, which for '+02:00' WITH OFFSET '02:00' is the Thursday's start in UTC
+        assertMemoryLeak(() -> {
+            assertTimestampFloorRefresh(
+                    "SELECT ts, count() c, sum(x) s FROM t SAMPLE BY 1w ALIGN TO CALENDAR TIME ZONE '+02:00'",
+                    "(1, '2024-01-07T22:00:00Z'), (2, '2024-01-15T12:00:00Z')",
+                    "(4, '2024-01-12T00:00:00Z')",
+                    "ts\tc\ts\n2024-01-07T22:00:00.000000Z\t2\t5\n2024-01-14T22:00:00.000000Z\t1\t2\n"
+            );
+            assertTimestampFloorRefresh(
+                    "SELECT ts, count() c, sum(x) s FROM t SAMPLE BY 1w ALIGN TO CALENDAR TIME ZONE '+02:00' "
+                            + "WITH OFFSET '02:00'",
+                    "(1, '2024-01-11T00:00:00Z'), (2, '2024-01-18T05:00:00Z')",
+                    "(4, '2024-01-17T23:59:59Z')",
+                    "ts\tc\ts\n2024-01-11T00:00:00.000000Z\t2\t5\n2024-01-18T00:00:00.000000Z\t1\t2\n"
+            );
+            // two-week buckets count from the Monday 1969-12-29, so one starts on 2024-01-01
+            assertTimestampFloorRefresh(
+                    "SELECT timestamp_floor_utc('2w', ts, null, null, '-05:00') k, count() c, sum(x) s FROM t",
+                    "(1, '2024-01-10T00:00:00Z'), (2, '2024-01-15T05:00:00Z')",
+                    "(4, '2024-01-15T04:59:59Z')",
+                    "k\tc\ts\n2024-01-01T05:00:00.000000Z\t2\t5\n2024-01-15T05:00:00.000000Z\t1\t2\n"
             );
         });
     }
@@ -16464,6 +16586,52 @@ public class MatViewTest extends AbstractCairoTest {
                 gbpusd\t2024-09-10T12:01:02.123456Z\t2024-09-10T12:00:00.000000Z
                 null\t\t2024-09-10T12:00:00.000000Z
                 """);
+    }
+
+    private void assertViewMatchesQuery(String query) throws Exception {
+        drainWalAndMatViewQueues();
+        assertFloorViewState("valid");
+        assertSqlCursors("SELECT * FROM (" + query + ") ORDER BY 1", "mv ORDER BY 1");
+    }
+
+    /**
+     * Refreshes a view over {@code query} after each of three inserts into a micros and a nanos base table, the later
+     * two of which land rows in earlier buckets, on DST changes and on local week boundaries, and asserts that the view
+     * stays valid and holds what the query returns.
+     */
+    private void assertZoneGridRefresh(String query) throws Exception {
+        for (int i = 0; i < 2; i++) {
+            execute("CREATE TABLE t (x INT, ts " + (i == 0 ? "TIMESTAMP" : "TIMESTAMP_NS") + ") TIMESTAMP(ts) "
+                    + "PARTITION BY MONTH WAL");
+            execute("""
+                    INSERT INTO t
+                    SELECT x::INT, dateadd('m', (x * 787)::INT, '2023-12-20T00:00:00Z'::TIMESTAMP)
+                    FROM long_sequence(200)
+                    """);
+            drainWalAndMatViewQueues();
+            execute("CREATE MATERIALIZED VIEW mv AS (" + query + ") PARTITION BY MONTH");
+            assertViewMatchesQuery(query);
+            execute("""
+                    INSERT INTO t
+                    SELECT (1_000 + x)::INT, dateadd('m', (x * 541)::INT, '2023-12-21T03:17:00Z'::TIMESTAMP)
+                    FROM long_sequence(260)
+                    """);
+            assertViewMatchesQuery(query);
+            execute("""
+                    INSERT INTO t VALUES
+                    (5_001, '2024-03-10T06:59:59Z'), (5_002, '2024-03-10T07:00:00Z'),
+                    (5_003, '2024-03-31T00:59:59Z'), (5_004, '2024-03-31T01:00:00Z'),
+                    (5_005, '2024-01-07T21:59:59Z'), (5_006, '2024-01-07T22:00:00Z'),
+                    (5_007, '2024-01-08T04:59:59Z'), (5_008, '2024-01-08T05:00:00Z'),
+                    (5_009, '2024-01-07T18:29:59Z'), (5_010, '2024-01-07T18:30:00Z'),
+                    (5_011, '2024-01-10T22:00:00Z'), (5_012, '2024-01-11T00:00:00Z'),
+                    (5_013, '2024-01-11T01:00:00Z'), (5_014, '2024-01-10T23:00:00Z'),
+                    (5_015, '2024-01-31T22:00:00Z'), (5_016, '2024-02-01T05:00:00Z')
+                    """);
+            assertViewMatchesQuery(query);
+            execute("DROP MATERIALIZED VIEW mv");
+            execute("DROP TABLE t");
+        }
     }
 
     private String copySql(int from, int count) {

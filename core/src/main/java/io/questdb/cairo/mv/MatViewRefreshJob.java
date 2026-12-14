@@ -3451,7 +3451,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             if (perCluster) {
                 return fixedOffsetIterator.of(
                         sampler,
-                        fixedOffset - fixedTzOffset,
+                        fixedOffset,
+                        fixedTzOffset,
                         refreshIntervals,
                         minTs,
                         maxTs,
@@ -3460,7 +3461,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
             return fixedOffsetIterator.of(
                     sampler,
-                    fixedOffset - fixedTzOffset,
+                    fixedOffset,
+                    fixedTzOffset,
                     refreshIntervals,
                     minTs,
                     maxTs,
@@ -3477,7 +3479,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             if (perCluster) {
                 return fixedOffsetIterator.of(
                         sampler,
-                        fixedOffset - stdOff,
+                        fixedOffset,
+                        stdOff,
                         refreshIntervals,
                         minTs,
                         maxTs,
@@ -3486,7 +3489,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
             return fixedOffsetIterator.of(
                     sampler,
-                    fixedOffset - stdOff,
+                    fixedOffset,
+                    stdOff,
                     refreshIntervals,
                     minTs,
                     maxTs,

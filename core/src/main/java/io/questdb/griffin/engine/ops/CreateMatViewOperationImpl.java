@@ -791,9 +791,11 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         return index < 0 ? null : sampleBy.getGroupingExpressions().getQuick(index);
     }
 
-    // Fails for a timestamp_floor() call that floors from an origin other than the epoch, which a view's grid cannot carry.
+    // Fails for a timestamp_floor() call that floors from an origin which a view's grid cannot carry: one other than
+    // the epoch, and the epoch where it floors otherwise than the grid, see isEpochOnCalendarGrid().
     private static void checkFloorOrigin(FunctionExpression floor, int selectTextPosition) throws SqlException {
-        if (floor.getArgumentCount() > 2 && !isEpochOrNull(floor.argumentAt(2))) {
+        if (floor.getArgumentCount() > 2 && !isNullOrigin(floor.argumentAt(2))
+                && !(isEpochOrigin(floor.argumentAt(2)) && isEpochOnCalendarGrid(floor, selectTextPosition))) {
             throw SqlException.position(selectTextPosition + floor.argumentAt(2).getPosition()).put(floor.getName())
                     .put("() in a materialized view does not support a from origin, use the offset argument");
         }
@@ -1047,13 +1049,46 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
     }
 
     /**
-     * Whether a timestamp_floor from argument is NULL or the epoch, which floor from the epoch as the two-argument
-     * form does.
+     * Whether the timestamp_floor() call floors every designated timestamp, none of which precedes the epoch, from the
+     * epoch as it floors without a from origin, on the calendar grid that the view refreshes by. An offset other than
+     * zero anchors both at the epoch shifted by the offset. Without one, the epoch starts weeks on its Thursday rather
+     * than on the calendar's Monday, and floors each local time before it to itself, which a time zone behind UTC
+     * reads for the first instants after the epoch.
      */
-    private static boolean isEpochOrNull(BoundExpression from) {
+    private static boolean isEpochOnCalendarGrid(FunctionExpression floor, int selectTextPosition) throws SqlException {
+        final String offset = floorOffset(floor, selectTextPosition);
+        final long minutes = offset != null ? Dates.parseOffset(offset) : 0;
+        assert minutes != Numbers.LONG_NULL : "the binder refuses an invalid offset";
+        if (Numbers.decodeLowInt(minutes) != 0) {
+            return true;
+        }
+        final CharSequence interval = floorInterval(floor);
+        final char unit = interval.charAt(TimestampSamplerFactory.periodUnitIndex(interval));
+        if (unit == 'w') {
+            return false;
+        }
+        final String zone = floor.getArgumentCount() == 5 ? timestampFloorArgument(floor, 4, selectTextPosition) : null;
+        final TimeZoneRules rules = timeZoneRules(zone, ColumnType.getTimestampDriver(floor.getDataType()));
+        assert rules != null : "the binder refuses an invalid time zone";
+        return CommonUtils.floorUtcToLocal(rules, 0, unit) >= 0;
+    }
+
+    /**
+     * Whether a timestamp_floor() from argument is the epoch.
+     */
+    private static boolean isEpochOrigin(BoundExpression from) {
+        return from instanceof ConstantExpression origin
+                && ColumnType.isTimestamp(origin.getDataType())
+                && origin.getLongValue() == 0;
+    }
+
+    /**
+     * Whether a timestamp_floor() from argument is NULL, which floors on the calendar grid.
+     */
+    private static boolean isNullOrigin(BoundExpression from) {
         return from instanceof ConstantExpression origin
                 && (ColumnType.isNull(origin.getDataType())
-                || ColumnType.isTimestamp(origin.getDataType()) && (origin.getLongValue() == 0 || origin.getLongValue() == Numbers.LONG_NULL));
+                || ColumnType.isTimestamp(origin.getDataType()) && origin.getLongValue() == Numbers.LONG_NULL);
     }
 
     /**
@@ -1923,8 +1958,9 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
          * does not bucket, see {@link #isBaseTimestampColumn}: CREATE MATERIALIZED VIEW and ALTER MATERIALIZED VIEW ...
          * AS refuse it with {@link #AGGREGATING_TIMESTAMP_ERROR} once they know the query's designated timestamp. Raises
          * for a grid the definition cannot carry: a from origin other than the epoch, which every timestamp before it
-         * floors to; an offset or time zone that is not a constant; or a time zone other than UTC on timestamp_floor,
-         * which floors to local time.
+         * floors to, or the epoch where it floors otherwise than the calendar grid, see {@link #isEpochOnCalendarGrid};
+         * an offset or time zone that is not a constant; or a time zone other than UTC on timestamp_floor, which floors
+         * to local time.
          */
         private int readTimestampFloorAlignment(
                 SqlExecutionContext sqlExecutionContext,

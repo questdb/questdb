@@ -422,6 +422,55 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLongChainsReturnDepthLimitCapacity() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 24);
+            execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final StringSink chains = nestedChains(30, 30);
+            final StringSink filter = new StringSink();
+            filter.put("DECLARE @v := 0 SELECT ").repeat("x + (", 20).put("x + @v").repeat(")", 20)
+                    .put(" y, row_number() OVER (PARTITION BY x");
+            for (int i = 1; i < 20; i++) {
+                filter.put(", x + ").put(i);
+            }
+            filter.put(") n FROM t WHERE ").put(chains);
+            final String window = "SELECT x, row_number() OVER (PARTITION BY " + chains + ") n FROM t";
+            final SqlCompilerImpl pooled;
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                pooled = (SqlCompilerImpl) ((SqlCompilerPool.C) compiler).getDelegate();
+            }
+            try (SqlCompilerImpl direct = new SqlCompilerImpl(engine)) {
+                final int expressionFloor = direct.getExpressionDepthLimitCapacity();
+                final int windowFloor = direct.getWindowDepthLimitCapacity();
+                for (SqlCompilerImpl compiler : new SqlCompilerImpl[]{direct, pooled}) {
+                    final boolean isPooled = compiler == pooled;
+                    assertKeepsCapacity(
+                            compiler,
+                            isPooled,
+                            filter,
+                            SqlCompilerImpl::getExpressionDepthLimitCapacity,
+                            expressionFloor
+                    );
+                    assertKeepsCapacity(
+                            compiler,
+                            isPooled,
+                            window,
+                            SqlCompilerImpl::getWindowDepthLimitCapacity,
+                            windowFloor
+                    );
+                }
+                compileAndClose(direct, filter);
+                compileAndClose(direct, window);
+                Assert.assertTrue(direct.getExpressionDepthLimitCapacity() > expressionFloor);
+                Assert.assertTrue(direct.getWindowDepthLimitCapacity() > windowFloor);
+                direct.releaseRetainedCapacity();
+                Assert.assertEquals(expressionFloor, direct.getExpressionDepthLimitCapacity());
+                Assert.assertEquals(windowFloor, direct.getWindowDepthLimitCapacity());
+            }
+        });
+    }
+
+    @Test
     public void testLongDeclaredValueAliasesReturnStore() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED, "true");
@@ -1322,6 +1371,26 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
         }
         sql.put(" SELECT count() FROM c").put(levels);
         return sql;
+    }
+
+    /**
+     * Joins {@code chainCount} chains of {@code terms} ORs with right-nested ANDs, so that every OR chain waits on the
+     * stack of the tree builder until the ANDs join them.
+     */
+    private static StringSink nestedChains(int chainCount, int terms) {
+        final StringSink sink = new StringSink();
+        for (int i = 0; i < chainCount; i++) {
+            sink.put(i > 0 ? " AND ((" : "(");
+            for (int j = 0; j < terms; j++) {
+                if (j > 0) {
+                    sink.put(" OR ");
+                }
+                sink.put("x = ").put(i * terms + j);
+            }
+            sink.put(')');
+        }
+        sink.repeat(")", chainCount - 1);
+        return sink;
     }
 
     private static int poolCapacity(SqlCompilerImpl compiler, String pool) {

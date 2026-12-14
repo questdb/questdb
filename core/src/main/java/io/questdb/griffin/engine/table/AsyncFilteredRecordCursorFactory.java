@@ -40,7 +40,6 @@ import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -159,24 +158,16 @@ public class AsyncFilteredRecordCursorFactory extends AbstractAsyncFilteredRecor
             IntList columnTypes,
             boolean enablePreTouch
     ) {
-        final Function filter = filterResources.takeFilter();
-        final ObjList<Function> perWorkerFilters = filterResources.takePerWorkerFilters();
-        try {
-            return new AsyncFilterAtom(
-                    configuration,
-                    null,
-                    null,
-                    null,
-                    filter,
-                    filterResources.getFilterUsedColumnIndexes(),
-                    perWorkerFilters,
-                    columnTypes,
-                    enablePreTouch
-            );
-        } catch (Throwable th) {
-            Misc.freeObjList(perWorkerFilters, th);
-            Misc.free(filter, th);
-            throw th;
-        }
+        return new AsyncFilterAtom(
+                configuration,
+                null,
+                null,
+                null,
+                filterResources.takeFilter(),
+                filterResources.getFilterUsedColumnIndexes(),
+                filterResources.takePerWorkerFilters(),
+                columnTypes,
+                enablePreTouch
+        );
     }
 }

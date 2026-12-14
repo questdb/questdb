@@ -69,8 +69,8 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
     private MemoryTracker memoryTracker;
 
     /**
-     * Takes the filter resources, which {@link #close()} frees; frees none of them when it throws. A thread-safe filter
-     * has no clones and hands out no worker slots.
+     * Takes the filter resources, which {@link #close()} frees, also when it throws. A thread-safe filter has no
+     * clones and hands out no worker slots.
      */
     public AsyncFilterAtom(
             @NotNull CairoConfiguration configuration,
@@ -92,10 +92,17 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
                 perWorkerFilters,
                 perWorkerFilters != null ? perWorkerFilters.size() : 0
         );
-        perWorkerLocks = perWorkerFilters != null ? new PerWorkerLocks(configuration, perWorkerFilters.size()) : null;
-        this.columnTypes = columnTypes;
-        this.preTouchEnabled = preTouchEnabled;
-        this.preTouchThreshold = configuration.getSqlParallelFilterPreTouchThreshold();
+        try {
+            perWorkerLocks = perWorkerFilters != null
+                    ? new PerWorkerLocks(configuration, perWorkerFilters.size())
+                    : null;
+            this.columnTypes = columnTypes;
+            this.preTouchEnabled = preTouchEnabled;
+            this.preTouchThreshold = configuration.getSqlParallelFilterPreTouchThreshold();
+        } catch (Throwable th) {
+            close(th);
+            throw th;
+        }
     }
 
     @Override

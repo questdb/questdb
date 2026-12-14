@@ -127,6 +127,20 @@ public class WeekTimestampSamplerTest {
         );
     }
 
+    @Test
+    public void testZoneOffset() throws NumericException {
+        assertZoneOffset(
+                new WeekTimestampMicrosSampler(1),
+                new WeekTimestampMicrosSampler(2),
+                MicrosTimestampDriver.INSTANCE
+        );
+        assertZoneOffset(
+                new WeekTimestampNanosSampler(1),
+                new WeekTimestampNanosSampler(2),
+                NanosTimestampDriver.INSTANCE
+        );
+    }
+
     private static void assertEpochStart(TimestampSampler sampler, TimestampDriver driver) {
         final long day = driver.fromDays(1);
         sampler.setStart(0);
@@ -139,6 +153,49 @@ public class WeekTimestampSamplerTest {
         Assert.assertEquals(4 * day, sampler.round(7 * day));
         sampler.setStart(day);
         Assert.assertEquals(day, sampler.round(7 * day));
+    }
+
+    private static void assertRound(
+            TimestampSampler sampler,
+            TimestampDriver driver,
+            String timestamp,
+            String expected
+    ) throws NumericException {
+        final long rounded = sampler.round(driver.parseFloorLiteral(timestamp));
+        Assert.assertEquals(timestamp, driver.parseFloorLiteral(expected), rounded);
+    }
+
+    // A zone a constant offset ahead of UTC starts weeks on the local Monday, or, with an offset, on the local
+    // Thursday at the offset; both grids are in UTC.
+    private static void assertZoneOffset(
+            TimestampSampler weeks,
+            TimestampSampler twoWeeks,
+            TimestampDriver driver
+    ) throws NumericException {
+        final long hour = driver.fromHours(1);
+        weeks.setOffset(0, 2 * hour);
+        assertRound(weeks, driver, "2024-01-07T21:59:59.999999Z", "2023-12-31T22:00:00.000000Z");
+        assertRound(weeks, driver, "2024-01-07T22:00:00.000000Z", "2024-01-07T22:00:00.000000Z");
+        Assert.assertEquals(
+                driver.parseFloorLiteral("2024-01-14T22:00:00.000000Z"),
+                weeks.nextTimestamp(driver.parseFloorLiteral("2024-01-07T22:00:00.000000Z"))
+        );
+        weeks.setOffset(0, -5 * hour);
+        assertRound(weeks, driver, "2024-01-08T04:59:59.999999Z", "2024-01-01T05:00:00.000000Z");
+        assertRound(weeks, driver, "2024-01-08T05:00:00.000000Z", "2024-01-08T05:00:00.000000Z");
+        weeks.setOffset(2 * hour, 2 * hour);
+        assertRound(weeks, driver, "2024-01-17T23:59:59.999999Z", "2024-01-11T00:00:00.000000Z");
+        assertRound(weeks, driver, "2024-01-18T00:00:00.000000Z", "2024-01-18T00:00:00.000000Z");
+        weeks.setOffset(hour, 2 * hour);
+        assertRound(weeks, driver, "2024-01-17T22:59:59.999999Z", "2024-01-10T23:00:00.000000Z");
+        assertRound(weeks, driver, "2024-01-17T23:00:00.000000Z", "2024-01-17T23:00:00.000000Z");
+        // the offset alone restores the calendar's UTC Monday
+        weeks.setOffset(0);
+        assertRound(weeks, driver, "2024-01-07T22:00:00.000000Z", "2024-01-01T00:00:00.000000Z");
+        // two-week buckets count from the Monday 1969-12-29, so one starts on 2024-01-01
+        twoWeeks.setOffset(0, -5 * hour);
+        assertRound(twoWeeks, driver, "2024-01-15T04:59:59.999999Z", "2024-01-01T05:00:00.000000Z");
+        assertRound(twoWeeks, driver, "2024-01-15T05:00:00.000000Z", "2024-01-15T05:00:00.000000Z");
     }
 
     private void testRound(int stepWeeks, String timestamp, String expectedRounded) throws NumericException {

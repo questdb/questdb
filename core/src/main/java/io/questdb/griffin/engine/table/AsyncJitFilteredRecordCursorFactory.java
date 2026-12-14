@@ -213,41 +213,26 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                 configuration.getSqlJitBindVarsMemoryMaxPages(),
                 MemoryTag.NATIVE_JIT
         );
-        final CompiledFilter compiledFilter = filterResources.takeCompiledFilter();
-        final CompiledCountOnlyFilter compiledCountOnlyFilter = filterResources.takeCompiledCountOnlyFilter();
-        final Function filter = filterResources.takeFilter();
-        final ObjList<Function> bindVarFunctions = filterResources.takeBindVarFunctions();
-        final ObjList<Function> perWorkerFilters = filterResources.takePerWorkerFilters();
-        try {
-            return new AsyncJitFilterAtom(
-                    configuration,
-                    filter,
-                    filterResources.getFilterUsedColumnIndexes(),
-                    perWorkerFilters,
-                    compiledFilter,
-                    compiledCountOnlyFilter,
-                    bindVarMemory,
-                    bindVarFunctions,
-                    columnTypes,
-                    enablePreTouch
-            );
-        } catch (Throwable th) {
-            Misc.freeObjList(perWorkerFilters, th);
-            Misc.free(bindVarMemory, th);
-            Misc.free(compiledCountOnlyFilter, th);
-            Misc.free(compiledFilter, th);
-            Misc.free(filter, th);
-            Misc.freeObjList(bindVarFunctions, th);
-            throw th;
-        }
+        return new AsyncJitFilterAtom(
+                configuration,
+                filterResources.takeFilter(),
+                filterResources.getFilterUsedColumnIndexes(),
+                filterResources.takePerWorkerFilters(),
+                filterResources.takeCompiledFilter(),
+                filterResources.takeCompiledCountOnlyFilter(),
+                bindVarMemory,
+                filterResources.takeBindVarFunctions(),
+                columnTypes,
+                enablePreTouch
+        );
     }
 
     public static class AsyncJitFilterAtom extends AsyncFilterAtom {
         final CompiledCountOnlyFilter compiledCountOnlyFilter;
 
         /**
-         * Takes the filter resources, the count-only filter included, which {@link #close()} frees; frees none of
-         * them when it throws.
+         * Takes the filter resources, the count-only filter included, which {@link #close()} frees, also when it
+         * throws.
          */
         public AsyncJitFilterAtom(
                 CairoConfiguration configuration,
@@ -261,6 +246,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                 IntList columnTypes,
                 boolean enablePreTouch
         ) {
+            this.compiledCountOnlyFilter = compiledCountOnlyFilter;
             super(
                     configuration,
                     compiledFilter,
@@ -272,7 +258,6 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                     columnTypes,
                     enablePreTouch
             );
-            this.compiledCountOnlyFilter = compiledCountOnlyFilter;
         }
 
         @Override

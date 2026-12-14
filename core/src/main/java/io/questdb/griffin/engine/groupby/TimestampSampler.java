@@ -93,5 +93,15 @@ public interface TimestampSampler extends Sinkable {
 
     void setOffset(long timestamp);
 
+    /**
+     * Aligns the grid as {@link #setOffset(long)} aligns it, in the local time of a time zone that runs the constant
+     * {@code zoneOffset} ahead of UTC, so that {@link #round(long)} and {@link #nextTimestamp(long)} take and return
+     * UTC timestamps. The default subtracts the zone offset from the offset, which suits a grid that moves with its
+     * offset; the week samplers override it, as a zero offset keeps them on the calendar's Monday.
+     */
+    default void setOffset(long offset, long zoneOffset) {
+        setOffset(offset - zoneOffset);
+    }
+
     void setStart(long timestamp);
 }

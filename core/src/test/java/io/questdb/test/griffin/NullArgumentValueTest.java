@@ -38,10 +38,20 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.ArgSwappingFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatingFunctionFactory;
+import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.engine.functions.eq.ContainsEqIPv4StrFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.ContainsEqIPv4VarcharFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.ContainsIPv4StrFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.ContainsIPv4VarcharFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.NegContainsEqIPv4StrFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.NegContainsEqIPv4VarcharFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.NegContainsIPv4StrFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.NegContainsIPv4VarcharFunctionFactory;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.model.IntervalSearch;
+import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
@@ -72,9 +82,11 @@ import java.util.TreeSet;
  */
 public class NullArgumentValueTest extends AbstractCairoTest {
     // the text of a constant that is not NULL, which a parameter of another type may convert: a number, an IPv4
-    // address, a geohash of 20 bits, the empty text, a UUID, and the text of the NULL UUID
+    // address, the NULL IPv4 address, a subnet whose network bits are zero, a geohash of 20 bits, the empty text, a
+    // UUID, and the text of the NULL UUID
     private static final String[] TEXTS = {
-            "3", "1.2.3.4", "sp05", "", "11111111-1111-1111-1111-111111111111", "80000000-0000-0000-8000-000000000000"
+            "3", "1.2.3.4", "0.0.0.0", "0.0.0.0/8", "sp05", "", "11111111-1111-1111-1111-111111111111",
+            "80000000-0000-0000-8000-000000000000"
     };
     // a sample argument is a value that is not NULL, the NULL of the parameter type, or the NULL literal for a type
     // without a NULL
@@ -92,13 +104,22 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             return EmptySymbolMapReader.INSTANCE;
         }
     };
-    // the text a constant of a call over a NULL-extended row holds: a number, a time, an IPv4 address, a geohash,
-    // a pattern, the empty text, a UUID, and the text of the NULL UUID
+    // the text a constant of a call over a NULL-extended row holds: a number, a time, an IPv4 address, the NULL IPv4
+    // address, a subnet whose network bits are zero, a geohash, a pattern, the empty text, a UUID, and the text of
+    // the NULL UUID
     private static final String[] ROW_TEXTS = {
-            "3", "2024-01-01T00:00:00.000000Z", "1.2.3.4", "sp05", "%a", "", "11111111-1111-1111-1111-111111111111",
-            "80000000-0000-0000-8000-000000000000"
+            "3", "2024-01-01T00:00:00.000000Z", "1.2.3.4", "0.0.0.0", "0.0.0.0/8", "sp05", "%a", "",
+            "11111111-1111-1111-1111-111111111111", "80000000-0000-0000-8000-000000000000"
     };
     private static final String[] STATE_NAMES = {"val", "null", "nullLiteral"};
+    // the subnet argument of an IPv4 containment: a constant, a column that holds the text, or a bind variable set to
+    // it, see checkContainment()
+    private static final int BIND_VARIABLE_SUBNET = 2;
+    private static final int COLUMN_SUBNET = 1;
+    private static final int CONSTANT_SUBNET = 0;
+    private static final String[] SUBNET_KINDS = {"constant", "column", "bind variable"};
+    // a value checkContainment() does not compare with what the function returns
+    private static final int UNPINNED = -1;
     // the names of the comparisons and predicates whose every overload declares the value of a call over NULL
     // arguments, see FunctionFactory.getNullArgumentValue(), unless the test lists it as one that declares none
     private static final TreeSet<String> DECLARING_FAMILIES = new TreeSet<>(List.of(
@@ -223,6 +244,84 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                             + "in(Av), in(KC), in(KØ[]), in(SØ[]), in(ØØ[]), ~(I), ~(L), ~(X)]",
                     familyOverloads.toString()
             );
+        });
+    }
+
+    @Test
+    public void testIPv4SubnetContainmentDeclaresTheValueItReturns() throws Exception {
+        assertMemoryLeak(() -> {
+            // the text of a subnet, and the value of a strict and of a non-strict containment of the NULL address in
+            // it: the NULL address reads as 0.0.0.0, which a subnet whose network bits are zero holds, strictly
+            // unless the subnet is a single host; text that spells no subnet fails the call
+            final Object[][] subnets = {
+                    {"0.0.0.0/0", NullValue.TRUE, NullValue.TRUE},
+                    {"255.255.255.255/0", NullValue.TRUE, NullValue.TRUE},
+                    {"0.0.0.0/1", NullValue.TRUE, NullValue.TRUE},
+                    {"0.0.0.0/8", NullValue.TRUE, NullValue.TRUE},
+                    {"0.0.0.255/24", NullValue.TRUE, NullValue.TRUE},
+                    {"0.0.0.1/31", NullValue.TRUE, NullValue.TRUE},
+                    {"0.0.0.0/32", NullValue.FALSE, NullValue.TRUE},
+                    {"0.0.0.0", NullValue.FALSE, NullValue.TRUE},
+                    {"null", NullValue.FALSE, NullValue.TRUE},
+                    {"0.0.0.2/31", NullValue.FALSE, NullValue.FALSE},
+                    {"0.0.0.1/32", NullValue.FALSE, NullValue.FALSE},
+                    {"128.0.0.0/1", NullValue.FALSE, NullValue.FALSE},
+                    {"10.0.0.0/8", NullValue.FALSE, NullValue.FALSE},
+                    {"255.255.255.255", NullValue.FALSE, NullValue.FALSE},
+                    {null, NullValue.FALSE, NullValue.FALSE},
+                    {"0.0.0.0/33", NullValue.UNKNOWN, NullValue.UNKNOWN}
+            };
+            final ObjList<FunctionFactory> factories = new ObjList<>();
+            factories.add(new ContainsIPv4StrFunctionFactory());
+            factories.add(new ContainsIPv4VarcharFunctionFactory());
+            factories.add(new NegContainsIPv4StrFunctionFactory());
+            factories.add(new NegContainsIPv4VarcharFunctionFactory());
+            factories.add(new ContainsEqIPv4StrFunctionFactory());
+            factories.add(new ContainsEqIPv4VarcharFunctionFactory());
+            factories.add(new NegContainsEqIPv4StrFunctionFactory());
+            factories.add(new NegContainsEqIPv4VarcharFunctionFactory());
+            final StringBuilder failures = new StringBuilder();
+            for (int i = 0, n = factories.size(); i < n; i++) {
+                final FunctionFactory factory = factories.getQuick(i);
+                final boolean isStrict = factory.getSignature().indexOf('=') < 0;
+                final int textType = subnetTextType(factory);
+                for (Object[] subnet : subnets) {
+                    final String text = (String) subnet[0];
+                    final ConstantExpression constant = text == null
+                            ? new ConstantExpression().ofNullOfType(textType, 0)
+                            : textType == ColumnType.STRING
+                            ? new ConstantExpression().ofString(text, 0)
+                            : new ConstantExpression().ofVarchar(new Utf8String(text), 0);
+                    final int nullAddressValue = (int) subnet[isStrict ? 1 : 2];
+                    for (int kind = 0; kind < SUBNET_KINDS.length; kind++) {
+                        for (boolean isNullAddress : new boolean[]{true, false}) {
+                            final int declared;
+                            if (text == null && kind != BIND_VARIABLE_SUBNET) {
+                                declared = NullValue.FALSE;
+                            } else if (isNullAddress && kind == CONSTANT_SUBNET) {
+                                declared = nullAddressValue;
+                            } else {
+                                declared = NullValue.UNKNOWN;
+                            }
+                            // the function over a column reads text that spells no subnet as no match
+                            final int returned;
+                            if (!isNullAddress) {
+                                returned = UNPINNED;
+                            } else if (kind == COLUMN_SUBNET && nullAddressValue == NullValue.UNKNOWN) {
+                                returned = NullValue.FALSE;
+                            } else {
+                                returned = nullAddressValue;
+                            }
+                            checkContainment(factory, isNullAddress, constant, kind, declared, returned, failures);
+                        }
+                    }
+                }
+                checkContainment(factory, true, new ConstantExpression().ofChar((char) 0, 0), CONSTANT_SUBNET,
+                        NullValue.FALSE, NullValue.FALSE, failures);
+                checkContainment(factory, true, new ConstantExpression().ofChar('0', 0), CONSTANT_SUBNET,
+                        NullValue.UNKNOWN, NullValue.UNKNOWN, failures);
+            }
+            Assert.assertEquals("", failures.toString());
         });
     }
 
@@ -397,6 +496,94 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                     kept.toString()
             );
         });
+    }
+
+    /**
+     * Checks the value an IPv4 containment over an address and the text of a subnet declares against
+     * {@code declared}, and the value the function it builds returns against {@code returned}, unless that is
+     * {@link #UNPINNED}, with {@link NullValue#UNKNOWN} for a call that the text fails; a declared boolean must be the
+     * value the function returns. The address is a column on the row that holds NULL in it, or the constant 10.0.0.1,
+     * and the subnet the {@code kind} of argument {@link #SUBNET_KINDS} names, with the text of the constant.
+     */
+    private static void checkContainment(
+            FunctionFactory factory,
+            boolean isNullAddress,
+            ConstantExpression text,
+            int kind,
+            int declared,
+            int returned,
+            StringBuilder failures
+    ) throws SqlException {
+        final int textType = subnetTextType(factory);
+        final ConstantExpression address = new ConstantExpression().ofIPv4(0x0a00_0001, 0);
+        final BoundExpression textArg;
+        final int textValue;
+        final Function textFunction;
+        switch (kind) {
+            case CONSTANT_SUBNET -> {
+                textArg = text;
+                textValue = NullValue.ofArgument(text, NullValue.of(text), textType);
+                textFunction = FunctionInstantiator.constantFunction(text);
+            }
+            case COLUMN_SUBNET -> {
+                textArg = new ColumnExpression().of(1, textType, 0);
+                textValue = text.isNull() ? NullValue.NULL : NullValue.NOT_NULL;
+                textFunction = FunctionInstantiator.createColumnFunction(0, 1, textType, true);
+            }
+            default -> {
+                bindVariableService.clear();
+                if (textType == ColumnType.STRING) {
+                    bindVariableService.setStr(0, text.getStr());
+                } else {
+                    bindVariableService.setVarchar(0, text.getVarcharValue());
+                }
+                textArg = new BindVariableExpression().of("$1", textType, BoundExpression.RUNTIME_CONSTANT, 0);
+                textValue = NullValue.UNKNOWN;
+                textFunction = new IndexedParameterLinkFunction(0, textType, 0);
+            }
+        }
+        final BoundExpression addressArg = isNullAddress ? new ColumnExpression().of(0, ColumnType.IPv4, 0) : address;
+        final int addressValue = isNullAddress ? NullValue.NULL : NullValue.of(address);
+        final Function addressFunction = isNullAddress
+                ? FunctionInstantiator.createColumnFunction(0, 0, ColumnType.IPv4, true)
+                : FunctionInstantiator.constantFunction(address);
+        final boolean isTextFirst = factory.getSignature().startsWith(">>");
+        final ObjList<BoundExpression> args = new ObjList<>();
+        args.add(isTextFirst ? textArg : addressArg);
+        args.add(isTextFirst ? addressArg : textArg);
+        final IntList values = new IntList();
+        values.add(isTextFirst ? textValue : addressValue);
+        values.add(isTextFirst ? addressValue : textValue);
+        final int actualDeclared = factory.getNullArgumentValue(args, values);
+        final ObjList<Function> functions = new ObjList<>();
+        functions.add(isTextFirst ? textFunction : addressFunction);
+        functions.add(isTextFirst ? addressFunction : textFunction);
+        final IntList positions = new IntList();
+        positions.add(0);
+        positions.add(0);
+        final ObjList<Function> row = new ObjList<>();
+        row.add(Constants.getNullConstant(ColumnType.IPv4));
+        row.add(FunctionInstantiator.constantFunction(text));
+        int actual;
+        Function function = null;
+        try (VirtualRecord record = new VirtualRecord(row)) {
+            function = factory.newInstance(0, functions, positions, configuration, sqlExecutionContext);
+            function.init(EMPTY_SYMBOL_TABLES, sqlExecutionContext);
+            actual = function.getBool(record) ? NullValue.TRUE : NullValue.FALSE;
+        } catch (SqlException e) {
+            actual = NullValue.UNKNOWN;
+        } finally {
+            Misc.free(function);
+            Misc.freeObjList(functions);
+        }
+        final boolean isUnsound = actualDeclared == NullValue.FALSE && actual == NullValue.TRUE
+                || actualDeclared == NullValue.TRUE && actual == NullValue.FALSE;
+        if (actualDeclared != declared || (returned != UNPINNED && actual != returned) || isUnsound) {
+            failures.append(factory.getSignature()).append(' ').append(SUBNET_KINDS[kind]).append(' ')
+                    .append(text.isNull() ? "NULL" : "'" + text.getStr() + "'").append(" over ")
+                    .append(isNullAddress ? "NULL" : "10.0.0.1").append(": declares ").append(actualDeclared)
+                    .append(", returns ").append(actual).append('\n');
+        }
     }
 
     /**
@@ -604,6 +791,13 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             }
         }
         return shapes;
+    }
+
+    /**
+     * The type of the text of the subnet an IPv4 containment of the factory takes.
+     */
+    private static int subnetTextType(FunctionFactory factory) {
+        return factory.getSignature().indexOf('Ø') < 0 ? ColumnType.STRING : ColumnType.VARCHAR;
     }
 
     /**

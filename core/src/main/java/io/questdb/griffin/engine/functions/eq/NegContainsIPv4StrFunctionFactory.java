@@ -27,9 +27,9 @@ package io.questdb.griffin.engine.functions.eq;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.BindCallContext;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.NullRejectingFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -37,7 +37,7 @@ import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
 // second arg is contained within first arg
-public class NegContainsIPv4StrFunctionFactory implements NullRejectingFunctionFactory {
+public class NegContainsIPv4StrFunctionFactory implements FunctionFactory {
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -47,6 +47,11 @@ public class NegContainsIPv4StrFunctionFactory implements NullRejectingFunctionF
             BindCallContext bindContext
     ) throws SqlException {
         return ContainsEqIPv4Utils.bindContainsIPv4(position, args.getQuick(0), argPositions.getQuick(0), bindContext);
+    }
+
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return ContainsEqIPv4Utils.getNullArgumentValue(args, argValues, 1, true);
     }
 
     @Override

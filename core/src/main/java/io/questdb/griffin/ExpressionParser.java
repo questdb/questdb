@@ -43,6 +43,7 @@ import io.questdb.std.ObjectPool;
 import io.questdb.std.datetime.microtime.Micros;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.OperatorExpression.Operator.In;
 import static io.questdb.griffin.OperatorExpression.UNARY;
@@ -1193,6 +1194,7 @@ public class ExpressionParser {
         opStack.clear();
         paramCountStack.clear();
         scopeStack.clear();
+        windowExprTreeBuilder.clear();
     }
 
     void parseExpr(
@@ -2695,6 +2697,11 @@ public class ExpressionParser {
         }
     }
 
+    @TestOnly
+    int getWindowDepthLimitCapacity() {
+        return windowExprTreeBuilder.depthLimit.getCapacity();
+    }
+
     void setMaxExpressionDepth(int maxExpressionDepth) {
         windowExprTreeBuilder.depthLimit.setMaxDepth(maxExpressionDepth);
     }
@@ -2733,8 +2740,6 @@ public class ExpressionParser {
      */
     private static class WindowExprTreeBuilder implements ExpressionParserListener {
         private final ExpressionTreeBuilder.DepthLimit depthLimit;
-        // the nesting depth of each node on the stack, see ExpressionTreeBuilder.DepthLimit
-        private final IntStack depthStack = new IntStack();
         private final ObjStack<ExpressionNode> stack = new ObjStack<>();
         private boolean subQueryAllowed;
 
@@ -2743,6 +2748,7 @@ public class ExpressionParser {
         }
 
         public ExpressionNode getResult() {
+            depthLimit.seal();
             return stack.peek();
         }
 
@@ -2769,27 +2775,36 @@ public class ExpressionParser {
                 case 0:
                     break;
                 case 1:
-                    operandDepth = depthStack.pop();
+                    operandDepth = depthLimit.popOperand();
                     node.rhs = stack.pop();
                     break;
                 case 2:
-                    operandDepth = Math.max(depthStack.pop(), depthStack.pop());
+                    operandDepth = Math.max(depthLimit.popOperand(), depthLimit.popOperand());
                     node.rhs = stack.pop();
                     node.lhs = stack.pop();
                     break;
                 default:
                     for (int i = 0; i < node.paramCount; i++) {
-                        operandDepth = Math.max(operandDepth, depthStack.pop());
+                        operandDepth = Math.max(operandDepth, depthLimit.popOperand());
                         node.args.add(stack.pop());
                     }
                     break;
             }
-            stack.push(depthLimit.push(node, operandDepth, depthStack));
+            stack.push(depthLimit.push(node, operandDepth));
         }
 
         public void reset() {
-            depthStack.clear();
+            depthLimit.reset();
             stack.clear();
+        }
+
+        /**
+         * Ends a statement: resets the builder and trims the lists of its depth limit, see
+         * {@link ExpressionTreeBuilder.DepthLimit#clear()}.
+         */
+        void clear() {
+            reset();
+            depthLimit.clear();
         }
     }
 
