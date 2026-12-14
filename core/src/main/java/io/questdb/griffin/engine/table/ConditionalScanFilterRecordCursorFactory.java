@@ -69,6 +69,10 @@ import java.io.Closeable;
  * {@link SqlExecutionContext}.
  */
 public final class ConditionalScanFilterRecordCursorFactory extends AbstractRecordCursorFactory {
+    public static final byte PROBE_FILTER = 1;
+    public static final byte PROBE_PASS = 0;
+    public static final byte PROBE_THREW = 2;
+    public static final byte PROBE_UNSET = -1;
     // The probe function is compiled with isSymbolTableStatic=false, so SYMBOL columns read
     // directly from NullRecord without consulting a TableReader symbol table.
     private static final SymbolTableSource NULL_SYMBOL_TABLE_SOURCE = new SymbolTableSource() {
@@ -83,7 +87,9 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
         }
     };
 
+    private final boolean isProbeNonThrowing;
     private final boolean ownsUnfiltered;
+    private byte cachedProbeState = PROBE_UNSET;
     private RecordCursorFactory filtered;
     private Record nullRecord;
     private Function probeFilter;
@@ -103,12 +109,24 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
             @NotNull Function probeFilter,
             @NotNull Record nullRecord
     ) {
+        this(filtered, unfiltered, ownsUnfiltered, probeFilter, nullRecord, false);
+    }
+
+    public ConditionalScanFilterRecordCursorFactory(
+            @NotNull RecordCursorFactory filtered,
+            @NotNull RecordCursorFactory unfiltered,
+            boolean ownsUnfiltered,
+            @NotNull Function probeFilter,
+            @NotNull Record nullRecord,
+            boolean isProbeNonThrowing
+    ) {
         super(unfiltered.getMetadata());
         this.filtered = filtered;
         this.unfiltered = unfiltered;
         this.ownsUnfiltered = ownsUnfiltered;
         this.probeFilter = probeFilter;
         this.nullRecord = nullRecord;
+        this.isProbeNonThrowing = isProbeNonThrowing;
     }
 
     /**
@@ -122,6 +140,16 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
             @NotNull Function probeFilter,
             @NotNull Record nullRecord
     ) {
+        this(base, serialFilter, probeFilter, nullRecord, false);
+    }
+
+    public ConditionalScanFilterRecordCursorFactory(
+            @NotNull RecordCursorFactory base,
+            @NotNull Function serialFilter,
+            @NotNull Function probeFilter,
+            @NotNull Record nullRecord,
+            boolean isProbeNonThrowing
+    ) {
         super(base.getMetadata());
         this.unfiltered = base;
         this.ownsUnfiltered = true;
@@ -129,6 +157,40 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
         this.serialCursor = new FilteredRecordCursor(serialFilter);
         this.probeFilter = probeFilter;
         this.nullRecord = nullRecord;
+        this.isProbeNonThrowing = isProbeNonThrowing;
+    }
+
+    public static byte evaluateProbe(
+            @NotNull Function probeFilter,
+            @NotNull Record nullRecord,
+            SqlExecutionContext executionContext
+    ) {
+        try {
+            probeFilter.init(NULL_SYMBOL_TABLE_SOURCE, executionContext);
+            return probeFilter.getBool(nullRecord) ? PROBE_PASS : PROBE_FILTER;
+        } catch (CairoException e) {
+            if (e.isInterruption() || e.isOutOfMemory()) {
+                throw e;
+            }
+            return PROBE_THREW;
+        } catch (ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
+            return PROBE_THREW;
+        } finally {
+            probeFilter.cursorClosed();
+        }
+    }
+
+    public void clearCachedProbeState() {
+        cachedProbeState = PROBE_UNSET;
+    }
+
+    public byte evaluateAndCacheProbe(SqlExecutionContext executionContext) {
+        if (cachedProbeState != PROBE_UNSET) {
+            return cachedProbeState;
+        }
+        final byte state = evaluateProbe(probeFilter, nullRecord, executionContext);
+        cachedProbeState = state;
+        return state;
     }
 
     @Override
@@ -216,6 +278,10 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
                 || (filtered != null ? filtered.isNonDeterministic() : serialFilter.isNonDeterministic());
     }
 
+    public boolean isProbeNonThrowing() {
+        return isProbeNonThrowing;
+    }
+
     @Override
     public boolean isRewindRecomputing() {
         return unfiltered.isRewindRecomputing() || (filtered != null && filtered.isRewindRecomputing());
@@ -243,19 +309,10 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
     }
 
     public boolean shouldFilter(SqlExecutionContext executionContext) throws SqlException {
-        try {
-            probeFilter.init(NULL_SYMBOL_TABLE_SOURCE, executionContext);
-            return !probeFilter.getBool(nullRecord);
-        } catch (CairoException e) {
-            if (e.isInterruption() || e.isOutOfMemory()) {
-                throw e;
-            }
-            return false;
-        } catch (ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
-            return false;
-        } finally {
-            probeFilter.cursorClosed();
+        if (cachedProbeState != PROBE_UNSET) {
+            return cachedProbeState == PROBE_FILTER;
         }
+        return evaluateProbe(probeFilter, nullRecord, executionContext) == PROBE_FILTER;
     }
 
     @Override
@@ -300,6 +357,7 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
 
     @Override
     protected void _close() {
+        this.cachedProbeState = PROBE_UNSET;
         this.serialCursor = null;
         final RecordCursorFactory filtered = this.filtered;
         this.filtered = null;

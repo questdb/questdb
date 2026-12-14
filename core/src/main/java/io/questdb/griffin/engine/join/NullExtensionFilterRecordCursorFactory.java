@@ -50,29 +50,55 @@ import org.jetbrains.annotations.TestOnly;
  * join finds fewer matches and NULL-extends the master side on additional right-side rows, which a
  * later join referencing an earlier table would otherwise match on {@code NULL = NULL}. Instead of
  * re-compiling and re-evaluating all upstream WHERE predicates after every intermediate join, this
- * factory evaluates the upstream runtime guard(s) once per cursor open (OR semantics across
- * multiple upstream tables, or unconditionally when {@code guards == null}) and skips rows where
+ * factory delegates runtime guard evaluation to a level-shared {@link NullExtensionProbeState}
+ * (evaluating each upstream guard at most once per execution, aborting if any potentially-throwing
+ * upstream predicate throws a non-fatal exception, and using OR semantics across surviving guards;
+ * or filtering unconditionally when {@code probeState == null}) and skips rows where
  * {@link OuterJoinRecordSource#getOuterJoinRecord()} reports {@code !hasMaster()} in O(1).
  * <p>
- * The upstream {@link ConditionalScanFilterRecordCursorFactory} instances in {@code guards} are
- * owned by {@code base} and are never closed by this factory.
+ * The upstream {@link ConditionalScanFilterRecordCursorFactory} instances inside {@code probeState}
+ * are owned by {@code base} and are never closed by this factory. Pruned throwing probes in
+ * {@code [ownedPrunedFrom, ownedPrunedTo)} are owned and closed exclusively by this factory.
  */
 public final class NullExtensionFilterRecordCursorFactory extends AbstractRecordCursorFactory {
     private final NullExtensionFilterRecordCursor cursor = new NullExtensionFilterRecordCursor();
-    private final @Nullable ObjList<ConditionalScanFilterRecordCursorFactory> guards;
+    private final int guardCount;
+    private final boolean isUnconditional;
     private final OuterJoinRecordSource outerJoinSource;
+    private final int ownedPrunedFrom;
+    private final int ownedPrunedTo;
+    private final @Nullable NullExtensionProbeState probeState;
+    private final int prunedCount;
     private RecordCursorFactory base;
 
     public NullExtensionFilterRecordCursorFactory(
             @NotNull RecordCursorFactory base,
+            @NotNull OuterJoinRecordSource outerJoinSource
+    ) {
+        this(base, outerJoinSource, null, 0, 0, true, 0, 0);
+    }
+
+    public NullExtensionFilterRecordCursorFactory(
+            @NotNull RecordCursorFactory base,
             @NotNull OuterJoinRecordSource outerJoinSource,
-            @Nullable ObjList<ConditionalScanFilterRecordCursorFactory> guards
+            @Nullable NullExtensionProbeState probeState,
+            int guardCount,
+            int prunedCount,
+            boolean isUnconditional,
+            int ownedPrunedFrom,
+            int ownedPrunedTo
     ) {
         super(base.getMetadata());
-        assert guards == null || guards.size() > 0;
+        assert probeState != null ? (isUnconditional || guardCount > 0) : (isUnconditional && guardCount == 0 && prunedCount == 0 && ownedPrunedFrom == ownedPrunedTo);
+        assert ownedPrunedFrom >= 0 && ownedPrunedTo >= ownedPrunedFrom;
         this.base = base;
         this.outerJoinSource = outerJoinSource;
-        this.guards = guards;
+        this.probeState = probeState;
+        this.guardCount = guardCount;
+        this.prunedCount = prunedCount;
+        this.isUnconditional = isUnconditional;
+        this.ownedPrunedFrom = ownedPrunedFrom;
+        this.ownedPrunedTo = ownedPrunedTo;
     }
 
     @Override
@@ -82,18 +108,35 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        final boolean isFiltering = shouldFilter(executionContext);
-        final RecordCursor baseCursor = base.getCursor(executionContext);
-        if (!isFiltering) {
-            return baseCursor;
+        if (probeState == null) {
+            final RecordCursor baseCursor = base.getCursor(executionContext);
+            final Record outerRecord = outerJoinSource.getOuterJoinRecord();
+            if (outerRecord == null) {
+                return baseCursor;
+            }
+            assert outerRecord instanceof RightOuterJoinRecord || outerRecord instanceof FullOuterJoinRecord;
+            cursor.of(baseCursor, outerRecord);
+            return cursor;
         }
-        final Record outerRecord = outerJoinSource.getOuterJoinRecord();
-        if (outerRecord == null) {
-            return baseCursor;
+        final boolean isScopeOwner = probeState.beginEvaluation();
+        try {
+            final boolean isFiltering = probeState.shouldFilter(executionContext, guardCount, prunedCount, isUnconditional);
+            final RecordCursor baseCursor = base.getCursor(executionContext);
+            if (!isFiltering) {
+                return baseCursor;
+            }
+            final Record outerRecord = outerJoinSource.getOuterJoinRecord();
+            if (outerRecord == null) {
+                return baseCursor;
+            }
+            assert outerRecord instanceof RightOuterJoinRecord || outerRecord instanceof FullOuterJoinRecord;
+            cursor.of(baseCursor, outerRecord);
+            return cursor;
+        } finally {
+            if (isScopeOwner) {
+                probeState.endEvaluation();
+            }
         }
-        assert outerRecord instanceof RightOuterJoinRecord || outerRecord instanceof FullOuterJoinRecord;
-        cursor.of(baseCursor, outerRecord);
-        return cursor;
     }
 
     @Override
@@ -108,14 +151,14 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
 
     @Override
     public void toPlan(PlanSink sink) {
-        if (guards != null) {
+        if (!isUnconditional && probeState != null) {
             sink.type("Conditional Null-Extension Filter");
             sink.meta("guard");
-            for (int i = 0, n = guards.size(); i < n; i++) {
+            for (int i = 0; i < guardCount; i++) {
                 if (i > 0) {
                     sink.val(" or ");
                 }
-                final ConditionalScanFilterRecordCursorFactory guard = guards.getQuick(i);
+                final ConditionalScanFilterRecordCursorFactory guard = probeState.getGuard(i);
                 sink.val(guard.getProbeFilter(), guard);
             }
         } else {
@@ -124,23 +167,14 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
         sink.child(base);
     }
 
-    private boolean shouldFilter(SqlExecutionContext executionContext) throws SqlException {
-        if (guards == null) {
-            return true;
-        }
-        for (int i = 0, n = guards.size(); i < n; i++) {
-            if (guards.getQuick(i).shouldFilter(executionContext)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     @Override
     protected void _close() {
         final RecordCursorFactory base = this.base;
         this.base = null;
         Throwable failure = Misc.freeBestEffort(null, cursor);
+        if (probeState != null && ownedPrunedTo > ownedPrunedFrom) {
+            failure = probeState.closePrunedProbes(failure, ownedPrunedFrom, ownedPrunedTo);
+        }
         failure = Misc.freeBestEffort(failure, base);
         CairoException.rethrowCleanupFailure(failure);
     }

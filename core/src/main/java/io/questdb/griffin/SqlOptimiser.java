@@ -615,9 +615,8 @@ public class SqlOptimiser implements Mutable {
     private ObjIntHashMap<QueryColumn> computedColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
     private ObjObjHashMap<QueryColumn, IQueryModel> computedUnionColumnTypeModels = new ObjObjHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY);
     private ObjIntHashMap<QueryColumn> computedUnionColumnTypes = new ObjIntHashMap<>(COMPUTED_COLUMN_TYPES_CAPACITY, 0.5, -1);
-    // Tables of the current level whose intermediate master-nulling joins have already been marked by
-    // markConditionalNullExtensionJoins().
-    private IntHashSet conditionalNullExtMarkedTables = new IntHashSet(SCAN_FILTER_COPY_SCRATCH_CAPACITY);
+    // Smallest execution position already processed by markConditionalNullExtensionJoins() in the current level.
+    private int conditionalNullExtMinMarkedExecPos = Integer.MAX_VALUE;
     // Tables of the current level whose single-table WHERE conjuncts depend on a bind variable or runtime
     // constant so null-rejection is decided once per execution; see addScanFilterCopyCandidate().
     private IntHashSet conditionalScanFilteredTables = new IntHashSet(SCAN_FILTER_COPY_SCRATCH_CAPACITY);
@@ -1012,6 +1011,7 @@ public class SqlOptimiser implements Mutable {
         keptWholeSetPool.clear();
         pivotInValueRecorder = null;
         pivotInValueSource = null;
+        conditionalNullExtMinMarkedExecPos = Integer.MAX_VALUE;
         nullExtensionMatchedAnchorPos = -1;
         nullExtensionMinRefByExecPos.clear();
         nullingAnchorByExecPos.clear();
@@ -5693,7 +5693,7 @@ public class SqlOptimiser implements Mutable {
             return;
         }
         hasScanFilterCopyScratch = false;
-        conditionalNullExtMarkedTables = clearOrResetIntHashSet(conditionalNullExtMarkedTables);
+        conditionalNullExtMinMarkedExecPos = Integer.MAX_VALUE;
         conditionalScanFilteredTables = clearOrResetIntHashSet(conditionalScanFilteredTables);
         nullExtensionCheckedJoins = clearOrResetIntHashSet(nullExtensionCheckedJoins);
         scanFilterCheapNullRejectors = clearOrResetIntHashSet(scanFilterCheapNullRejectors);
@@ -13041,21 +13041,27 @@ public class SqlOptimiser implements Mutable {
             int anchorIndex
     ) throws SqlException {
         assert isNullingExecOrderValid;
-        if (!conditionalNullExtMarkedTables.add(tableIndex)) {
+        final int tableExecPos = nullingExecPosByModel.getQuick(tableIndex);
+        if (tableExecPos >= conditionalNullExtMinMarkedExecPos) {
             return;
         }
+        final int anchorExecPos = nullingExecPosByModel.getQuick(anchorIndex);
+        final int limit = conditionalNullExtMinMarkedExecPos < anchorExecPos
+                ? conditionalNullExtMinMarkedExecPos + 1
+                : anchorExecPos;
         final ObjList<IQueryModel> joinModels = parent.getJoinModels();
         final IntList ordered = parent.getOrderedJoinModels();
-        for (int p = nullingExecPosByModel.getQuick(tableIndex) + 1, n = nullingExecPosByModel.getQuick(anchorIndex); p < n; p++) {
+        for (int p = tableExecPos + 1; p < limit; p++) {
             final int joinIndex = ordered.getQuick(p);
             final IQueryModel joinModel = joinModels.getQuick(joinIndex);
             if (isMasterNullingJoinType(joinModel.getJoinType())
                     && !joinModel.isConditionalNullExtensionMatched()
                     && nullExtensionCheckedJoins.excludes(joinIndex)
-                    && isNullExtensionMatched(parent, p, n)) {
+                    && isNullExtensionMatched(parent, p, anchorExecPos)) {
                 joinModel.setConditionalNullExtensionMatched(true);
             }
         }
+        conditionalNullExtMinMarkedExecPos = tableExecPos;
     }
 
     // Marks the models that a key or a deferred edge links to the model that runFromModelFirst placed.
@@ -15049,6 +15055,7 @@ public class SqlOptimiser implements Mutable {
      * the ordered join models are a full permutation; otherwise callers fall back conservatively.
      */
     private void precomputeNullingJoinAnchors(IQueryModel parent) {
+        conditionalNullExtMinMarkedExecPos = Integer.MAX_VALUE;
         nullExtensionMatchedAnchorPos = -1;
         final ObjList<IQueryModel> joinModels = parent.getJoinModels();
         final int n = joinModels.size();
