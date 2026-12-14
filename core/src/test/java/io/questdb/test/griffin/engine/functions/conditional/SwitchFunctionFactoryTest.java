@@ -27,15 +27,25 @@ package io.questdb.test.griffin.engine.functions.conditional;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.arr.DirectArray;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.vm.api.MemoryA;
+import io.questdb.griffin.engine.functions.columns.DecimalColumn;
+import io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory;
+import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.mp.WorkerPool;
+import io.questdb.std.Chars;
 import io.questdb.std.DoubleList;
+import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
 import java.math.BigDecimal;
@@ -1186,38 +1196,54 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testDecimalKeyParallel() throws Exception {
-        // Several page frames, so the parallel filter and GROUP BY split the scan into tasks. A
-        // DECIMAL128 or DECIMAL256 switch reads the operand into decimals of its own, so each
-        // worker needs its own copy.
+        // Four workers share the tasks of the parallel filter and GROUP BY, page frames of 100 rows
+        // apart. A DECIMAL128 or DECIMAL256 switch reads the operand into decimals of its own, so
+        // each worker compiles its own copy of it.
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
         assertMemoryLeak(() -> {
-            execute("""
-                    CREATE TABLE p AS (
-                        SELECT (x * 10_000_000)::timestamp ts,
-                            CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::DECIMAL(18,1) END d64,
-                            CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::DECIMAL(38,3) END d128,
-                            CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::DECIMAL(76,4) END d256
-                        FROM long_sequence(1_000)
-                    ) TIMESTAMP(ts) PARTITION BY HOUR""");
-            for (boolean isParallel : new boolean[]{true, false}) {
-                sqlExecutionContext.setParallelFilterEnabled(isParallel);
-                sqlExecutionContext.setParallelGroupByEnabled(isParallel);
-                for (String column : new String[]{"d64", "d128", "d256"}) {
-                    final String simple = "CASE #c WHEN 1 THEN 'one' WHEN 2.5m THEN 'never' WHEN 3.0m THEN 'three' WHEN NULL THEN 'null' ELSE 'other' END"
-                            .replace("#c", column);
-                    final String searched = """
-                            CASE WHEN NOT (#c != 1) THEN 'one' WHEN NOT (#c != 2.5m) THEN 'never' WHEN NOT (#c != 3.0m) THEN 'three'
-                            WHEN #c IS NULL THEN 'null' ELSE 'other' END""".replace("#c", column);
-                    assertSqlCursors(
-                            "SELECT ts, " + column + " FROM p WHERE " + searched + " IN ('one', 'null')",
-                            "SELECT ts, " + column + " FROM p WHERE " + simple + " IN ('one', 'null')"
-                    );
-                    assertSqlCursors(
-                            "SELECT k, count() c FROM (SELECT " + searched + " k FROM p) ORDER BY k",
-                            "SELECT k, count() c FROM (SELECT " + simple + " k FROM p) ORDER BY k"
-                    );
+            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.execute(pool, (engine, compiler, context) -> {
+                engine.execute("""
+                        CREATE TABLE p AS (
+                            SELECT (x * 1_000_000)::timestamp ts,
+                                CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::DECIMAL(18,1) END d64,
+                                CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::DECIMAL(38,3) END d128,
+                                CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::DECIMAL(76,4) END d256
+                            FROM long_sequence(20_000)
+                        ) TIMESTAMP(ts) PARTITION BY HOUR""", context);
+                final StringSink plan = new StringSink();
+                for (boolean isParallel : new boolean[]{true, false}) {
+                    context.setParallelFilterEnabled(isParallel);
+                    context.setParallelGroupByEnabled(isParallel);
+                    for (String column : new String[]{"d64", "d128", "d256"}) {
+                        final String simple = "CASE #c WHEN 1 THEN 'one' WHEN 2.5m THEN 'never' WHEN 3.0m THEN 'three' WHEN NULL THEN 'null' ELSE 'other' END"
+                                .replace("#c", column);
+                        final String searched = """
+                                CASE WHEN NOT (#c != 1) THEN 'one' WHEN NOT (#c != 2.5m) THEN 'never' WHEN NOT (#c != 3.0m) THEN 'three'
+                                WHEN #c IS NULL THEN 'null' ELSE 'other' END""".replace("#c", column);
+                        final String filter = "SELECT ts, " + column + " FROM p WHERE " + simple + " IN ('one', 'null')";
+                        final String groupBy = "SELECT " + simple + " k, count() c FROM p";
+                        TestUtils.printSql(compiler, context, "EXPLAIN " + filter, plan);
+                        Assert.assertEquals(plan.toString(), isParallel, Chars.contains(plan, "Async Filter workers: 4"));
+                        TestUtils.printSql(compiler, context, "EXPLAIN " + groupBy, plan);
+                        Assert.assertEquals(plan.toString(), isParallel, Chars.contains(plan, "Async Group By workers: 4"));
+                        TestUtils.assertSqlCursors(
+                                compiler,
+                                context,
+                                "SELECT ts, " + column + " FROM p WHERE " + searched + " IN ('one', 'null')",
+                                filter,
+                                LOG
+                        );
+                        TestUtils.assertSqlCursors(
+                                compiler,
+                                context,
+                                "SELECT k, c FROM (SELECT " + searched + " k, count() c FROM p) ORDER BY k",
+                                "SELECT k, c FROM (" + groupBy + ") ORDER BY k",
+                                LOG
+                        );
+                    }
                 }
-            }
+            }, configuration, LOG);
         });
     }
 
@@ -1248,6 +1274,30 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                                 """.replace("#f", row[2]));
             }
         });
+    }
+
+    @Test
+    public void testDecimalKeyThreadSafety() throws Exception {
+        // Up to DECIMAL64 switch() reads the operand as a long. A DECIMAL128 or DECIMAL256 switch
+        // reads it into a decimal of its own, which workers sharing the CASE would race on.
+        final int[][] precisionScaleAndIsThreadSafe = {{2, 1, 1}, {18, 1, 1}, {38, 3, 0}, {76, 4, 0}};
+        for (int[] row : precisionScaleAndIsThreadSafe) {
+            final Function operand = DecimalColumn.newInstance(0, ColumnType.getDecimalType(row[0], row[1]));
+            final ObjList<Function> args = new ObjList<>();
+            args.add(operand);
+            args.add(IntConstant.newInstance(1));
+            args.add(IntConstant.newInstance(10));
+            args.add(IntConstant.newInstance(20));
+            final IntList argPositions = new IntList();
+            argPositions.add(0);
+            argPositions.add(0);
+            argPositions.add(0);
+            argPositions.add(0);
+            try (Function caseFunction = new SwitchFunctionFactory().newInstance(0, args, argPositions, configuration, sqlExecutionContext)) {
+                Assert.assertTrue(operand.isThreadSafe());
+                Assert.assertEquals(ColumnType.nameOf(operand.getType()), row[2] == 1, caseFunction.isThreadSafe());
+            }
+        }
     }
 
     @Test
