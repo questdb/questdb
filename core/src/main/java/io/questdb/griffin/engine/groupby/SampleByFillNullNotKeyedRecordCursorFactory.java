@@ -124,12 +124,13 @@ public class SampleByFillNullNotKeyedRecordCursorFactory extends AbstractSampleB
         this.value = null;
         final SimpleMapValue valueB = this.valueB;
         this.valueB = null;
-        Throwable failure = closeSampleByOwnersBestEffort(null);
+        // the cursor releases the functions' cursor state on close, so it closes before them
+        Throwable failure = Misc.freeBestEffort(null, cursor);
+        failure = closeSampleByOwnersBestEffort(failure);
         failure = Misc.freeBestEffort(failure, value);
         if (valueB != value) {
             failure = Misc.freeBestEffort(failure, valueB);
         }
-        failure = Misc.freeBestEffort(failure, cursor);
         CairoException.rethrowCleanupFailure(failure);
     }
 

@@ -127,14 +127,14 @@ public final class LiveViewCheckpointLifecycle {
         final int foreignFormatVersion = foreignTimelineFormatVersion(configuration, checkpointsDir);
         if (foreignFormatVersion != LiveViewCheckpointSuperblock.NO_FOREIGN_FORMAT) {
             if (isUpgradableFormatVersion(foreignFormatVersion)) {
-                LOG.info().$("live view checkpoint timeline declares an older format version, leaving it for the upgrade rebuild [path=")
+                LiveViewEvent.TIMELINE_OLDER_FORMAT_LEFT_FOR_UPGRADE.info(LOG).$("live view checkpoint timeline declares an older format version, leaving it for the upgrade rebuild [path=")
                         .$(checkpointsDir)
                         .$(", version=").$(foreignFormatVersion)
                         .$(", supported=").$(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION)
                         .I$();
                 return ReconcileResult.formatUpgrade(foreignFormatVersion);
             }
-            LOG.error().$("live view checkpoint timeline declares an unsupported format version, blocking [path=")
+            LiveViewEvent.TIMELINE_UNSUPPORTED_FORMAT.error(LOG).$("live view checkpoint timeline declares an unsupported format version, blocking [path=")
                     .$(checkpointsDir)
                     .$(", version=").$(foreignFormatVersion)
                     .$(", supported=").$(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION)
@@ -207,7 +207,7 @@ public final class LiveViewCheckpointLifecycle {
                         // head; a throw here would cost the view both and let
                         // WalPurgeJob delete the base WAL the restore replays.
                         isPurgeFailed = true;
-                        LOG.error().$("could not purge live view checkpoint segments, deferring to the next sweep [path=")
+                        LiveViewEvent.SEGMENT_PURGE_DEFERRED.error(LOG).$("could not purge live view checkpoint segments, deferring to the next sweep [path=")
                                 .$(checkpointsDir)
                                 .$(", errno=").$(e.getErrno())
                                 .$(", error=").$safe(e.getFlyweightMessage())
@@ -388,7 +388,7 @@ public final class LiveViewCheckpointLifecycle {
                 );
             }
         } catch (CairoException e) {
-            LOG.error().$("could not read the live view checkpoint catalogue while collecting orphans [path=")
+            LiveViewEvent.ORPHAN_SCAN_CATALOGUE_UNREADABLE.error(LOG).$("could not read the live view checkpoint catalogue while collecting orphans [path=")
                     .$(checkpointsDir).$(", error=").$safe(e.getFlyweightMessage()).I$();
         }
         return new CleanupStats(result.removed, result.failed, result.visited);
@@ -637,7 +637,7 @@ public final class LiveViewCheckpointLifecycle {
                         || Chars.equals(name, LiveViewCheckpointLayout.REPAIR_DIR_NAME)) {
                     continue;
                 }
-                LOG.info().$("live view checkpoint directory holds an entry outside the current layout [path=")
+                LiveViewEvent.CHECKPOINT_DIRECTORY_FOREIGN_ENTRY.info(LOG).$("live view checkpoint directory holds an entry outside the current layout [path=")
                         .$(checkpointsDir).$(", name=").$safe(name).I$();
                 return true;
             } while (ff.findNext(findPtr) > 0);
@@ -674,7 +674,7 @@ public final class LiveViewCheckpointLifecycle {
                     || isUnregistered(directory, entry, superblock.rowPositionDeltaRootRef, superblock, checkpointsDir, "row position delta")
                     || isUnregistered(directory, entry, superblock.segmentDirectoryRootRef, superblock, checkpointsDir, "segment directory");
         } catch (CairoException e) {
-            LOG.error().$("could not read the live view checkpoint segment catalogue [path=")
+            LiveViewEvent.SEGMENT_CATALOGUE_UNREADABLE.error(LOG).$("could not read the live view checkpoint segment catalogue [path=")
                     .$(checkpointsDir).$(", error=").$safe(e.getFlyweightMessage()).I$();
             return true;
         }
@@ -712,7 +712,7 @@ public final class LiveViewCheckpointLifecycle {
         try (Path path = new Path()) {
             LiveViewCheckpointLayout.timelinePath(path, checkpointsDir);
             if (ff.exists(path.$()) && LiveViewCheckpointSuperblock.isForeignFormat(ff, path.$())) {
-                LOG.info().$("live view checkpoint timeline carries a foreign layout version [path=")
+                LiveViewEvent.TIMELINE_FOREIGN_LAYOUT_VERSION.info(LOG).$("live view checkpoint timeline carries a foreign layout version [path=")
                         .$(checkpointsDir).I$();
                 return true;
             }
@@ -733,7 +733,7 @@ public final class LiveViewCheckpointLifecycle {
                 || directory.find(rootRef.getSegmentId(), entry)) {
             return false;
         }
-        LOG.error().$("live view checkpoint root names a segment its own catalogue does not hold [path=")
+        LiveViewEvent.ROOT_NAMES_UNCATALOGUED_SEGMENT.error(LOG).$("live view checkpoint root names a segment its own catalogue does not hold [path=")
                 .$(checkpointsDir).$(", root=").$(what)
                 .$(", segmentId=").$(rootRef.getSegmentId())
                 .$(", generation=").$(superblock.generation).I$();
@@ -825,7 +825,7 @@ public final class LiveViewCheckpointLifecycle {
                         || directory.find(segmentId, entry)) {
                     continue;
                 }
-                LOG.info().$("removing a live view checkpoint segment no generation catalogues [dir=")
+                LiveViewEvent.UNCATALOGUED_SEGMENT_REMOVED.info(LOG).$("removing a live view checkpoint segment no generation catalogues [dir=")
                         .$(dir).$(", name=").$safe(name).I$();
                 removeFile(ff, dir, dirLen, name, result);
             } while (ff.findNext(findPtr) > 0);
@@ -852,7 +852,7 @@ public final class LiveViewCheckpointLifecycle {
     }
 
     private static void logRemoveFailure(FilesFacade ff, Path path) {
-        LOG.error().$("could not remove live view checkpoint lifecycle file [path=")
+        LiveViewEvent.LIFECYCLE_FILE_REMOVE_FAILED.error(LOG).$("could not remove live view checkpoint lifecycle file [path=")
                 .$(path).$(',').$(" errno=").$(ff.errno()).I$();
     }
 
@@ -898,7 +898,7 @@ public final class LiveViewCheckpointLifecycle {
                         .put(checkpointsDir).put(']');
             }
         }
-        LOG.info().$("reset live view checkpoint directory, rebuilding from the base table [path=")
+        LiveViewEvent.CHECKPOINT_DIRECTORY_RESET.info(LOG).$("reset live view checkpoint directory, rebuilding from the base table [path=")
                 .$(checkpointsDir).I$();
     }
 

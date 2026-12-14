@@ -32,6 +32,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
 import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineEntry;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRebuildRestatementGuard;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
@@ -41,7 +42,6 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -74,14 +74,11 @@ public class LiveViewCheckpointRestoreRouteTest extends AbstractLiveViewTest {
     // The gate's restore declines for a view with no timeline, and it falls back to the rebuild.
     private static final String GATE_ABSENT_TIMELINE_REBUILD_LINE = "live view cannot restore its runtime from the checkpoint timeline, "
             + "rebuilding from the applied base [view=lv, cause=mid-drain refresh failure, reason=timeline is absent]";
-    // The line the restart's applied-base rebuild logs when it hands a fault a retry may get past
-    // to the flush-retry budget instead of invalidating the view.
-    private static final String RESTART_REBUILD_RETRY_LINE = "live view restart rebuild hit a retryable fault, retrying [view=lv";
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @After
     public void resetClock() {
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -91,7 +88,7 @@ public class LiveViewCheckpointRestoreRouteTest extends AbstractLiveViewTest {
         // restart off rather than a single root.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setCurrentMicros(0);
-        capture.start();
+        events.start();
     }
 
     @Test
@@ -300,16 +297,15 @@ public class LiveViewCheckpointRestoreRouteTest extends AbstractLiveViewTest {
             // A rebuild that hands its fault on records no restart route, as a drift's does.
             assertRoute(LiveViewCheckpointRecoveryPhase.ROUTE_NONE, instance);
             assertViewMatchesRecompute();
-            capture.drain();
-            capture.assertOnlyOnce(Pattern.quote(RESTART_REBUILD_RETRY_LINE));
-            capture.assertNotLogged("live view restart applied-base rebuild failed [view=");
+            events.assertOnlyOnce(LiveViewEvent.RESTART_REBUILD_RETRYING);
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD_FAILED);
             // No restore ran, so the log must not report one as failed.
-            capture.assertNotLogged("could not restore live view from checkpoint timeline");
+            events.assertNotLogged(LiveViewEvent.TIMELINE_RESTORE_RETRYING, LiveViewEvent.TIMELINE_RESTORE_FAILED);
             // The fault came before the rebuild owed the window state, so the faulted turn charged it
             // rather than recover in place.
-            capture.assertLogged("live view refresh failed [view=lv, retryCount=1");
-            capture.assertNotLogged("live view refresh failed, window state recovered");
-            capture.assertNotLogged(GATE_ABSENT_TIMELINE_REBUILD_LINE);
+            events.assertLogged(LiveViewEvent.REFRESH_FAILED, "[view=lv, retryCount=1");
+            events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED);
+            events.assertNotLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, GATE_ABSENT_TIMELINE_REBUILD_LINE);
 
             // The commit's turn runs the gate, which rebuilds with the restatement guard armed. The
             // rebuild pins the base's applied head, so it consumes the commit, and the turn records
@@ -327,8 +323,7 @@ public class LiveViewCheckpointRestoreRouteTest extends AbstractLiveViewTest {
             Assert.assertEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
             Assert.assertEquals(0, instance.getFlushRetryCount());
             assertViewMatchesRecompute();
-            capture.drain();
-            capture.assertOnlyOnce(Pattern.quote(GATE_ABSENT_TIMELINE_REBUILD_LINE));
+            events.assertOnlyOnce(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, Pattern.quote(GATE_ABSENT_TIMELINE_REBUILD_LINE));
 
             // The gate's rebuild sealed a fresh timeline, which the next restart restores from.
             restartCycle();
@@ -421,15 +416,14 @@ public class LiveViewCheckpointRestoreRouteTest extends AbstractLiveViewTest {
                 Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_NONE, guard.getAbstention());
                 Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_NONE, guard.getVerdict());
                 Assert.assertEquals(4, guard.getReproducedRows());
-                capture.drain();
-                capture.assertOnlyOnce(Pattern.quote(RESTART_REBUILD_RETRY_LINE));
-                capture.assertNotLogged("live view restart applied-base rebuild failed [view=");
-                capture.assertNotLogged("could not restore live view from checkpoint timeline");
+                events.assertOnlyOnce(LiveViewEvent.RESTART_REBUILD_RETRYING);
+                events.assertNotLogged(LiveViewEvent.RESTART_REBUILD_FAILED);
+                events.assertNotLogged(LiveViewEvent.TIMELINE_RESTORE_RETRYING, LiveViewEvent.TIMELINE_RESTORE_FAILED);
                 // The faulted turn recovered the window state itself, rather than charge the fault
                 // and leave the recovery to a later turn's gate.
-                capture.assertLogged("live view refresh failed, window state recovered, retrying [view=lv");
-                capture.assertNotLogged("live view refresh failed [view=lv");
-                capture.assertOnlyOnce(Pattern.quote(GATE_ABSENT_TIMELINE_REBUILD_LINE));
+                events.assertLogged(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, "[view=lv");
+                events.assertNotLogged(LiveViewEvent.REFRESH_FAILED);
+                events.assertOnlyOnce(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, Pattern.quote(GATE_ABSENT_TIMELINE_REBUILD_LINE));
 
                 // A commit drains over the recovered runtime, and the turn that gets past it ends the
                 // retry streak.

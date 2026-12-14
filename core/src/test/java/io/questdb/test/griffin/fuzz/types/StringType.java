@@ -39,7 +39,8 @@ public final class StringType implements FuzzColumnType {
             return FuzzConstant.nonBindable("null");
         }
         String v = rnd.nextString(1 + rnd.nextInt(6));
-        return new FuzzConstant("'" + v + "'", "STRING", v);
+        // A bare one-character literal infers CHAR, unlike the STRING bind replacement.
+        return new FuzzConstant("'" + v + "'::STRING", "STRING", v);
     }
 
     @Override

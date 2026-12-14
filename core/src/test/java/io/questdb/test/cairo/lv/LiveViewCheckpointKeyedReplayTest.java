@@ -39,6 +39,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointPartitionMapReader;
 import io.questdb.cairo.lv.LiveViewCheckpointRoot;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
 import io.questdb.cairo.lv.LiveViewCheckpointWindowRoot;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.pool.PoolListener;
@@ -58,7 +59,6 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -1091,8 +1091,8 @@ public class LiveViewCheckpointKeyedReplayTest extends AbstractLiveViewTest {
         armKeyedReplay();
         final LiveViewOpenSegmentKeyedReplayTest.StoredRowCloseFault fault =
                 new LiveViewOpenSegmentKeyedReplayTest.StoredRowCloseFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 createView(seedEightAccountsOverThreeDays());
@@ -1156,13 +1156,12 @@ public class LiveViewCheckpointKeyedReplayTest extends AbstractLiveViewTest {
             // rows' close failure, and that failure carries the later throw as suppressed. The
             // log record truncates the stack trace ahead of its suppressed section, so the
             // suppressed throwable is read off the failure itself.
-            capture.drain();
-            capture.assertLoggedRE("live view refresh failed[^\\n]*error=io\\.questdb\\.cairo\\.CairoException: [^\\n]*could not remap file");
+            events.assertLoggedRE("live view refresh failed[^\\n]*error=io\\.questdb\\.cairo\\.CairoException: [^\\n]*could not remap file");
             final Throwable[] suppressed = fault.getCloseFailure().getSuppressed();
             Assert.assertEquals("the later throw must be folded into the close failure", 1, suppressed.length);
             Assert.assertEquals("injected repair unwind cleanup fault", suppressed[0].getMessage());
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1182,8 +1181,8 @@ public class LiveViewCheckpointKeyedReplayTest extends AbstractLiveViewTest {
         // every base partition the replay reads.
         armKeyedReplay();
         final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("created_at", "cumulative_sum", "account_id");
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault.facade(), () -> {
                 createView(seedEightAccountsOverThreeDays());
@@ -1215,10 +1214,9 @@ public class LiveViewCheckpointKeyedReplayTest extends AbstractLiveViewTest {
                             job.getStatsForTest().get(KEYED_REPLAY_SEGMENT_COUNT) > keyedRepairsBefore
                     );
                     Assert.assertEquals("the fault must cost lv exactly one refresh fault", 1, instance.getRefreshFaultCount());
-                    capture.drain();
-                    capture.assertLogged("live view repair replayed by key [view=lv,");
-                    capture.assertLogged("live view segment repair [view=lv2,");
-                    capture.assertNotLogged("live view repair replayed by key [view=lv2,");
+                    events.assertLogged(LiveViewEvent.REPAIR_REPLAYED_BY_KEY, "[view=lv,");
+                    events.assertLogged(LiveViewEvent.SEGMENT_REPAIR, "[view=lv2,");
+                    events.assertNotLogged(LiveViewEvent.REPAIR_REPLAYED_BY_KEY, "[view=lv2,");
                     assertViewMatchesRecomputeIgnoringFaults();
                     assertKeylessViewMatchesRecompute();
 
@@ -1234,7 +1232,7 @@ public class LiveViewCheckpointKeyedReplayTest extends AbstractLiveViewTest {
                 assertKeylessViewMatchesRecompute();
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 

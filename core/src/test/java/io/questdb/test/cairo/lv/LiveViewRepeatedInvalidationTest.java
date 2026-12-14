@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileWriter;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewState;
@@ -37,7 +38,6 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.Path;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.After;
@@ -74,7 +74,6 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
             + "ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn FROM base";
     private static final String BUDGET_EXHAUSTED_LINE = "live view refresh budget exhausted, invalidating [view=lv";
     private static final String BUDGET_EXHAUSTED_REASON = "flush retry budget exhausted";
-    private static final String COULD_NOT_PERSIST_LINE = "could not persist live view invalidation [view=";
     private static final int ERRNO_EMFILE = 24;
     // createFixture's four commits on 2026-01-01, two per account: each account's second row sums both.
     private static final String FIXTURE_ROWS = """
@@ -86,19 +85,19 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
             """;
     private static final String NOT_WAL_REASON = "base table is not WAL table";
     private static final String UPDATE_REASON = "update operation";
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
     private final LiveViewStateFileFault fault = new LiveViewStateFileFault();
 
     @Before
     public void setUpRepeatedInvalidation() {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setCurrentMicros(0);
-        capture.start();
+        events.start();
     }
 
     @After
     public void tearDownRepeatedInvalidation() {
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -123,8 +122,7 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
             Assert.assertTrue(instance.isInvalid());
             TestUtils.assertEquals(BUDGET_EXHAUSTED_REASON, instance.getInvalidationReason());
             Assert.assertEquals(firstUs, instance.getStateReader().getInvalidationTimestampUs());
-            capture.drain();
-            capture.assertNotLogged(COULD_NOT_PERSIST_LINE);
+            events.assertNotLogged(LiveViewEvent.INVALIDATION_PERSIST_FAILED);
             assertInvalidAfterARestart(BUDGET_EXHAUSTED_REASON, firstUs);
         });
     }
@@ -286,8 +284,7 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
             Assert.assertEquals(0, fault.getOpenStateFileFdCount());
             Assert.assertTrue(sibling.isInvalid());
             TestUtils.assertEquals(BASE_REASON, sibling.getInvalidationReason());
-            capture.drain();
-            capture.assertNotLogged(COULD_NOT_PERSIST_LINE);
+            events.assertNotLogged(LiveViewEvent.INVALIDATION_PERSIST_FAILED);
 
             shutdown();
             engine.buildViewGraphs();
@@ -318,18 +315,16 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
             final long firstUs = currentMicros;
             TestUtils.assertEquals(BUDGET_EXHAUSTED_REASON, instance.getInvalidationReason());
             Assert.assertEquals(firstUs, instance.getStateReader().getInvalidationTimestampUs());
-            capture.drain();
             // The open the fault failed was the budget's own write.
-            Assert.assertEquals(1, capture.countOccurrences(COULD_NOT_PERSIST_LINE));
-            Assert.assertEquals(1, capture.countOccurrences(", reason=" + BUDGET_EXHAUSTED_REASON + ", error="));
+            Assert.assertEquals(1, events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED));
+            Assert.assertEquals(1, events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED, ", reason=" + BUDGET_EXHAUSTED_REASON + ", error="));
             Assert.assertFalse(readStateFile(instance).isInvalid());
 
             setCurrentMicros(firstUs + 1_000_000);
             engine.invalidateLiveViewsForBaseTable(txToken, BASE_REASON);
             TestUtils.assertEquals(BUDGET_EXHAUSTED_REASON, instance.getInvalidationReason());
             Assert.assertEquals(firstUs, instance.getStateReader().getInvalidationTimestampUs());
-            capture.drain();
-            Assert.assertEquals(1, capture.countOccurrences(COULD_NOT_PERSIST_LINE));
+            Assert.assertEquals(1, events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED));
             assertInvalidAfterARestart(BUDGET_EXHAUSTED_REASON, firstUs);
         });
     }
@@ -369,10 +364,9 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
             engine.invalidateLiveViewsForBaseTable(txToken, BASE_REASON);
             TestUtils.assertEquals(BUDGET_EXHAUSTED_REASON, instance.getInvalidationReason());
             Assert.assertEquals(firstUs, instance.getStateReader().getInvalidationTimestampUs());
-            capture.drain();
-            Assert.assertEquals(2, capture.countOccurrences(COULD_NOT_PERSIST_LINE));
-            Assert.assertEquals(2, capture.countOccurrences(", reason=" + BUDGET_EXHAUSTED_REASON + ", error="));
-            capture.assertNotLogged(BASE_REASON);
+            Assert.assertEquals(2, events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED));
+            Assert.assertEquals(2, events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED, ", reason=" + BUDGET_EXHAUSTED_REASON + ", error="));
+            events.assertNotLogged(BASE_REASON);
             shutdown();
             engine.buildViewGraphs();
             assertLiveViewsRow("lv\tseeding\t\n");
@@ -405,7 +399,7 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
             Assert.assertNotNull("the turn that spends the budget must have run", dropper.get());
             assertDropNotWrittenOver(instance, dropper.get(), dropError);
             Assert.assertEquals(maxRetry, instance.getFlushRetryCount());
-            Assert.assertEquals(1, capture.countOccurrences(BUDGET_EXHAUSTED_LINE));
+            Assert.assertEquals(1, events.count(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, BUDGET_EXHAUSTED_LINE));
 
             shutdown();
             engine.buildViewGraphs();
@@ -466,10 +460,9 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
             Assert.assertTrue(instance.isInvalid());
             TestUtils.assertEquals(BASE_REASON, instance.getInvalidationReason());
             Assert.assertEquals(firstUs.get(), instance.getStateReader().getInvalidationTimestampUs());
-            capture.drain();
-            Assert.assertEquals(1, capture.countOccurrences(COULD_NOT_PERSIST_LINE));
-            Assert.assertEquals(1, capture.countOccurrences(", reason=" + BASE_REASON + ", error="));
-            Assert.assertEquals(1, capture.countOccurrences(BUDGET_EXHAUSTED_LINE));
+            Assert.assertEquals(1, events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED));
+            Assert.assertEquals(1, events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED, ", reason=" + BASE_REASON + ", error="));
+            Assert.assertEquals(1, events.count(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, BUDGET_EXHAUSTED_LINE));
             assertInvalidAfterARestart(BASE_REASON, firstUs.get());
         });
     }
@@ -610,9 +603,8 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
             Assert.assertTrue(instance.isInvalid());
             TestUtils.assertEquals(BASE_REASON, instance.getInvalidationReason());
             Assert.assertEquals(firstUs.get(), instance.getStateReader().getInvalidationTimestampUs());
-            capture.drain();
-            Assert.assertEquals(2, capture.countOccurrences(COULD_NOT_PERSIST_LINE));
-            Assert.assertEquals(2, capture.countOccurrences(", reason=" + BASE_REASON + ", error="));
+            Assert.assertEquals(2, events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED));
+            Assert.assertEquals(2, events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED, ", reason=" + BASE_REASON + ", error="));
 
             shutdown();
             engine.buildViewGraphs();
@@ -661,8 +653,7 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
             Assert.assertTrue(instance.isInvalid());
             TestUtils.assertEquals(UPDATE_REASON, instance.getInvalidationReason());
             Assert.assertEquals(firstUs.get(), instance.getStateReader().getInvalidationTimestampUs());
-            capture.drain();
-            Assert.assertEquals(1, capture.countOccurrences("live view is ahead of base table and cannot be synchronized [view="));
+            Assert.assertEquals(1, events.count(LiveViewEvent.AHEAD_OF_BASE));
             assertInvalidAfterARestart(UPDATE_REASON, firstUs.get());
         });
     }
@@ -760,9 +751,8 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
             Assert.assertNull(instance.getSeedBaseReader());
             instance.endCheckpoint();
             Assert.assertFalse(instance.isFreezeArmed());
-            capture.drain();
-            Assert.assertEquals(1, capture.countOccurrences(BUDGET_EXHAUSTED_LINE));
-            capture.assertNotLogged(COULD_NOT_PERSIST_LINE);
+            Assert.assertEquals(1, events.count(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, BUDGET_EXHAUSTED_LINE));
+            events.assertNotLogged(LiveViewEvent.INVALIDATION_PERSIST_FAILED);
             assertInvalidAfterARestart(BUDGET_EXHAUSTED_REASON, firstUs);
         });
     }
@@ -775,9 +765,8 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
         TestUtils.assertEquals(reason, instance.getInvalidationReason());
         Assert.assertEquals(firstUs, instance.getStateReader().getInvalidationTimestampUs());
         Assert.assertEquals(configuration.getLiveViewFlushRetryMax(), instance.getFlushRetryCount());
-        capture.drain();
-        Assert.assertEquals(1, capture.countOccurrences(BUDGET_EXHAUSTED_LINE));
-        capture.assertNotLogged(COULD_NOT_PERSIST_LINE);
+        Assert.assertEquals(1, events.count(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, BUDGET_EXHAUSTED_LINE));
+        events.assertNotLogged(LiveViewEvent.INVALIDATION_PERSIST_FAILED);
     }
 
     private static void invalidate(boolean isBaseWriter, LiveViewInstance instance, TableToken baseToken, String reason) {
@@ -842,8 +831,7 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
         Assert.assertEquals("an invalidation must not write over a drop", 0, fault.getStateFileOpensAfterDrop());
         joinWithoutError(dropper, dropError);
         Assert.assertEquals(0, fault.getStateFileOpensAfterDrop());
-        capture.drain();
-        capture.assertNotLogged(COULD_NOT_PERSIST_LINE);
+        events.assertNotLogged(LiveViewEvent.INVALIDATION_PERSIST_FAILED);
         Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
         Assert.assertNull(engine.getTableTokenIfExists("lv"));
     }
@@ -896,8 +884,7 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
             Assert.assertTrue(instance.isInvalid());
             TestUtils.assertEquals("invalidated when the freeze ended", instance.getInvalidationReason());
             Assert.assertEquals(firstUs, instance.getStateReader().getInvalidationTimestampUs());
-            capture.drain();
-            capture.assertNotLogged(COULD_NOT_PERSIST_LINE);
+            events.assertNotLogged(LiveViewEvent.INVALIDATION_PERSIST_FAILED);
             assertInvalidAfterARestart("invalidated when the freeze ended", firstUs);
         });
     }
@@ -943,8 +930,7 @@ public class LiveViewRepeatedInvalidationTest extends AbstractLiveViewTxTest {
                 Assert.assertNull(instance.getInvalidationReason());
             }
             Assert.assertEquals("an invalidation must not write over a drop", 0, fault.getStateFileOpensAfterDrop());
-            capture.drain();
-            capture.assertNotLogged(COULD_NOT_PERSIST_LINE);
+            events.assertNotLogged(LiveViewEvent.INVALIDATION_PERSIST_FAILED);
             Assert.assertNull(engine.getLiveViewRegistry().getViewInstance("lv"));
             Assert.assertNull(engine.getTableTokenIfExists("lv"));
             execute("DROP TABLE base");

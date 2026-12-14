@@ -27,12 +27,12 @@ package io.questdb.test.cairo.lv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointSuperblock;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRebuildRestatementGuard;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -105,11 +105,11 @@ public class LiveViewCheckpointReleaseShapesCompatTest extends AbstractLiveViewC
     private static final ObjList<ReleasedShape> SHAPES = releasedShapes();
     // A valid view holding correct rows is the ending of both a restore and a rebuild, so the state
     // a case can read afterwards does not say which one ran. The log does.
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @After
     public void resetClock() {
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -119,7 +119,7 @@ public class LiveViewCheckpointReleaseShapesCompatTest extends AbstractLiveViewC
         // seals a boundary of its own rather than waiting for a row budget to fill.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setCurrentMicros(2 * FIXTURE_END_MICROS);
-        capture.start();
+        events.start();
     }
 
     @Test
@@ -156,12 +156,11 @@ public class LiveViewCheckpointReleaseShapesCompatTest extends AbstractLiveViewC
             // Every shape took the same route, whatever the tree held: the version is read off the
             // superblock and the decision is taken there, above every structure below it, so
             // nothing below it is ever decoded.
-            capture.drain();
-            capture.assertLogged("live view checkpoint timeline was written by an older format, rebuilding from base");
-            capture.assertNotLogged("live view checkpoint timeline declares an unsupported format version");
-            capture.assertNotLogged("could not restore live view from checkpoint timeline, rebuilding derived state");
-            capture.assertNotLogged("could not write live view head checkpoint");
-            capture.assertNotLogged("live view upgrade rebuild restates rows the view retained");
+            events.assertLogged(LiveViewEvent.STARTUP_TIMELINE_OLDER_FORMAT_REBUILDING);
+            events.assertNotLogged(LiveViewEvent.TIMELINE_UNSUPPORTED_FORMAT, LiveViewEvent.STARTUP_TIMELINE_UNSUPPORTED_FORMAT);
+            events.assertNotLogged(LiveViewEvent.TIMELINE_RESTORE_FAILED);
+            events.assertNotLogged(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED);
+            events.assertNotLogged(LiveViewEvent.UPGRADE_REBUILD_RESTATES_ROWS);
 
             for (int i = 0, n = SHAPES.size(); i < n; i++) {
                 final String viewName = SHAPES.getQuick(i).viewName;

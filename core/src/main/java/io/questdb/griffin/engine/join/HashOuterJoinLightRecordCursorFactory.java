@@ -150,8 +150,8 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
             if (joinType == IQueryModel.JOIN_FULL_OUTER) {
                 boolean swapped = false;
                 if (masterFactory.recordCursorSupportsRandomAccess()) {
-                    long masterSize = masterCursor.size();
-                    long slaveSize = slaveCursor.size();
+                    long masterSize = masterCursor.sizeEstimate();
+                    long slaveSize = slaveCursor.sizeEstimate();
 
                     if (masterSize > 0 && slaveSize > 0 && masterSize < slaveSize) {
                         RecordCursor temp = masterCursor;

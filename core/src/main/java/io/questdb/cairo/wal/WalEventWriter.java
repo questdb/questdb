@@ -31,6 +31,7 @@ import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.griffin.SqlExecutionContext;
@@ -379,6 +380,33 @@ class WalEventWriter implements Closeable {
         return txn++;
     }
 
+    // The event of ALTER MATERIALIZED VIEW ... AS: the base table name the statement validated against, the SQL text,
+    // whether the statement changed the base table, and the id and column structure version of the base table that
+    // the statement validated against.
+    int appendMatViewDefinition(
+            @NotNull CharSequence baseTableName,
+            @NotNull CharSequence matViewSql,
+            boolean isBaseTableChange,
+            int baseTableId,
+            long baseStructureVersion
+    ) {
+        startOffset = eventMem.getAppendOffset() - Integer.BYTES;
+        eventMem.putLong(txn);
+        eventMem.putByte(WalTxnType.MAT_VIEW_DEFINITION);
+        eventMem.putStr(baseTableName);
+        eventMem.putStr(matViewSql);
+        eventMem.putBool(isBaseTableChange);
+        eventMem.putInt(baseTableId);
+        eventMem.putLong(baseStructureVersion);
+        eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));
+        eventMem.putInt(-1);
+
+        appendIndex(eventMem.getAppendOffset() - Integer.BYTES);
+        eventMem.putInt(WALE_MAX_TXN_OFFSET_32, txn);
+        eventMem.putInt(WAL_FORMAT_OFFSET_32, WALE_MAT_VIEW_FORMAT_VERSION);
+        return txn++;
+    }
+
     int appendMatViewInvalidate(
             long lastRefreshBaseTxn,
             long lastRefreshTimestamp,
@@ -386,7 +414,9 @@ class WalEventWriter implements Closeable {
             @Nullable CharSequence invalidationReason,
             long lastPeriodHi,
             @Nullable LongList refreshIntervals,
-            long refreshIntervalsBaseTxn
+            long refreshIntervalsBaseTxn,
+            int baseTableId,
+            @Nullable CharSequence backlogLostReason
     ) {
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
         eventMem.putLong(txn);
@@ -406,6 +436,9 @@ class WalEventWriter implements Closeable {
             } else {
                 eventMem.putInt(-1);
             }
+            // Trailing fields: older readers stop at the record's length, which the size prefix gives.
+            eventMem.putInt(baseTableId);
+            eventMem.putStr(backlogLostReason);
         }
         eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));
         eventMem.putInt(-1);
@@ -438,7 +471,8 @@ class WalEventWriter implements Closeable {
 
     int appendViewDefinition(
             @NotNull String viewSql,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
+            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+            int formatVersion
     ) {
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
         eventMem.putLong(txn);
@@ -462,6 +496,13 @@ class WalEventWriter implements Closeable {
                     eventMem.putStr(key);
                 }
             }
+        }
+
+        // The format version trails the event, which a reader that predates it does not read. A definition of the
+        // initial version leaves it out, so its event is the one an earlier release writes, see
+        // ViewDefinition.append().
+        if (formatVersion > ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL) {
+            eventMem.putInt(formatVersion);
         }
 
         eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));

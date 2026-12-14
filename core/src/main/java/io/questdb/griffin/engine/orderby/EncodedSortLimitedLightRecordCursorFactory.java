@@ -179,9 +179,22 @@ public class EncodedSortLimitedLightRecordCursorFactory extends AbstractRecordCu
      * limits re-bind on cached plans.
      */
     private void initialize(SqlExecutionContext executionContext, RecordCursor baseCursor) throws SqlException {
-        loFunction.init(baseCursor, executionContext);
-        if (hiFunction != null) {
-            hiFunction.init(baseCursor, executionContext);
+        final long rawLo;
+        final long rawHi;
+        // initialize() reads the limit functions once per execution, so it releases their cursor
+        // state as soon as it has their values
+        try {
+            loFunction.init(baseCursor, executionContext);
+            if (hiFunction != null) {
+                hiFunction.init(baseCursor, executionContext);
+            }
+            rawLo = loFunction.getLong(null);
+            rawHi = hiFunction != null ? hiFunction.getLong(null) : 0;
+        } finally {
+            loFunction.cursorClosed();
+            if (hiFunction != null) {
+                hiFunction.cursorClosed();
+            }
         }
 
         boolean isFirstN = false;
@@ -189,7 +202,6 @@ public class EncodedSortLimitedLightRecordCursorFactory extends AbstractRecordCu
         long skipFirst = 0;
         long skipLast = 0;
 
-        final long rawLo = loFunction.getLong(null);
         if (hiFunction == null) {
             if (rawLo < 0) {
                 // Last N rows. A NULL lo (Numbers.LONG_NULL) lands here too: -lo stays
@@ -202,7 +214,7 @@ public class EncodedSortLimitedLightRecordCursorFactory extends AbstractRecordCu
                 limit = rawLo;
             }
         } else {
-            final long hi = hiFunction.getLong(null);
+            final long hi = rawHi;
             final long lo = LimitRecordCursorFactory.resolveLo(rawLo, hi, limitPosition);
             if (lo < 0) {
                 // Negative range, e.g. -10,-5: five rows ending five rows from the
@@ -242,6 +254,8 @@ public class EncodedSortLimitedLightRecordCursorFactory extends AbstractRecordCu
         this.cursor = null;
         Throwable failure = Misc.freeBestEffort(null, base);
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, loFunction);
+        failure = Misc.freeBestEffort(failure, hiFunction);
         CairoException.rethrowCleanupFailure(failure);
     }
 }

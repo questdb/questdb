@@ -25,6 +25,7 @@
 package io.questdb.test.tools;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Record;
@@ -32,14 +33,24 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
+import io.questdb.log.LogLevel;
+import io.questdb.log.LogWriter;
+import io.questdb.log.LogWriterConfig;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.Misc;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.lifecycle.fakes.CapturingLog;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.ComparisonFailure;
 import org.junit.Test;
+import org.junit.function.ThrowingRunnable;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -229,6 +240,60 @@ public final class TestUtilsTest extends AbstractCairoTest {
         TestUtils.assertReverseLinesEqual(null, "123\n456\n789\n", "789\n456\n123\n");
         TestUtils.assertReverseLinesEqual(null, "1234\n56\n789\n", "789\n56\n1234\n");
         TestUtils.assertReverseLinesEqual(null, "1234\n", "1234\n");
+    }
+
+    @Test
+    public void testAssertSqlCursorsKeepsAssertionWhenLoggingFails() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE expected (v INT)");
+            execute("INSERT INTO expected VALUES (1)");
+            execute("CREATE TABLE actual (v INT)");
+            execute("INSERT INTO actual VALUES (2)");
+            assertLoggingFailureSuppressed(() -> TestUtils.assertSqlCursors(engine, sqlExecutionContext, "expected", "actual", new CapturingLog()));
+            assertLoggingFailureSuppressed(() -> TestUtils.assertSqlCursors(node1, nodes, "expected", "actual", new CapturingLog(), false));
+        });
+    }
+
+    @Test
+    public void testAssertSqlCursorsLogsNonAsciiText() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE expected (\"é水🚀\" SYMBOL, s STRING, v VARCHAR)");
+            execute("INSERT INTO expected VALUES ('é水🚀', 'Ê»é', 'ʻ🚀')");
+            execute("CREATE TABLE actual (\"é水🚀\" SYMBOL, s STRING, v VARCHAR)");
+            execute("INSERT INTO actual VALUES ('x', 'Ê»é', 'ʻ🚀')");
+            final StringSink logged = captureLog(log -> {
+                final ComparisonFailure failure = Assert.assertThrows(
+                        ComparisonFailure.class,
+                        () -> TestUtils.assertSqlCursors(engine, sqlExecutionContext, "expected", "actual", log)
+                );
+                Assert.assertEquals(
+                        "Row 1 column é水🚀[SYMBOL] expected:<[é水🚀]\tÊ»é\tʻ🚀> but was:<[x]\tÊ»é\tʻ🚀>",
+                        failure.getMessage()
+                );
+                Assert.assertEquals(0, failure.getSuppressed().length);
+            });
+            TestUtils.assertContains(logged, "expected:<é水🚀\ts\tv");
+            TestUtils.assertContains(logged, "é水🚀\tÊ»é\tʻ🚀");
+            TestUtils.assertContains(logged, "but was:<é水🚀\ts\tv");
+            TestUtils.assertContains(logged, "x\tÊ»é\tʻ🚀");
+        });
+    }
+
+    @Test
+    public void testCursorPrinterLogsNonAsciiHeader() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (\"é水🚀\" SYMBOL, s STRING, v VARCHAR)");
+            execute("INSERT INTO t VALUES ('é水🚀', 'Ê»é', 'ʻ🚀')");
+            final StringSink logged = captureLog(log -> {
+                try (
+                        RecordCursorFactory factory = select("t");
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), true, log);
+                }
+            });
+            TestUtils.assertEquals("é水🚀\ts\tv" + Misc.EOL + "é水🚀\tÊ»é\tʻ🚀" + Misc.EOL, logged);
+        });
     }
 
     @Test
@@ -492,6 +557,33 @@ public final class TestUtilsTest extends AbstractCairoTest {
         Assert.fail("a non-ASCII value flagged ASCII must fail the comparison");
     }
 
+    private static void assertLoggingFailureSuppressed(ThrowingRunnable assertion) {
+        final ComparisonFailure failure = Assert.assertThrows(ComparisonFailure.class, assertion);
+        Assert.assertEquals("Row 1 column v[INT] expected:<[1]> but was:<[2]>", failure.getMessage());
+        Assert.assertEquals(1, failure.getSuppressed().length);
+        Assert.assertEquals(UnsupportedOperationException.class, failure.getSuppressed()[0].getClass());
+    }
+
+    private static StringSink captureLog(LogConsumer code) throws Exception {
+        final StringSink logged = new StringSink();
+        try (LogFactory factory = new LogFactory()) {
+            factory.add(new LogWriterConfig(LogLevel.ALL, (ring, sequence, level) -> new LogWriter() {
+                @Override
+                public void bindProperties(LogFactory factory) {
+                }
+
+                @Override
+                public boolean run(@NotNull WorkerContext workerContext) {
+                    return sequence.consumeAll(ring, record -> logged.put(record.toString()));
+                }
+            }));
+            factory.bind();
+            code.accept(factory.create("cursors"));
+            factory.flushJobs();
+        }
+        return logged;
+    }
+
     // one row of the STRING "é"
     private static RecordCursor stringCursor() {
         return new SingleRowCursor(new Record() {
@@ -571,6 +663,11 @@ public final class TestUtilsTest extends AbstractCairoTest {
             setSystemProperty("fuzz.s0", oldS0);
             setSystemProperty("fuzz.s1", oldS1);
         }
+    }
+
+    @FunctionalInterface
+    private interface LogConsumer {
+        void accept(Log log) throws Exception;
     }
 
     private static class SingleRowCursor implements RecordCursor {

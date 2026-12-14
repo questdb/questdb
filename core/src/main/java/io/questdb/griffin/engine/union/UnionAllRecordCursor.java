@@ -82,6 +82,12 @@ class UnionAllRecordCursor extends AbstractUnionSymbolSourceCursor implements No
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return (cursorA == null || cursorA.isSizeCheap())
+                && (cursorB == null || cursorB.isSizeCheap());
+    }
+
+    @Override
     public long preComputedStateSize() {
         return cursorA.preComputedStateSize() + cursorB.preComputedStateSize();
     }
@@ -89,6 +95,26 @@ class UnionAllRecordCursor extends AbstractUnionSymbolSourceCursor implements No
     @Override
     public long size() {
         return sumBranchSizes();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        final long sizeA = cursorA != null ? cursorA.sizeEstimate() : -1;
+        final long sizeB = cursorB != null ? cursorB.sizeEstimate() : -1;
+        if (sizeA < 0 || sizeB < 0) {
+            return -1;
+        }
+        return sizeA + sizeB;
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        final long sizeA = cursorA != null ? cursorA.sizeUpperBound() : -1;
+        final long sizeB = cursorB != null ? cursorB.sizeUpperBound() : -1;
+        if (sizeA < 0 || sizeB < 0) {
+            return -1;
+        }
+        return sizeA > Long.MAX_VALUE - sizeB ? Long.MAX_VALUE : sizeA + sizeB;
     }
 
     @Override

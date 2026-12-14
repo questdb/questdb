@@ -43,6 +43,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointSegmentDirectory;
 import io.questdb.cairo.lv.LiveViewCheckpointSegmentDirectoryWriter;
 import io.questdb.cairo.lv.LiveViewCheckpointSuperblock;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.map.MapValue;
@@ -65,7 +66,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -860,8 +860,8 @@ public class LiveViewCheckpointLifecycleTest extends AbstractCairoTest {
         // removes every other name all the same: the staged repair marker once _timeline is gone, and
         // either name of the retirement work set. With the fault gone a retire removes what is left.
         final RetireRemovalFault ff = new RetireRemovalFault();
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(ff, () -> {
                 final String[] refusedNames = {
@@ -882,11 +882,10 @@ public class LiveViewCheckpointLifecycleTest extends AbstractCairoTest {
                         ff.refuseUnlinkOf(null);
                     }
                     Assert.assertEquals(refusedName, refusedBefore + 1, ff.getRefusedUnlinks());
-                    capture.drain();
                     Assert.assertEquals(
                             refusedName,
                             i + 1,
-                            capture.countOccurrences("could not remove live view checkpoint lifecycle file [path=")
+                            events.count(LiveViewEvent.LIFECYCLE_FILE_REMOVE_FAILED)
                     );
                     Assert.assertFalse(refusedName, timelineExists());
                     Assert.assertFalse(refusedName, isRepairMarkerFilePresent(false));
@@ -906,7 +905,7 @@ public class LiveViewCheckpointLifecycleTest extends AbstractCairoTest {
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 

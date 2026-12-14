@@ -288,6 +288,10 @@ public class SwitchFunctionFactory implements FunctionFactory {
             final Function fun = args.getQuick(i);
             final CharSequence key = SwitchFunctionFactory.getString(fun, null);
             if (key == null) {
+                // a second NULL key could never match, as a repeated non-NULL key could not
+                if (nullFunc != null) {
+                    throw SqlException.$(argPositions.getQuick(i), "duplicate branch");
+                }
                 nullFunc = args.getQuick(i + 1);
             } else {
                 final int index = map.keyIndex(key);
@@ -528,6 +532,10 @@ public class SwitchFunctionFactory implements FunctionFactory {
             final Function fun = args.getQuick(i);
             final CharSequence key = getString(fun, null);
             if (key == null) {
+                // a second NULL key could never match, as a repeated non-NULL key could not
+                if (nullFunc != null) {
+                    throw SqlException.$(argPositions.getQuick(i), "duplicate branch");
+                }
                 nullFunc = args.getQuick(i + 1);
             } else {
                 for (int j = 0, m = strKeys.size(); j < m; j++) {

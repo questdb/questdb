@@ -117,6 +117,12 @@ public class VarcharConstant extends VarcharFunction implements ConstantFunction
         return value == null;
     }
 
+    // A constant serves every getter from immutable state.
+    @Override
+    public boolean isThreadSafe() {
+        return true;
+    }
+
     @Override
     public void toPlan(PlanSink sink) {
         if (value == null) {

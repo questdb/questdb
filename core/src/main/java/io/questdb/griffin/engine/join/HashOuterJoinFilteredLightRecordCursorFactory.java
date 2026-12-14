@@ -170,8 +170,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             if (joinType == IQueryModel.JOIN_FULL_OUTER) {
                 boolean swapped = false;
                 if (masterFactory.recordCursorSupportsRandomAccess()) {
-                    long masterSize = masterCursor.size();
-                    long slaveSize = slaveCursor.size();
+                    long masterSize = masterCursor.sizeEstimate();
+                    long slaveSize = slaveCursor.sizeEstimate();
 
                     if (masterSize > 0 && slaveSize > 0 && masterSize < slaveSize) {
                         RecordCursor temp = masterCursor;
@@ -256,6 +256,14 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    // The cursors call this from close() to release what filter.init() built. _close() nulls the
+    // filter before it closes the cursor.
+    private void filterCursorClosed() {
+        if (filter != null) {
+            filter.cursorClosed();
+        }
+    }
+
     private class HashFullOuterJoinLightRecordCursor extends AbstractHashOuterJoinLightRecordCursor {
         private final Map matchIdsMap;
         private final FullOuterJoinRecord record;
@@ -288,6 +296,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
             super.close();
             mapCursor = Misc.free(mapCursor);
+            filterCursorClosed();
         }
 
         @Override
@@ -483,6 +492,12 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         }
 
         @Override
+        public void close() {
+            super.close();
+            filterCursorClosed();
+        }
+
+        @Override
         public Record getRecord() {
             return record;
         }
@@ -576,6 +591,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
             super.close();
             mapCursor = Misc.free(mapCursor);
+            filterCursorClosed();
         }
 
         @Override

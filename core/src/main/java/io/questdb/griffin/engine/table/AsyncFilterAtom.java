@@ -65,6 +65,8 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
     private final ObjList<SelectivityStats> perWorkerSelectivityStats;
     private final boolean preTouchEnabled;
     private final double preTouchThreshold;
+    // True from init() until clear() releases what the filters' init() built
+    private boolean isFilterInitialized;
     private IntHashSet lateMatSkipColumnIndexes;
     // Per-query native memory tracker captured from SqlExecutionContext on init.
     // Null when no per-query limit applies. Workers and operator code feed it to
@@ -104,6 +106,14 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
         Misc.clearObjList(perWorkerSelectivityStats);
         memoryTracker = null;
         lateMatSkipColumnIndexes = null;
+        if (isFilterInitialized) {
+            isFilterInitialized = false;
+            // The page frame sequence clears the atom only once no task runs, so no worker still
+            // reads a filter copy here.
+            Throwable cleanupFailure = Function.cursorClosedBestEffort(null, filter);
+            cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, perWorkerFilters);
+            CairoException.rethrowCleanupFailure(cleanupFailure);
+        }
     }
 
     @Override
@@ -148,6 +158,9 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         memoryTracker = executionContext.getMemoryTracker();
+        // set before the calls, so the next clear() also releases the filters that a failed init()
+        // left initialized
+        isFilterInitialized = true;
         filter.init(symbolTableSource, executionContext);
         if (perWorkerFilters != null) {
             final boolean current = executionContext.getCloneSymbolTables();

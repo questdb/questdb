@@ -75,6 +75,12 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements U
     }
 
     @Override
+    public void cursorClosed() {
+        UnaryFunction.super.cursorClosed();
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
         long value = arg.getLong(record);
         if (value != LONG_NULL) {
