@@ -41,6 +41,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.Constants;
@@ -635,12 +636,13 @@ public class SwitchFunctionFactory implements FunctionFactory {
             argsToPoke.add(args.getQuick(i));
         }
         argsToPoke.add(elseB);
-        argsToPoke.add(keyFunction);
+        // the picker holds the operand
         argsToPoke.add(picker);
         try {
             return CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
         } catch (Throwable th) {
-            Misc.free(picker);
+            // the caller frees the operand with the rest of args
+            Misc.freeObjList(keys);
             throw th;
         }
     }
@@ -969,11 +971,12 @@ public class SwitchFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Picks the branch of the first key that '=' finds equal to the operand's value. Extends
-     * IntFunction so the CASE holds it among its args: it frees the keys with the CASE, and tells
-     * the CASE whether it can read the keys from several threads.
+     * Picks the branch of the first key that '=' finds equal to the operand's value. A function of
+     * the operand, which the CASE holds among its args in the operand's place: the keys are
+     * constants, so the CASE is constant, runtime constant or thread-safe as the operand is, unless
+     * reading the operand needs state of the picker's own. The CASE frees the keys with it.
      */
-    private static class EqualityKeyedPicker extends IntFunction implements CaseFunctionPicker {
+    private static class EqualityKeyedPicker extends IntFunction implements CaseFunctionPicker, UnaryFunction {
         private final ObjList<Function> branches;
         private final Function elseFunc;
         private final KeyFinder finder;
@@ -997,6 +1000,12 @@ public class SwitchFunctionFactory implements FunctionFactory {
         @Override
         public void close() {
             Misc.freeObjList(keys);
+            UnaryFunction.super.close();
+        }
+
+        @Override
+        public Function getArg() {
+            return keyFunction;
         }
 
         @Override
@@ -1004,9 +1013,15 @@ public class SwitchFunctionFactory implements FunctionFactory {
             throw new UnsupportedOperationException();
         }
 
+        // two pickers over equivalent operands can differ in their keys
+        @Override
+        public boolean isEquivalentTo(Function other) {
+            return other == this;
+        }
+
         @Override
         public boolean isThreadSafe() {
-            return finder.isThreadSafe();
+            return finder.isThreadSafe() && UnaryFunction.super.isThreadSafe();
         }
 
         @Override

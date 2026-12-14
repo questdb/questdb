@@ -1256,11 +1256,11 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             final String withNull = " WHEN 1.5m THEN 'a' WHEN 2 THEN 'b' WHEN 1.00001m THEN 'c' WHEN NULL THEN 'n' ELSE 'e' END";
             final String withoutNull = " WHEN 1.5m THEN 'a' WHEN 2 THEN 'b' WHEN 1.00001m THEN 'c' ELSE 'e' END";
             final String[][] columnWhensAndFunction = {
-                    {"d64", withNull, "case(['a','b','c','n','e',d64,switch(d64,1.5,'a',2.0,'b',null,'n','e')])"},
-                    {"d128", withNull, "case(['a','b','c','n','e',d128,switch(d128,1.500,'a',2.000,'b',null,'n','e')])"},
-                    {"d256", withNull, "case(['a','b','c','n','e',d256,switch(d256,1.5000,'a',2.0000,'b',null,'n','e')])"},
-                    {"d128", withoutNull, "case(['a','b','c','e',d128,switch(d128,1.500,'a',2.000,'b','e')])"},
-                    {"d256", withoutNull, "case(['a','b','c','e',d256,switch(d256,1.5000,'a',2.0000,'b','e')])"}
+                    {"d64", withNull, "case(['a','b','c','n','e',switch(d64,1.5,'a',2.0,'b',null,'n','e')])"},
+                    {"d128", withNull, "case(['a','b','c','n','e',switch(d128,1.500,'a',2.000,'b',null,'n','e')])"},
+                    {"d256", withNull, "case(['a','b','c','n','e',switch(d256,1.5000,'a',2.0000,'b',null,'n','e')])"},
+                    {"d128", withoutNull, "case(['a','b','c','e',switch(d128,1.500,'a',2.000,'b','e')])"},
+                    {"d256", withoutNull, "case(['a','b','c','e',switch(d256,1.5000,'a',2.0000,'b','e')])"}
             };
             for (String[] row : columnWhensAndFunction) {
                 assertQuery("SELECT CASE " + row[0] + row[1] + " FROM t")
@@ -1681,6 +1681,48 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEqualityKeyConstantOperand() throws Exception {
+        // The keys are constants, so a CASE over a constant operand folds to the branch it picks,
+        // and a filter that it makes false to an empty table, as a CASE over an INT does
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT)");
+            execute("INSERT INTO t VALUES (1), (2)");
+            final String[][] operandAndKey = {
+                    {"1.5m", "1.50m"},
+                    {"1.5::DECIMAL(38,3)", "1.5m"},
+                    {"'11111111-1111-1111-1111-111111111111'::uuid", "'11111111-1111-1111-1111-111111111111'"},
+                    {"0x01", "'0x01'"},
+                    {"to_long128(1, 2)", "to_long128(1, 2)"},
+                    {"#sp", "'sp'"},
+                    {"interval(1::timestamp, 2::timestamp)", "interval(1::timestamp, 2::timestamp)"},
+                    {"ARRAY[1.0]", "ARRAY[1.0]"},
+                    {"ARRAY[]", "'{}'::double[]"}
+            };
+            for (String[] row : operandAndKey) {
+                assertQuery("SELECT x, CASE " + row[0] + " WHEN NULL THEN 'null' WHEN " + row[1] + " THEN 'match' ELSE 'other' END k FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlan("""
+                                VirtualRecord
+                                  functions: [x,'match']
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                                """)
+                        .returns("""
+                                x\tk
+                                1\tmatch
+                                2\tmatch
+                                """);
+                assertQuery("SELECT x FROM t WHERE CASE " + row[0] + " WHEN " + row[1] + " THEN false ELSE true END")
+                        .noLeakCheck()
+                        .withPlan("Empty table\n")
+                        .returns("x\n");
+            }
+        });
+    }
+
+    @Test
     public void testEqualityKeyDuplicateBranch() throws Exception {
         // a key that '=' finds equal to an earlier key could never match
         assertMemoryLeak(() -> {
@@ -1713,20 +1755,20 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             final String[][] caseAndFunction = {
                     {
                             "CASE u WHEN '11111111-1111-1111-1111-111111111111' THEN 'a' WHEN 'x' THEN 'b' WHEN NULL THEN 'n' ELSE 'e' END",
-                            "case(['a','b','n','e',u,switch(u,11111111-1111-1111-1111-111111111111,'a',null,'n','e')])"
+                            "case(['a','b','n','e',switch(u,11111111-1111-1111-1111-111111111111,'a',null,'n','e')])"
                     },
                     {
                             "CASE l WHEN '0x01' THEN 'a' ELSE 'e' END",
-                            "case(['a','e',l,switch(l,0x01,'a','e')])"
+                            "case(['a','e',switch(l,0x01,'a','e')])"
                     },
                     {
                             "CASE g WHEN 'sp' THEN 'a' WHEN #s THEN 'b' ELSE 'e' END",
                             // a geohash lists its bits: s is 11000, p is 10101
-                            "case(['a','b','e',g,switch(g,\"1100010101\",'a','e')])"
+                            "case(['a','b','e',switch(g,\"1100010101\",'a','e')])"
                     },
                     {
                             "CASE a WHEN ARRAY[1.0] THEN 'a' WHEN ARRAY[[1.0]] THEN 'b' ELSE 'e' END",
-                            "case(['a','b','e',a,switch(a,ARRAY[1.0],'a','e')])"
+                            "case(['a','b','e',switch(a,ARRAY[1.0],'a','e')])"
                     }
             };
             for (String[] row : caseAndFunction) {
@@ -1740,6 +1782,50 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                                         Frame forward scan on: t
                                 """.replace("#f", row[1]));
             }
+        });
+    }
+
+    @Test
+    public void testEqualityKeyRuntimeConstantOperand() throws Exception {
+        // A CASE over a runtime constant operand is a runtime constant: a filter on it runs once per
+        // execution, as with an INT operand, and each execution reads the bind variable it binds
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT)");
+            execute("INSERT INTO t VALUES (1), (2)");
+            final String sql = "SELECT x FROM t WHERE CASE $1::uuid WHEN '11111111-1111-1111-1111-111111111111' THEN true ELSE false END";
+            final String plan = """
+                    Filter filter: case([true,false,switch($0::string::uuid,11111111-1111-1111-1111-111111111111,true,false)])
+                        PageFrame
+                            Row forward scan
+                            Frame forward scan on: t
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "11111111-1111-1111-1111-111111111111");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan(plan)
+                    .returns("""
+                            x
+                            1
+                            2
+                            """);
+            bindVariableService.setStr(0, "22222222-2222-2222-2222-222222222222");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan(plan)
+                    .returns("x\n");
+            assertQuery("SELECT x FROM t WHERE CASE now()::long::DECIMAL(18,0) WHEN 1 THEN true ELSE false END")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Filter filter: case([true,false,switch(now()::long::DECIMAL(18,0),1,true,false)])
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t
+                            """)
+                    .returns("x\n");
         });
     }
 
