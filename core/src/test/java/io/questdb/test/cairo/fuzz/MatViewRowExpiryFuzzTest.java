@@ -251,11 +251,13 @@ public class MatViewRowExpiryFuzzTest extends AbstractFuzzTest {
         // the column set it has at CREATE, and the keep-set comparison reads the view's live columns from the base).
         drainWalQueue();
         if (dropColumn != null && isScalar) {
-            // Seed a guaranteed earlier non-active partially expired partition (before 2022-02-24) so
-            // sparse-metadata compaction runs regardless of the random partitionBy or fuzz row count.
+            // Seed a partially expired partition before 2022-02-24 and a kept row in a later partition, so the
+            // earlier one is non-active and sparse-metadata compaction runs whatever the fuzz commits: the fuzz
+            // can commit no row at all. Every fuzz partitionBy is at most a day.
             execute("insert into " + base + " (c1, c2, ts, sym2, c3) values "
-                    + "(1000001L, 'AB', '2022-02-23T01:00:00.000000Z', 'DE', -42), "
-                    + "(1000002L, 'BC', '2022-02-23T02:00:00.000000Z', 'EF', 42)");
+                    + "(1_000_001L, 'AB', '2022-02-23T01:00:00.000000Z', 'DE', -42), "
+                    + "(1_000_002L, 'BC', '2022-02-23T02:00:00.000000Z', 'EF', 42), "
+                    + "(1_000_003L, 'CD', '2022-02-24T00:00:00.000000Z', 'GH', 42)");
             drainWalQueue();
         }
         execute("create materialized view " + view + " as (select * from " + base + ") " + expireClause);

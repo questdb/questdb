@@ -234,6 +234,9 @@ public class AsyncMultiHorizonJoinNotKeyedRecordCursorFactory extends AbstractRe
         final int slotId = atom.maybeAcquire(workerId, owner, circuitBreaker);
         PageFrameMemoryPool frameMemoryPool = null;
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final AsyncFilterContext filterCtx = atom.getFilterContext();
             final PageFrameAddressCache addressCache = frameSequence.getPageFrameAddressCache();
             final boolean isParquetFrame = addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
@@ -311,6 +314,9 @@ public class AsyncMultiHorizonJoinNotKeyedRecordCursorFactory extends AbstractRe
                     circuitBreaker,
                     slotId
             );
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             // Release the slot even if buffer cleanup throws; a stranded slot never returns (PerWorkerLocks has no reset).
             try {
@@ -440,6 +446,9 @@ public class AsyncMultiHorizonJoinNotKeyedRecordCursorFactory extends AbstractRe
         final int slotId = atom.maybeAcquire(workerId, owner, circuitBreaker);
         PageFrameMemoryPool frameMemoryPool = null;
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final AsyncFilterContext filterCtx = atom.getFilterContext();
             frameMemoryPool = filterCtx.getMemoryPool(slotId);
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
@@ -469,6 +478,9 @@ public class AsyncMultiHorizonJoinNotKeyedRecordCursorFactory extends AbstractRe
                     circuitBreaker,
                     slotId
             );
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             // Release the slot even if buffer cleanup throws; a stranded slot never returns (PerWorkerLocks has no reset).
             try {

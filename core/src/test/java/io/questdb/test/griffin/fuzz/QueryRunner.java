@@ -48,6 +48,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
@@ -1510,6 +1511,17 @@ public class QueryRunner {
     }
 
     /**
+     * Whether the two runs that the axis {@code diffName} compares can fold the same WHERE
+     * differently. A contradiction on an indexed SYMBOL ('sym = 5 AND sym = 42') folds only where
+     * the column is indexed, which the storage axis's primary and shadow choose independently, and
+     * a literal folds where its bind variable stays opaque. Every other axis runs the query, or on
+     * the spelling axis its plain spelling, on the same tables, so both of its runs fold alike.
+     */
+    private static boolean isFoldAsymmetricAxis(String diffName) {
+        return diffName.startsWith("storage") || diffName.startsWith("bind variable");
+    }
+
+    /**
      * One outcome threw an allowlisted cast error, the other succeeded.
      * Without checking row count or access path. Caller restricts when to apply
      * this -- see the bind-axis use site for rationale.
@@ -1740,6 +1752,28 @@ public class QueryRunner {
     private static boolean isReduceTimeDecimalOverflow(Throwable t) {
         return isDecimalAggregationOverflow(t)
                 && Chars.contains(((CairoException) t).getFlyweightMessage(), "Overflow in addition");
+    }
+
+    // A single-input operator that passes each row of its base on, or drops it.
+    private static boolean isRowByRowWrapper(RecordCursorFactory f) {
+        return f instanceof QueryProgress || f instanceof SelectedRecordCursorFactory
+                || f instanceof VirtualRecordCursorFactory || f instanceof FilteredRecordCursorFactory;
+    }
+
+    /**
+     * Erroring side failed to compile, succeeding side returned what an {@code Empty table} yields:
+     * no rows from a plan that holds one, or the one row of a non-keyed aggregate of one. Caller
+     * restricts it to the axes {@link #isFoldAsymmetricAxis} names.
+     */
+    private static boolean isSkippedFilterAsymmetry(Outcome erroring, Outcome succeeding) {
+        if (succeeding.failure != null || !(erroring.failure instanceof SqlException)) {
+            return false;
+        }
+        return switch (succeeding.rowsRead) {
+            case 0 -> succeeding.hasEmptyTable;
+            case 1 -> succeeding.hasAggregateOverEmptyTable;
+            default -> false;
+        };
     }
 
     private static boolean isUnsatisfiableShortCircuitAsymmetry(Outcome erroring, Outcome succeeding) {
@@ -2087,6 +2121,31 @@ public class QueryRunner {
     }
 
     /**
+     * Detects whether the consumption spine of {@code factory} (the root and its base-factory
+     * chain) holds a non-keyed aggregate of an {@code Empty table}: below the aggregate, the chain
+     * holds only aggregates, such as the keyed GROUP BY that {@code count_distinct()} counts, and
+     * single-input operators that pass on or drop rows, down to the Empty table that ends it. The
+     * aggregate's one row then derives from no rows at all. The serial aggregates are the only ones
+     * the code generator builds over an Empty table, which has no page frames; any other factory
+     * below the aggregate, such as a WINDOW JOIN with rows of its own, fails the match.
+     */
+    static boolean factoryHasAggregateOverEmptyTable(RecordCursorFactory factory) {
+        boolean hasNotKeyedAggregate = false;
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (f instanceof EmptyTableRecordCursorFactory) {
+                return hasNotKeyedAggregate;
+            }
+            if (f instanceof CountRecordCursorFactory || f instanceof GroupByNotKeyedRecordCursorFactory) {
+                hasNotKeyedAggregate = true;
+            } else if (hasNotKeyedAggregate && !(f instanceof GroupByRecordCursorFactory
+                    || f instanceof LimitRecordCursorFactory || isRowByRowWrapper(f))) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Detects whether the consumption spine of {@code factory} (the root and its
      * base-factory chain) contains a blocking aggregation -- a {@code count(*)},
      * keyed or non-keyed {@code GROUP BY} (serial or async, the fused hash join
@@ -2224,8 +2283,7 @@ public class QueryRunner {
             }
             if (f instanceof LimitRecordCursorFactory) {
                 hasLimit = true;
-            } else if (!(f instanceof QueryProgress || f instanceof SelectedRecordCursorFactory
-                    || f instanceof VirtualRecordCursorFactory || f instanceof FilteredRecordCursorFactory)) {
+            } else if (!isRowByRowWrapper(f)) {
                 return false;
             }
         }
@@ -3055,6 +3113,17 @@ public class QueryRunner {
         if (diffName.contains("bind variable") && isFoldOrderAsymmetry(a, b)) {
             return Result.skipped("bind-fold-order " + exceptionClass);
         }
+        // One side failed to compile, the other returned no rows from a plan
+        // with an Empty table, or the one row of a non-keyed aggregate of it.
+        // The code generator returns that Empty table for a scan whose WHERE
+        // folded to FALSE without compiling the rest of the WHERE, so a filter
+        // the compiler rejects (SqlException) fails only the side whose WHERE
+        // did not fold. Only the storage and bind axes compare runs that can
+        // fold one WHERE differently, see isFoldAsymmetricAxis; on every other
+        // axis the asymmetry is a divergence.
+        if (isFoldAsymmetricAxis(diffName) && (isSkippedFilterAsymmetry(a, b) || isSkippedFilterAsymmetry(b, a))) {
+            return Result.skipped("unsatisfiable-shortcircuit " + exceptionClass);
+        }
         // Anything else: divergence (one succeeded, one threw a non-skip
         // error; or both threw different exception classes).
         return Result.failed(sql, divergence(diffName, a, b, rowsA, rowsB, labelA, labelB));
@@ -3665,6 +3734,8 @@ public class QueryRunner {
             }
             return Outcome.ok(
                     rowsRead,
+                    Chars.indexOf(plan, 0, plan.length(), "Empty table") >= 0,
+                    factoryHasAggregateOverEmptyTable(factory),
                     hasIndex,
                     usesParquet,
                     hasFusedHashJoin,
@@ -3934,7 +4005,7 @@ public class QueryRunner {
                     cancelContext.with(contextBreaker);
                 }
             }
-            return Outcome.ok(rowsRead, false, false, false, false, false, 0, false, false, buildFpColumnMask(metadata, columnCount));
+            return Outcome.ok(rowsRead, false, false, false, false, false, false, false, buildFpColumnMask(metadata, columnCount));
         } catch (SqlException e) {
             return Outcome.error(e, e.getFlyweightMessage().toString(), false);
         } catch (ImplicitCastException e) {
@@ -4115,10 +4186,16 @@ public class QueryRunner {
      * the outcome rather than on the runner so a reconcile always intersects the
      * masks of the two runs it is actually comparing. {@code isOverflowPastLimit}
      * is true when the run threw a decimal overflow from a WINDOW JOIN row past its
-     * LIMIT, see {@link #isCleanWithSerialWindowJoin}.
+     * LIMIT, see {@link #isCleanWithSerialWindowJoin}. {@code hasEmptyTable} is true
+     * when the plan holds an {@code Empty table}, which the code generator returns
+     * without compiling the rest of that scan, its WHERE filter included, and
+     * {@code hasAggregateOverEmptyTable} when a non-keyed aggregate of one produces
+     * the run's rows, see {@link #factoryHasAggregateOverEmptyTable}.
      */
     record Outcome(
             int rowsRead,
+            boolean hasEmptyTable,
+            boolean hasAggregateOverEmptyTable,
             boolean hasIndex,
             boolean hasPushedLimit,
             boolean hasEarlyExitGroupBy,
@@ -4143,19 +4220,31 @@ public class QueryRunner {
         }
 
         static Outcome error(Throwable t, String message, boolean usesParquet, boolean hasFusedHashJoin, boolean isOverflowPastLimit) {
-            return new Outcome(0, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, 0, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
+            return new Outcome(0, false, false, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, 0, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
         }
 
         static Outcome ok(int rowsRead, boolean hasIndex, boolean hasPushedLimit, boolean hasEarlyExitGroupBy, boolean hasBlockingAggregation, boolean usesParquet) {
-            return new Outcome(rowsRead, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, 0, false, false, false, EMPTY_FP_MASK, null, null, null);
-        }
-
-        static Outcome ok(int rowsRead, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
-            return ok(rowsRead, hasIndex, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, 0, false, false, fpColumnMask);
+            return new Outcome(rowsRead, false, false, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, 0, false, false, false, EMPTY_FP_MASK, null, null, null);
         }
 
         static Outcome ok(
                 int rowsRead,
+                boolean hasEmptyTable,
+                boolean hasAggregateOverEmptyTable,
+                boolean hasIndex,
+                boolean usesParquet,
+                boolean hasFusedHashJoin,
+                boolean hasFusedEmptyInnerBuild,
+                boolean hasStreamGroupBy,
+                boolean[] fpColumnMask
+        ) {
+            return ok(rowsRead, hasEmptyTable, hasAggregateOverEmptyTable, hasIndex, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, 0, false, false, fpColumnMask);
+        }
+
+        static Outcome ok(
+                int rowsRead,
+                boolean hasEmptyTable,
+                boolean hasAggregateOverEmptyTable,
                 boolean hasIndex,
                 boolean usesParquet,
                 boolean hasFusedHashJoin,
@@ -4166,7 +4255,7 @@ public class QueryRunner {
                 boolean isParallelHashJoinSwapped,
                 boolean[] fpColumnMask
         ) {
-            return new Outcome(rowsRead, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, parallelHashJoinStages,
+            return new Outcome(rowsRead, hasEmptyTable, hasAggregateOverEmptyTable, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, parallelHashJoinStages,
                     isParallelHashJoinSwapCandidate, isParallelHashJoinSwapped, false, fpColumnMask, null, null, null);
         }
 
