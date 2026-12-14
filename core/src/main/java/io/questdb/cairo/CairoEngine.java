@@ -264,6 +264,8 @@ public class CairoEngine implements Closeable, WriterSource {
     public static final String REASON_BUSY_SEQUENCER_METADATA_POOL = "busySequencerMetaPool";
     public static final String REASON_BUSY_TABLE_READER_METADATA_POOL = "busyTableReaderMetaPool";
     public static final String REASON_CHECKPOINT_IN_PROGRESS = "checkpointInProgress";
+    public static final String REASON_TABLE_EXISTS = "table exists";
+    private static final long LOCK_ALL_RETRY_MAX_SLEEP_MILLIS = 32;
     private static final Log LOG = LogFactory.getLog(CairoEngine.class);
     // Every engine between construction and close: a failed flush is told to the engines whose files facade ran it.
     private static final CopyOnWriteArrayList<CairoEngine> LIVE_ENGINES = new CopyOnWriteArrayList<>();
@@ -5154,9 +5156,17 @@ public class CairoEngine implements Closeable, WriterSource {
      * invoke {@link #commitDeferredTableNameAndRelease} after fsyncing any
      * follow-up artifacts (e.g. {@code _lv.s} / {@code _lv}), or
      * {@link #rollbackDeferredLiveViewCreate} on failure. In deferred mode the
-     * result is null when no deferred handoff took place - the IF NOT EXISTS
-     * pre-existing path or the IF NOT EXISTS lock-race-lost path - so the
-     * caller has no follow-up work in that case.
+     * result is null when the IF NOT EXISTS name already exists, so the caller
+     * has no follow-up work in that case.
+     * <p>
+     * The name it reserves is free, so what holds the pools of the new table's
+     * directory holds them for a dropped non-WAL table of the same name: the
+     * DROP gives the name back before it lets go of the pools, and a borrow
+     * that resolved the table before the DROP can take a pool slot after it,
+     * until opening the table fails. It retries such a busy lock with nothing
+     * held and a growing sleep, because every failed pool lock logs, for at
+     * most the spin lock timeout, then throws {@link EntryUnavailableException}
+     * with the busy reason.
      */
     private TableToken createTableOrViewOrMatViewUnsecure(
             SecurityContext securityContext,
@@ -5196,6 +5206,8 @@ public class CairoEngine implements Closeable, WriterSource {
         validNameOrThrow(tableName);
 
         final int tableId = (int) tableIdGenerator.getNextId();
+        long lockAllDeadline = Long.MIN_VALUE;
+        long lockAllRetrySleepMillis = 1;
 
         while (true) {
             TableToken tableToken = lockTableName(tableName, tableId, struct.isView(), struct.isMatView(), struct.isLiveView(), struct.isWalEnabled());
@@ -5212,7 +5224,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     Os.pause();
                     continue;
                 }
-                throw EntryUnavailableException.instance("table exists");
+                throw EntryUnavailableException.instance(REASON_TABLE_EXISTS);
             }
             struct.init(tableToken);
             while (!lockTableCreate(tableToken)) {
@@ -5222,10 +5234,9 @@ public class CairoEngine implements Closeable, WriterSource {
             // Tracks whether the deferred caller now owns the name lock and the
             // per-token create lock. Stays false on every error path so the
             // outer finally unwinds the locks the same way as a non-deferred
-            // create, and stays false on the lockedReason+ifNotExists fall-
-            // through path so deferred callers see a null return instead of a
-            // token whose name was never registered.
+            // create.
             boolean deferredHandoff = false;
+            boolean isLockAllRetry = false;
             try {
                 String lockedReason = lockAll(tableToken, "createTable", true);
                 boolean locked = true;
@@ -5290,9 +5301,13 @@ public class CairoEngine implements Closeable, WriterSource {
                         }
                     }
                 } else {
-                    if (!ifNotExists) {
+                    final long now = configuration.getMillisecondClock().getTicks();
+                    if (lockAllDeadline == Long.MIN_VALUE) {
+                        lockAllDeadline = now + configuration.getSpinLockTimeout();
+                    } else if (now > lockAllDeadline) {
                         throw EntryUnavailableException.instance(lockedReason);
                     }
+                    isLockAllRetry = true;
                 }
             } catch (Throwable th) {
                 if (struct.isWalEnabled()) {
@@ -5336,12 +5351,13 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
             }
 
+            if (isLockAllRetry) {
+                // the finally above gave back the name and create locks
+                Os.sleep(lockAllRetrySleepMillis);
+                lockAllRetrySleepMillis = Math.min(lockAllRetrySleepMillis * 2, LOCK_ALL_RETRY_MAX_SLEEP_MILLIS);
+                continue;
+            }
             if (!deferredHandoff) {
-                if (deferRegisterName) {
-                    // IF NOT EXISTS lost the lockAll race - the helper did no
-                    // work the deferred caller can finalise.
-                    return null;
-                }
                 enqueueCompileView(tableToken);
             }
             return tableToken;

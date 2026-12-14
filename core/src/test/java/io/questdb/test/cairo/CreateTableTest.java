@@ -34,15 +34,18 @@ import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TxReader;
+import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.CreateTableOperationFuture;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
 import io.questdb.std.Files;
+import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjHashSet;
@@ -59,7 +62,9 @@ import org.junit.Assume;
 import org.junit.Test;
 
 import java.io.File;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -68,6 +73,13 @@ import static org.junit.Assert.*;
 
 @SuppressWarnings("SameParameterValue")
 public class CreateTableTest extends AbstractCairoTest {
+    // the CREATE statements of table t that make a non-WAL table
+    private static final String[] CREATES_OF_T = {
+            "CREATE TABLE t (x INT)",
+            "CREATE TABLE IF NOT EXISTS t (x INT)",
+            "CREATE TABLE t AS (SELECT x::INT x FROM long_sequence(3))",
+            "CREATE TABLE IF NOT EXISTS t AS (SELECT x::INT x FROM long_sequence(3))"
+    };
 
     @Override
     public void setUp() {
@@ -403,6 +415,73 @@ public class CreateTableTest extends AbstractCairoTest {
             assertException("create table x (arr double[][);", 28, "syntax error at column type definition, expected array type: 'DOUBLE[][]...', but found: 'double[][)'");
             assertException("create table x (arr double]);", 16, "arr has an unmatched `]` - were you trying to define an array?");
             assertException("create table x (arr double[]]);", 16, "arr has an unmatched `]` - were you trying to define an array?");
+        });
+    }
+
+    @Test
+    public void testCreateTableAfterDropBusyWhenPoolsStayHeld() throws Exception {
+        // the CREATE waits for the pools of the dropped table's directory for the spin lock timeout
+        // at most, then fails as busy, not as a table that exists, and leaves the name free
+        spinLockTimeout = 100;
+        assertMemoryLeak(() -> {
+            final TableToken droppedToken = createAndDropNonWalTable();
+            final CountDownLatch release = new CountDownLatch(1);
+            final AtomicReference<Throwable> holderError = new AtomicReference<>();
+            final Thread holder = startPoolsHolder(droppedToken, release, holderError);
+            try {
+                for (String create : CREATES_OF_T) {
+                    assertException(create, create.indexOf(" t ") + 1, "table busy [reason=busyTableReaderMetaPool]");
+                    assertNull(engine.getTableTokenIfExists("t"));
+                }
+            } finally {
+                release.countDown();
+                holder.join();
+            }
+            assertNull(holderError.get());
+            execute("CREATE TABLE t (x INT)");
+            assertQuery("SELECT count() FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+        });
+    }
+
+    @Test
+    public void testCreateTableAfterDropWaitsForPoolsOfDroppedTable() throws Exception {
+        // A borrow that resolved a non-WAL table before its DROP can take a pool slot of the table's
+        // directory after the DROP let go of the pools, and keeps it until opening the table fails.
+        // A CREATE of the same name makes its table in that directory, so it waits for the borrow.
+        assertMemoryLeak(() -> {
+            final long createThread = Thread.currentThread().threadId();
+            for (String create : CREATES_OF_T) {
+                final TableToken droppedToken = createAndDropNonWalTable();
+                final CountDownLatch release = new CountDownLatch(1);
+                final AtomicReference<Throwable> holderError = new AtomicReference<>();
+                final Thread holder = startPoolsHolder(droppedToken, release, holderError);
+                engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                    if (event == PoolListener.EV_LOCK_BUSY && thread == createThread && Chars.equals(tableToken.getTableName(), "t")) {
+                        release.countDown();
+                    }
+                });
+                try {
+                    execute(create);
+                } finally {
+                    engine.setPoolListener(null);
+                    release.countDown();
+                    holder.join();
+                }
+                assertNull(holderError.get());
+                assertQuery("SELECT count() FROM t")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n" + (create.contains("long_sequence(3)") ? 3 : 0) + "\n");
+                execute("DROP TABLE t");
+            }
         });
     }
 
@@ -846,6 +925,40 @@ public class CreateTableTest extends AbstractCairoTest {
                 assertTrue("quoted INCLUDE column 'v' did not resolve",
                         covering.contains(r.getMetadata().getColumnIndex("v")));
             }
+        });
+    }
+
+    @Test
+    public void testCreateTableLosingNameRaceFailsAsExisting() throws Exception {
+        // the CREATE checked the name before another session made the table
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT)");
+            try (
+                    SqlExecutionContextImpl staleContext = new SqlExecutionContextImpl(engine, 1) {
+                        @Override
+                        public int getTableStatus(Path path, CharSequence tableName) {
+                            return TableUtils.TABLE_DOES_NOT_EXIST;
+                        }
+                    }.with(sqlExecutionContext.getSecurityContext(), bindVariableService)
+            ) {
+                for (String create : new String[]{"CREATE TABLE t (x INT)", "CREATE TABLE t AS (SELECT x::INT x FROM long_sequence(3))"}) {
+                    try {
+                        execute(create, staleContext);
+                        fail("expected to fail: " + create);
+                    } catch (SqlException e) {
+                        assertEquals(13, e.getPosition());
+                        TestUtils.assertEquals("table already exists", e.getFlyweightMessage());
+                    }
+                }
+            }
+            assertQuery("SELECT count() FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
         });
     }
 
@@ -1714,6 +1827,13 @@ public class CreateTableTest extends AbstractCairoTest {
         });
     }
 
+    private static TableToken createAndDropNonWalTable() throws SqlException {
+        execute("CREATE TABLE t (x INT)");
+        final TableToken droppedToken = engine.verifyTableName("t");
+        execute("DROP TABLE t");
+        return droppedToken;
+    }
+
     private static int createTableCountingMsyncs(AtomicInteger msyncs, String table, int symbolCount) throws SqlException {
         final StringBuilder ddl = new StringBuilder("CREATE TABLE ").append(table).append(" (ts TIMESTAMP");
         for (int i = 0; i < symbolCount; i++) {
@@ -1739,6 +1859,30 @@ public class CreateTableTest extends AbstractCairoTest {
                 super.msync(addr, len, async);
             }
         };
+    }
+
+    // holds the pools of the table's directory, as a borrow of the table does, until released
+    private static Thread startPoolsHolder(TableToken tableToken, CountDownLatch release, AtomicReference<Throwable> error) throws InterruptedException {
+        final CountDownLatch locked = new CountDownLatch(1);
+        final Thread holder = new Thread(() -> {
+            try {
+                assertTrue(engine.lockReadersAndMetadata(tableToken));
+                try {
+                    locked.countDown();
+                    assertTrue(release.await(30, TimeUnit.SECONDS));
+                } finally {
+                    engine.unlockReadersAndMetadata(tableToken);
+                }
+            } catch (Throwable th) {
+                error.set(th);
+            } finally {
+                locked.countDown();
+                Path.clearThreadLocals();
+            }
+        }, "pools-holder");
+        holder.start();
+        assertTrue(locked.await(30, TimeUnit.SECONDS));
+        return holder;
     }
 
     private void assertColumnTypes(String[][] columnTypes) throws Exception {

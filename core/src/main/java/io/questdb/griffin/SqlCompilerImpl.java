@@ -1504,6 +1504,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return rowCount;
     }
 
+    // the name of the new table is taken, or the pools of its directory stayed busy
+    private static SqlException createTableUnavailableError(CreateTableOperation createTableOp, EntryUnavailableException e) {
+        if (CairoEngine.REASON_TABLE_EXISTS.equals(e.getReason())) {
+            return SqlException.$(createTableOp.getTableNamePosition(), "table already exists");
+        }
+        return SqlException.$(createTableOp.getTableNamePosition(), e.getFlyweightMessage());
+    }
+
     private static int estimateIndexValueBlockSizeFromReader(CairoConfiguration configuration, SqlExecutionContext executionContext, TableToken matViewToken, int columnIndex) {
         final int indexValueBlockSize;
         try (TableReader reader = executionContext.getReader(matViewToken)) {
@@ -7093,16 +7101,20 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         final SuspensionScope.Mode previousMode = keepLock ? SuspensionScope.enterBlocking(suspensionScope) : null;
                         try {
                             // todo: test create table if exists with select
-                            tableToken = engine.createTable(
-                                    executionContext.getSecurityContext(),
-                                    mem,
-                                    path,
-                                    createTableOp.ignoreIfExists(),
-                                    createTableOp,
-                                    keepLock,
-                                    volumeAlias != null,
-                                    createTableOp.getTableKind()
-                            );
+                            try {
+                                tableToken = engine.createTable(
+                                        executionContext.getSecurityContext(),
+                                        mem,
+                                        path,
+                                        createTableOp.ignoreIfExists(),
+                                        createTableOp,
+                                        keepLock,
+                                        volumeAlias != null,
+                                        createTableOp.getTableKind()
+                                );
+                            } catch (EntryUnavailableException e) {
+                                throw createTableUnavailableError(createTableOp, e);
+                            }
 
                             try {
                                 copyTableDataAndUnlock(
@@ -7179,7 +7191,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         }
                         createTableOp.updateOperationFutureTableToken(tableToken);
                     } catch (EntryUnavailableException e) {
-                        throw SqlException.$(createTableOp.getTableNamePosition(), "table already exists");
+                        throw createTableUnavailableError(createTableOp, e);
                     } catch (CairoException e) {
                         if (e.isAuthorizationError() || e.isCancellation()) {
                             // No point printing stack trace for authorization or cancellation errors
