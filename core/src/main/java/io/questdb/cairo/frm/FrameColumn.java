@@ -248,4 +248,11 @@ public interface FrameColumn extends Closeable {
      */
     default void syncIndexWriter() {
     }
+
+    /**
+     * Synchronously flushes dirty writable data-file mappings held open by this column (data before aux for
+     * variable-width columns) so non-syncfs platforms write live mapped pages out before a file-by-file fsync.
+     */
+    default void syncMapped() {
+    }
 }

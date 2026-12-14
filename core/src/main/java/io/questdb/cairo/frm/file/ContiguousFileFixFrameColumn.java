@@ -61,6 +61,8 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
     private int columnType;
     // Partition's committed physical row count at open time, or -1 to floor usedBytes to the file length on disk.
     private long committedRowCount = -1;
+    // Highest byte offset dirtied through mapAddr since the last msync or unmap; 0 when clean.
+    private long dirtyMapHi;
     private long fd = -1;
     // False until the first write of this open asked the file for its length; allocatedBytes means nothing before.
     private boolean isAllocatedBytesKnown;
@@ -144,7 +146,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
             } else {
                 ColumnWriteBuffer.write(ff, fd, sourceColumn.getContiguousDataAddr(sourceHi) + srcOffset, size, dstOffset);
             }
-            markWritten(commitMode, dstOffset + size);
+            markWritten(commitMode, dstOffset + size, false);
             return;
         }
 
@@ -163,7 +165,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
                     : sourceColumn.getContiguousDataAddr(sourceHi);
             Vect.memcpy(dstAddress, srcAddress + srcOffset, size);
         }
-        markWritten(commitMode, dstOffset + size);
+        markWritten(commitMode, dstOffset + size, true);
     }
 
     @Override
@@ -227,7 +229,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
             } else {
                 mergeShuffle(src1Address, src2Address, dstAddress, mergeIndexAddr, mergeIndexRows, shl);
             }
-            markWritten(commitMode, (appendOffsetRowCount << shl) + size);
+            markWritten(commitMode, (appendOffsetRowCount << shl) + size, true);
         } finally {
             if (nullValueAddress != 0) {
                 Unsafe.free(nullValueAddress, 1L << shl, MemoryTag.NATIVE_O3);
@@ -296,7 +298,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
         if (sourceColumnTop > 0) {
             final long mappedAddress = mapWritable((rowCount + sourceColumnTop) << shl) + (rowCount << shl);
             TableUtils.setNull(columnType, mappedAddress, sourceColumnTop);
-            markWritten(commitMode, (rowCount + sourceColumnTop) << shl);
+            markWritten(commitMode, (rowCount + sourceColumnTop) << shl, true);
         }
     }
 
@@ -306,6 +308,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
             // A flush still owed here is either the frame's to do - FrameImpl#releaseColumn noted it before this
             // close - or belongs to a write being abandoned.
             isSyncPending = false;
+            dirtyMapHi = 0;
             if (mapAddr != 0) {
                 ff.munmap(mapAddr, mapSize, MEMORY_TAG);
                 mapAddr = 0;
@@ -393,6 +396,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
             // Set whether or not there is a file to open: a pooled column must not carry its previous owner's mode.
             this.isReadOnly = true;
             this.committedRowCount = -1;
+            this.dirtyMapHi = 0;
 
             if (!isEmpty) {
                 plen = partitionPath.size();
@@ -416,6 +420,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
         isAllocatedBytesKnown = false;
         isPartialTrimPending = false;
         usedBytes = 0;
+        dirtyMapHi = 0;
         committedRowCount = -1;
         maxPreallocSize = 0;
         preallocStep = 0;
@@ -497,9 +502,21 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
     @Override
     public void sync() {
         if (isSyncPending) {
+            if (!ff.isSyncfsFileSystemWide()) {
+                syncMapped();
+            }
             // Flushes every dirty page of the file, the ones written through the mapping included.
             ff.fsync(fd);
             isSyncPending = false;
+        }
+    }
+
+    @Override
+    public void syncMapped() {
+        assert !isReadOnly;
+        if (mapAddr != 0 && dirtyMapHi > 0) {
+            ff.msync(mapAddr, Math.min(dirtyMapHi, mapSize), false);
+            dirtyMapHi = 0;
         }
     }
 
@@ -518,6 +535,7 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
                     ff.munmap(mapAddr, mapSize, MEMORY_TAG);
                     mapAddr = 0;
                     mapSize = 0;
+                    dirtyMapHi = 0;
                 }
                 if (trimUnused(ff, fd, allocatedBytes, usedBytes, isPartialTrimPending, columnIndex)) {
                     allocatedBytes = Math.min(allocatedBytes, trimmedSize);
@@ -728,8 +746,11 @@ public class ContiguousFileFixFrameColumn implements FrameColumn {
      * leaving the dirty pages to the kernel's writeback, which is all the {@code msync(MS_ASYNC)} it stands for does
      * on Linux.
      */
-    private void markWritten(int commitMode, long writeHi) {
+    private void markWritten(int commitMode, long writeHi, boolean isMapped) {
         usedBytes = Math.max(usedBytes, writeHi);
+        if (isMapped) {
+            dirtyMapHi = Math.max(dirtyMapHi, writeHi);
+        }
         if (commitMode == CommitMode.SYNC) {
             isSyncPending = true;
         }

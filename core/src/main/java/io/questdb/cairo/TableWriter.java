@@ -23879,13 +23879,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // reached the disk. The per-commit apply path stays lazy.
         final boolean isSyncfsWide = ff.isSyncfsFileSystemWide();
         if (!isSyncfsWide && compositeFrameCache != null) {
-            // Cached merge-append index writers already flushed buffered native state via commit() during
-            // the commit, so only OS mmap dirty pages remain. On Linux (isSyncfsWide), syncfs() below
-            // flushes all dirty mmap pages filesystem-wide in one batched barrier; non-syncfs platforms
-            // need explicit msync(MS_SYNC) because fsyncAttachedPartitionFiles does not guarantee live
-            // mmap dirty pages are flushed.
+            // Cached merge-append frames keep writable data-column mappings (.d/.i) and index writers
+            // open across commits. On Linux (isSyncfsWide), syncfs() below flushes all dirty mmap pages
+            // filesystem-wide in one batched barrier; non-syncfs platforms need explicit msync(MS_SYNC)
+            // because fsyncAttachedPartitionFiles does not guarantee live mmap dirty pages are flushed.
             try {
-                compositeFrameCache.syncIndexWriters();
+                compositeFrameCache.syncMapped();
             } catch (CairoException e) {
                 throw createDistressException(e);
             }

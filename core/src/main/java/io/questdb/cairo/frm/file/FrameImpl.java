@@ -813,7 +813,13 @@ public class FrameImpl implements Frame {
         this.windowHi = rowHi;
     }
 
-    public void syncIndexWriters() {
+    public void syncMapped() {
+        for (int i = 0, n = keptColumns.size(); i < n; i++) {
+            final FrameColumn column = keptColumns.getQuick(i);
+            if (column != null) {
+                column.syncMapped();
+            }
+        }
         if (hasKeptIndexedColumn) {
             for (int i = 0, n = keptColumns.size(); i < n; i++) {
                 final FrameColumn column = keptColumns.getQuick(i);

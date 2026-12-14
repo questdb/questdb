@@ -889,7 +889,7 @@ public class CompositeFrameCacheTest extends AbstractCairoTest {
                 try {
                     engine.releaseAllWriters();
                 } catch (Throwable ignored) {
-                    // Fatal data sync error propagates from compositeFrameCache.syncIndexWriters().
+                    // Fatal data sync error propagates from compositeFrameCache.syncMapped().
                 } finally {
                     failMsync.set(false);
                 }
@@ -1782,6 +1782,565 @@ public class CompositeFrameCacheTest extends AbstractCairoTest {
         final String base = "SELECT timestamp_sequence('" + DAY + "', 60_000_000L) ts, x v, 'a' || x w, 's' || (x % 3) s FROM long_sequence(1440)" +
                 " UNION ALL SELECT '2024-01-02T00:00:00'::TIMESTAMP ts, 0L v, 'z' w, 's0' s FROM long_sequence(1)";
         insertBoth(base);
+    }
+
+    @Test
+    public void testAdaptiveDurableEpochSyncsCachedDataColumnsOffLinux() throws Exception {
+        final AtomicBoolean armed = new AtomicBoolean();
+        final AtomicBoolean failDataMsync = new AtomicBoolean();
+        final AtomicBoolean faultTriggered = new AtomicBoolean();
+        final String[] activeTableDir = new String[1];
+        final List<String> msyncOrder = java.util.Collections.synchronizedList(new ArrayList<>());
+        final ConcurrentHashMap<String, AtomicInteger> msyncCounts = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, Long> msyncLens = new ConcurrentHashMap<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean isSyncfsFileSystemWide() {
+                return false;
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                final String path = Files.findPathOfMapping(addr);
+                final String tableDir = activeTableDir[0];
+                final String file = matchPartitionFile(path, tableDir);
+                if (!async && file != null) {
+                    if (failDataMsync.get() && (file.endsWith(".d") || file.endsWith(".i"))) {
+                        faultTriggered.set(true);
+                        throw CairoException.dataSyncFailureOfMapping(this, addr, 5, "msync", "injected column msync failure");
+                    }
+                    if (armed.get()) {
+                        msyncOrder.add(file);
+                        msyncCounts.computeIfAbsent(file, k -> new AtomicInteger()).incrementAndGet();
+                        msyncLens.put(file, len);
+                    }
+                }
+                super.msync(addr, len, async);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, false);
+            engine.resetFrameFactory();
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+            node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_MAX_ROWS, "10000");
+            node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_INTERVAL, "600000");
+            node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_FLUSH_ON_CLOSE, "true");
+
+            for (String indexClause : new String[]{"", " INDEX TYPE BITMAP", " INDEX TYPE POSTING", " INDEX TYPE POSTING INCLUDE (v)"}) {
+                final String ddl = " (ts TIMESTAMP, v LONG, w VARCHAR, u STRING, s SYMBOL" + indexClause + ") TIMESTAMP(ts) PARTITION BY DAY";
+                execute("CREATE TABLE t" + ddl + " WAL");
+                execute("CREATE TABLE ref" + ddl + " BYPASS WAL");
+                final TableToken token = engine.verifyTableName("t");
+                activeTableDir[0] = token.getDirName();
+
+                // Populate and warm the cache (use >9-byte VARCHAR values so w.d is written in addition to w.i).
+                final String base = "SELECT timestamp_sequence('" + DAY + "T00:00:00', 60_000_000L) ts, x v, 'varchar_base_' || x w, 'str_' || x u, 's' || (x % 5) s FROM long_sequence(60)";
+                execute("INSERT INTO t " + base);
+                execute("INSERT INTO ref " + base);
+                drainWalQueue();
+
+                final String warm = "SELECT timestamp_sequence('" + DAY + "T01:00:00', 60_000_000L) ts, 1000 + x v, 'varchar_warm_' || x w, 'str_w_' || x u, 's' || (x % 5) s FROM long_sequence(10)";
+                execute("INSERT INTO t " + warm);
+                execute("INSERT INTO ref " + warm);
+                drainWalQueue();
+                assertReusable(1);
+
+                // Lazy ADAPTIVE commit must not msync cached data or index files.
+                msyncOrder.clear();
+                msyncCounts.clear();
+                msyncLens.clear();
+                armed.set(true);
+                final String lazyCommit = "SELECT timestamp_sequence('" + DAY + "T02:00:00', 60_000_000L) ts, 2000 + x v, 'varchar_lazy_' || x w, 'str_l_' || x u, 's' || (x % 5) s FROM long_sequence(15)";
+                execute("INSERT INTO t " + lazyCommit);
+                drainWalQueue();
+                armed.set(false);
+                execute("INSERT INTO ref " + lazyCommit);
+                Assert.assertTrue("ADAPTIVE commit must not msync cached files: " + msyncCounts, msyncCounts.isEmpty());
+                assertReusable(1);
+
+                // Advance durable epoch while frames stay cached: every dirty RW data column must msync before indexes,
+                // and var data (.d) must msync before aux (.i).
+                msyncOrder.clear();
+                msyncCounts.clear();
+                msyncLens.clear();
+                armed.set(true);
+                try (TableWriter writer = getWriter("t")) {
+                    writer.advanceDurableEpoch(engine.getConfiguration().getMicrosecondClock().getTicks() / 1000L);
+                } finally {
+                    armed.set(false);
+                }
+
+                Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+                assertReusable(1);
+                for (String expected : new String[]{"ts.d", "v.d", "w.d", "w.i", "u.d", "u.i", "s.d"}) {
+                    Assert.assertTrue("expected msync on " + expected + " (" + indexClause + "): " + msyncCounts, msyncCounts.containsKey(expected));
+                    Assert.assertTrue("expected positive msync len on " + expected, msyncLens.get(expected) > 0);
+                }
+                Assert.assertTrue("w.d must msync before w.i: " + msyncOrder, msyncOrder.indexOf("w.d") < msyncOrder.indexOf("w.i"));
+                Assert.assertTrue("u.d must msync before u.i: " + msyncOrder, msyncOrder.indexOf("u.d") < msyncOrder.indexOf("u.i"));
+                if (!indexClause.isEmpty()) {
+                    final int lastDataIdx = Math.max(msyncOrder.indexOf("s.d"), Math.max(msyncOrder.indexOf("w.i"), msyncOrder.indexOf("u.i")));
+                    final int firstIndexIdx = firstIndexFilePosition(msyncOrder);
+                    Assert.assertTrue("expected index msync after data columns (" + indexClause + "): " + msyncOrder,
+                            firstIndexIdx > lastDataIdx);
+                }
+
+                // A second durable epoch with no new writes must not re-msync clean cached data columns.
+                msyncOrder.clear();
+                msyncCounts.clear();
+                armed.set(true);
+                try (TableWriter writer = getWriter("t")) {
+                    writer.advanceDurableEpoch(engine.getConfiguration().getMicrosecondClock().getTicks() / 1000L);
+                } finally {
+                    armed.set(false);
+                }
+                for (String col : new String[]{"ts.d", "v.d", "w.d", "w.i", "u.d", "u.i", "s.d"}) {
+                    Assert.assertFalse("clean cached column should not re-msync on idle epoch: " + col, msyncCounts.containsKey(col));
+                }
+
+                // O3 merge into the cached partition dirties mappings again; epoch must flush them.
+                final String o3Merge = "SELECT timestamp_sequence('" + DAY + "T01:30:00', 30_000_000L) ts, 3000 + x v, 'varchar_merge_' || x w, 'str_m_' || x u, 's' || (x % 5) s FROM long_sequence(8)";
+                execute("INSERT INTO t " + o3Merge);
+                execute("INSERT INTO ref " + o3Merge);
+                drainWalQueue();
+                assertReusable(1);
+
+                msyncOrder.clear();
+                msyncCounts.clear();
+                armed.set(true);
+                try (TableWriter writer = getWriter("t")) {
+                    writer.advanceDurableEpoch(engine.getConfiguration().getMicrosecondClock().getTicks() / 1000L);
+                } finally {
+                    armed.set(false);
+                }
+                for (String expected : new String[]{"ts.d", "v.d", "w.d", "w.i", "u.d", "u.i", "s.d"}) {
+                    Assert.assertTrue("expected msync after O3 merge on " + expected + ": " + msyncCounts, msyncCounts.containsKey(expected));
+                }
+
+                TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+
+                // Add a column that gets dropped BEFORE live added columns so keptColumns has a null slot
+                // (covering the null-slot skip in FrameImpl.syncMapped()) and added columns exercise merge with top.
+                execute("ALTER TABLE t ADD COLUMN dropped INT");
+                execute("ALTER TABLE t ADD COLUMN af LONG");
+                execute("ALTER TABLE t ADD COLUMN av STRING");
+                execute("ALTER TABLE ref ADD COLUMN dropped INT");
+                execute("ALTER TABLE ref ADD COLUMN af LONG");
+                execute("ALTER TABLE ref ADD COLUMN av STRING");
+                drainWalQueue();
+                execute("ALTER TABLE t DROP COLUMN dropped");
+                execute("ALTER TABLE ref DROP COLUMN dropped");
+                drainWalQueue();
+
+                final String withAdded = "SELECT timestamp_sequence('" + DAY + "T02:30:00', 60_000_000L) ts, 3500 + x v, 'varchar_add_' || x w, 'str_n_' || x u, 's' || (x % 5) s, x af, 'av_' || x av FROM long_sequence(5)";
+                execute("INSERT INTO t (ts, v, w, u, s, af, av) " + withAdded);
+                execute("INSERT INTO ref (ts, v, w, u, s, af, av) " + withAdded);
+                drainWalQueue();
+
+                try (TableWriter writer = getWriter("t")) {
+                    writer.advanceDurableEpoch(engine.getConfiguration().getMicrosecondClock().getTicks() / 1000L);
+                }
+
+                // O3 merge below the added columns' top writes through writable mappings (merge with top).
+                final String o3BeforeTop = "SELECT '" + DAY + "T00:00:30'::TIMESTAMP ts, 3600L v, 'varchar_nul_0' w, 'str_nm_0' u, 's0' s, 99L af, 'av_o3' av";
+                execute("INSERT INTO t (ts, v, w, u, s, af, av) " + o3BeforeTop);
+                execute("INSERT INTO ref (ts, v, w, u, s, af, av) " + o3BeforeTop);
+                drainWalQueue();
+                assertReusable(1);
+
+                msyncOrder.clear();
+                msyncCounts.clear();
+                armed.set(true);
+                try (TableWriter writer = getWriter("t")) {
+                    writer.advanceDurableEpoch(engine.getConfiguration().getMicrosecondClock().getTicks() / 1000L);
+                } finally {
+                    armed.set(false);
+                }
+                for (String expected : new String[]{"af.d", "av.d", "av.i"}) {
+                    Assert.assertTrue("expected msync on added column " + expected + ": " + msyncCounts, hasKeyWithPrefix(msyncCounts, expected));
+                }
+                Assert.assertTrue("av.d must msync before av.i: " + msyncOrder,
+                        firstFileWithPrefix(msyncOrder, "av.d") < firstFileWithPrefix(msyncOrder, "av.i"));
+                TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+
+                // Inject an msync failure on a cached data column during close-time durable epoch.
+                final String failBatch = "SELECT timestamp_sequence('" + DAY + "T03:00:00', 60_000_000L) ts, 4000 + x v, 'vw_f_' || x w, 'str_f_' || x u, 's' || (x % 5) s, x af, 'avf_' || x av FROM long_sequence(10)";
+                execute("INSERT INTO t (ts, v, w, u, s, af, av) " + failBatch);
+                drainWalQueue();
+                assertReusable(1);
+
+                faultTriggered.set(false);
+                failDataMsync.set(true);
+                try {
+                    engine.releaseAllWriters();
+                } catch (Throwable ignored) {
+                    // Fatal data sync error propagates from compositeFrameCache.syncMapped().
+                } finally {
+                    failDataMsync.set(false);
+                }
+                Assert.assertTrue("expected msync failure on cached data column (" + indexClause + ")", faultTriggered.get());
+                Assert.assertTrue("expected durability failure flag after data column msync error (" + indexClause + ")", engine.isDurabilityFailed());
+
+                engine.releaseAllWriters();
+                engine.resetDurabilityFailure();
+                execute("DROP TABLE t");
+                execute("DROP TABLE ref");
+                drainWalQueue();
+            }
+        });
+    }
+
+    @Test
+    public void testSyncCommitMsyncsMappedColumnsBeforeFsyncOffLinux() throws Exception {
+        final AtomicBoolean isSyncfsWide = new AtomicBoolean(false);
+        final AtomicBoolean armed = new AtomicBoolean();
+        final String[] activeTableDir = new String[1];
+        final ConcurrentHashMap<Long, String> fdToFile = new ConcurrentHashMap<>();
+        final List<String> events = java.util.Collections.synchronizedList(new ArrayList<>());
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                fdToFile.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public void fsync(long fd) {
+                final String file = fdToFile.get(fd);
+                if (armed.get() && file != null) {
+                    events.add("fsync:" + file);
+                }
+                super.fsync(fd);
+            }
+
+            @Override
+            public boolean isSyncfsFileSystemWide() {
+                return isSyncfsWide.get();
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                final String file = matchPartitionFile(Files.findPathOfMapping(addr), activeTableDir[0]);
+                if (!async && armed.get() && file != null) {
+                    events.add("msync:" + file);
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1) {
+                    final String file = matchPartitionFile(Utf8s.stringFromUtf8Bytes(name), activeTableDir[0]);
+                    if (file != null) {
+                        fdToFile.put(fd, file);
+                    }
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+
+            // Case 1: allowMixedIO=false (Windows) -> every SYNC append/merge msyncs before fsync.
+            node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, false);
+            engine.resetFrameFactory();
+            final String ddl = " (ts TIMESTAMP, v LONG, w VARCHAR, s SYMBOL INDEX TYPE POSTING) TIMESTAMP(ts) PARTITION BY DAY";
+            execute("CREATE TABLE t" + ddl + " WAL");
+            execute("CREATE TABLE ref" + ddl + " BYPASS WAL");
+            activeTableDir[0] = engine.verifyTableName("t").getDirName();
+
+            final String base = "SELECT timestamp_sequence('" + DAY + "T00:00:00', 60_000_000L) ts, x v, 'varchar_base_' || x w, 's' || (x % 3) s FROM long_sequence(20)";
+            execute("INSERT INTO t " + base);
+            execute("INSERT INTO ref " + base);
+            drainWalQueue();
+
+            events.clear();
+            armed.set(true);
+            final String append = "SELECT timestamp_sequence('" + DAY + "T01:00:00', 60_000_000L) ts, 100 + x v, 'varchar_append_' || x w, 's' || (x % 3) s FROM long_sequence(10)";
+            execute("INSERT INTO t " + append);
+            drainWalQueue();
+            armed.set(false);
+            execute("INSERT INTO ref " + append);
+
+            for (String col : new String[]{"ts.d", "v.d", "w.d", "w.i", "s.d"}) {
+                final int msyncIdx = events.indexOf("msync:" + col);
+                final int fsyncIdx = events.indexOf("fsync:" + col);
+                Assert.assertTrue("expected msync before fsync for " + col + ": " + events, msyncIdx >= 0 && fsyncIdx > msyncIdx);
+            }
+            Assert.assertTrue("w.d must fsync before w.i msyncs: " + events,
+                    events.indexOf("fsync:w.d") < events.indexOf("msync:w.i"));
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+
+            // Case 2: allowMixedIO=true off Linux (macOS) -> pwrite append skips msync (both before and after
+            // mappings exist), while O3 merge msyncs before fsync.
+            execute("DROP TABLE t");
+            execute("DROP TABLE ref");
+            drainWalQueue();
+            node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, true);
+            engine.resetFrameFactory();
+
+            execute("CREATE TABLE t" + ddl + " WAL");
+            execute("CREATE TABLE ref" + ddl + " BYPASS WAL");
+            activeTableDir[0] = engine.verifyTableName("t").getDirName();
+
+            execute("INSERT INTO t " + base);
+            execute("INSERT INTO ref " + base);
+            drainWalQueue();
+
+            events.clear();
+            armed.set(true);
+            execute("INSERT INTO t " + append);
+            drainWalQueue();
+            armed.set(false);
+            execute("INSERT INTO ref " + append);
+
+            for (String col : new String[]{"ts.d", "v.d", "w.d", "w.i", "s.d"}) {
+                Assert.assertEquals("pwrite append should not msync " + col + ": " + events, -1, events.indexOf("msync:" + col));
+                Assert.assertTrue("pwrite append should still fsync " + col + ": " + events, events.contains("fsync:" + col));
+            }
+
+            events.clear();
+            armed.set(true);
+            final String merge = "SELECT timestamp_sequence('" + DAY + "T00:30:00', 30_000_000L) ts, 200 + x v, 'varchar_merge_' || x w, 's' || (x % 3) s FROM long_sequence(6)";
+            execute("INSERT INTO t " + merge);
+            drainWalQueue();
+            armed.set(false);
+            execute("INSERT INTO ref " + merge);
+
+            for (String col : new String[]{"ts.d", "v.d", "w.d", "w.i", "s.d"}) {
+                final int msyncIdx = events.indexOf("msync:" + col);
+                final int fsyncIdx = events.indexOf("fsync:" + col);
+                Assert.assertTrue("O3 merge must msync before fsync for " + col + ": " + events, msyncIdx >= 0 && fsyncIdx > msyncIdx);
+            }
+            assertReusable(1);
+
+            // Post-merge in-order pwrite append while RW mappings are still live in the cached frame must keep
+            // dirtyMapHi clean (isMapped=false) and skip msync, while still calling fsync.
+            events.clear();
+            armed.set(true);
+            final String postMergeAppend = "SELECT timestamp_sequence('" + DAY + "T02:00:00', 60_000_000L) ts, 300 + x v, 'varchar_post_' || x w, 's' || (x % 3) s FROM long_sequence(8)";
+            execute("INSERT INTO t " + postMergeAppend);
+            drainWalQueue();
+            armed.set(false);
+            execute("INSERT INTO ref " + postMergeAppend);
+
+            for (String col : new String[]{"ts.d", "v.d", "w.d", "w.i", "s.d"}) {
+                Assert.assertEquals("post-merge pwrite append must not msync live clean mapping " + col + ": " + events,
+                        -1, events.indexOf("msync:" + col));
+                Assert.assertTrue("post-merge pwrite append must fsync " + col + ": " + events, events.contains("fsync:" + col));
+            }
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+
+            // Case 3: isSyncfsFileSystemWide=true (Linux) -> fsync covers mapped writes directly; zero column msyncs.
+            execute("DROP TABLE t");
+            execute("DROP TABLE ref");
+            drainWalQueue();
+            isSyncfsWide.set(true);
+            node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, false);
+            engine.resetFrameFactory();
+
+            execute("CREATE TABLE t" + ddl + " WAL");
+            execute("CREATE TABLE ref" + ddl + " BYPASS WAL");
+            activeTableDir[0] = engine.verifyTableName("t").getDirName();
+
+            execute("INSERT INTO t " + base);
+            execute("INSERT INTO ref " + base);
+            drainWalQueue();
+
+            events.clear();
+            armed.set(true);
+            execute("INSERT INTO t " + append);
+            drainWalQueue();
+            armed.set(false);
+            execute("INSERT INTO ref " + append);
+
+            for (String col : new String[]{"ts.d", "v.d", "w.d", "w.i", "s.d"}) {
+                Assert.assertEquals("Linux SYNC commit should not msync " + col + ": " + events, -1, events.indexOf("msync:" + col));
+                Assert.assertTrue("Linux SYNC commit should fsync " + col + ": " + events, events.contains("fsync:" + col));
+            }
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+        });
+    }
+
+    @Test
+    public void testAppendNullsMsyncsFullNullTailOffLinux() throws Exception {
+        final AtomicBoolean armed = new AtomicBoolean();
+        final String[] activeTableDir = new String[1];
+        final ConcurrentHashMap<Long, String> fdToFile = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, Long> msyncLens = new ConcurrentHashMap<>();
+        final List<String> events = java.util.Collections.synchronizedList(new ArrayList<>());
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                fdToFile.remove(fd);
+                return super.close(fd);
+            }
+
+            @Override
+            public void fsync(long fd) {
+                final String file = fdToFile.get(fd);
+                if (armed.get() && file != null) {
+                    events.add("fsync:" + file);
+                }
+                super.fsync(fd);
+            }
+
+            @Override
+            public boolean isSyncfsFileSystemWide() {
+                return false;
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                final String file = matchPartitionFile(Files.findPathOfMapping(addr), activeTableDir[0]);
+                if (!async && armed.get() && file != null) {
+                    events.add("msync:" + file);
+                    msyncLens.merge(file, len, Math::max);
+                }
+                super.msync(addr, len, async);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1) {
+                    final String file = matchPartitionFile(Utf8s.stringFromUtf8Bytes(name), activeTableDir[0]);
+                    if (file != null) {
+                        fdToFile.put(fd, file);
+                    }
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+            node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, false);
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "8K");
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_AVG_ROWS_PIECE_LIM, "16");
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_MIN_SIZE, "1");
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "0.15");
+            engine.resetFrameFactory();
+
+            // Build 2 pieces (T00, T02) before adding af (LONG) and av (STRING), insert values in T01 (150 rows),
+            // then merge 150 rows into T01 to trigger fresh-partition rewrite: T00 takes addTop (200 rows),
+            // T01 merges 300 rows, and T02 appends 200 NULLs through ContiguousFileFixFrameColumn.appendNulls()
+            // and ContiguousFileVarFrameColumn.appendNulls().
+            final String baseDdl = " (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY";
+            execute("CREATE TABLE t" + baseDdl + " WAL");
+            execute("CREATE TABLE ref" + baseDdl + " BYPASS WAL");
+            activeTableDir[0] = engine.verifyTableName("t").getDirName();
+
+            final String latePiece = "SELECT timestamp_sequence('" + DAY + "T02:00:00', 10_000_000L) ts, 2000 + x v FROM long_sequence(200)";
+            execute("INSERT INTO t " + latePiece);
+            execute("INSERT INTO ref " + latePiece);
+            drainWalQueue();
+
+            final String earlyPiece = "SELECT timestamp_sequence('" + DAY + "T00:00:00', 10_000_000L) ts, x v FROM long_sequence(200)";
+            execute("INSERT INTO t " + earlyPiece);
+            execute("INSERT INTO ref " + earlyPiece);
+            drainWalQueue();
+
+            execute("ALTER TABLE t ADD COLUMN af LONG");
+            execute("ALTER TABLE t ADD COLUMN av STRING");
+            execute("ALTER TABLE ref ADD COLUMN af LONG");
+            execute("ALTER TABLE ref ADD COLUMN av STRING");
+            drainWalQueue();
+
+            // Constant-length 4-char STRING ('abcd') => 4-byte length + 8-byte UTF-16 = 12 bytes/row.
+            final String midPiece = "SELECT timestamp_sequence('" + DAY + "T01:00:00', 10_000_000L) ts, 1000 + x v, x af, 'abcd' av FROM long_sequence(150)";
+            execute("INSERT INTO t (ts, v, af, av) " + midPiece);
+            execute("INSERT INTO ref (ts, v, af, av) " + midPiece);
+            drainWalQueue();
+
+            events.clear();
+            msyncLens.clear();
+            armed.set(true);
+            final String triggerRewrite = "SELECT timestamp_sequence('" + DAY + "T01:00:05', 10_000_000L) ts, 1500 + x v, 1000 + x af, 'abcd' av FROM long_sequence(150)";
+            execute("INSERT INTO t (ts, v, af, av) " + triggerRewrite);
+            drainWalQueue();
+            armed.set(false);
+            execute("INSERT INTO ref (ts, v, af, av) " + triggerRewrite);
+
+            // Physical bytes after T01 (300 rows) + T02 appendNulls (200 rows):
+            //   af.d: (300 + 200) * 8 = 4000 bytes (only 2400 without appendNulls dirty tracking)
+            //   av.d: 300 * 12 + 200 * 4 = 4400 bytes (only 3600 without appendNulls dirty tracking)
+            //   av.i: getAuxVectorSize(300) + getAuxVectorSize(200) = 2408 + 1608 = 4016 bytes (only 2408 without appendNulls)
+            final long afLen = maxLenWithPrefix(msyncLens, "af.d");
+            final long avDataLen = maxLenWithPrefix(msyncLens, "av.d");
+            final long avAuxLen = maxLenWithPrefix(msyncLens, "av.i");
+            Assert.assertEquals("af.d msync len must cover T02 appendNulls tail: " + msyncLens, 4000L, afLen);
+            Assert.assertEquals("av.d msync len must cover T02 appendNulls tail: " + msyncLens, 4400L, avDataLen);
+            Assert.assertEquals("av.i msync len must cover T02 appendNulls tail: " + msyncLens, 4016L, avAuxLen);
+
+            final int avDataMsync = firstFileWithPrefix(events, "msync:av.d");
+            final int avDataFsync = firstFileWithPrefix(events, "fsync:av.d");
+            final int avAuxMsync = firstFileWithPrefix(events, "msync:av.i");
+            final int avAuxFsync = firstFileWithPrefix(events, "fsync:av.i");
+            Assert.assertTrue("av.d must msync before fsync and before av.i: " + events,
+                    avDataMsync >= 0 && avDataFsync > avDataMsync && avAuxMsync > avDataFsync && avAuxFsync > avAuxMsync);
+
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
+        });
+    }
+
+    private static long maxLenWithPrefix(ConcurrentHashMap<String, Long> lens, String prefix) {
+        long max = -1L;
+        for (java.util.Map.Entry<String, Long> e : lens.entrySet()) {
+            if (e.getKey().startsWith(prefix)) {
+                max = Math.max(max, e.getValue());
+            }
+        }
+        return max;
+    }
+
+    private static int firstFileWithPrefix(List<String> files, String prefix) {
+        for (int i = 0, n = files.size(); i < n; i++) {
+            if (files.get(i).startsWith(prefix)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int firstIndexFilePosition(List<String> files) {
+        for (int i = 0, n = files.size(); i < n; i++) {
+            final String file = files.get(i);
+            final int dot = file.indexOf('.');
+            if (dot > 0 && dot + 1 < file.length()) {
+                final String ext = file.substring(dot + 1);
+                if (ext.equals("k") || ext.equals("v") || ext.equals("pk")
+                        || ext.equals("pv") || ext.startsWith("pv.")
+                        || ext.startsWith("pc")) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static String matchPartitionFile(String path, String tableDir) {
+        if (path == null || tableDir == null || !path.contains(tableDir) || !path.contains(Files.SEPARATOR + DAY)) {
+            return null;
+        }
+        final int sep = path.lastIndexOf(Files.SEPARATOR);
+        final String file = sep >= 0 ? path.substring(sep + 1) : path;
+        final int dot = file.indexOf('.');
+        if (dot <= 0 || dot + 1 >= file.length()) {
+            return null;
+        }
+        final String ext = file.substring(dot + 1);
+        if (ext.equals("d") || ext.startsWith("d.") || ext.equals("i") || ext.startsWith("i.")
+                || ext.equals("k") || ext.startsWith("k.") || ext.equals("v") || ext.startsWith("v.")
+                || ext.equals("pk") || ext.startsWith("pk.")
+                || ext.equals("pv") || ext.startsWith("pv.")
+                || ext.startsWith("pc")) {
+            return file;
+        }
+        return null;
     }
 
     private static boolean hasKeyWithPrefix(ConcurrentHashMap<String, AtomicInteger> counts, String prefix) {

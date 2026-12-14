@@ -72,6 +72,9 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     private long dataMapAddr;
     private long dataMapSize;
     private long dataPreallocStep;
+    // Highest byte offsets dirtied through auxMapAddr / dataMapAddr since the last msync or unmap; 0 when clean.
+    private long dirtyAuxMapHi;
+    private long dirtyDataMapHi;
     // See ContiguousFileFixFrameColumn#isAllocatedBytesKnown.
     private boolean isAllocatedAuxBytesKnown;
     private boolean isAllocatedDataBytesKnown;
@@ -164,7 +167,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                     dstAuxSize
             );
         }
-        markAuxWritten(commitMode, dstAuxOffset + dstAuxSize);
+        markAuxWritten(commitMode, dstAuxOffset + dstAuxSize, !mixedIOFlag);
 
         this.appendOffsetRowCount = appendOffsetRowCount + (sourceHi - sourceLo);
         this.dataAppendOffsetBytes = targetDataOffset + srcDataSize;
@@ -215,7 +218,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
             final long dstDataAddress = mapDataWritable(targetDataOffset + srcDataSize) + targetDataOffset;
             Vect.memcpy(dstDataAddress, srcDataAddress, srcDataSize);
         }
-        markDataWritten(commitMode, targetDataOffset + srcDataSize);
+        markDataWritten(commitMode, targetDataOffset + srcDataSize, !mixedIOFlag);
     }
 
     @Override
@@ -230,7 +233,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                 // Set nulls in variable file
                 final long targetDataMemAddr = mapDataWritable(targetDataOffset + srcDataSize) + targetDataOffset;
                 columnTypeDriver.setDataVectorEntriesToNull(targetDataMemAddr, sourceColumnTop);
-                markDataWritten(commitMode, targetDataOffset + srcDataSize);
+                markDataWritten(commitMode, targetDataOffset + srcDataSize, true);
 
                 // Cache the new data append offset
                 this.appendOffsetRowCount = rowCount + sourceColumnTop;
@@ -250,7 +253,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                     targetDataOffset + columnTypeDriver.getDataVectorMinEntrySize(),
                     sourceColumnTop
             );
-            markAuxWritten(commitMode, dstAuxOffset + srcAuxSize);
+            markAuxWritten(commitMode, dstAuxOffset + srcAuxSize, true);
         }
     }
 
@@ -260,6 +263,8 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
             // See ContiguousFileFixFrameColumn#close.
             isAuxSyncPending = false;
             isDataSyncPending = false;
+            dirtyAuxMapHi = 0;
+            dirtyDataMapHi = 0;
             if (auxMapAddr != 0) {
                 ff.munmap(auxMapAddr, auxMapSize, MEMORY_TAG);
                 auxMapAddr = 0;
@@ -463,9 +468,9 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
             );
         }
 
-        markAuxWritten(commitMode, dstAuxOffset + dstAuxSize);
+        markAuxWritten(commitMode, dstAuxOffset + dstAuxSize, true);
         if (dstDataAddr != 0) {
-            markDataWritten(commitMode, targetDataOffset + dataSize);
+            markDataWritten(commitMode, targetDataOffset + dataSize, true);
         }
 
         this.appendOffsetRowCount = appendOffsetRowCount + mergeIndexRows;
@@ -498,6 +503,8 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
             this.isReadOnly = true;
             this.committedRowCount = -1;
             this.isCommittedDataBytesKnown = false;
+            this.dirtyAuxMapHi = 0;
+            this.dirtyDataMapHi = 0;
         } catch (Exception e) {
             close();
             throw e;
@@ -519,6 +526,8 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
         isDedup = false;
         usedAuxBytes = 0;
         usedDataBytes = 0;
+        dirtyAuxMapHi = 0;
+        dirtyDataMapHi = 0;
         committedRowCount = -1;
         isCommittedDataBytesKnown = false;
         maxPreallocSize = 0;
@@ -630,13 +639,26 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     public void sync() {
         // See ContiguousFileFixFrameColumn#sync.
         if (isDataSyncPending) {
+            if (!ff.isSyncfsFileSystemWide()) {
+                syncDataMapped();
+            }
             ff.fsync(dataFd);
             isDataSyncPending = false;
         }
         if (isAuxSyncPending) {
+            if (!ff.isSyncfsFileSystemWide()) {
+                syncAuxMapped();
+            }
             ff.fsync(auxFd);
             isAuxSyncPending = false;
         }
+    }
+
+    @Override
+    public void syncMapped() {
+        // Flush data (.d) before aux (.i) so offsets never become durable ahead of their payload.
+        syncDataMapped();
+        syncAuxMapped();
     }
 
     @Override
@@ -667,6 +689,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                         ff.munmap(auxMapAddr, auxMapSize, MEMORY_TAG);
                         auxMapAddr = 0;
                         auxMapSize = 0;
+                        dirtyAuxMapHi = 0;
                     }
                     if (ContiguousFileFixFrameColumn.trimUnused(ff, auxFd, allocatedAuxBytes, usedAuxBytes, isAuxPartialTrimPending, columnIndex)) {
                         allocatedAuxBytes = Math.min(allocatedAuxBytes, trimmedAux);
@@ -681,6 +704,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                         ff.munmap(dataMapAddr, dataMapSize, MEMORY_TAG);
                         dataMapAddr = 0;
                         dataMapSize = 0;
+                        dirtyDataMapHi = 0;
                     }
                     if (ContiguousFileFixFrameColumn.trimUnused(ff, dataFd, allocatedDataBytes, usedDataBytes, isDataPartialTrimPending, columnIndex)) {
                         allocatedDataBytes = Math.min(allocatedDataBytes, trimmedData);
@@ -941,17 +965,39 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     /**
      * See ContiguousFileFixFrameColumn#markWritten.
      */
-    private void markAuxWritten(int commitMode, long writeHi) {
+    private void markAuxWritten(int commitMode, long writeHi, boolean isMapped) {
         usedAuxBytes = Math.max(usedAuxBytes, writeHi);
+        if (isMapped) {
+            dirtyAuxMapHi = Math.max(dirtyAuxMapHi, writeHi);
+        }
         if (commitMode == CommitMode.SYNC) {
             isAuxSyncPending = true;
         }
     }
 
-    private void markDataWritten(int commitMode, long writeHi) {
+    private void markDataWritten(int commitMode, long writeHi, boolean isMapped) {
         usedDataBytes = Math.max(usedDataBytes, writeHi);
+        if (isMapped) {
+            dirtyDataMapHi = Math.max(dirtyDataMapHi, writeHi);
+        }
         if (commitMode == CommitMode.SYNC) {
             isDataSyncPending = true;
+        }
+    }
+
+    private void syncAuxMapped() {
+        assert !isReadOnly;
+        if (auxMapAddr != 0 && dirtyAuxMapHi > 0) {
+            ff.msync(auxMapAddr, Math.min(dirtyAuxMapHi, auxMapSize), false);
+            dirtyAuxMapHi = 0;
+        }
+    }
+
+    private void syncDataMapped() {
+        assert !isReadOnly;
+        if (dataMapAddr != 0 && dirtyDataMapHi > 0) {
+            ff.msync(dataMapAddr, Math.min(dirtyDataMapHi, dataMapSize), false);
+            dirtyDataMapHi = 0;
         }
     }
 

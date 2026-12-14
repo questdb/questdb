@@ -357,11 +357,11 @@ public class CompositeFrameCache implements QuietCloseable {
         }
     }
 
-    public synchronized void syncIndexWriters() {
+    public synchronized void syncMapped() {
         for (int i = 0, n = entries.length; i < n; i++) {
             final Entry e = entries[i];
             if (!e.inUse && e.target != null) {
-                e.target.syncIndexWriters();
+                e.target.syncMapped();
             }
         }
     }
