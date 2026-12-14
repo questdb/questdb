@@ -31,6 +31,7 @@ import io.questdb.log.LogWriter;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.Os;
 import io.questdb.test.tools.LogCapture;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -46,6 +47,49 @@ public class LogCaptureTest {
     private static final String POISON = "log-capture-test-poison-marker";
     private static final long RELEASE_DELAY_MS = 100;
     private static final long STUCK_WORKER_MS = 10_000;
+
+    /**
+     * drain() fails once its deadline passes with the worker still stuck: an assertion that a
+     * record is absent, made after it, would otherwise pass without testing anything. The
+     * capture's fake clock measures the wait.
+     */
+    @Test
+    public void testDrainFailsWhenTheWorkerStaysStuck() throws Exception {
+        final LogConsoleWriter consoleWriter = getFirstConsoleWriter();
+        final CountDownLatch parked = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final LogCapture capture = new LogCapture();
+        try {
+            consoleWriter.setInterceptor(_ -> {
+                parked.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException ignore) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+
+            LOG.advisory().$("log-capture-test-park-trigger").$();
+            Assert.assertTrue(
+                    "test setup: the logging worker must be parked inside the interceptor",
+                    parked.await(30, TimeUnit.SECONDS)
+            );
+
+            capture.start();
+            final long[] nowMs = {0};
+            capture.setClockForTest(() -> nowMs[0]);
+            capture.setSleeperForTest(ms -> nowMs[0] += ms);
+            final AssertionError error = Assert.assertThrows(AssertionError.class, capture::drain);
+            TestUtils.assertContains(error.getMessage(), "did not deliver the records logged before drain() within " + LogCapture.DRAIN_TIMEOUT_MS + " ms");
+            Assert.assertEquals(LogCapture.DRAIN_TIMEOUT_MS, nowMs[0]);
+        } finally {
+            release.countDown();
+            capture.setClockForTest(System::currentTimeMillis);
+            capture.setSleeperForTest(Os::sleep);
+            capture.stop();
+            consoleWriter.setInterceptor(null);
+        }
+    }
 
     @Test
     public void testDrainOfACaptureThatIsNotInstalledReturnsAtOnce() {

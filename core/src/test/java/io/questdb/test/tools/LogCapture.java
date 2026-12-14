@@ -156,17 +156,14 @@ public class LogCapture {
         drain(DRAIN_TIMEOUT_MS);
     }
 
+    /**
+     * {@link #drain()} with a deadline. Fails when the deadline passes before the sentinel arrives:
+     * a stuck logging worker would otherwise let an assertion that a record is absent pass without
+     * testing anything.
+     */
     public void drain(long timeoutMs) {
-        if (!isInstalled()) {
-            return;
-        }
-        final String sentinel = "log-capture-drain-" + SENTINEL_SEQ.incrementAndGet();
-        // advisory() waits for a ring slot, so a full ring cannot drop the sentinel;
-        // the deadline only bounds delivery once the record is queued
-        LOG.advisory().$(sentinel).$();
-        final long deadline = clockMillis.getAsLong() + timeoutMs;
-        while (sink.indexOf(sentinel) == -1 && clockMillis.getAsLong() < deadline) {
-            sleeper.accept(1);
+        if (isInstalled() && !awaitSentinel(timeoutMs)) {
+            throw new AssertionError("the logging worker did not deliver the records logged before drain() within " + timeoutMs + " ms");
         }
     }
 
@@ -203,10 +200,13 @@ public class LogCapture {
             return;
         }
         // Records are delivered by the logging worker after the caller's log call
-        // returns. Without this drain a record logged just before stop() can still
+        // returns. Without this wait a record logged just before stop() can still
         // be in the ring when the interceptor is removed, and it then reaches the
-        // console instead of the capture.
-        drain(drainTimeoutMs);
+        // console instead of the capture. stop() runs in finally blocks, so it gives
+        // up quietly rather than mask the test's own failure.
+        if (isInstalled()) {
+            awaitSentinel(drainTimeoutMs);
+        }
         consoleWriter.setInterceptor(null);
         installedCapture = null;
         isCapturing = false;
@@ -278,6 +278,22 @@ public class LogCapture {
         }
         Assert.fail();
         return null;
+    }
+
+    // Logs a sentinel and waits until the console writer hands it to this capture: false when the
+    // deadline passes first. advisory() waits for a ring slot, so a full ring cannot drop the
+    // sentinel; the deadline only bounds delivery once the record is queued.
+    private boolean awaitSentinel(long timeoutMs) {
+        final String sentinel = "log-capture-drain-" + SENTINEL_SEQ.incrementAndGet();
+        LOG.advisory().$(sentinel).$();
+        final long deadline = clockMillis.getAsLong() + timeoutMs;
+        while (sink.indexOf(sentinel) == -1) {
+            if (clockMillis.getAsLong() >= deadline) {
+                return false;
+            }
+            sleeper.accept(1);
+        }
+        return true;
     }
 
     private void onLog(LogRecordUtf8Sink record) {
