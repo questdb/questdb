@@ -26,6 +26,7 @@ package io.questdb.test.cairo.view;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
@@ -498,6 +499,37 @@ public class CreateDropViewTest extends AbstractViewTest {
                             g2\tnull\t3\t2
                             """
             );
+        });
+    }
+
+    @Test
+    public void testCreateViewWithNameTakenAfterItsCheck() throws Exception {
+        // IF NOT EXISTS found the name free, and another session took it before the view was made: a view satisfies
+        // IF NOT EXISTS, while a table fails the CREATE, and either stays as it is
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String create = "create view if not exists " + VIEW1 + " as (select ts, k, max(v) as v_max from " + TABLE1 + ")";
+            try (SqlExecutionContext staleContext = newContextMissing(VIEW1)) {
+                execute("create table " + VIEW1 + " (ts timestamp, x int) timestamp(ts) partition by day wal");
+                final TableToken tableToken = engine.verifyTableName(VIEW1);
+                try {
+                    execute(create, staleContext);
+                    fail("expected to fail: " + create);
+                } catch (SqlException e) {
+                    assertEquals(26, e.getPosition());
+                    TestUtils.assertEquals("table or materialized view with the requested name already exists", e.getFlyweightMessage());
+                }
+                assertEquals(tableToken, engine.verifyTableName(VIEW1));
+                assertNull(engine.getViewGraph().getViewDefinition(tableToken));
+                execute("drop table " + VIEW1);
+
+                final String query = "select ts, k, max(v) as v_max from " + TABLE1 + " where v > 4";
+                createView(VIEW1, query, TABLE1);
+                final TableToken viewToken = engine.verifyTableName(VIEW1);
+                execute(create, staleContext);
+                assertEquals(viewToken, engine.verifyTableName(VIEW1));
+                assertEquals(query, engine.getViewGraph().getViewDefinition(viewToken).getViewSql());
+            }
         });
     }
 

@@ -521,6 +521,36 @@ public class LiveViewTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testCreateLiveViewIfNotExistsWithNameTakenAfterItsCheck() throws Exception {
+        // IF NOT EXISTS found the name free, and another session took it before the view was made: a live view
+        // satisfies IF NOT EXISTS, while a table fails the CREATE, and either stays as it is
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (val INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            final String create = "CREATE LIVE VIEW IF NOT EXISTS lv FLUSH EVERY 1s START FROM NOW AS " +
+                    "SELECT val, ts, count(*) OVER (PARTITION BY 0 ORDER BY ts ROWS BETWEEN 1000000 PRECEDING AND CURRENT ROW) AS rn FROM base";
+            try (SqlExecutionContext staleContext = newContextMissing("lv")) {
+                execute("CREATE TABLE lv (val INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+                final TableToken tableToken = engine.verifyTableName("lv");
+                try {
+                    execute(create, staleContext);
+                    Assert.fail("expected to fail: " + create);
+                } catch (SqlException e) {
+                    Assert.assertEquals(31, e.getPosition());
+                    TestUtils.assertEquals("table or view with the requested name already exists", e.getFlyweightMessage());
+                }
+                Assert.assertEquals(tableToken, engine.verifyTableName("lv"));
+                execute("DROP TABLE lv");
+
+                execute(create.replace(" IF NOT EXISTS", ""));
+                final TableToken viewToken = engine.verifyTableName("lv");
+                execute(create, staleContext);
+                Assert.assertEquals(viewToken, engine.verifyTableName("lv"));
+                execute("DROP LIVE VIEW lv");
+            }
+        });
+    }
+
+    @Test
     public void testCreateLiveViewWithParenthesizedSelect() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (val INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
