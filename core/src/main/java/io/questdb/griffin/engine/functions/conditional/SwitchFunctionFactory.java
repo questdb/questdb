@@ -354,9 +354,12 @@ public class SwitchFunctionFactory implements FunctionFactory {
                 return keys.apply(value.getLo(), value.getHi(), 0, 0);
             }, true);
             case ColumnType.DECIMAL8 -> new WideKeyFinder((f, r, keys) -> keys.apply(f.getDecimal8(r), 0, 0, 0), true);
-            case ColumnType.DECIMAL16 -> new WideKeyFinder((f, r, keys) -> keys.apply(f.getDecimal16(r), 0, 0, 0), true);
-            case ColumnType.DECIMAL32 -> new WideKeyFinder((f, r, keys) -> keys.apply(f.getDecimal32(r), 0, 0, 0), true);
-            case ColumnType.DECIMAL64 -> new WideKeyFinder((f, r, keys) -> keys.apply(f.getDecimal64(r), 0, 0, 0), true);
+            case ColumnType.DECIMAL16 ->
+                    new WideKeyFinder((f, r, keys) -> keys.apply(f.getDecimal16(r), 0, 0, 0), true);
+            case ColumnType.DECIMAL32 ->
+                    new WideKeyFinder((f, r, keys) -> keys.apply(f.getDecimal32(r), 0, 0, 0), true);
+            case ColumnType.DECIMAL64 ->
+                    new WideKeyFinder((f, r, keys) -> keys.apply(f.getDecimal64(r), 0, 0, 0), true);
             case ColumnType.DECIMAL128 -> {
                 final Decimal128 value = new Decimal128();
                 yield new WideKeyFinder((f, r, keys) -> {
