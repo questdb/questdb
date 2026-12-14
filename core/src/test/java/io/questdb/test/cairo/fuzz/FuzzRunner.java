@@ -3758,12 +3758,10 @@ public class FuzzRunner {
     }
 
     protected void assertNoExcessColumnFileSlack(String tableName) {
-        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+        final FilesFacade configFf = engine.getConfiguration().getFilesFacade();
         if (Os.isWindows()
-                || ioFailureCount > 0
-                || isIoFailureOnAllocate
                 || engine.getCheckpointStatus().isInProgress()
-                || (ff instanceof FailureFileFacade failureFf && (failureFf.failureGenerated() > 0 || failureFf.isArmed()))) {
+                || (configFf instanceof FailureFileFacade failureFf && (failureFf.failureGenerated() > 0 || failureFf.isArmed()))) {
             return;
         }
         final TableToken token = engine.getTableTokenIfExists(tableName);
@@ -3771,6 +3769,7 @@ public class FuzzRunner {
             return;
         }
         engine.releaseAllWriters();
+        final FilesFacade readFf = TestFilesFacadeImpl.INSTANCE;
         try (TableReader reader = openWithRetries(() -> getReader(tableName), false); Path path = new Path()) {
             if (!PartitionBy.isPartitioned(reader.getPartitionedBy())) {
                 return;
@@ -3821,21 +3820,21 @@ public class FuzzRunner {
                         final ColumnTypeDriver driver = ColumnType.getDriver(colType);
                         final long exactAux = driver.getAuxVectorSize(colRows);
                         final long maxAux = Files.ceilPageSize(exactAux);
-                        final long auxLen = ff.length(TableUtils.iFile(path.trimTo(plen), colName, colNameTxn));
+                        final long auxLen = readFf.length(TableUtils.iFile(path.trimTo(plen), colName, colNameTxn));
                         Assert.assertTrue(
                                 "excess slack in " + tableName + "/" + colName + ".i (partition " + p
                                         + ") [actual=" + auxLen + ", exact=" + exactAux + ", max=" + maxAux + ']',
                                 auxLen >= exactAux && auxLen <= maxAux
                         );
-                        final long auxFd = TableUtils.openRO(ff, path.$(), LOG);
+                        final long auxFd = TableUtils.openRO(readFf, path.$(), LOG);
                         final long exactData;
                         try {
-                            exactData = driver.getDataVectorSizeAtFromFd(ff, auxFd, colRows - 1);
+                            exactData = driver.getDataVectorSizeAtFromFd(readFf, auxFd, colRows - 1);
                         } finally {
-                            ff.close(auxFd);
+                            readFf.close(auxFd);
                         }
                         final long maxData = Files.ceilPageSize(exactData);
-                        final long dataLen = ff.length(TableUtils.dFile(path.trimTo(plen), colName, colNameTxn));
+                        final long dataLen = readFf.length(TableUtils.dFile(path.trimTo(plen), colName, colNameTxn));
                         Assert.assertTrue(
                                 "excess slack in " + tableName + "/" + colName + ".d (partition " + p
                                         + ") [actual=" + dataLen + ", exact=" + exactData + ", max=" + maxData + ']',
@@ -3844,7 +3843,7 @@ public class FuzzRunner {
                     } else {
                         final long exact = colRows << ColumnType.pow2SizeOf(colType);
                         final long max = Files.ceilPageSize(exact);
-                        final long actual = ff.length(TableUtils.dFile(path.trimTo(plen), colName, colNameTxn));
+                        final long actual = readFf.length(TableUtils.dFile(path.trimTo(plen), colName, colNameTxn));
                         Assert.assertTrue(
                                 "excess slack in " + tableName + "/" + colName + ".d (partition " + p
                                         + ") [actual=" + actual + ", exact=" + exact + ", max=" + max + ']',

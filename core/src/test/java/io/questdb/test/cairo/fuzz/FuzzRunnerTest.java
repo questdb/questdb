@@ -46,6 +46,8 @@ import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.mp.MPSequence;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -61,6 +63,7 @@ import io.questdb.test.fuzz.FuzzAddCoveringIndexOperation;
 import io.questdb.test.fuzz.FuzzDropIndexOperation;
 import io.questdb.test.fuzz.FuzzTransaction;
 import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -434,6 +437,56 @@ public class FuzzRunnerTest extends AbstractCairoTest {
             expected.nextPositiveInt();
             expected.nextPositiveInt();
             Assert.assertEquals(expected.nextLong(), applyRnd.nextLong());
+        });
+    }
+
+    @Test
+    public void testAssertNoExcessColumnFileSlackRunsWithDefaultFuzzCounts() throws Exception {
+        if (Os.isWindows()) {
+            return;
+        }
+        final FuzzRunner runner = new FuzzRunner();
+        runner.withDb(engine, sqlExecutionContext);
+        runner.setFuzzCounts(false, 10, 1, 5, 5, 5, 1, 1);
+        runner.setIoFailuresOnAllocate(new Rnd(), null, 0.0);
+
+        assertMemoryLeak(runner.getFileFacade(), () -> {
+            execute("CREATE TABLE slack_check (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO slack_check VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+
+            runner.assertNoExcessColumnFileSlack("slack_check");
+
+            final TableToken token = engine.verifyTableName("slack_check");
+            final FilesFacade readFf = TestFilesFacadeImpl.INSTANCE;
+            try (Path path = new Path()) {
+                path.of(configuration.getDbRoot()).concat(token.getDirName());
+                try (TableReader reader = getReader(token)) {
+                    TableUtils.setPathForNativePartition(
+                            path,
+                            reader.getMetadata().getTimestampType(),
+                            reader.getPartitionedBy(),
+                            reader.getPartitionTimestampByIndex(0),
+                            reader.getTxFile().getPartitionNameTxn(0)
+                    );
+                }
+                TableUtils.dFile(path, "x", TableUtils.COLUMN_NAME_TXN_NONE);
+                final long fd = readFf.openRW(path.$(), configuration.getWriterFileOpenOpts());
+                Assert.assertTrue(fd > 0);
+                try {
+                    final long origLen = readFf.length(fd);
+                    Assert.assertTrue(readFf.allocate(fd, origLen + 2 * Files.PAGE_SIZE));
+                } finally {
+                    readFf.close(fd);
+                }
+            }
+
+            try {
+                runner.assertNoExcessColumnFileSlack("slack_check");
+                Assert.fail("expected excess slack assertion to fail");
+            } catch (AssertionError expected) {
+                TestUtils.assertContains(expected.getMessage(), "excess slack");
+            }
         });
     }
 
