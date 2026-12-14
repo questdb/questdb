@@ -9,6 +9,7 @@ import io.questdb.std.ObjHashSet;
 import io.questdb.std.Os;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf16Sink;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.TestOnly;
 import org.junit.Assert;
@@ -38,6 +39,9 @@ public class LogCapture {
     // real wall-clock granularity.
     private LongSupplier clockMillis = System::currentTimeMillis;
     private LongConsumer sleeper = Os::sleep;
+    // The sentinel start() logged, until the logging worker delivers it. The records the worker
+    // delivers ahead of it were logged before start(), and onLog() drops them.
+    private volatile String startSentinel;
 
     public LogCapture() {
         consoleWriter = getFirstConsoleWriter();
@@ -178,11 +182,13 @@ public class LogCapture {
     }
 
     public void start() {
+        final String sentinel = "log-capture-start-" + SENTINEL_SEQ.incrementAndGet();
+        startSentinel = sentinel;
         consoleWriter.setInterceptor(interceptor);
         installedCapture = this;
         isCapturing = true;
-        drain();
         sink.clear();
+        LOG.advisory().$(sentinel).$();
     }
 
     public void stop() {
@@ -274,8 +280,14 @@ public class LogCapture {
         return null;
     }
 
-    private void onLog(LogRecordUtf8Sink sink) {
-        sink.toSink(this.sink);
+    private void onLog(LogRecordUtf8Sink record) {
+        final String startSentinel = this.startSentinel;
+        if (startSentinel == null) {
+            record.toSink(sink);
+        } else if (Utf8s.containsAscii(record, startSentinel)) {
+            sink.clear();
+            this.startSentinel = null;
+        }
     }
 
     static class SynchronizedSink extends StringSink {

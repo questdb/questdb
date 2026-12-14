@@ -40,6 +40,7 @@ import java.util.concurrent.TimeUnit;
 public class LogCaptureTest {
     private static final String BOUNDED_STOP_MARKER = "log-capture-test-bounded-stop-marker";
     private static final String LATE_MARKER = "log-capture-test-late-marker";
+    private static final String LATE_POISON = "log-capture-test-late-poison-marker";
     private static final Log LOG = LogFactory.getLog(LogCaptureTest.class);
     private static final String MARKER = "log-capture-test-stop-marker";
     private static final String POISON = "log-capture-test-poison-marker";
@@ -88,16 +89,14 @@ public class LogCaptureTest {
                     parked.await(30, TimeUnit.SECONDS)
             );
 
-            final long[] nowMs = {0};
-            capture.setClockForTest(() -> nowMs[0]);
-            capture.setSleeperForTest(ms -> nowMs[0] += ms);
             capture.start();
             LOG.advisory().$(LATE_MARKER).$();
 
-            final long releaseAtMs = nowMs[0] + STUCK_WORKER_MS;
+            final long[] nowMs = {0};
+            capture.setClockForTest(() -> nowMs[0]);
             capture.setSleeperForTest(ms -> {
                 nowMs[0] += ms;
-                if (nowMs[0] >= releaseAtMs) {
+                if (nowMs[0] >= STUCK_WORKER_MS) {
                     release.countDown();
                     Os.sleep(ms);
                 }
@@ -196,6 +195,50 @@ public class LogCaptureTest {
     }
 
     /**
+     * A record logged before start() stays out of the capture when the logging worker delivers
+     * it only after start() returned, as a worker held up by a slow console does.
+     */
+    @Test
+    public void testStartDropsRecordsTheWorkerDeliversAfterIt() throws Exception {
+        final LogConsoleWriter consoleWriter = getFirstConsoleWriter();
+        final CountDownLatch parked = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final LogCapture capture = new LogCapture();
+        try {
+            consoleWriter.setInterceptor(_ -> {
+                parked.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException ignore) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+
+            LOG.advisory().$("log-capture-test-park-trigger").$();
+            Assert.assertTrue(
+                    "test setup: the logging worker must be parked inside the interceptor",
+                    parked.await(30, TimeUnit.SECONDS)
+            );
+
+            LOG.advisory().$(LATE_POISON).$();
+            capture.start();
+            release.countDown();
+            try {
+                capture.drain();
+                capture.assertNotLogged(LATE_POISON);
+                LOG.advisory().$(MARKER).$();
+                capture.drain();
+                capture.assertLogged(MARKER);
+            } finally {
+                capture.stop();
+            }
+        } finally {
+            release.countDown();
+            consoleWriter.setInterceptor(null);
+        }
+    }
+
+    /**
      * A record logged before stop() must be captured even when the logging worker
      * has not delivered it yet: the worker is parked until stop() is already
      * waiting, so without the drain in stop() MARKER reaches the console instead.
@@ -223,15 +266,9 @@ public class LogCaptureTest {
                     parked.await(30, TimeUnit.SECONDS)
             );
 
-            // start() drains against the parked worker, and a fake clock makes it
-            // give up at once. The release is scheduled only after that, so it
-            // lands while stop() below is draining.
-            final long[] nowMs = {0};
-            capture.setClockForTest(() -> nowMs[0]);
-            capture.setSleeperForTest(ms -> nowMs[0] += ms);
+            // start() returns while the worker is parked. The release is scheduled
+            // only after that, so it lands while stop() below is draining.
             capture.start();
-            capture.setClockForTest(System::currentTimeMillis);
-            capture.setSleeperForTest(Os::sleep);
             LOG.advisory().$(MARKER).$();
 
             releaser = new Thread(() -> {
