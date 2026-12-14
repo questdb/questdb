@@ -2877,9 +2877,6 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         1\tother\tnull\tother\t2\t2\tmiss\tn\te\te\te\tn\tn
                         2\tother\tnull\tother\t2\t2\tmiss\tn\te\te\te\tn\tn
                         """);
-        // without a key there is no type to read the NULL as
-        assertQuery("SELECT switch(null) FROM long_sequence(1)")
-                .fails(14, "type NULL is not supported in 'switch' type of 'case' statement");
     }
 
     @Test
@@ -3794,6 +3791,26 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         1970-01-01T00:00:01.800000Z\tB\tE\tO\tE
                         1970-01-01T00:00:01.900000Z\tU\tO\tJ\tZ
                         """);
+    }
+
+    @Test
+    public void testTooFewArguments() throws Exception {
+        // switch() takes the operand and then a key and its value, or the ELSE value. CASE requires
+        // a WHEN, but a direct call can leave it out.
+        assertMemoryLeak(() -> {
+            for (String args : new String[]{"", "x", "null"}) {
+                assertQuery("SELECT switch(" + args + ") FROM long_sequence(1)")
+                        .noLeakCheck()
+                        .fails(7, "switch requires at least 2 arguments");
+            }
+            assertQuery("SELECT switch(x, 5) FROM long_sequence(1)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            switch
+                            5
+                            """);
+        });
     }
 
     @Test

@@ -89,6 +89,9 @@ public class SwitchFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
+        if (args == null || args.size() < 2) {
+            throw SqlException.$(position, "switch requires at least 2 arguments");
+        }
         int n = args.size();
         final Function keyFunction = args.getQuick(0);
         final boolean isNullOperand = ColumnType.isNull(keyFunction.getType());
