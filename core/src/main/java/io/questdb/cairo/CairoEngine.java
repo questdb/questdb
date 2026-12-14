@@ -5161,16 +5161,11 @@ public class CairoEngine implements Closeable, WriterSource {
      * result is null when the IF NOT EXISTS name already exists, so the caller
      * has no follow-up work in that case.
      * <p>
-     * The name it reserves is free, so what holds the pools of the new table's
-     * directory holds them for a dropped non-WAL table of the same name: the
-     * DROP gives the name back before it lets go of the pools, and a borrow
-     * that resolved the table before the DROP can take a pool slot after it,
-     * until opening the table fails. It retries such a busy lock with nothing
-     * held and a growing sleep, because every failed pool lock logs, for at
-     * most the spin lock timeout, then fails with a non-critical
+     * When the pools of the new table's directory stay busy through the wait
+     * of {@link #lockAllOfNewTable}, it fails with a non-critical
      * {@link CairoException} that carries the busy reason. Not with an
      * {@link EntryUnavailableException}: that tells callers to retry a busy
-     * table, and this wait was the retry.
+     * table, and the wait for the pools was the retry.
      */
     private TableToken createTableOrViewOrMatViewUnsecure(
             SecurityContext securityContext,
@@ -5210,8 +5205,6 @@ public class CairoEngine implements Closeable, WriterSource {
         validNameOrThrow(tableName);
 
         final int tableId = (int) tableIdGenerator.getNextId();
-        long lockAllDeadline = Long.MIN_VALUE;
-        long lockAllRetrySleepMillis = 1;
 
         while (true) {
             TableToken tableToken = lockTableName(tableName, tableId, struct.isView(), struct.isMatView(), struct.isLiveView(), struct.isWalEnabled());
@@ -5240,9 +5233,8 @@ public class CairoEngine implements Closeable, WriterSource {
             // outer finally unwinds the locks the same way as a non-deferred
             // create.
             boolean deferredHandoff = false;
-            boolean isLockAllRetry = false;
             try {
-                String lockedReason = lockAll(tableToken, "createTable", true);
+                final String lockedReason = lockAllOfNewTable(tableToken);
                 boolean locked = true;
                 if (lockedReason == null) {
                     try {
@@ -5305,13 +5297,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         }
                     }
                 } else {
-                    final long now = configuration.getMillisecondClock().getTicks();
-                    if (lockAllDeadline == Long.MIN_VALUE) {
-                        lockAllDeadline = now + configuration.getSpinLockTimeout();
-                    } else if (now > lockAllDeadline) {
-                        throw CairoException.nonCritical().put("table busy [reason=").put(lockedReason).put(']');
-                    }
-                    isLockAllRetry = true;
+                    throw CairoException.nonCritical().put("table busy [reason=").put(lockedReason).put(']');
                 }
             } catch (Throwable th) {
                 if (struct.isWalEnabled()) {
@@ -5355,12 +5341,6 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
             }
 
-            if (isLockAllRetry) {
-                // the finally above gave back the name and create locks
-                Os.sleep(lockAllRetrySleepMillis);
-                lockAllRetrySleepMillis = Math.min(lockAllRetrySleepMillis * 2, LOCK_ALL_RETRY_MAX_SLEEP_MILLIS);
-                continue;
-            }
             if (!deferredHandoff) {
                 enqueueCompileView(tableToken);
             }
@@ -6040,6 +6020,30 @@ public class CairoEngine implements Closeable, WriterSource {
             if (callback != null) {
                 callback.run();
             }
+        }
+    }
+
+    /**
+     * Locks the pools of the directory of a table that CREATE makes, under the name it reserved. A dropped non-WAL
+     * table of the same name had the same directory, and its pools may still be busy: the DROP gives the name back
+     * before it lets go of them, and a borrow that resolved the table before the DROP can take a pool slot after it,
+     * until opening the table fails. Retries a busy lock with a growing sleep, because every failed pool lock logs,
+     * for at most the spin lock timeout. The caller keeps the name throughout, so that no other session makes a table
+     * of that name in the meantime.
+     *
+     * @return null when the pools are locked, or the reason of the last failed attempt
+     */
+    private String lockAllOfNewTable(TableToken tableToken) {
+        final MillisecondClock clock = configuration.getMillisecondClock();
+        final long deadline = clock.getTicks() + configuration.getSpinLockTimeout();
+        long sleepMillis = 1;
+        while (true) {
+            final String lockedReason = lockAll(tableToken, "createTable", true);
+            if (lockedReason == null || clock.getTicks() > deadline) {
+                return lockedReason;
+            }
+            Os.sleep(sleepMillis);
+            sleepMillis = Math.min(sleepMillis * 2, LOCK_ALL_RETRY_MAX_SLEEP_MILLIS);
         }
     }
 

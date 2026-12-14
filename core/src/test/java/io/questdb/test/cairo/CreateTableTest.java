@@ -451,6 +451,71 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateTableAfterDropKeepsNameWhileWaiting() throws Exception {
+        // A CREATE that waits for the pools of a dropped table's directory keeps the name reserved. Were the name
+        // free between attempts, another session could make its own table of that name in the meantime, and a
+        // CREATE TABLE IF NOT EXISTS ... AS SELECT would then copy its rows into that session's table.
+        assertMemoryLeak(() -> {
+            final long createThread = Thread.currentThread().threadId();
+            for (String create : CREATES_OF_T) {
+                final TableToken droppedToken = createAndDropNonWalTable();
+                final CountDownLatch release = new CountDownLatch(1);
+                final AtomicReference<Throwable> holderError = new AtomicReference<>();
+                final Thread holder = startPoolsHolder(droppedToken, release, holderError);
+                final CountDownLatch isWaiting = new CountDownLatch(1);
+                final AtomicBoolean isCreateDone = new AtomicBoolean();
+                final AtomicInteger racerReservations = new AtomicInteger();
+                final AtomicReference<Throwable> racerError = new AtomicReference<>();
+                final Thread racer = new Thread(() -> {
+                    try {
+                        assertTrue(isWaiting.await(30, TimeUnit.SECONDS));
+                        while (!isCreateDone.get()) {
+                            final TableToken token = engine.lockTableName("t", Integer.MAX_VALUE, false, false, false);
+                            if (token != null) {
+                                racerReservations.incrementAndGet();
+                                engine.unlockTableName(token);
+                            }
+                            Os.pause();
+                        }
+                    } catch (Throwable th) {
+                        racerError.set(th);
+                    }
+                }, "name-racer");
+                racer.start();
+                final AtomicInteger busyCount = new AtomicInteger();
+                engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                    if (event == PoolListener.EV_LOCK_BUSY && thread == createThread && Chars.equals(tableToken.getTableName(), "t")) {
+                        switch (busyCount.incrementAndGet()) {
+                            case 1 -> isWaiting.countDown();
+                            // the CREATE has slept 1 + 2 + 4 + 8 + 16 ms between its attempts
+                            case 6 -> release.countDown();
+                        }
+                    }
+                });
+                try {
+                    execute(create);
+                } finally {
+                    isCreateDone.set(true);
+                    engine.setPoolListener(null);
+                    isWaiting.countDown();
+                    release.countDown();
+                    holder.join();
+                    racer.join();
+                }
+                assertNull(holderError.get());
+                assertNull(racerError.get());
+                assertEquals(create, 0, racerReservations.get());
+                assertQuery("SELECT count() FROM t")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n" + (create.contains("long_sequence(3)") ? 3 : 0) + "\n");
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    @Test
     public void testCreateTableAfterDropWaitsForPoolsOfDroppedTable() throws Exception {
         // A borrow that resolved a non-WAL table before its DROP can take a pool slot of the table's
         // directory after the DROP let go of the pools, and keeps it until opening the table fails.
