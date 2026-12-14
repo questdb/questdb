@@ -20,10 +20,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class LogCapture {
-    public static final long DRAIN_TIMEOUT_MS = 2_000;
-    // stop() must not lose a record a starved logging worker has not delivered
-    // yet; the price of this deadline is paid only when the worker is stuck.
-    public static final long STOP_DRAIN_TIMEOUT_MS = 30_000;
+    // A logging worker that writes to a slow stdout can hold records back for
+    // seconds; the price of this deadline is paid only when the worker is stuck.
+    public static final long DRAIN_TIMEOUT_MS = 30_000;
     private static final Log LOG = LogFactory.getLog(LogCapture.class);
     private static final AtomicLong SENTINEL_SEQ = new AtomicLong();
     // The capture whose interceptor LogCapture last installed on the console writer, null once a
@@ -145,13 +144,18 @@ public class LogCapture {
     /**
      * Blocks until the console writer has handed every record enqueued so far to
      * the interceptor. ADVISORY is the top level, so it is in every writer's mask,
-     * and all levels one writer subscribes to share a single ring queue.
+     * and all levels one writer subscribes to share a single ring queue. Returns at
+     * once when this capture is not installed, see {@link #isInstalled()}: its sink
+     * would never receive the sentinel.
      */
     public void drain() {
         drain(DRAIN_TIMEOUT_MS);
     }
 
     public void drain(long timeoutMs) {
+        if (!isInstalled()) {
+            return;
+        }
         final String sentinel = "log-capture-drain-" + SENTINEL_SEQ.incrementAndGet();
         // advisory() waits for a ring slot, so a full ring cannot drop the sentinel;
         // the deadline only bounds delivery once the record is queued
@@ -182,7 +186,7 @@ public class LogCapture {
     }
 
     public void stop() {
-        stop(STOP_DRAIN_TIMEOUT_MS);
+        stop(DRAIN_TIMEOUT_MS);
     }
 
     public void stop(long drainTimeoutMs) {

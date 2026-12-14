@@ -39,10 +39,79 @@ import java.util.concurrent.TimeUnit;
 
 public class LogCaptureTest {
     private static final String BOUNDED_STOP_MARKER = "log-capture-test-bounded-stop-marker";
+    private static final String LATE_MARKER = "log-capture-test-late-marker";
     private static final Log LOG = LogFactory.getLog(LogCaptureTest.class);
     private static final String MARKER = "log-capture-test-stop-marker";
     private static final String POISON = "log-capture-test-poison-marker";
     private static final long RELEASE_DELAY_MS = 100;
+    private static final long STUCK_WORKER_MS = 10_000;
+
+    @Test
+    public void testDrainOfACaptureThatIsNotInstalledReturnsAtOnce() {
+        final LogConsoleWriter consoleWriter = getFirstConsoleWriter();
+        try {
+            final LogCapture replaced = new LogCapture();
+            final LogCapture installed = new LogCapture();
+            replaced.setSleeperForTest(_ -> Assert.fail("drain() waits for a sentinel its sink can never receive"));
+            replaced.drain();
+            Assert.assertTrue(installed.isInstalled());
+        } finally {
+            consoleWriter.setInterceptor(null);
+        }
+    }
+
+    /**
+     * A logging worker that writes to a slow stdout can hold records back for seconds. drain()
+     * must wait such a worker out: a test that asserts on a record right after drain() otherwise
+     * reads a capture the record has not reached yet. The capture's fake clock measures the wait,
+     * and the worker comes back once it reads STUCK_WORKER_MS.
+     */
+    @Test
+    public void testDrainWaitsOutAWorkerStuckForSeconds() throws Exception {
+        final LogConsoleWriter consoleWriter = getFirstConsoleWriter();
+        final CountDownLatch parked = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final LogCapture capture = new LogCapture();
+        try {
+            consoleWriter.setInterceptor(_ -> {
+                parked.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException ignore) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+
+            LOG.advisory().$("log-capture-test-park-trigger").$();
+            Assert.assertTrue(
+                    "test setup: the logging worker must be parked inside the interceptor",
+                    parked.await(30, TimeUnit.SECONDS)
+            );
+
+            final long[] nowMs = {0};
+            capture.setClockForTest(() -> nowMs[0]);
+            capture.setSleeperForTest(ms -> nowMs[0] += ms);
+            capture.start();
+            LOG.advisory().$(LATE_MARKER).$();
+
+            final long releaseAtMs = nowMs[0] + STUCK_WORKER_MS;
+            capture.setSleeperForTest(ms -> {
+                nowMs[0] += ms;
+                if (nowMs[0] >= releaseAtMs) {
+                    release.countDown();
+                    Os.sleep(ms);
+                }
+            });
+            capture.drain();
+            capture.assertLogged(LATE_MARKER);
+        } finally {
+            release.countDown();
+            capture.setClockForTest(System::currentTimeMillis);
+            capture.setSleeperForTest(Os::sleep);
+            capture.stop();
+            consoleWriter.setInterceptor(null);
+        }
+    }
 
     @Test
     public void testIsInstalledFollowsTheLastInstalledCapture() {
@@ -154,10 +223,15 @@ public class LogCaptureTest {
                     parked.await(30, TimeUnit.SECONDS)
             );
 
-            // start() drains against the parked worker and gives up after
-            // DRAIN_TIMEOUT_MS. The release is scheduled only after that, so it
+            // start() drains against the parked worker, and a fake clock makes it
+            // give up at once. The release is scheduled only after that, so it
             // lands while stop() below is draining.
+            final long[] nowMs = {0};
+            capture.setClockForTest(() -> nowMs[0]);
+            capture.setSleeperForTest(ms -> nowMs[0] += ms);
             capture.start();
+            capture.setClockForTest(System::currentTimeMillis);
+            capture.setSleeperForTest(Os::sleep);
             LOG.advisory().$(MARKER).$();
 
             releaser = new Thread(() -> {
