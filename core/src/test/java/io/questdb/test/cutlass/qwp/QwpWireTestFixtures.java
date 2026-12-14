@@ -192,9 +192,6 @@ public final class QwpWireTestFixtures {
     }
 
     /**
-     * msg_kind(1) + request_id(8 LE) + additional_bytes(varint).
-     */
-    /**
      * msg_kind(1) + request_id(8 LE): asks the server to cancel the query of request_id.
      */
     public static byte[] buildCancelFrame(long requestId) {
@@ -206,6 +203,9 @@ public final class QwpWireTestFixtures {
         return p;
     }
 
+    /**
+     * msg_kind(1) + request_id(8 LE) + additional_bytes(varint).
+     */
     public static byte[] buildCreditFrame(long requestId, long additionalBytes) {
         byte[] p = new byte[1 + 8 + 10];
         int i = 0;
