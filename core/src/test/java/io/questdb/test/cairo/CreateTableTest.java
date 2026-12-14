@@ -420,20 +420,32 @@ public class CreateTableTest extends AbstractCairoTest {
 
     @Test
     public void testCreateTableAfterDropBusyWhenPoolsStayHeld() throws Exception {
-        // the CREATE waits for the pools of the dropped table's directory for the spin lock timeout
-        // at most, then fails as busy, not as a table that exists, and leaves the name free
-        spinLockTimeout = 100;
+        // the CREATE waits for the pools of the dropped table's directory until the spin lock timeout
+        // has passed, then fails as busy, not as a table that exists, and leaves the name free
         assertMemoryLeak(() -> {
+            final long createThread = Thread.currentThread().threadId();
             final TableToken droppedToken = createAndDropNonWalTable();
             final CountDownLatch release = new CountDownLatch(1);
             final AtomicReference<Throwable> holderError = new AtomicReference<>();
             final Thread holder = startPoolsHolder(droppedToken, release, holderError);
+            final AtomicInteger busyCount = new AtomicInteger();
+            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                if (event == PoolListener.EV_LOCK_BUSY && thread == createThread && Chars.equals(tableToken.getTableName(), "t")
+                        && busyCount.incrementAndGet() == 2) {
+                    setEngineMillis(spinLockTimeout + 1);
+                }
+            });
             try {
                 for (String create : CREATES_OF_T) {
-                    assertException(create, create.indexOf(" t ") + 1, "table busy [reason=busyTableReaderMetaPool]");
+                    busyCount.set(0);
+                    setEngineMillis(0);
+                    assertExceptionNoLeakCheck(create, create.indexOf(" t ") + 1, "table busy [reason=busyTableReaderMetaPool]");
+                    assertEquals(create, 2, busyCount.get());
                     assertNull(engine.getTableTokenIfExists("t"));
                 }
             } finally {
+                engine.setPoolListener(null);
+                setEngineMillis(-1);
                 release.countDown();
                 holder.join();
             }
@@ -519,7 +531,8 @@ public class CreateTableTest extends AbstractCairoTest {
     public void testCreateTableAfterDropWaitsForPoolsOfDroppedTable() throws Exception {
         // A borrow that resolved a non-WAL table before its DROP can take a pool slot of the table's
         // directory after the DROP let go of the pools, and keeps it until opening the table fails.
-        // A CREATE of the same name makes its table in that directory, so it waits for the borrow.
+        // A CREATE of the same name makes its table in that directory, so it waits for the borrow,
+        // up to and including the moment the spin lock timeout ends.
         assertMemoryLeak(() -> {
             final long createThread = Thread.currentThread().threadId();
             for (String create : CREATES_OF_T) {
@@ -527,19 +540,26 @@ public class CreateTableTest extends AbstractCairoTest {
                 final CountDownLatch release = new CountDownLatch(1);
                 final AtomicReference<Throwable> holderError = new AtomicReference<>();
                 final Thread holder = startPoolsHolder(droppedToken, release, holderError);
+                final AtomicInteger busyCount = new AtomicInteger();
                 engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
                     if (event == PoolListener.EV_LOCK_BUSY && thread == createThread && Chars.equals(tableToken.getTableName(), "t")) {
-                        release.countDown();
+                        switch (busyCount.incrementAndGet()) {
+                            case 2 -> setEngineMillis(spinLockTimeout);
+                            case 3 -> release.countDown();
+                        }
                     }
                 });
+                setEngineMillis(0);
                 try {
                     execute(create);
                 } finally {
                     engine.setPoolListener(null);
+                    setEngineMillis(-1);
                     release.countDown();
                     holder.join();
                 }
                 assertNull(holderError.get());
+                assertEquals(create, 3, busyCount.get());
                 assertQuery("SELECT count() FROM t")
                         .noLeakCheck()
                         .noRandomAccess()
@@ -1924,6 +1944,11 @@ public class CreateTableTest extends AbstractCairoTest {
                 super.msync(addr, len, async);
             }
         };
+    }
+
+    // the engine's clock stops at the given milliseconds, or runs with the wall clock again for -1
+    private static void setEngineMillis(long millis) {
+        currentMicros = millis < 0 ? -1 : millis * 1000;
     }
 
     // holds the pools of the table's directory, as a borrow of the table does, until released
