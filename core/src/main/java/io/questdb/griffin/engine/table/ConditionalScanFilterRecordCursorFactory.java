@@ -37,6 +37,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
 
@@ -165,6 +166,8 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
             SqlExecutionContext executionContext,
             boolean deferOutOfMemory
     ) {
+        final SqlExecutionResources resources = executionContext.getExecutionResources();
+        final int resourceMark = resources != null ? resources.resourceCount() : 0;
         try {
             probeFilter.init(NULL_SYMBOL_TABLE_SOURCE, executionContext);
             return probeFilter.getBool(nullRecord) ? PROBE_PASS : PROBE_FILTER;
@@ -176,7 +179,16 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
         } catch (ImplicitCastException | SqlException | UnsupportedOperationException ignored) {
             return PROBE_THREW;
         } finally {
-            probeFilter.cursorClosed();
+            Throwable cleanupFailure = null;
+            try {
+                probeFilter.cursorClosed();
+            } catch (Throwable th) {
+                cleanupFailure = th;
+            }
+            if (resources != null) {
+                cleanupFailure = resources.releaseFrom(resourceMark, cleanupFailure);
+            }
+            CairoException.rethrowCleanupFailure(cleanupFailure);
         }
     }
 
@@ -277,6 +289,10 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
         return filtered.hasTableScanTimestamp()
                 && unfiltered.hasTableScanTimestamp()
                 && filtered.getScanDirection() == unfiltered.getScanDirection();
+    }
+
+    public boolean isCachedProbeStateUnset() {
+        return cachedProbeState == PROBE_UNSET;
     }
 
     @Override

@@ -94,6 +94,22 @@ public final class SqlExecutionResources implements QuietCloseable {
         activePageFrameSequences.add(sequence);
     }
 
+    public @Nullable Throwable releaseFrom(int from, @Nullable Throwable failure) {
+        for (int i = resources.size() - 1; i >= from; i--) {
+            try {
+                resources.getQuick(i).release(this);
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        resources.setPos(from);
+        return failure;
+    }
+
+    public int resourceCount() {
+        return resources.size();
+    }
+
     @TestOnly
     public int size() {
         return resources.size();
