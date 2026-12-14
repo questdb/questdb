@@ -223,6 +223,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         CairoException.rethrowCleanupFailure(resetBestEffort(null));
     }
 
+    /**
+     * Resets active generation frames without ending the statement's retention window, so that they no longer refer
+     * to the factories generation handed over. Returns the cleanup failure folded into {@code failure}.
+     */
+    public Throwable resetBestEffort(Throwable failure) {
+        for (int i = 0, n = usedFrameCount; i < n; i++) {
+            failure = Misc.clearBestEffort(failure, generationFrames.getQuick(i));
+        }
+        peakFrameCount = Math.max(peakFrameCount, usedFrameCount);
+        generationDepth = 0;
+        usedFrameCount = 0;
+        failure = Misc.clearBestEffort(failure, joinGenerator);
+        failure = Misc.clearBestEffort(failure, filterGenerator);
+        return failure;
+    }
+
     public RecordCursorFactory generate(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException {
         if (root == null) {
             throw new IllegalStateException("query is not bound");
@@ -368,16 +384,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return max;
     }
 
-    private Throwable resetBestEffort(Throwable failure) {
-        for (int i = 0, n = usedFrameCount; i < n; i++) {
-            failure = Misc.clearBestEffort(failure, generationFrames.getQuick(i));
-        }
-        peakFrameCount = Math.max(peakFrameCount, usedFrameCount);
-        generationDepth = 0;
-        usedFrameCount = 0;
-        failure = Misc.clearBestEffort(failure, joinGenerator);
-        failure = Misc.clearBestEffort(failure, filterGenerator);
-        return failure;
+    @TestOnly
+    public boolean hasFramesInUse() {
+        return usedFrameCount > 0;
     }
 
     public void setEnableJitNullChecks(boolean value) {

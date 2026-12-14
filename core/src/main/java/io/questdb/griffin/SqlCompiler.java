@@ -129,8 +129,10 @@ public interface SqlCompiler extends QuietCloseable, Mutable {
 
     /**
      * Frees what the last statement still holds, such as a factory its abandoned model prepared and the compiler of
-     * the legacy planner it leased, without ending the statement: the compiler pool calls it on a compiler it takes
-     * back, and the next statement's {@link #clear()} ends the statement's retention use.
+     * the legacy planner it leased, and drops the compiled query, the SQL text and every other reference to what the
+     * caller now owns, without ending the statement: the compiler pool calls it on a compiler it takes back, so that an
+     * idle compiler keeps no caller's factory reachable, and the next statement's {@link #clear()} ends the statement's
+     * retention use.
      */
     void freeResourcesInFlight();
 

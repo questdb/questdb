@@ -60,10 +60,9 @@ public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
 
     @Test
     public void testCompilerReturnKeepsTheCompiledQueryReadable() throws Exception {
-        // Returning a compiler to the pool invokes delegate.clear(), which trims grown pools and
-        // resets the flyweight CompiledQuery so idle pooled compilers do not pin factories.
-        // Ownership of the extracted RecordCursorFactory has already transferred to the caller, so
-        // the factory must stay open and readable after the compiler returns to the pool.
+        // Returning a compiler to the pool resets the flyweight CompiledQuery, so that an idle pooled
+        // compiler does not pin factories. Ownership of the extracted RecordCursorFactory has already
+        // transferred to the caller, so the factory must stay open and readable after the return.
         assertMemoryLeak(() -> {
             createPartitionedTable("x");
             final CompiledQuery compiledQuery;

@@ -866,7 +866,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     public void freeResourcesInFlight() {
         final LegacySqlCompiler lease = legacyCompiler;
         legacyCompiler = null;
-        final Throwable failure = planner.closePrepared(Misc.freeBestEffort(null, lease));
+        sqlText = null;
+        compiledQuery.clear();
+        final Throwable failure = planner.releaseStatement(Misc.freeBestEffort(null, lease));
         if (failure != null) {
             LOG.error().$("could not free in-flight compilation resources [error=").$(failure).I$();
         }
@@ -1241,6 +1243,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public boolean hasLegacyCompilerLease() {
         return legacyCompiler != null;
+    }
+
+    /**
+     * Whether the compiler still refers to what its last statement handed the caller: the compiled query, the SQL text
+     * or the generation frames that built the factory.
+     */
+    @TestOnly
+    public boolean hasStatementReferences() {
+        return sqlText != null || compiledQuery.getType() != CompiledQuery.NONE || planner.hasGenerationFramesInUse();
     }
 
     /**

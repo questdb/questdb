@@ -35,6 +35,7 @@ import io.questdb.cairo.pool.SqlCompilerPool;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerFactory;
@@ -91,6 +92,37 @@ public class SqlCompilerPoolTest extends AbstractCairoTest {
                     Assert.fail();
                 } catch (UnsupportedOperationException ignore) {
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testIdleCompilerDropsWhatItsStatementHandedOver() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlCompilerImpl ddl = new SqlCompilerImpl(engine)) {
+                createTable(ddl);
+                final SqlCompilerImpl delegate;
+                final CompiledQuery compiledQuery;
+                final RecordCursorFactory factory;
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    delegate = (SqlCompilerImpl) ((SqlCompilerPool.C) compiler).getDelegate();
+                    compiledQuery = compiler.compile("SELECT x FROM t", sqlExecutionContext);
+                    Assert.assertEquals(CompiledQuery.SELECT, compiledQuery.getType());
+                    factory = compiledQuery.getRecordCursorFactory();
+                    Assert.assertTrue(delegate.hasStatementReferences());
+                }
+                try (
+                        RecordCursorFactory f = factory;
+                        RecordCursor cursor = f.getCursor(sqlExecutionContext)
+                ) {
+                    Assert.assertFalse(delegate.hasStatementReferences());
+                    Assert.assertEquals(CompiledQuery.NONE, compiledQuery.getType());
+                    Assert.assertNull(compiledQuery.getRecordCursorFactory());
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(1, cursor.getRecord().getInt(0));
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                assertDropsTable(ddl);
             }
         });
     }

@@ -333,6 +333,14 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     /**
+     * Closes the statement's preparations and resets the code generator's frames, which refer to the factories the
+     * caller owns, without ending the statement's retention use.
+     */
+    Throwable releaseStatement(Throwable primary) {
+        return closePrepared(codeGenerator.resetBestEffort(primary));
+    }
+
+    /**
      * Binds, optimises and authorizes the query into the statement's plan, which {@link #generatePlan} generates and
      * which stays readable until the compiler clears it.
      */
@@ -414,6 +422,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @TestOnly
     int getGenerationFrameCount() {
         return codeGenerator.getGenerationFrameCount();
+    }
+
+    @TestOnly
+    boolean hasGenerationFramesInUse() {
+        return codeGenerator.hasFramesInUse();
     }
 
     @TestOnly
