@@ -51,15 +51,26 @@ import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.groupby.CountRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.GroupingSetsRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.StreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.EncodedSortLightRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.EncodedSortLimitedLightRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.EncodedSortRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.LimitedSizeSortedLightRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.LongTopKRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.SortKeyMaterializingRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.SortedLightRecordCursorFactory;
+import io.questdb.griffin.engine.orderby.SortedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
+import io.questdb.griffin.engine.table.HorizonJoinNotKeyedRecordCursorFactory;
+import io.questdb.griffin.engine.table.MultiHorizonJoinNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.std.Chars;
@@ -673,6 +684,20 @@ public class QueryRunner {
         return factory.getCursor(executionContext);
     }
 
+    // The rows that a factory aggregating its whole input yields when that input holds none: one for a
+    // non-keyed aggregate, a non-keyed HORIZON JOIN included, and one per set that rolls every key up
+    // for GROUPING SETS, ROLLUP and CUBE. -1 for any other factory.
+    private static int aggregateRowsOverNoRows(RecordCursorFactory f) {
+        if (f instanceof CountRecordCursorFactory || f instanceof GroupByNotKeyedRecordCursorFactory
+                || f instanceof HorizonJoinNotKeyedRecordCursorFactory || f instanceof MultiHorizonJoinNotKeyedRecordCursorFactory) {
+            return 1;
+        }
+        if (f instanceof GroupingSetsRecordCursorFactory groupingSets) {
+            return groupingSets.getGrandTotalSetCount();
+        }
+        return -1;
+    }
+
     /**
      * Builds the per-output-column FLOAT/DOUBLE mask for a projection. Cell
      * {@code i} of a materialized row is FP-typed iff {@code mask[i]} is true;
@@ -1041,18 +1066,26 @@ public class QueryRunner {
 
     /**
      * Erroring side failed to compile, succeeding side returned what an {@code Empty table} yields:
-     * no rows from a plan that holds one, or the one row of a non-keyed aggregate of one. Caller
-     * restricts it to the axes {@link #isFoldAsymmetricAxis} names.
+     * no rows from a plan that holds one, or the rows an aggregate of one yields, see
+     * {@link #factoryAggregateRowsOverEmptyTable}. Caller restricts it to the axes
+     * {@link #isFoldAsymmetricAxis} names.
      */
     private static boolean isSkippedFilterAsymmetry(Outcome erroring, Outcome succeeding) {
         if (succeeding.failure != null || !(erroring.failure instanceof SqlException)) {
             return false;
         }
-        return switch (succeeding.rowsRead) {
-            case 0 -> succeeding.hasEmptyTable;
-            case 1 -> succeeding.hasAggregateOverEmptyTable;
-            default -> false;
-        };
+        return succeeding.rowsRead == 0
+                ? succeeding.hasEmptyTable
+                : succeeding.rowsRead == succeeding.aggregateRowsOverEmptyTable;
+    }
+
+    // A sort, or the operator that materializes a sort's keys: a single-input operator that passes on
+    // the rows of its base reordered, or only the first of them.
+    private static boolean isSort(RecordCursorFactory f) {
+        return f instanceof EncodedSortLightRecordCursorFactory || f instanceof EncodedSortLimitedLightRecordCursorFactory
+                || f instanceof EncodedSortRecordCursorFactory || f instanceof LimitedSizeSortedLightRecordCursorFactory
+                || f instanceof LongTopKRecordCursorFactory || f instanceof SortKeyMaterializingRecordCursorFactory
+                || f instanceof SortedLightRecordCursorFactory || f instanceof SortedRecordCursorFactory;
     }
 
     private static boolean isUnsatisfiableShortCircuitAsymmetry(Outcome erroring, Outcome succeeding) {
@@ -1257,28 +1290,38 @@ public class QueryRunner {
     }
 
     /**
-     * Detects whether the consumption spine of {@code factory} (the root and its base-factory
-     * chain) holds a non-keyed aggregate of an {@code Empty table}: below the aggregate, the chain
-     * holds only aggregates, such as the keyed GROUP BY that {@code count_distinct()} counts, and
-     * single-input operators that pass on or drop rows, down to the Empty table that ends it. The
-     * aggregate's one row then derives from no rows at all. The serial aggregates are the only ones
-     * the code generator builds over an Empty table, which has no page frames; any other factory
-     * below the aggregate, such as a WINDOW JOIN with rows of its own, fails the match.
+     * Returns how many rows an aggregate of an {@code Empty table} yields on the consumption spine of
+     * {@code factory} (the root and its base-factory chain), or -1 when the spine holds none. The
+     * topmost aggregate on the spine that yields rows from no input decides the count: a non-keyed
+     * aggregate or HORIZON JOIN yields one row, and GROUPING SETS, ROLLUP or CUBE one per set that
+     * rolls every key up, which holds only while the Empty table's no rows reach it, so no other
+     * aggregate may sit below it. Below the topmost aggregate, the chain holds only aggregates, such
+     * as the keyed GROUP BY that {@code count_distinct()} counts, sorts, and single-input operators
+     * that pass on or drop rows, down to the Empty table that ends it. The serial aggregates are the
+     * only ones the code generator builds over an Empty table, which has no page frames; any other
+     * factory below the aggregate, such as a WINDOW JOIN with rows of its own, fails the match.
      */
-    static boolean factoryHasAggregateOverEmptyTable(RecordCursorFactory factory) {
-        boolean hasNotKeyedAggregate = false;
+    static int factoryAggregateRowsOverEmptyTable(RecordCursorFactory factory) {
+        int aggregateRows = -1;
+        boolean isEmptyInputRequired = false;
         for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
             if (f instanceof EmptyTableRecordCursorFactory) {
-                return hasNotKeyedAggregate;
+                return aggregateRows;
             }
-            if (f instanceof CountRecordCursorFactory || f instanceof GroupByNotKeyedRecordCursorFactory) {
-                hasNotKeyedAggregate = true;
-            } else if (hasNotKeyedAggregate && !(f instanceof GroupByRecordCursorFactory
-                    || f instanceof LimitRecordCursorFactory || isRowByRowWrapper(f))) {
-                return false;
+            final int rows = aggregateRowsOverNoRows(f);
+            if (rows > -1) {
+                if (aggregateRows == -1) {
+                    aggregateRows = rows;
+                    isEmptyInputRequired = f instanceof GroupingSetsRecordCursorFactory;
+                } else if (isEmptyInputRequired) {
+                    return -1;
+                }
+            } else if (aggregateRows > -1 && !(f instanceof GroupByRecordCursorFactory
+                    || f instanceof LimitRecordCursorFactory || isRowByRowWrapper(f) || isSort(f))) {
+                return -1;
             }
         }
-        return false;
+        return -1;
     }
 
     /**
@@ -2082,7 +2125,7 @@ public class QueryRunner {
                 buildChoiceRuns++;
             }
             return Outcome.ok(rowsRead, Chars.indexOf(plan, 0, plan.length(), "Empty table") >= 0,
-                    factoryHasAggregateOverEmptyTable(factory), planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
+                    factoryAggregateRowsOverEmptyTable(factory), planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
                     hasFusedEmptyInnerBuild,
                     Chars.indexOf(plan, 0, plan.length(), "Stream Group By") >= 0, fpColumnMask);
         } catch (CursorCheckException e) {
@@ -2457,13 +2500,13 @@ public class QueryRunner {
      * LIMIT, see {@link #isCleanWithSerialWindowJoin}. {@code hasEmptyTable} is true
      * when the plan holds an {@code Empty table}, which the code generator returns
      * without compiling the rest of that scan, its WHERE filter included, and
-     * {@code hasAggregateOverEmptyTable} when a non-keyed aggregate of one produces
-     * the run's rows, see {@link #factoryHasAggregateOverEmptyTable}.
+     * {@code aggregateRowsOverEmptyTable} is how many rows an aggregate of one
+     * yields in the run, -1 without one, see {@link #factoryAggregateRowsOverEmptyTable}.
      */
     record Outcome(
             int rowsRead,
             boolean hasEmptyTable,
-            boolean hasAggregateOverEmptyTable,
+            int aggregateRowsOverEmptyTable,
             boolean hasIndex,
             boolean hasPushedLimit,
             boolean hasEarlyExitGroupBy,
@@ -2484,15 +2527,15 @@ public class QueryRunner {
         }
 
         static Outcome error(Throwable t, String message, boolean usesParquet, boolean hasFusedHashJoin, boolean isOverflowPastLimit) {
-            return new Outcome(0, false, false, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
+            return new Outcome(0, false, -1, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
         }
 
         static Outcome ok(int rowsRead, boolean hasIndex, boolean hasPushedLimit, boolean hasEarlyExitGroupBy, boolean hasBlockingAggregation, boolean usesParquet) {
-            return new Outcome(rowsRead, false, false, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, false, EMPTY_FP_MASK, null, null, null);
+            return new Outcome(rowsRead, false, -1, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, false, EMPTY_FP_MASK, null, null, null);
         }
 
-        static Outcome ok(int rowsRead, boolean hasEmptyTable, boolean hasAggregateOverEmptyTable, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
-            return new Outcome(rowsRead, hasEmptyTable, hasAggregateOverEmptyTable, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, false, fpColumnMask, null, null, null);
+        static Outcome ok(int rowsRead, boolean hasEmptyTable, int aggregateRowsOverEmptyTable, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
+            return new Outcome(rowsRead, hasEmptyTable, aggregateRowsOverEmptyTable, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, false, fpColumnMask, null, null, null);
         }
     }
 

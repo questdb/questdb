@@ -1619,7 +1619,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
             // every other axis that reruns the query on the same tables reports the asymmetry as well
             final QueryRunner.Outcome erroring = QueryRunner.Outcome.error(SqlException.$(0, "rejected"), "rejected", false);
-            final QueryRunner.Outcome folded = QueryRunner.Outcome.ok(0, true, false, false, false, false, false, false, new boolean[0]);
+            final QueryRunner.Outcome folded = QueryRunner.Outcome.ok(0, true, -1, false, false, false, false, false, new boolean[0]);
             final RowSetDigest empty = new RowSetDigest();
             for (String diffName : new String[]{"JIT divergence", "fused hash join GROUP BY divergence", "map page divergence", "stream GROUP BY divergence"}) {
                 Assert.assertTrue(diffName, runner.reconcilePair("q", folded, erroring, empty, empty, true, diffName, "a", "b").isFailed());
@@ -1675,9 +1675,11 @@ public class QueryFuzzTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE short_primary (sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE short_shadow (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE short_slave (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             final String rows = " VALUES ('a', '2024-01-01T00:00:00.000000Z'), ('b', '2024-01-01T01:00:00.000000Z')";
             execute("INSERT INTO short_primary" + rows);
             execute("INSERT INTO short_shadow" + rows);
+            execute("INSERT INTO short_slave" + rows);
             final String where = " WHERE sym = 'a' AND sym = 'b' AND length() > 0";
 
             assertQuery("SELECT * FROM short_primary" + where)
@@ -1708,7 +1710,12 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     "SELECT count() FROM short_primary" + where,
                     "SELECT first(sym) a0 FROM short_primary" + where + " ORDER BY a0 DESC LIMIT 3",
                     "SELECT count_distinct(sym) a0 FROM short_primary" + where,
-                    "SELECT count() a0 FROM (SELECT sym s0, ts FROM short_primary" + where + ")"
+                    "SELECT count() a0 FROM (SELECT sym s0, ts FROM short_primary" + where + ")",
+                    "SELECT sym, count() c FROM short_primary" + where + " GROUP BY ROLLUP(sym)",
+                    "SELECT sym, count() c FROM short_primary" + where + " GROUP BY GROUPING SETS ((sym), (), ())",
+                    "SELECT count(p.ts) a0 FROM short_primary t HORIZON JOIN short_slave p LIST (0s, 1s) AS h"
+                            + " WHERE t.sym = 'a' AND t.sym = 'b' AND length() > 0",
+                    "SELECT first(cnt) a0 FROM (SELECT ts, sym k, count() cnt FROM short_primary" + where + " SAMPLE BY 1h ORDER BY ts, k)"
             }) {
                 final QueryRunner.Result aggregate = runner.run(new GeneratedQuery(sql, true));
                 Assert.assertEquals(
@@ -1721,19 +1728,27 @@ public class QueryFuzzTest extends AbstractCairoTest {
             // without an Empty table in the plan of the side that returned no rows, the asymmetry is a divergence
             final SqlException rejected = SqlException.$(0, "rejected");
             final QueryRunner.Outcome erroring = QueryRunner.Outcome.error(rejected, "rejected", false);
-            final QueryRunner.Outcome scanned = QueryRunner.Outcome.ok(0, false, false, false, false, false, false, false, new boolean[0]);
+            final QueryRunner.Outcome scanned = QueryRunner.Outcome.ok(0, false, -1, false, false, false, false, false, new boolean[0]);
             final RowSetDigest empty = new RowSetDigest();
             Assert.assertTrue(runner.reconcilePair("q", scanned, erroring, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
             Assert.assertTrue(runner.reconcilePair("q", erroring, scanned, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
 
-            // nor does one row prove it unless a non-keyed aggregate of the Empty table produced it: the CROSS JOIN's
-            // row joins the aggregate's with one of another input, and a second row comes from elsewhere
+            // nor do rows prove it unless an aggregate of the Empty table yields them all: the CROSS JOIN's row joins
+            // the aggregate's with one of another input, ROLLUP groups the row of count() rather than no rows, and
+            // a run that returns a row more or fewer than the aggregate yields has rows from elsewhere
             try (RecordCursorFactory factory = select("SELECT * FROM (SELECT count() c FROM short_primary" + where + ") CROSS JOIN (SELECT 1 x)")) {
-                Assert.assertFalse(QueryRunner.factoryHasAggregateOverEmptyTable(factory));
+                Assert.assertEquals(-1, QueryRunner.factoryAggregateRowsOverEmptyTable(factory));
             }
-            final QueryRunner.Outcome joined = QueryRunner.Outcome.ok(1, true, false, false, false, false, false, false, new boolean[0]);
-            final QueryRunner.Outcome twoRows = QueryRunner.Outcome.ok(2, true, true, false, false, false, false, false, new boolean[0]);
-            for (QueryRunner.Outcome succeeding : new QueryRunner.Outcome[]{joined, twoRows}) {
+            try (RecordCursorFactory factory = select("SELECT c, count() n FROM (SELECT count() c FROM short_primary" + where + ") GROUP BY ROLLUP(c)")) {
+                Assert.assertEquals(-1, QueryRunner.factoryAggregateRowsOverEmptyTable(factory));
+            }
+            try (RecordCursorFactory factory = select("SELECT sym, count() c FROM short_primary" + where + " GROUP BY GROUPING SETS ((sym), (), ())")) {
+                Assert.assertEquals(2, QueryRunner.factoryAggregateRowsOverEmptyTable(factory));
+            }
+            final QueryRunner.Outcome joined = QueryRunner.Outcome.ok(1, true, -1, false, false, false, false, false, new boolean[0]);
+            final QueryRunner.Outcome oneOfTwo = QueryRunner.Outcome.ok(1, true, 2, false, false, false, false, false, new boolean[0]);
+            final QueryRunner.Outcome twoOfOne = QueryRunner.Outcome.ok(2, true, 1, false, false, false, false, false, new boolean[0]);
+            for (QueryRunner.Outcome succeeding : new QueryRunner.Outcome[]{joined, oneOfTwo, twoOfOne}) {
                 Assert.assertTrue(runner.reconcilePair("q", succeeding, erroring, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
                 Assert.assertTrue(runner.reconcilePair("q", erroring, succeeding, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
             }
