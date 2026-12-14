@@ -135,6 +135,11 @@ public abstract class AbstractCountDistinctIntGroupByFunction extends LongFuncti
     }
 
     @Override
+    public boolean isReadThreadSafe() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }

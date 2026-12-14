@@ -253,8 +253,7 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         }
         Misc.clear(ownerAllocator);
         Misc.clearObjList(perWorkerAllocators);
-        Misc.clear(ownerLongTopKList);
-        Misc.clearObjList(perWorkerLongTopKLists);
+        clearLongTopKLists();
         Misc.free(ownerBatchList);
         Misc.freeObjListAndKeepObjects(perWorkerBatchLists);
         memoryTracker = null;
@@ -322,6 +321,11 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         return cleanupFailure;
     }
 
+    public void clearLongTopKLists() {
+        Misc.clear(ownerLongTopKList);
+        Misc.clearObjList(perWorkerLongTopKLists);
+    }
+
     public DirectLongList getBatchList(int slotId) {
         if (slotId == -1) {
             return ownerBatchList;
@@ -368,7 +372,7 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
      * the slot's own copy of the given owner function when it exists, the owner function otherwise.
      */
     public Function getLongTopKFunction(int slotId, Function ownerFunction) {
-        if (slotId != -1 && perWorkerGroupByFunctions != null) {
+        if (slotId != -1 && !ownerFunction.isReadThreadSafe() && perWorkerGroupByFunctions != null) {
             final int index = ownerGroupByFunctions.indexOf(ownerFunction);
             if (index > -1) {
                 return perWorkerGroupByFunctions.getQuick(slotId).getQuick(index);
@@ -379,7 +383,7 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
 
     public DirectLongLongSortedList getLongTopKList(int slotId, int order, int limit) {
         if (slotId == -1) {
-            if (ownerLongTopKList == null || ownerLongTopKList.getOrder() != order) {
+            if (ownerLongTopKList == null || ownerLongTopKList.getOrder() != order || ownerLongTopKList.getCapacity() != limit) {
                 Misc.free(ownerLongTopKList);
                 ownerLongTopKList = DirectLongLongSortedList.getInstance(order, limit, MemoryTag.NATIVE_DEFAULT);
             }
@@ -388,7 +392,7 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         }
 
         DirectLongLongSortedList workerList = perWorkerLongTopKLists.getQuick(slotId);
-        if (workerList == null || workerList.getOrder() != order) {
+        if (workerList == null || workerList.getOrder() != order || workerList.getCapacity() != limit) {
             Misc.free(workerList);
             workerList = DirectLongLongSortedList.getInstance(order, limit, MemoryTag.NATIVE_DEFAULT);
             perWorkerLongTopKLists.setQuick(slotId, workerList);
@@ -518,7 +522,7 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
      * time: the function is thread-safe, or each worker slot holds its own copy of it.
      */
     public boolean supportsParallelLongTopK(Function ownerFunction) {
-        return ownerFunction.isThreadSafe()
+        return ownerFunction.isReadThreadSafe()
                 || (perWorkerGroupByFunctions != null && ownerGroupByFunctions.indexOf(ownerFunction) > -1);
     }
 

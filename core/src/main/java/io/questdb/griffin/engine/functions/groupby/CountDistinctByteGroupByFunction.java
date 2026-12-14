@@ -114,6 +114,11 @@ class CountDistinctByteGroupByFunction extends LongFunction implements UnaryFunc
     }
 
     @Override
+    public boolean isReadThreadSafe() {
+        return true;
+    }
+
+    @Override
     public boolean isStateSelfContained() {
         return true;
     }

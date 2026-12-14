@@ -39,6 +39,7 @@ import io.questdb.std.Misc;
 class LongTopKRecordCursor implements RecordCursor {
     private final int columnIndex;
     private final DirectLongLongSortedList.Cursor rowIdCursor;
+    private final int skip;
     private final DirectLongLongSortedList sortedList;
     private RecordCursor baseCursor;
     private Record baseRecord;
@@ -46,12 +47,14 @@ class LongTopKRecordCursor implements RecordCursor {
     private boolean initialized;
     private boolean isOpen;
 
-    public LongTopKRecordCursor(int columnIndex, int lo, boolean ascending) {
+    public LongTopKRecordCursor(int columnIndex, int skip, int limit, boolean ascending) {
+        assert skip >= 0 && limit > skip;
         this.columnIndex = columnIndex;
+        this.skip = skip;
         isOpen = true;
         sortedList = ascending
-                ? new DirectLongLongAscList(lo, MemoryTag.NATIVE_DEFAULT)
-                : new DirectLongLongDescList(lo, MemoryTag.NATIVE_DEFAULT);
+                ? new DirectLongLongAscList(limit, MemoryTag.NATIVE_DEFAULT)
+                : new DirectLongLongDescList(limit, MemoryTag.NATIVE_DEFAULT);
         rowIdCursor = sortedList.getCursor();
     }
 
@@ -129,12 +132,12 @@ class LongTopKRecordCursor implements RecordCursor {
 
     @Override
     public long size() {
-        return initialized ? sortedList.size() : -1;
+        return initialized ? Math.max(0, sortedList.size() - skip) : -1;
     }
 
     @Override
     public void toTop() {
-        rowIdCursor.toTop();
+        rowIdCursor.toTop(skip);
         if (!initialized) {
             sortedList.clear();
             baseCursor.toTop();
@@ -152,6 +155,6 @@ class LongTopKRecordCursor implements RecordCursor {
 
     private void topK() {
         baseCursor.longTopK(sortedList, columnIndex);
-        rowIdCursor.toTop();
+        rowIdCursor.toTop(skip);
     }
 }

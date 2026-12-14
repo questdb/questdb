@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.sql.ExecutionCircuitBreaker;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.async.AsyncQueryProgressState;
 import io.questdb.cairo.sql.async.QueryParallelOwnerLoop;
@@ -42,6 +43,7 @@ import io.questdb.griffin.engine.groupby.PostAggregationCircuitBreaker;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SOUnboundedCountDownLatch;
+import io.questdb.std.DirectLongLongSortedList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -86,8 +88,17 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
     private final PerWorkerLocks perWorkerLocks;
     private final AsyncQueryProgressState progressState = new AsyncQueryProgressState();
     private final ColumnTypes valueTypes;
+    boolean hasExecuted;
     volatile boolean sharded;
     boolean shardedHint;
+    // Transient fused top-K parameters bound for the duration of a single mergeShards() call
+    // and cleared in finally after all workers drain.
+    @Nullable
+    private AsyncGroupByAtom topKAtom;
+    @Nullable
+    private Function topKFunc;
+    private int topKLimit;
+    private int topKOrder;
 
     GroupByShardingContext(
             CairoConfiguration configuration,
@@ -163,7 +174,11 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
 
     @Override
     public void mergeShard(int slotId, int shardIndex) {
-        mergeShard(shardIndex, getFunctionUpdater(slotId));
+        final Map destMap = mergeShard(shardIndex, getFunctionUpdater(slotId));
+        if (topKFunc != null && destMap.size() > 0) {
+            final DirectLongLongSortedList list = topKAtom.getLongTopKList(slotId, topKOrder, topKLimit);
+            destMap.getCursor().longTopK(list, topKAtom.getLongTopKFunction(slotId, topKFunc));
+        }
     }
 
     @Override
@@ -216,7 +231,7 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
         return destMap;
     }
 
-    private void mergeShard(int shardIndex, GroupByFunctionsUpdater functionUpdater) {
+    private Map mergeShard(int shardIndex, GroupByFunctionsUpdater functionUpdater) {
         assert sharded;
 
         final Map destMap = reopenDestShard(shardIndex);
@@ -267,6 +282,7 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
         if (configuration.isGroupByPresizeEnabled()) {
             stats.update(medianSize, maxHeapSize, destMap.size(), destMap.getHeapSize());
         }
+        return destMap;
     }
 
     private Map reopenDestShard(int shardIndex) {
@@ -289,20 +305,24 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
     }
 
     private void updateShardedHint() {
-        long mapSize = 0;
-        if (sharded) {
-            for (int i = 0; i < NUM_SHARDS; i++) {
-                // All destShards should be non-null at this point,
-                // so the null check is merely for future-proof code.
-                final Map destShard = destShards.getQuick(i);
-                mapSize += destShard != null ? destShard.size() : 0;
-            }
-        } else {
-            mapSize = ownerFragment.map.size();
+        hasExecuted = true;
+        if (!sharded) {
+            // Keep the next run unsharded when every worker fragment stayed below the per-worker
+            // threshold; flipping to sharded on run 2 would pay cold sharded warm-up and shard-map
+            // allocation costs unnecessarily.
+            shardedHint = false;
+            return;
         }
 
-        long functionCardinality = 0;
-        functionCardinality += ownerFragment.totalFunctionCardinality;
+        long mapSize = 0;
+        for (int i = 0; i < NUM_SHARDS; i++) {
+            // All destShards should be non-null at this point,
+            // so the null check is merely for future-proof code.
+            final Map destShard = destShards.getQuick(i);
+            mapSize += destShard != null ? destShard.size() : 0;
+        }
+
+        long functionCardinality = ownerFragment.totalFunctionCardinality;
         for (int i = 0, n = perWorkerFragments.size(); i < n; i++) {
             functionCardinality += perWorkerFragments.getQuick(i).totalFunctionCardinality;
         }
@@ -354,10 +374,17 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
 
     void maybeEnableSharding(GroupByMapFragment fragment, long functionCardinalityIncrement) {
         fragment.totalFunctionCardinality += functionCardinalityIncrement;
-        // Functions are cheaper to merge when compared with merging the maps, hence the 10x multiplier.
-        final int shardingThreshold = configuration.getGroupByShardingThreshold();
-        if (!sharded && (fragment.getMap().size() > shardingThreshold || fragment.totalFunctionCardinality > 10L * shardingThreshold)) {
-            sharded = true;
+        if (!sharded) {
+            assert !shardedHint;
+            // Apply 2x hysteresis after an unsharded run so work-stealing jitter on knife-edge
+            // queries does not flip sharding mid-run, while still sharding when data grows.
+            final long shardingThreshold = hasExecuted
+                    ? 2L * configuration.getGroupByShardingThreshold()
+                    : configuration.getGroupByShardingThreshold();
+            // Functions are cheaper to merge when compared with merging the maps, hence the 10x multiplier.
+            if (fragment.getMap().size() > shardingThreshold || fragment.totalFunctionCardinality > 10L * shardingThreshold) {
+                sharded = true;
+            }
         }
     }
 
@@ -379,21 +406,60 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             SOUnboundedCountDownLatch postAggregationDoneLatch,
             AtomicInteger postAggregationStartedCounter
     ) {
-        // First, make sure to shard all non-sharded maps, if any.
-        shardAll();
-        // Next, merge each set of partial shard maps into the final shard map. This is done in parallel.
-        GroupByMergeShardJob.mergeShards(
-                this,
-                ownerLoop,
+        return mergeShards(
                 messageBus,
                 workStealingStrategy,
                 circuitBreaker,
                 postAggregationCircuitBreaker,
                 postAggregationDoneLatch,
                 postAggregationStartedCounter,
-                false,
-                NUM_SHARDS
+                null,
+                null,
+                0,
+                0
         );
+    }
+
+    ObjList<Map> mergeShards(
+            MessageBus messageBus,
+            WorkStealingStrategy workStealingStrategy,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            PostAggregationCircuitBreaker postAggregationCircuitBreaker,
+            SOUnboundedCountDownLatch postAggregationDoneLatch,
+            AtomicInteger postAggregationStartedCounter,
+            @Nullable AsyncGroupByAtom topKAtom,
+            @Nullable Function topKFunc,
+            int topKOrder,
+            int topKLimit
+    ) {
+        // First, make sure to shard all non-sharded maps, if any.
+        shardAll();
+        // Bind fused top-K parameters before publishing tasks; GroupByMergeShardJob.mergeShards()
+        // waits for all tasks to drain before returning, so clearing in finally is race-free.
+        this.topKAtom = topKAtom;
+        this.topKFunc = topKFunc;
+        this.topKOrder = topKOrder;
+        this.topKLimit = topKLimit;
+        try {
+            // Next, merge each set of partial shard maps into the final shard map. This is done in parallel.
+            GroupByMergeShardJob.mergeShards(
+                    this,
+                    ownerLoop,
+                    messageBus,
+                    workStealingStrategy,
+                    circuitBreaker,
+                    postAggregationCircuitBreaker,
+                    postAggregationDoneLatch,
+                    postAggregationStartedCounter,
+                    false,
+                    NUM_SHARDS
+            );
+        } finally {
+            this.topKAtom = null;
+            this.topKFunc = null;
+            this.topKOrder = 0;
+            this.topKLimit = 0;
+        }
         if (!postAggregationCircuitBreaker.checkIfTrippedOrYield()) {
             finalizeShardStats();
         }

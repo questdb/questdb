@@ -40,6 +40,7 @@ import io.questdb.std.Misc;
 public class LongTopKRecordCursorFactory extends AbstractRecordCursorFactory {
     private final boolean ascending;
     private final int columnIndex;
+    private final int hi;
     private final int lo;
     private RecordCursorFactory base;
     private LongTopKRecordCursor cursor;
@@ -51,14 +52,28 @@ public class LongTopKRecordCursorFactory extends AbstractRecordCursorFactory {
             int lo,
             boolean ascending
     ) {
+        this(metadata, base, columnIndex, lo, -1, ascending);
+    }
+
+    public LongTopKRecordCursorFactory(
+            RecordMetadata metadata,
+            RecordCursorFactory base,
+            int columnIndex,
+            int lo,
+            int hi,
+            boolean ascending
+    ) {
         super(metadata);
-        assert lo > 0;
+        assert hi == -1 ? lo > 0 : (lo >= 0 && hi > lo);
         assert base.recordCursorSupportsLongTopK(columnIndex);
         this.base = base;
         this.columnIndex = columnIndex;
         this.lo = lo;
+        this.hi = hi;
         this.ascending = ascending;
-        this.cursor = new LongTopKRecordCursor(columnIndex, lo, ascending);
+        final int skip = hi == -1 ? 0 : lo;
+        final int limit = hi == -1 ? lo : hi;
+        this.cursor = new LongTopKRecordCursor(columnIndex, skip, limit, ascending);
     }
 
     @Override
@@ -118,6 +133,9 @@ public class LongTopKRecordCursorFactory extends AbstractRecordCursorFactory {
     public void toPlan(PlanSink sink) {
         sink.type("Long Top K");
         sink.meta("lo").val(lo);
+        if (hi != -1) {
+            sink.meta("hi").val(hi);
+        }
         sink.attr("keys").val('[');
         sink.putBaseColumnName(columnIndex);
         sink.val(" ");

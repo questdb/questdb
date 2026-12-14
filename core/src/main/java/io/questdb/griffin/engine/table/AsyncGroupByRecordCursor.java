@@ -58,6 +58,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.tasks.GroupByLongTopKTask;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -149,8 +150,10 @@ class AsyncGroupByRecordCursor implements RecordCursor {
 
     @Override
     public void longTopK(DirectLongLongSortedList list, int columnIndex) {
-        buildMapConditionally();
         final Function recordFunction = recordFunctions.getQuick(columnIndex);
+        if (!isDataMapBuilt && buildMap(list, recordFunction)) {
+            return;
+        }
         if (mapCursor == shardedCursor && mapCursor.size() > configuration.getGroupByParallelTopKThreshold() && frameSequence.getAtom().supportsParallelLongTopK(recordFunction)) {
             parallelLongTopK(list, recordFunction);
         } else {
@@ -193,6 +196,10 @@ class AsyncGroupByRecordCursor implements RecordCursor {
     }
 
     private void buildMap() {
+        buildMap(null, null);
+    }
+
+    private boolean buildMap(@Nullable DirectLongLongSortedList topKList, @Nullable Function topKFunc) {
         // Consult the breaker before dispatching frames, so an empty base scan still observes cancellation.
         circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         frameSequence.prepareForDispatch();
@@ -202,21 +209,40 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         final AsyncGroupByAtom atom = frameSequence.getAtom();
 
         final GroupByShardingContext shardingCtx = atom.getShardingContext();
+        final boolean isTopKFused;
         if (!atom.isSharded()) {
             // No sharding was necessary, so the maps are small, and we merge them ourselves.
             ownerMap = shardingCtx.mergeOwnerMap();
             mapCursor = ownerMap.getCursor();
             shards = null;
+            isTopKFused = false;
         } else {
             // We had to shard the maps, so they must be big.
-            shards = shardingCtx.mergeShards(
-                    messageBus,
-                    frameSequence.getWorkStealingStrategy(),
-                    circuitBreaker,
-                    postAggregationCircuitBreaker,
-                    postAggregationDoneLatch,
-                    postAggregationStartedCounter
-            );
+            isTopKFused = topKList != null && topKFunc != null && atom.supportsParallelLongTopK(topKFunc);
+            if (isTopKFused) {
+                atom.clearLongTopKLists();
+                shards = shardingCtx.mergeShards(
+                        messageBus,
+                        frameSequence.getWorkStealingStrategy(),
+                        circuitBreaker,
+                        postAggregationCircuitBreaker,
+                        postAggregationDoneLatch,
+                        postAggregationStartedCounter,
+                        atom,
+                        topKFunc,
+                        topKList.getOrder(),
+                        topKList.getCapacity()
+                );
+            } else {
+                shards = shardingCtx.mergeShards(
+                        messageBus,
+                        frameSequence.getWorkStealingStrategy(),
+                        circuitBreaker,
+                        postAggregationCircuitBreaker,
+                        postAggregationDoneLatch,
+                        postAggregationStartedCounter
+                );
+            }
             if (postAggregationCircuitBreaker.checkIfTrippedOrYield()) {
                 throwPostAggregationException();
             }
@@ -229,6 +255,33 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         recordA.of(mapCursor.getRecord());
         recordB.of(mapCursor.getRecordB());
         isDataMapBuilt = true;
+
+        if (isTopKFused) {
+            mergeLongTopKLists(atom, topKList);
+        }
+        return isTopKFused;
+    }
+
+    private static void mergeLongTopKLists(AsyncGroupByAtom atom, DirectLongLongSortedList destList) {
+        final DirectLongLongSortedList ownerList = atom.getOwnerLongTopKList();
+        if (ownerList != null) {
+            final DirectLongLongSortedList.Cursor cursor = ownerList.getCursor();
+            cursor.toTop();
+            while (cursor.hasNext()) {
+                destList.add(cursor.index(), cursor.value());
+            }
+        }
+        final ObjList<DirectLongLongSortedList> perWorkerLists = atom.getPerWorkerLongTopKLists();
+        for (int i = 0, n = perWorkerLists.size(); i < n; i++) {
+            final DirectLongLongSortedList workerList = perWorkerLists.getQuick(i);
+            if (workerList != null) {
+                final DirectLongLongSortedList.Cursor cursor = workerList.getCursor();
+                cursor.toTop();
+                while (cursor.hasNext()) {
+                    destList.add(cursor.index(), cursor.value());
+                }
+            }
+        }
     }
 
     // The owner thread reads through longFunc; a worker reads through its own copy when the atom holds one.
@@ -238,6 +291,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         postAggregationDoneLatch.reset();
 
         final AsyncGroupByAtom atom = frameSequence.getAtom();
+        atom.clearLongTopKLists();
         final RingQueue<GroupByLongTopKTask> queue = messageBus.getGroupByLongTopKQueue();
         final MPSequence pubSeq = messageBus.getGroupByLongTopKPubSeq();
         final MCSequence subSeq = messageBus.getGroupByLongTopKSubSeq();
@@ -348,23 +402,7 @@ class AsyncGroupByRecordCursor implements RecordCursor {
         }
 
         // Now merge everything into the destination list.
-        final DirectLongLongSortedList ownerList = atom.getOwnerLongTopKList();
-        if (ownerList != null) {
-            final DirectLongLongSortedList.Cursor cursor = ownerList.getCursor();
-            while (cursor.hasNext()) {
-                destList.add(cursor.index(), cursor.value());
-            }
-        }
-        final ObjList<DirectLongLongSortedList> perWorkerLists = atom.getPerWorkerLongTopKLists();
-        for (int i = 0, n = perWorkerLists.size(); i < n; i++) {
-            final DirectLongLongSortedList workerList = perWorkerLists.getQuick(i);
-            if (workerList != null) {
-                final DirectLongLongSortedList.Cursor cursor = workerList.getCursor();
-                while (cursor.hasNext()) {
-                    destList.add(cursor.index(), cursor.value());
-                }
-            }
-        }
+        mergeLongTopKLists(atom, destList);
 
         LOG.debug().$("parallel long top K done [total=").$(total)
                 .$(", ownCount=").$(ownCount)
