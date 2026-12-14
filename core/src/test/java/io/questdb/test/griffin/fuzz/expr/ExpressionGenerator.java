@@ -281,7 +281,7 @@ public final class ExpressionGenerator {
         String literal;
         do {
             literal = switch (operandType.getKind()) {
-                case DECIMAL -> rnd.nextBoolean() ? Integer.toString(key) : (key < 0 ? "-" : "") + Math.abs(key) + ".5m";
+                case DECIMAL -> rnd.nextBoolean() ? Integer.toString(key) : key + ".5m";
                 case LONG256 -> String.format(rnd.nextBoolean() ? "0x%02x" : "'0x%02x'", key + 2);
                 case UUID -> UuidType.INSTANCE.randomLiteral(rnd);
                 default -> rnd.nextInt(4) == 0 ? "ARRAY[]" : DoubleArrayType.random(rnd).randomLiteral(rnd);
@@ -294,15 +294,27 @@ public final class ExpressionGenerator {
     /**
      * The operand of a simple CASE, with the type of the keys it takes: a numeric operand from
      * {@link #generateNumericCaseOperand}, or one time in three an operand that {@code switch()}
-     * matches as {@code =} does: a DECIMAL, UUID, LONG256 or DOUBLE[] column, or a numeric operand
-     * cast to DECIMAL or LONG256, which takes the values of integer keys.
+     * matches as {@code =} does:
+     * <ul>
+     *     <li>a numeric operand cast to DECIMAL or LONG256, which takes the values of integer keys.
+     *     Before the cast to a DECIMAL type with fewer than 18 integer digits, the remainder of
+     *     the operand's division by the type's range keeps the cast from failing on most rows;</li>
+     *     <li>a DECIMAL, UUID, LONG256 or DOUBLE[] column, half of the time cast to its own type.
+     *     The plain spelling turns a CASE whose WHEN conditions compare a column with constants
+     *     into {@code switch()}, but compares a cast with {@code =}.</li>
+     * </ul>
      */
     private CaseOperand generateCaseOperand(int depth) {
         if (rnd.nextInt(3) == 0) {
             switch (rnd.nextInt(3)) {
                 case 0 -> {
                     final DecimalType type = DecimalType.random(rnd);
-                    return new CaseOperand(new CastExpr(generateNumericCaseOperand(depth + 1), type, rnd.nextBoolean()), type);
+                    FuzzExpr operand = generateNumericCaseOperand(depth + 1);
+                    if (type.getIntegerDigits() < 18) {
+                        final String range = "1" + "0".repeat(type.getIntegerDigits());
+                        operand = new ArithmeticExpr(operand, "%", new ConstantExpr(ColumnKind.NUMERIC, range));
+                    }
+                    return new CaseOperand(new CastExpr(operand, type, rnd.nextBoolean()), type);
                 }
                 case 1 -> {
                     return new CaseOperand(
@@ -322,7 +334,11 @@ public final class ExpressionGenerator {
                     }
                     if (keyed.size() > 0) {
                         final FuzzColumn column = keyed.getQuick(rnd.nextInt(keyed.size()));
-                        return new CaseOperand(new ColumnRefExpr(rnd, column, qualifier), column.getType());
+                        final FuzzExpr ref = new ColumnRefExpr(rnd, column, qualifier);
+                        return new CaseOperand(
+                                rnd.nextBoolean() ? new CastExpr(ref, column.getType(), rnd.nextBoolean()) : ref,
+                                column.getType()
+                        );
                     }
                 }
             }

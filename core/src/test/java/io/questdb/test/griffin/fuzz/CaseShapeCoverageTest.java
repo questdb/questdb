@@ -81,6 +81,10 @@ public class CaseShapeCoverageTest extends AbstractCairoTest {
             Pattern.compile("(::DECIMAL\\(\\d+, \\d+\\)| AS DECIMAL\\(\\d+, \\d+\\)\\)) WHEN "),
             Pattern.compile(" WHEN -?\\d+\\.5m THEN "),
             Pattern.compile("CASE \\S*c_uuid WHEN '[0-9a-f-]{36}' THEN "),
+            // a column cast to its own type, which the plain spelling compares with '='
+            Pattern.compile("CASE (\\(\\S*c_uuid\\)::UUID|cast\\(\\S*c_uuid AS UUID\\)) WHEN "),
+            // the remainder that keeps a cast to DECIMAL in the type's range
+            Pattern.compile(" % 1(0)*\\)+(::DECIMAL\\(\\d+, \\d+\\)| AS DECIMAL\\(\\d+, \\d+\\)\\)) WHEN "),
             Pattern.compile("CASE \\S*c_long256 WHEN '?0x[0-9a-f]{2}'? THEN "),
             Pattern.compile("(::LONG256| AS LONG256\\)) WHEN '?0x[0-9a-f]{2}'? THEN "),
             Pattern.compile("CASE \\S*c_array WHEN ARRAY\\["),
