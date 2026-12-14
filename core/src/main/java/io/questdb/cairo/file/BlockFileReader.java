@@ -125,6 +125,24 @@ public class BlockFileReader implements Closeable {
     }
 
     public void of(@Transient LPSZ path) {
+        open(path, false);
+    }
+
+    /**
+     * Opens the file as {@link #of(LPSZ)} does, but returns false, leaving the reader closed, when the file holds no
+     * committed block yet: a writer's first {@link BlockFileWriter#of(LPSZ)} creates the file empty, extends it, and
+     * publishes the first version only at its commit. Throws in every case that {@link #of(LPSZ)} throws in, a file
+     * shorter than its header included, since no writer leaves one.
+     */
+    public boolean ofCommitted(@Transient LPSZ path) {
+        return open(path, true);
+    }
+
+    private long getVersionVolatile() {
+        return Unsafe.getLongVolatile(file.getPageAddress(0) + HEADER_VERSION_OFFSET);
+    }
+
+    private boolean open(@Transient LPSZ path, boolean isUncommittedAllowed) {
         close();
         final long pageSize = ff.getPageSize();
         if (!ff.exists(path)) {
@@ -135,6 +153,9 @@ public class BlockFileReader implements Closeable {
         }
 
         long fileLen = ff.length(path);
+        if (fileLen == 0 && isUncommittedAllowed) {
+            return false;
+        }
         if (fileLen < HEADER_SIZE) {
             throw CairoException.critical(0)
                     .put("block file too small [expected=").put(HEADER_SIZE)
@@ -149,6 +170,10 @@ public class BlockFileReader implements Closeable {
         file.of(ff, path, pageSize, ff.length(path), MemoryTag.MMAP_DEFAULT);
         final long version = getVersionVolatile();
         if (version == 0) {
+            if (isUncommittedAllowed) {
+                close();
+                return false;
+            }
             throw CairoException.critical(0)
                     .put("cannot read block file, expected at least 1 commited data block [path=")
                     .put(path)
@@ -158,10 +183,7 @@ public class BlockFileReader implements Closeable {
         if (memory == null) {
             memory = new MemoryCARWImpl(pageSize, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
         }
-    }
-
-    private long getVersionVolatile() {
-        return Unsafe.getLongVolatile(file.getPageAddress(0) + HEADER_VERSION_OFFSET);
+        return true;
     }
 
     public class BlockCursor {
