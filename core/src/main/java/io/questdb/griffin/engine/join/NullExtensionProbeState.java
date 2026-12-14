@@ -81,6 +81,11 @@ public final class NullExtensionProbeState {
     private final IntList filterEvalOrder = new IntList();
     // Indices of potentially-throwing entries sorted by entryMinWhereOrder ascending.
     private final IntList throwingEvalOrder = new IntList();
+    // Registered NullExtensionFilterRecordCursorFactory wrappers in join order so a scope owner
+    // can evaluate every wrapper before any child join opens a trailing or intermediate guard.
+    private final IntList wrapperEntryCounts = new IntList();
+    private final IntList wrapperUnconditionalOrders = new IntList();
+    private @Nullable ObjList<ConditionalScanFilterRecordCursorFactory> abortOnlyGuards;
     private int evaluatedFastUpTo;
     private int evaluatedThrowUpTo;
     private int filterEvalOrderBuiltUpTo;
@@ -88,6 +93,13 @@ public final class NullExtensionProbeState {
     private int firstFilterEntryIdx = Integer.MAX_VALUE;
     private boolean isEvaluating;
     private boolean isLevelAborted;
+
+    public void addAbortOnlyGuard(@NotNull ConditionalScanFilterRecordCursorFactory guard) {
+        if (abortOnlyGuards == null) {
+            abortOnlyGuards = new ObjList<>();
+        }
+        abortOnlyGuards.add(guard);
+    }
 
     public void addGuard(
             @NotNull ConditionalScanFilterRecordCursorFactory guard,
@@ -164,6 +176,11 @@ public final class NullExtensionProbeState {
             }
             entryStates.setQuick(i, ConditionalScanFilterRecordCursorFactory.PROBE_UNSET);
         }
+        if (abortOnlyGuards != null) {
+            for (int i = 0, n = abortOnlyGuards.size(); i < n; i++) {
+                abortOnlyGuards.getQuick(i).clearCachedProbeState();
+            }
+        }
         isEvaluating = false;
         isLevelAborted = false;
         evaluatedFastUpTo = 0;
@@ -171,8 +188,23 @@ public final class NullExtensionProbeState {
         firstCachedFilterEntry = Integer.MAX_VALUE;
     }
 
+    public void evaluateScope(SqlExecutionContext executionContext) {
+        assert isEvaluating;
+        for (int w = wrapperEntryCounts.size() - 1; w >= 0 && !isLevelAborted; w--) {
+            shouldFilter(
+                    executionContext,
+                    wrapperEntryCounts.getQuick(w),
+                    wrapperUnconditionalOrders.getQuick(w)
+            );
+        }
+    }
+
     public int getEntryCount() {
         return entryGuards.size();
+    }
+
+    public int getWrapperCount() {
+        return wrapperEntryCounts.size();
     }
 
     public void guardsToPlan(int entryCount, PlanSink sink) {
@@ -204,6 +236,11 @@ public final class NullExtensionProbeState {
 
     public boolean hasPotentiallyThrowingEntry() {
         return throwingEvalOrder.size() > 0;
+    }
+
+    public void registerWrapper(int entryCount, int unconditionalWhereOrder) {
+        wrapperEntryCounts.add(entryCount);
+        wrapperUnconditionalOrders.add(unconditionalWhereOrder);
     }
 
     public boolean shouldFilter(
@@ -360,6 +397,11 @@ public final class NullExtensionProbeState {
                 guard.disableForCurrentExecution();
             }
         }
+        if (abortOnlyGuards != null) {
+            for (int i = 0, n = abortOnlyGuards.size(); i < n; i++) {
+                abortOnlyGuards.getQuick(i).disableForCurrentExecution();
+            }
+        }
     }
 
     private void addEntry(
@@ -416,14 +458,19 @@ public final class NullExtensionProbeState {
     private byte evaluateEntry(int idx, SqlExecutionContext executionContext) {
         final ConditionalScanFilterRecordCursorFactory guard = entryGuards.getQuick(idx);
         final Function ownedProbe = entryOwnedProbes.getQuick(idx);
+        // Throwing-only probes never activate filtering; they exist solely as WHERE-order error
+        // sentinels so abortLevel() defers any failure (including per-query MemoryTracker OOM on
+        // functions like json_extract) to post-join WHERE evaluation in exact SQL order.
+        final boolean deferOutOfMemory = (entryFlags.getQuick(idx) & FLAG_THROWING_ONLY) != 0;
         final byte state;
         if (guard != null) {
-            final byte guardState = guard.evaluateAndCacheProbe(executionContext);
+            final byte guardState = guard.evaluateAndCacheProbe(executionContext, deferOutOfMemory);
             if (guardState == ConditionalScanFilterRecordCursorFactory.PROBE_FILTER && ownedProbe != null) {
                 state = ConditionalScanFilterRecordCursorFactory.evaluateProbe(
                         ownedProbe,
                         entryOwnedNullRecords.getQuick(idx),
-                        executionContext
+                        executionContext,
+                        deferOutOfMemory
                 );
             } else {
                 state = guardState;
@@ -433,12 +480,13 @@ public final class NullExtensionProbeState {
             state = ConditionalScanFilterRecordCursorFactory.evaluateProbe(
                     ownedProbe,
                     entryOwnedNullRecords.getQuick(idx),
-                    executionContext
+                    executionContext,
+                    deferOutOfMemory
             );
         }
         entryStates.setQuick(idx, state);
         if (state == ConditionalScanFilterRecordCursorFactory.PROBE_FILTER
-                && (entryFlags.getQuick(idx) & FLAG_THROWING_ONLY) == 0
+                && !deferOutOfMemory
                 && idx < firstCachedFilterEntry) {
             firstCachedFilterEntry = idx;
         }

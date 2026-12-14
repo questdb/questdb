@@ -96,6 +96,9 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
         this.unconditionalWhereOrder = unconditionalWhereOrder;
         this.ownedFrom = ownedFrom;
         this.ownedTo = ownedTo;
+        if (probeState != null) {
+            probeState.registerWrapper(entryCount, unconditionalWhereOrder);
+        }
     }
 
     public void extendOwnedProbes(int newOwnedTo) {
@@ -122,6 +125,9 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
         }
         final boolean isScopeOwner = probeState.beginEvaluation();
         try {
+            if (isScopeOwner && probeState.hasPotentiallyThrowingEntry() && probeState.getWrapperCount() > 1) {
+                probeState.evaluateScope(executionContext);
+            }
             final boolean isFiltering = probeState.shouldFilter(executionContext, entryCount, unconditionalWhereOrder);
             final RecordCursor baseCursor = base.getCursor(executionContext);
             if (!isFiltering) {
@@ -144,6 +150,11 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
     @Override
     public int getScanDirection() {
         return base.getScanDirection();
+    }
+
+    @TestOnly
+    public @Nullable NullExtensionProbeState getProbeState() {
+        return probeState;
     }
 
     public boolean hasProbeState() {

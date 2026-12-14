@@ -156,11 +156,20 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
             @NotNull Record nullRecord,
             SqlExecutionContext executionContext
     ) {
+        return evaluateProbe(probeFilter, nullRecord, executionContext, false);
+    }
+
+    public static byte evaluateProbe(
+            @NotNull Function probeFilter,
+            @NotNull Record nullRecord,
+            SqlExecutionContext executionContext,
+            boolean deferOutOfMemory
+    ) {
         try {
             probeFilter.init(NULL_SYMBOL_TABLE_SOURCE, executionContext);
             return probeFilter.getBool(nullRecord) ? PROBE_PASS : PROBE_FILTER;
         } catch (CairoException e) {
-            if (e.isInterruption() || e.isOutOfMemory()) {
+            if (e.isInterruption() || (!deferOutOfMemory && e.isOutOfMemory())) {
                 throw e;
             }
             return PROBE_THREW;
@@ -180,10 +189,14 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
     }
 
     public byte evaluateAndCacheProbe(SqlExecutionContext executionContext) {
+        return evaluateAndCacheProbe(executionContext, false);
+    }
+
+    public byte evaluateAndCacheProbe(SqlExecutionContext executionContext, boolean deferOutOfMemory) {
         if (cachedProbeState != PROBE_UNSET) {
             return cachedProbeState;
         }
-        final byte state = evaluateProbe(probeFilter, nullRecord, executionContext);
+        final byte state = evaluateProbe(probeFilter, nullRecord, executionContext, deferOutOfMemory);
         cachedProbeState = state;
         return state;
     }

@@ -41,6 +41,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.JsonPlanSink;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlException;
@@ -51,6 +52,7 @@ import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.join.NullExtensionFilterRecordCursorFactory;
+import io.questdb.griffin.engine.join.NullExtensionProbeScopeRecordCursorFactory;
 import io.questdb.griffin.engine.join.NullExtensionProbeState;
 import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.engine.join.OuterJoinRecordSource;
@@ -4341,12 +4343,41 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
                 }
 
-                // Candidate 8: with $1=null (lower(NULL)=NULL passes) and $2='1', stripped filter probe passes
+                // Candidate 8 / R10f: with $1=null (lower(NULL)=NULL passes) and $2='1', stripped filter probe passes
                 // while la0.v='1' is throwing-only and does NOT drop la1=(2) ahead of la2's ON clause.
                 bindVariableService.clear();
                 bindVariableService.setStr(0, null);
                 bindVariableService.setStr(1, "1");
+                final ObjList<NullExtensionFilterRecordCursorFactory> nefs = findNullExtensionFilterFactories(factory);
+                Assert.assertEquals(1, nefs.size());
+                Assert.assertEquals("NullExtensionFilter must keep la1=(2) when throwing-only leaf rejects NULL",
+                        1, countFactoryRows(nefs.getQuick(0)));
                 Assert.assertEquals(0, countFactoryRows(factory));
+            }
+
+            // R10f downstream ON-clause proof: with populated la2_bad, keeping la1=(2) lets la2_bad's ON clause throw.
+            execute("CREATE TABLE la2_bad (id INT, k STRING)");
+            execute("INSERT INTO la2_bad VALUES (2, 'not-an-int')");
+            final String laterOnThrowBeforeFilterBadOnSql = """
+                    SELECT la0.id, la1.id, la2_bad.id
+                    FROM la0
+                    RIGHT JOIN la1 ON la1.id = la0.id
+                    FULL JOIN la2_bad ON la2_bad.id = la1.id AND (cast(la2_bad.k as decimal(10, 2)) = 1.00m OR la2_bad.id > la0.a)
+                    WHERE la0.v = $2 AND lower(la0.s) = $1
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "nope");
+            bindVariableService.setStr(1, "1");
+            try (RecordCursorFactory factory = select(laterOnThrowBeforeFilterBadOnSql)) {
+                bindVariableService.clear();
+                bindVariableService.setStr(0, null);
+                bindVariableService.setStr(1, "1");
+                try {
+                    countFactoryRows(factory);
+                    Assert.fail("Expected ImplicitCastException from la2_bad ON clause");
+                } catch (ImplicitCastException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                }
             }
 
             // 2. Guarded compound AND via moveWhereInsideSubQueries (subquery wrapping join level):
@@ -4924,6 +4955,14 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlanContaining("Conditional Null-Extension Filter");
             try (RecordCursorFactory factory = select(trailingLaterOrderSql)) {
+                final ObjList<NullExtensionFilterRecordCursorFactory> nefs = findNullExtensionFilterFactories(factory);
+                Assert.assertEquals(1, nefs.size());
+                final NullExtensionProbeState probeState = nefs.getQuick(0).getProbeState();
+                Assert.assertNotNull(probeState);
+                Assert.assertEquals("Trailing probe with minOrder > maxActivatorWhereOrder must be skipped",
+                        1, probeState.getEntryCount());
+                Assert.assertFalse("Expected tLen == 0 when trailing probe is skipped",
+                        probeState.hasPotentiallyThrowingEntry());
                 Assert.assertEquals(0, countFactoryRows(factory));
             }
 
@@ -5009,6 +5048,602 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 } catch (ImplicitCastException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testNullExtensionMutationCoverageAndTrailingNonThrowing() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. R10b: Const-false RIGHT JOIN followed by a later marked RIGHT JOIN + activator must still
+            //    rescue upstream levelThrowingExprs so b0.v = $1 throws instead of being swallowed.
+            execute("CREATE TABLE b0 (id INT, v INT)");
+            execute("CREATE TABLE b_mid (id INT, c INT)");
+            execute("CREATE TABLE b1 (id INT)");
+            execute("CREATE TABLE b_cf (id INT)");
+            execute("CREATE TABLE b_act (id INT, c INT)");
+            execute("CREATE TABLE b2 (id INT)");
+            execute("INSERT INTO b2 VALUES (2)");
+            execute("CREATE TABLE b3 (id INT)");
+            final String constFalseLaterMarkedSql = """
+                    SELECT b0.id, b_mid.id, b1.id, b_cf.id, b_act.id, b2.id, b3.id
+                    FROM b0
+                    INNER JOIN b_mid ON b_mid.id = b0.id
+                    RIGHT JOIN b1 ON b1.id = b0.id
+                    RIGHT JOIN b_cf ON b_cf.id = b0.id AND 1 = 0
+                    INNER JOIN b_act ON b_act.id = b_cf.id
+                    RIGHT JOIN b2 ON b2.id = b_cf.id
+                    FULL JOIN b3 ON b3.id = b_cf.id
+                    WHERE b0.v = $1 AND b_mid.c = $2 AND b_act.c = $3
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "1");
+            bindVariableService.setInt(1, 99);
+            bindVariableService.setInt(2, 99);
+            try (RecordCursorFactory factory = select(constFalseLaterMarkedSql)) {
+                Assert.assertEquals(1, findNullExtensionFilterFactories(factory).size());
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "not-an-int");
+                bindVariableService.setInt(1, 99);
+                bindVariableService.setInt(2, 99);
+                try {
+                    countFactoryRows(factory);
+                    Assert.fail("Expected ImplicitCastException from rescued upstream throwing probe after const-false RIGHT JOIN");
+                } catch (ImplicitCastException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                }
+            }
+
+            // 2. R10c: prunedGuard == null with unguarded throwing leaf + intervening activator + guarded non-throwing leaf
+            //    must record entryNonThrowing == false so c_a.c = $2 does not short-circuit ahead of c_b.v = $1.
+            execute("CREATE TABLE c_a (id INT, c INT)");
+            execute("CREATE TABLE c_b (id INT, v INT, s STRING)");
+            execute("CREATE TABLE c_r1 (id INT)");
+            execute("INSERT INTO c_r1 VALUES (2)");
+            execute("CREATE TABLE c_r2 (id INT)");
+            final String unguardedThrowPlusGuardedNonThrowSql = """
+                    SELECT c_a.id, c_b.id, c_r1.id, c_r2.id
+                    FROM c_a
+                    INNER JOIN c_b ON c_b.id = c_a.id
+                    RIGHT JOIN c_r1 ON c_r1.id = c_a.id
+                    FULL JOIN c_r2 ON c_r2.id = c_a.id
+                    WHERE (c_b.v = $1 OR lower(c_b.s) = 'z') AND c_a.c = $2 AND lower(c_b.s) = $3
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "1");
+            bindVariableService.setInt(1, 99);
+            bindVariableService.setStr(2, "nope");
+            try (RecordCursorFactory factory = select(unguardedThrowPlusGuardedNonThrowSql)) {
+                Assert.assertEquals(1, findNullExtensionFilterFactories(factory).size());
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "not-an-int");
+                bindVariableService.setInt(1, 99);
+                bindVariableService.setStr(2, "nope");
+                try {
+                    countFactoryRows(factory);
+                    Assert.fail("Expected ImplicitCastException from unguarded throwing leaf in mixed pruned AND");
+                } catch (ImplicitCastException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                }
+            }
+
+            // 3. R10d: Pass 1 and Pass 2 maxActivatorWhereOrder updates keep earlier trailing throwing probes active.
+            execute("CREATE TABLE d0 (id INT, a INT, s STRING)");
+            execute("CREATE TABLE d_mid (id INT, s STRING)");
+            execute("CREATE TABLE d_r1 (id INT)");
+            execute("INSERT INTO d_r1 VALUES (2)");
+            execute("CREATE TABLE d_trail (id INT, v INT)");
+            execute("INSERT INTO d_trail VALUES (2, 1)");
+            execute("CREATE TABLE d_r2 (id INT)");
+
+            final String pass1MaxActivatorSql = """
+                    SELECT d0.id, d_r1.id, d_trail.id, d_r2.id
+                    FROM d0
+                    RIGHT JOIN d_r1 ON d_r1.id = d0.id
+                    INNER JOIN d_trail ON d_trail.id = d_r1.id
+                    FULL JOIN d_r2 ON d_r2.id = d0.id
+                    WHERE (d_r1.id + d_trail.id) > 0 AND d_trail.v = $1 AND lower(d0.s) = $2
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "1");
+            bindVariableService.setStr(1, "nope");
+            try (RecordCursorFactory factory = select(pass1MaxActivatorSql)) {
+                Assert.assertEquals(1, findNullExtensionFilterFactories(factory).size());
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "not-an-int");
+                bindVariableService.setStr(1, "nope");
+                try {
+                    countFactoryRows(factory);
+                    Assert.fail("Expected ImplicitCastException on Pass 1 maxActivatorWhereOrder trailing flush");
+                } catch (ImplicitCastException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                }
+            }
+
+            final String pass2MaxActivatorSql = """
+                    SELECT d0.id, d_mid.id, d_r1.id, d_trail.id, d_r2.id
+                    FROM d0
+                    INNER JOIN d_mid ON d_mid.id = d0.id
+                    RIGHT JOIN d_r1 ON d_r1.id = d0.id
+                    INNER JOIN d_trail ON d_trail.id = d_r1.id
+                    FULL JOIN d_r2 ON d_r2.id = d0.id
+                    WHERE d0.a = $1 AND d_trail.v = $2 AND lower(d_mid.s) = $3
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setStr(1, "1");
+            bindVariableService.setStr(2, "nope");
+            try (RecordCursorFactory factory = select(pass2MaxActivatorSql)) {
+                Assert.assertEquals(1, findNullExtensionFilterFactories(factory).size());
+                bindVariableService.clear();
+                bindVariableService.setInt(0, Numbers.INT_NULL);
+                bindVariableService.setStr(1, "not-an-int");
+                bindVariableService.setStr(2, "nope");
+                try {
+                    countFactoryRows(factory);
+                    Assert.fail("Expected ImplicitCastException on Pass 2 maxActivatorWhereOrder trailing flush");
+                } catch (ImplicitCastException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                }
+            }
+
+            // 4. R10e: Trailing pruned non-throwing probe with minOrder <= maxActivatorWhereOrder is freed and not retained.
+            execute("CREATE TABLE e0 (id INT, a INT)");
+            execute("INSERT INTO e0 VALUES (1, 1)");
+            execute("CREATE TABLE e1 (id INT)");
+            execute("INSERT INTO e1 VALUES (1), (2)");
+            execute("CREATE TABLE e_trail (id INT, s STRING)");
+            execute("INSERT INTO e_trail VALUES (1, 'ABC'), (2, 'XYZ')");
+            execute("CREATE TABLE e2 (id INT)");
+            execute("INSERT INTO e2 VALUES (1)");
+            final String trailingNonThrowingPrunedSql = """
+                    SELECT e0.id, e1.id, e_trail.id, e2.id
+                    FROM e0
+                    RIGHT JOIN e1 ON e1.id = e0.id
+                    INNER JOIN e_trail ON e_trail.id = e1.id
+                    FULL JOIN e2 ON e2.id = e0.id
+                    WHERE lower(e_trail.s) = $1 AND e0.a = $2
+                    """;
+            final String trailingNonThrowingPrunedRef = """
+                    SELECT id, id1, id2, id3 FROM (
+                        SELECT e0.id, e0.a, e1.id AS id1, e_trail.id AS id2, e_trail.s, e2.id AS id3
+                        FROM e0
+                        RIGHT JOIN e1 ON e1.id = e0.id
+                        INNER JOIN e_trail ON e_trail.id = e1.id
+                        FULL JOIN e2 ON e2.id = e0.id
+                        LIMIT 1_000_000_000
+                    ) WHERE lower(s) = $1 AND a = $2
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "abc");
+            bindVariableService.setInt(1, 1);
+            try (RecordCursorFactory factory = select(trailingNonThrowingPrunedSql)) {
+                final ObjList<NullExtensionFilterRecordCursorFactory> nefs = findNullExtensionFilterFactories(factory);
+                Assert.assertEquals(1, nefs.size());
+                final NullExtensionProbeState state = nefs.getQuick(0).getProbeState();
+                Assert.assertNotNull(state);
+                Assert.assertEquals("Non-throwing trailing pruned probe must not be retained", 1, state.getEntryCount());
+                Assert.assertFalse("Expected tLen == 0 for non-throwing trailing pruned probe",
+                        state.hasPotentiallyThrowingEntry());
+            }
+            assertMatchesReferenceForBinds(trailingNonThrowingPrunedSql, trailingNonThrowingPrunedRef,
+                    s -> {
+                        s.setStr(0, "abc");
+                        s.setInt(1, 1);
+                    },
+                    s -> {
+                        s.setStr(0, "xyz");
+                        s.setInt(1, Numbers.INT_NULL);
+                    }
+            );
+        });
+    }
+
+    @Test
+    public void testNullExtensionScopeTrailingGuardsAndThrowingOnlyOomDeferral() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. R1: Trailing throwing-only probe (json_extract under per-query MemoryTracker limit) must defer
+            //    OOM to post-join WHERE so empty intermediate RIGHT JOIN returns 0 rows and throwing ON throws
+            //    ImplicitCastException instead of spurious OOM, while non-empty anchor still enforces the limit.
+            execute("CREATE TABLE r1_mid (id INT, c INT)");
+            execute("INSERT INTO r1_mid VALUES (1, 1)");
+            execute("CREATE TABLE r1_empty (id INT)");
+            execute("CREATE TABLE r1_throw (id INT, s STRING)");
+            execute("INSERT INTO r1_throw VALUES (1, 'not_a_decimal')");
+            execute("CREATE TABLE r1_t (id INT, s STRING, sym SYMBOL)");
+            execute("INSERT INTO r1_t VALUES (1, 'abc', 'abc')");
+            execute("CREATE TABLE r1_q2_empty (id INT)");
+            execute("CREATE TABLE r1_q2_nonempty (id INT)");
+            execute("INSERT INTO r1_q2_nonempty VALUES (2)");
+            final String bigJson = "{\"a\":\"" + "x".repeat(600_000) + "\"}";
+
+            final String r1EmptySql = """
+                    SELECT r1_mid.id, r1_empty.id, r1_t.id, r1_q2_empty.id
+                    FROM r1_mid
+                    RIGHT JOIN r1_empty ON r1_empty.id = r1_mid.id AND r1_empty.id > r1_mid.id - 1
+                    INNER JOIN r1_t ON r1_t.id = r1_empty.id
+                    FULL JOIN r1_q2_empty ON r1_q2_empty.id = r1_mid.id
+                    WHERE json_extract($1, '$.a') = r1_t.s AND r1_mid.c = $2
+                    """;
+            final String r1ThrowOnSql = """
+                    SELECT r1_mid.id, r1_throw.id, r1_t.id, r1_q2_empty.id
+                    FROM r1_mid
+                    RIGHT JOIN r1_throw ON r1_throw.id = r1_mid.id AND (cast(r1_throw.s as decimal(10, 2)) = 1.00m OR r1_mid.id < 0)
+                    INNER JOIN r1_t ON r1_t.id = r1_throw.id
+                    FULL JOIN r1_q2_empty ON r1_q2_empty.id = r1_mid.id
+                    WHERE json_extract($1, '$.a') = r1_t.sym AND r1_mid.c = $2
+                    """;
+            final String r1NonEmptyAnchorSql = """
+                    SELECT r1_mid.id, r1_empty.id, r1_t.id, r1_q2_nonempty.id
+                    FROM r1_mid
+                    RIGHT JOIN r1_empty ON r1_empty.id = r1_mid.id AND r1_empty.id > r1_mid.id - 1
+                    INNER JOIN r1_t ON r1_t.id = r1_empty.id
+                    FULL JOIN r1_q2_nonempty ON r1_q2_nonempty.id = r1_mid.id
+                    WHERE json_extract($1, '$.a') = r1_t.s AND r1_mid.c = $2
+                    """;
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                sqlExecutionContext.setJitMode(jitMode);
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "{\"a\":\"abc\"}");
+                bindVariableService.setInt(1, 1);
+                try (RecordCursorFactory fEmpty = select(r1EmptySql);
+                     RecordCursorFactory fThrowOn = select(r1ThrowOnSql);
+                     RecordCursorFactory fAnchor = select(r1NonEmptyAnchorSql)) {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_048_576L);
+                    try {
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, bigJson);
+                        bindVariableService.setInt(1, 1);
+                        Assert.assertEquals(0, countFactoryRows(fEmpty));
+                        try {
+                            countFactoryRows(fThrowOn);
+                            Assert.fail("Expected ImplicitCastException from r1_throw ON clause, not OOM");
+                        } catch (ImplicitCastException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value");
+                        }
+                        try {
+                            countFactoryRows(fAnchor);
+                            Assert.fail("Expected OOM CairoException when anchor row reaches post-join WHERE");
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected isOutOfMemory(), got: " + e.getMessage(), e.isOutOfMemory());
+                        }
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                    }
+                    // Factory stays reusable after lifting limit.
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "{\"a\":\"abc\"}");
+                    bindVariableService.setInt(1, 1);
+                    Assert.assertEquals(0, countFactoryRows(fEmpty));
+                }
+            }
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+
+            // 2. R2: Straddled conjuncts on one table around guarded json_extract on another table must defer
+            //    throwing-only OOM so post-join WHERE short-circuits on r2_mid.v = 999 to 0 rows, while
+            //    r2_mid.v = NULL on populated tables still hits OOM in post-join WHERE.
+            execute("CREATE TABLE r2_mid (id INT, v INT, c INT)");
+            execute("INSERT INTO r2_mid VALUES (1, 1, 1)");
+            execute("CREATE TABLE r2_g0 (id INT, s STRING)");
+            execute("INSERT INTO r2_g0 VALUES (1, 'abc')");
+            execute("CREATE TABLE r2_g1 (id INT)");
+            execute("INSERT INTO r2_g1 VALUES (1), (2)");
+            execute("CREATE TABLE r2_g2 (id INT)");
+            execute("INSERT INTO r2_g2 VALUES (1), (3)");
+            execute("CREATE TABLE r2_empty (id INT, v INT, c INT, s STRING)");
+            final String r2Sql = """
+                    SELECT r2_mid.id, r2_g0.id, r2_g1.id, r2_g2.id
+                    FROM r2_mid
+                    INNER JOIN r2_g0 ON r2_g0.id = r2_mid.id
+                    RIGHT JOIN r2_g1 ON r2_g1.id = r2_mid.id
+                    FULL JOIN r2_g2 ON r2_g2.id = r2_mid.id
+                    WHERE r2_mid.v = $1 AND json_extract($2, '$.a') = r2_g0.s AND r2_mid.c = $3
+                    """;
+            final String r2AllEmptySql = """
+                    SELECT m.id, g0.id, g1.id, g2.id
+                    FROM r2_empty m
+                    INNER JOIN r2_empty g0 ON g0.id = m.id
+                    RIGHT JOIN r2_empty g1 ON g1.id = m.id
+                    FULL JOIN r2_empty g2 ON g2.id = m.id
+                    WHERE m.v = $1 AND json_extract($2, '$.a') = g0.s AND m.c = $3
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setStr(1, "{\"a\":\"abc\"}");
+            bindVariableService.setInt(2, 1);
+            try (RecordCursorFactory fPop = select(r2Sql);
+                 RecordCursorFactory fEmpty = select(r2AllEmptySql)) {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1_048_576L);
+                try {
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, 999);
+                    bindVariableService.setStr(1, bigJson);
+                    bindVariableService.setInt(2, 1);
+                    Assert.assertEquals(0, countFactoryRows(fPop));
+                    Assert.assertEquals(0, countFactoryRows(fEmpty));
+
+                    // With $1 = NULL, NULL-extended row passes r2_mid.v = NULL and triggers OOM in post-join WHERE.
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, Numbers.INT_NULL);
+                    bindVariableService.setStr(1, bigJson);
+                    bindVariableService.setInt(2, 1);
+                    try {
+                        countFactoryRows(fPop);
+                        Assert.fail("Expected OOM CairoException when $1 = NULL reaches json_extract in post-join WHERE");
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getMessage(), e.isOutOfMemory());
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 1);
+                bindVariableService.setStr(1, "{\"a\":\"abc\"}");
+                bindVariableService.setInt(2, 1);
+                Assert.assertEquals(1, countFactoryRows(fPop));
+            }
+
+            // 3. R3 & R4b: Two-pass trailing flush and level-wide NullExtensionProbeScopeRecordCursorFactory
+            //    prevent half-aborted executions on WAL tables across HashJoinLight, CrossJoin, JIT, and parallel modes.
+            execute("CREATE TABLE sc_t0 (id INT, c INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO sc_t0 VALUES
+                    (1, 999, '2024-01-01T00:00:00.000000Z'),
+                    (2, 1, '2024-01-01T00:00:01.000000Z'),
+                    (3, 1, '2024-01-01T00:00:02.000000Z')
+                    """);
+            execute("CREATE TABLE sc_tx (id INT, stride INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO sc_tx VALUES
+                    (1, 1, '2024-01-01T00:00:00.000000Z'),
+                    (2, NULL, '2024-01-01T00:00:01.000000Z'),
+                    (3, 1, '2024-01-01T00:00:02.000000Z')
+                    """);
+            execute("CREATE TABLE sc_t1 (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO sc_t1 VALUES
+                    (1, '2024-01-01T00:00:00.000000Z'),
+                    (2, '2024-01-01T00:00:01.000000Z'),
+                    (3, '2024-01-01T00:00:02.000000Z')
+                    """);
+            execute("CREATE TABLE sc_t2 (id INT, c INT, stride INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO sc_t2 VALUES
+                    (1, 1, 1, '2024-01-01T00:00:00.000000Z'),
+                    (2, 999, 1, '2024-01-01T00:00:01.000000Z'),
+                    (3, 1, 1, '2024-01-01T00:00:02.000000Z')
+                    """);
+            execute("CREATE TABLE sc_t3 (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO sc_t3 VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+
+            // R3 two-pass trailing flush: k=0 prunedGuard (sc_t2, minOrder > maxActivator) precedes k=1 throwing probe (sc_tx, minOrder=0).
+            final String r3HashSql = """
+                    SELECT sc_t0.id, sc_t1.id, sc_t2.id, sc_tx.id, sc_t3.id
+                    FROM sc_t0
+                    RIGHT JOIN sc_t1 ON sc_t1.id = sc_t0.id
+                    INNER JOIN sc_t2 ON sc_t2.id = sc_t1.id
+                    INNER JOIN sc_tx ON sc_tx.id = sc_t1.id AND sc_tx.id > 0
+                    FULL JOIN sc_t3 ON sc_t3.id = sc_t0.id
+                    WHERE dateadd('d', sc_tx.stride, '2024-01-01'::TIMESTAMP, 'UTC') >= $1
+                      AND sc_t0.c = $2
+                      AND sc_t2.c = $3
+                      AND dateadd('d', sc_t2.stride, '2024-01-01'::TIMESTAMP, 'UTC') >= $4
+                    """;
+            final String r3CrossSql = """
+                    SELECT sc_t0.id, sc_t1.id, sc_t2.id, sc_tx.id, sc_t3.id
+                    FROM sc_t0
+                    RIGHT JOIN sc_t1 ON sc_t1.id = sc_t0.id
+                    CROSS JOIN sc_t2
+                    INNER JOIN sc_tx ON sc_tx.id = sc_t2.id AND sc_tx.id > 0
+                    FULL JOIN sc_t3 ON sc_t3.id = sc_t0.id
+                    WHERE dateadd('d', sc_tx.stride, '2024-01-01'::TIMESTAMP, 'UTC') >= $1
+                      AND sc_t0.c = $2
+                      AND sc_t2.c = $3
+                      AND dateadd('d', sc_t2.stride, '2024-01-01'::TIMESTAMP, 'UTC') >= $4
+                    """;
+            // R4b addGuard + trailing-flush paths (3-row table that previously returned wrong non-empty row [(3,3,3,3,NULL)]).
+            final String r4bAddGuardSql = """
+                    SELECT sc_t0.id, sc_tx.id, sc_t1.id, sc_t2.id, sc_t3.id
+                    FROM sc_t0
+                    INNER JOIN sc_tx ON sc_tx.id = sc_t0.id
+                    RIGHT JOIN sc_t1 ON sc_t1.id = sc_t0.id
+                    INNER JOIN sc_t2 ON sc_t2.id = sc_t1.id
+                    FULL JOIN sc_t3 ON sc_t3.id = sc_t0.id
+                    WHERE dateadd('d', sc_tx.stride, '2024-01-01'::TIMESTAMP, 'UTC') >= $1
+                      AND sc_t0.c = $2
+                      AND sc_t2.c = $3
+                    """;
+            final String r4bTrailingFlushSql = """
+                    SELECT sc_t0.id, sc_tx.id, sc_t1.id, sc_t2.id, sc_t3.id
+                    FROM sc_t0
+                    INNER JOIN sc_tx ON sc_tx.id = sc_t0.id
+                    RIGHT JOIN sc_t1 ON sc_t1.id = sc_t0.id
+                    INNER JOIN sc_t2 ON sc_t2.id = sc_t1.id
+                    FULL JOIN sc_t3 ON sc_t3.id = sc_t0.id
+                    WHERE dateadd('d', sc_tx.stride, '2024-01-01'::TIMESTAMP, 'UTC') >= $1
+                      AND sc_t0.c = $2
+                      AND sc_t2.c = $3
+                      AND dateadd('d', sc_t2.stride, '2024-01-01'::TIMESTAMP, 'UTC') >= $4
+                    """;
+            final long jan1Ts = 1_704_067_200_000_000L;
+            final String[] r3r4bSqls = {r3HashSql, r3CrossSql, r4bAddGuardSql, r4bTrailingFlushSql};
+            final int[][] modes = {
+                    {1, SqlJitMode.JIT_MODE_ENABLED},
+                    {1, SqlJitMode.JIT_MODE_DISABLED},
+                    {0, SqlJitMode.JIT_MODE_DISABLED}
+            };
+            for (int[] mode : modes) {
+                sqlExecutionContext.setParallelFilterEnabled(mode[0] == 1);
+                sqlExecutionContext.setJitMode(mode[1]);
+                for (int q = 0; q < r3r4bSqls.length; q++) {
+                    bindVariableService.clear();
+                    bindVariableService.setTimestamp(0, jan1Ts);
+                    bindVariableService.setInt(1, 1);
+                    bindVariableService.setInt(2, 1);
+                    if (q != 2) {
+                        bindVariableService.setTimestamp(3, jan1Ts);
+                    }
+                    assertQuery(r3r4bSqls[q])
+                            .noLeakCheck()
+                            .assertsPlanContaining("Null-Extension Probe Scope");
+                    try (RecordCursorFactory factory = select(r3r4bSqls[q])) {
+                        try {
+                            countFactoryRows(factory);
+                            Assert.fail("Expected CairoException ('null' is not a valid stride) for query #" + q);
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "`null` is not a valid stride");
+                        }
+                    }
+                }
+            }
+            sqlExecutionContext.setParallelFilterEnabled(true);
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+
+            // 4. R4a: Trailing potentially-throwing guard evaluates its NullRecord probe at most once per execution
+            //    on both HashJoinLight and CrossJoin (addGuard and trailing-flush paths).
+            execute("CREATE TABLE p4_t0 (id INT, c INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE p4_t1 (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE p4_t2 (id INT, c INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE p4_t4 (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final AtomicInteger strideProbeCalls = new AtomicInteger();
+            final BindVariableServiceImpl countingBinds = new BindVariableServiceImpl(configuration) {
+                @Override
+                public Function getFunction(int index) {
+                    final Function fn = super.getFunction(index);
+                    if (index != 1 || fn == null) {
+                        return fn;
+                    }
+                    return new IntFunction() {
+                        @Override
+                        public int getInt(Record rec) {
+                            strideProbeCalls.incrementAndGet();
+                            return fn.getInt(rec);
+                        }
+
+                        @Override
+                        public boolean isRuntimeConstant() {
+                            return true;
+                        }
+                    };
+                }
+            };
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                ctx.with(sqlExecutionContext.getSecurityContext(), countingBinds, null, -1, null);
+                final String[] r4aSqls = {
+                        """
+                        SELECT p4_t0.id, p4_t1.id, p4_t2.id, p4_t4.id
+                        FROM p4_t0
+                        RIGHT JOIN p4_t1 ON p4_t1.id = p4_t0.id
+                        INNER JOIN p4_t2 ON p4_t2.id = p4_t1.id
+                        RIGHT JOIN p4_t4 ON p4_t4.id = p4_t0.id
+                        WHERE dateadd($1, $2, p4_t2.ts) >= '2024-01-01'::TIMESTAMP AND p4_t0.c = $3
+                        """,
+                        """
+                        SELECT p4_t0.id, p4_t1.id, p4_t2.id, p4_t4.id
+                        FROM p4_t0
+                        RIGHT JOIN p4_t1 ON p4_t1.id = p4_t0.id
+                        CROSS JOIN p4_t2
+                        RIGHT JOIN p4_t4 ON p4_t4.id = p4_t0.id
+                        WHERE dateadd($1, $2, p4_t2.ts) >= '2024-01-01'::TIMESTAMP AND p4_t0.c = $3
+                        """
+                };
+                for (String r4aSql : r4aSqls) {
+                    countingBinds.clear();
+                    countingBinds.setChar(0, 'd');
+                    countingBinds.setInt(1, 1);
+                    countingBinds.setInt(2, 1);
+                    try (RecordCursorFactory factory = select(r4aSql, ctx)) {
+                        strideProbeCalls.set(0);
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                        Assert.assertEquals("Trailing guard probe must evaluate exactly once on valid bind", 1, strideProbeCalls.get());
+
+                        countingBinds.setInt(1, Numbers.INT_NULL);
+                        strideProbeCalls.set(0);
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                        Assert.assertEquals("Trailing guard probe must evaluate exactly once on throwing bind", 1, strideProbeCalls.get());
+                    }
+                }
+            }
+
+            // 5. Multi-wrapper (W >= 2) evaluateScope(): outer W1 short-circuits on mw_fast (ord 0 < mw_tx ord 1),
+            //    while inner W0 (t0 ord 2 >= mw_tx ord 1) triggers abortLevel() via mw_tx. Running evaluateScope()
+            //    in W1 aborts before HashJoinLight opens intermediate mw_mid (ord 3), preserving mw_tx's error.
+            execute("CREATE TABLE mw_t0 (id INT, c INT)");
+            execute("INSERT INTO mw_t0 VALUES (1, 999), (2, 1)");
+            execute("CREATE TABLE mw_t1 (id INT)");
+            execute("INSERT INTO mw_t1 VALUES (1), (2)");
+            execute("CREATE TABLE mw_fast (id INT, c INT)");
+            execute("INSERT INTO mw_fast VALUES (1, 1), (2, 1)");
+            execute("CREATE TABLE mw_mid (id INT, c INT)");
+            execute("INSERT INTO mw_mid VALUES (1, 1), (2, 999)");
+            execute("CREATE TABLE mw_tx (id INT, stride INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO mw_tx VALUES (1, 1, '2024-01-01T00:00:00.000000Z'), (2, NULL, '2024-01-01T00:00:01.000000Z')");
+            execute("CREATE TABLE mw_t2 (id INT)");
+            execute("INSERT INTO mw_t2 VALUES (1), (2)");
+            execute("CREATE TABLE mw_t3 (id INT)");
+            execute("INSERT INTO mw_t3 VALUES (1)");
+            final String multiWrapperScopeSql = """
+                    SELECT mw_t0.id, mw_t1.id, mw_fast.id, mw_mid.id, mw_tx.id, mw_t2.id, mw_t3.id
+                    FROM mw_t0
+                    RIGHT JOIN mw_t1 ON mw_t1.id = mw_t0.id
+                    INNER JOIN mw_fast ON mw_fast.id = mw_t1.id
+                    INNER JOIN mw_mid ON mw_mid.id = mw_t1.id
+                    INNER JOIN mw_tx ON mw_tx.id = mw_t1.id
+                    RIGHT JOIN mw_t2 ON mw_t2.id = mw_t0.id
+                    FULL JOIN mw_t3 ON mw_t3.id = mw_t0.id
+                    WHERE mw_fast.c = $1
+                      AND dateadd('d', mw_tx.stride, '2024-01-01'::TIMESTAMP, 'UTC') >= $2
+                      AND mw_t0.c = $3
+                      AND mw_mid.c = $4
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setTimestamp(1, jan1Ts);
+            bindVariableService.setInt(2, 1);
+            bindVariableService.setInt(3, 1);
+            try (RecordCursorFactory factory = select(multiWrapperScopeSql)) {
+                Assert.assertEquals(2, findNullExtensionFilterFactories(factory).size());
+                try {
+                    countFactoryRows(factory);
+                    Assert.fail("Expected CairoException from mw_tx after multi-wrapper evaluateScope() aborts");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "`null` is not a valid stride");
+                }
+            }
+
+            // 6. NullExtensionProbeScopeRecordCursorFactory JSON EXPLAIN and RecordCursorFactory capability delegations.
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, jan1Ts);
+            bindVariableService.setInt(1, 1);
+            bindVariableService.setInt(2, 1);
+            try (RecordCursorFactory factory = select(r4bAddGuardSql)) {
+                final NullExtensionProbeScopeRecordCursorFactory scopeFactory = findScopeFactory(factory);
+                Assert.assertNotNull("Expected NullExtensionProbeScopeRecordCursorFactory in plan", scopeFactory);
+                final RecordCursorFactory base = scopeFactory.getBaseFactory();
+                Assert.assertNotNull(base);
+                Assert.assertEquals(base.getScanDirection(), scopeFactory.getScanDirection());
+                Assert.assertEquals(base.followedOrderByAdvice(), scopeFactory.followedOrderByAdvice());
+                Assert.assertEquals(base.fragmentedSymbolTables(), scopeFactory.fragmentedSymbolTables());
+                Assert.assertEquals(base.hasTableScanTimestamp(), scopeFactory.hasTableScanTimestamp());
+                Assert.assertEquals(base.implementsLimit(), scopeFactory.implementsLimit());
+                Assert.assertEquals(base.isNonDeterministic(), scopeFactory.isNonDeterministic());
+                Assert.assertEquals(base.isRewindRecomputing(), scopeFactory.isRewindRecomputing());
+                Assert.assertEquals(base.isStableWithinExecution(), scopeFactory.isStableWithinExecution());
+                Assert.assertEquals(base.isTailWindowBlocking(), scopeFactory.isTailWindowBlocking());
+                Assert.assertEquals(base.mayHaveParquetPartitions(sqlExecutionContext), scopeFactory.mayHaveParquetPartitions(sqlExecutionContext));
+                Assert.assertEquals(base.recordCursorSupportsRandomAccess(), scopeFactory.recordCursorSupportsRandomAccess());
+                Assert.assertEquals(base.supportsUpdateRowId(null), scopeFactory.supportsUpdateRowId(null));
+                Assert.assertEquals(base.usesCompiledFilter(), scopeFactory.usesCompiledFilter());
+                Assert.assertEquals(base.usesIndex(), scopeFactory.usesIndex());
+                scopeFactory.changePageFrameSizes(100, 1_000);
+                final JsonPlanSink jsonSink = new JsonPlanSink();
+                jsonSink.of(factory, sqlExecutionContext);
+                TestUtils.assertContains(jsonSink.getSink(), "Null-Extension Probe Scope");
             }
         });
     }
@@ -5413,17 +6048,31 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     ) WHERE ts >= $1
                     ORDER BY k, k1, k2
                     """;
+            final long jan6Ts = 1_704_499_200_000_000L;
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, jan6Ts);
+            bindVariableService.setInt(1, 0);
+            final String nlRightGatePlan = planFrom(nlRightPostJoinGateSql, "Conditional Null-Extension Filter");
+            Assert.assertTrue(nlRightGatePlan, nlRightGatePlan.contains("Filter filter: $1::int=1"));
+            Assert.assertTrue(nlRightGatePlan, nlRightGatePlan.contains("Nested Loop Right Join"));
+            try (RecordCursorFactory factory = select(nlRightPostJoinGateSql)) {
+                final OuterJoinRecordSource nlRightSource = findOuterJoinSource(factory);
+                Assert.assertNotNull(nlRightSource);
+                Assert.assertNull("NestedLoopRightJoin outerJoinRecord must be null before cursor opens",
+                        nlRightSource.getOuterJoinRecord());
+                Assert.assertEquals(0, countFactoryRows(factory));
+            }
             assertMatchesReferenceForBinds(nlRightPostJoinGateSql, nlRightPostJoinGateRef,
                     s -> {
-                        s.setStr(0, "2024-01-06");
+                        s.setTimestamp(0, jan6Ts);
                         s.setInt(1, 0);
                     },
                     s -> {
-                        s.setStr(0, "2024-01-06");
+                        s.setTimestamp(0, jan6Ts);
                         s.setInt(1, 1);
                     },
                     s -> {
-                        s.setStr(0, null);
+                        s.setTimestamp(0, Numbers.LONG_NULL);
                         s.setInt(1, 1);
                     }
             );
@@ -6224,6 +6873,26 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             }
         }
         final OuterJoinSourceFinder finder = new OuterJoinSourceFinder();
+        finder.of(factory, sqlExecutionContext);
+        return finder.found;
+    }
+
+    private static NullExtensionProbeScopeRecordCursorFactory findScopeFactory(RecordCursorFactory factory) {
+        if (factory instanceof NullExtensionProbeScopeRecordCursorFactory scope) {
+            return scope;
+        }
+        final class ScopeFinder extends TextPlanSink {
+            private NullExtensionProbeScopeRecordCursorFactory found;
+
+            @Override
+            public PlanSink child(Plannable p) {
+                if (found == null && p instanceof NullExtensionProbeScopeRecordCursorFactory scope) {
+                    found = scope;
+                }
+                return super.child(p);
+            }
+        }
+        final ScopeFinder finder = new ScopeFinder();
         finder.of(factory, sqlExecutionContext);
         return finder.found;
     }
