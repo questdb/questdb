@@ -1256,17 +1256,17 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     @Test
     public void testDecimalKeyPlan() throws Exception {
         // A DECIMAL switch lists its keys read at the column's scale, without the key that no value
-        // equals.
+        // equals and its branch.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (d64 DECIMAL(18,1), d128 DECIMAL(38,3), d256 DECIMAL(76,4))");
             final String withNull = " WHEN 1.5m THEN 'a' WHEN 2 THEN 'b' WHEN 1.00001m THEN 'c' WHEN NULL THEN 'n' ELSE 'e' END";
             final String withoutNull = " WHEN 1.5m THEN 'a' WHEN 2 THEN 'b' WHEN 1.00001m THEN 'c' ELSE 'e' END";
             final String[][] columnWhensAndFunction = {
-                    {"d64", withNull, "case(['a','b','c','n','e',switch(d64,1.5,'a',2.0,'b',null,'n','e')])"},
-                    {"d128", withNull, "case(['a','b','c','n','e',switch(d128,1.500,'a',2.000,'b',null,'n','e')])"},
-                    {"d256", withNull, "case(['a','b','c','n','e',switch(d256,1.5000,'a',2.0000,'b',null,'n','e')])"},
-                    {"d128", withoutNull, "case(['a','b','c','e',switch(d128,1.500,'a',2.000,'b','e')])"},
-                    {"d256", withoutNull, "case(['a','b','c','e',switch(d256,1.5000,'a',2.0000,'b','e')])"}
+                    {"d64", withNull, "case(['a','b','n','e',switch(d64,1.5,'a',2.0,'b',null,'n','e')])"},
+                    {"d128", withNull, "case(['a','b','n','e',switch(d128,1.500,'a',2.000,'b',null,'n','e')])"},
+                    {"d256", withNull, "case(['a','b','n','e',switch(d256,1.5000,'a',2.0000,'b',null,'n','e')])"},
+                    {"d128", withoutNull, "case(['a','b','e',switch(d128,1.500,'a',2.000,'b','e')])"},
+                    {"d256", withoutNull, "case(['a','b','e',switch(d256,1.5000,'a',2.0000,'b','e')])"}
             };
             for (String[] row : columnWhensAndFunction) {
                 assertQuery("SELECT CASE " + row[0] + row[1] + " FROM t")
@@ -1754,14 +1754,14 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testEqualityKeyPlan() throws Exception {
-        // the switch lists the keys it matches, converted to the operand's type, without the keys
-        // that no value equals
+        // the switch lists the keys it matches, converted to the operand's type, and the CASE the
+        // branches it picks, without the keys that no value equals and their branches
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (u UUID, l LONG256, g GEOHASH(2c), a DOUBLE[])");
             final String[][] caseAndFunction = {
                     {
                             "CASE u WHEN '11111111-1111-1111-1111-111111111111' THEN 'a' WHEN 'x' THEN 'b' WHEN NULL THEN 'n' ELSE 'e' END",
-                            "case(['a','b','n','e',switch(u,11111111-1111-1111-1111-111111111111,'a',null,'n','e')])"
+                            "case(['a','n','e',switch(u,11111111-1111-1111-1111-111111111111,'a',null,'n','e')])"
                     },
                     {
                             "CASE l WHEN '0x01' THEN 'a' ELSE 'e' END",
@@ -1770,11 +1770,11 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     {
                             "CASE g WHEN 'sp' THEN 'a' WHEN #s THEN 'b' ELSE 'e' END",
                             // a geohash lists its bits: s is 11000, p is 10101
-                            "case(['a','b','e',switch(g,\"1100010101\",'a','e')])"
+                            "case(['a','e',switch(g,\"1100010101\",'a','e')])"
                     },
                     {
                             "CASE a WHEN ARRAY[1.0] THEN 'a' WHEN ARRAY[[1.0]] THEN 'b' ELSE 'e' END",
-                            "case(['a','b','e',switch(a,ARRAY[1.0],'a','e')])"
+                            "case(['a','e',switch(a,ARRAY[1.0],'a','e')])"
                     }
             };
             for (String[] row : caseAndFunction) {
@@ -1860,6 +1860,48 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             // text too short for the operand's precision fails as it does with '='
             final String sql = "SELECT CASE g WHEN 'sp' THEN 1 END FROM t";
             assertQuery(sql).noLeakCheck().fails(sql.indexOf("'sp'"), "string is too short to cast to chosen GEOHASH precision [len=2, precision=15]");
+        });
+    }
+
+    @Test
+    public void testEqualityKeyUnreachableBranch() throws Exception {
+        // The CASE leaves out the branch of a key that no value equals: that branch neither keeps it
+        // from folding nor a GROUP BY from running in parallel, and its sub-query does not run
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, d DECIMAL(10,2), s STRING, sym SYMBOL)");
+            execute("INSERT INTO t VALUES (1, 1.00m, 'a', 'a'), (2, 2.00m, 'b', 'b')");
+            assertQuery("SELECT x FROM t WHERE CASE 1.0m WHEN 1.23m THEN x > 0 ELSE false END")
+                    .noLeakCheck()
+                    .withPlan("Empty table\n")
+                    .returns("x\n");
+            assertQuery("SELECT CASE d WHEN 1.234m THEN concat(s, '')::symbol ELSE sym END k, count() c FROM t ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort light
+                              keys: [k]
+                                Async Group By workers: 1
+                                  keys: [k]
+                                  keyFunctions: [case([sym,switch(d,sym)])]
+                                  values: [count(*)]
+                                  filter: null
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                            """)
+                    .returns("""
+                            k\tc
+                            a\t1
+                            b\t1
+                            """);
+            assertQuery("SELECT x, CASE d WHEN 1.234m THEN x = (SELECT x::int FROM long_sequence(2)) ELSE x = 1 END k FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tk
+                            1\ttrue
+                            2\tfalse
+                            """);
         });
     }
 

@@ -608,10 +608,12 @@ public class SwitchFunctionFactory implements FunctionFactory {
         final KeyFinder finder = newKeyFinder(operandType);
         final ObjList<Function> keys = new ObjList<>();
         final ObjList<Function> branches = new ObjList<>();
+        final ObjList<Function> unreachableBranches = new ObjList<>();
         try {
             for (int i = 1; i < n; i += 2) {
                 final Function key = toOperandKey(args.getQuick(i), argPositions.getQuick(i), operandType, sqlExecutionContext);
                 if (key == null) {
+                    unreachableBranches.add(args.getQuick(i + 1));
                     continue;
                 }
                 if (key == args.getQuick(i)) {
@@ -632,19 +634,22 @@ public class SwitchFunctionFactory implements FunctionFactory {
         final Function elseB = getElseFunction(valueType, elseBranch);
         final EqualityKeyedPicker picker = new EqualityKeyedPicker(keyFunction, finder, keys, branches, elseB);
         final ObjList<Function> argsToPoke = new ObjList<>();
-        for (int i = 2; i < n; i += 2) {
-            argsToPoke.add(args.getQuick(i));
-        }
+        argsToPoke.addAll(branches);
         argsToPoke.add(elseB);
         // the picker holds the operand
         argsToPoke.add(picker);
+        final Function caseFunction;
         try {
-            return CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
+            caseFunction = CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
         } catch (Throwable th) {
             // the caller frees the operand with the rest of args
             Misc.freeObjList(keys);
             throw th;
         }
+        // The branch of a key that no value equals is never picked, and the CASE does not hold it.
+        // Free it once the CASE exists: on an earlier error the caller frees it with args.
+        Misc.freeObjList(unreachableBranches);
+        return caseFunction;
     }
 
     private Function getIfElseFunction(
