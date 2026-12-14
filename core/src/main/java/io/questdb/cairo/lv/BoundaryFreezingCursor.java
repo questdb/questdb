@@ -69,6 +69,8 @@ final class BoundaryFreezingCursor implements RecordCursor {
     private RowDrain rowDrain;
     private long rowPosition;
     private LiveViewCheckpointRepairSession session;
+    // The lowest batch minimum a freeze restarted since of(). See getSupersededMinSeenTs().
+    private long supersededMinSeenTs = Long.MAX_VALUE;
     private int timestampIndex;
 
     @Override
@@ -97,6 +99,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
         freezeBudget = null;
         freezeLimit = 0;
         isFreezeDeclined = false;
+        supersededMinSeenTs = Long.MAX_VALUE;
     }
 
     /**
@@ -115,6 +118,14 @@ final class BoundaryFreezingCursor implements RecordCursor {
      */
     public int getCaptured() {
         return captured;
+    }
+
+    /**
+     * @return the lowest batch minimum the freezes since {@link #of} restarted, or
+     * {@link Long#MAX_VALUE} when none did
+     */
+    public long getSupersededMinSeenTs() {
+        return supersededMinSeenTs;
     }
 
     @Override
@@ -202,6 +213,10 @@ final class BoundaryFreezingCursor implements RecordCursor {
      * minimum, find it below the boundary it is sealing on, and freeze the live domain
      * complete.
      * <p>
+     * The restart holds only once the repair publishes those boundaries: until then the
+     * root on disk is still the one the window measures from, so a caller whose roots do
+     * not publish puts {@link #getSupersededMinSeenTs()} back.
+     * <p>
      * Null for the head-miss rebuild. A converging one puts the pre-repair runtime back,
      * so no seal stands on its boundaries. One that reaches the end of the base table
      * leaves the minimum to span its whole replay, so the seal that closes it replaces
@@ -234,6 +249,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
         this.freezeBudget = null;
         this.freezeLimit = boundaries.size();
         this.isFreezeDeclined = false;
+        this.supersededMinSeenTs = Long.MAX_VALUE;
     }
 
     @Override
@@ -324,6 +340,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
         if (instance != null) {
             // Ordered with the freeze, and before the next row is folded: the boundary
             // just frozen is where the batch the next seal measures begins.
+            supersededMinSeenTs = Math.min(supersededMinSeenTs, instance.getMinSeenTsSinceCheckpoint());
             instance.resetMinSeenTsSinceCheckpoint();
         }
         if (session != null) {
