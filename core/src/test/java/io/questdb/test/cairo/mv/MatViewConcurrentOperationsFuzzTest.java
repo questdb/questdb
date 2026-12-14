@@ -143,6 +143,8 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
     // the length of the hour of a timestamp as the rows print it, "2024-01-01T05"
     private static final int DEFINITION_HOUR_PREFIX_LENGTH = 13;
     private static final long DAY_LO = 1_704_067_200_000_000L; // 2024-01-01
+    // the stack frames of a throwable, and of each of its causes, that an unexpected error reports
+    private static final int ERROR_FRAME_COUNT = 16;
     private static final long HANG_BOUND_MILLIS = TimeUnit.MINUTES.toMillis(5);
     private static final Log LOG = LogFactory.getLog(MatViewConcurrentOperationsFuzzTest.class);
     private static final long STATEMENT_TIMEOUT_MILLIS = 30_000;
@@ -363,6 +365,22 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
                 return false;
             }
         };
+    }
+
+    // The throwable and its causes, each with its first stack frames: a failure report that names where it was thrown.
+    private static String printError(Throwable th) {
+        final StringSink sink = new StringSink();
+        for (Throwable t = th; t != null; t = t.getCause()) {
+            if (t != th) {
+                sink.put("\ncaused by: ");
+            }
+            sink.put(t.toString());
+            final StackTraceElement[] frames = t.getStackTrace();
+            for (int i = 0, n = Math.min(frames.length, ERROR_FRAME_COUNT); i < n; i++) {
+                sink.put("\n\tat ").put(frames[i].toString());
+            }
+        }
+        return sink.toString();
     }
 
     // Rows in every day, at the first and the last microsecond of the days too, so that a RANGE over the days, which
@@ -651,7 +669,7 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
                     }
                 } catch (Throwable th) {
                     LOG.error().$("definition phase ALTER thread failed: ").$(th).$();
-                    unexpectedErrors.put("alter: " + th, th.toString());
+                    unexpectedErrors.put("alter: " + th, printError(th));
                 } finally {
                     isAlterDone.set(true);
                     Path.clearThreadLocals();
@@ -689,7 +707,7 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
                     }
                 } catch (Throwable th) {
                     LOG.error().$("definition phase ingest thread failed: ").$(th).$();
-                    unexpectedErrors.put("ingest: " + th, th.toString());
+                    unexpectedErrors.put("ingest: " + th, printError(th));
                 } finally {
                     Path.clearThreadLocals();
                     Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
@@ -1027,7 +1045,7 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
                 }
             } catch (Throwable th1) {
                 LOG.error().$("ingest thread failed: ").$(th1).$();
-                unexpectedErrors.put("ingest: " + th1, th1.toString());
+                unexpectedErrors.put("ingest: " + th1, printError(th1));
             } finally {
                 Path.clearThreadLocals();
                 Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
@@ -1088,7 +1106,7 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
                 }
             } catch (Throwable th1) {
                 LOG.error().$("statement thread failed [sql=").$(sql).$(", ex=").$(th1).I$();
-                unexpectedErrors.put("statement " + threadId + ": " + th1, sql.toString());
+                unexpectedErrors.put("statement " + threadId + ": " + th1, sql + "\n" + printError(th1));
             } finally {
                 Path.clearThreadLocals();
                 Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
@@ -1111,13 +1129,27 @@ public class MatViewConcurrentOperationsFuzzTest extends AbstractCairoTest {
         }
 
         @Override
+        protected void onAbandoned() {
+            error = new AssertionError("fiber statement was abandoned: " + sql);
+        }
+
+        // runs after the runtime frees the task's slot: the thread's next launch cannot find the runtime saturated
+        @Override
+        protected void onDone() {
+            doneLatch.countDown();
+        }
+
+        @Override
+        protected void onError(Throwable th) {
+            error = th;
+        }
+
+        @Override
         protected boolean runStep() {
             try {
                 engine.execute(sql, context);
             } catch (Throwable th) {
                 error = th;
-            } finally {
-                doneLatch.countDown();
             }
             return true;
         }

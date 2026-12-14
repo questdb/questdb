@@ -183,6 +183,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
     @Override
     protected void onError(Throwable th) {
         if (orderedFrameSequence != null) {
+            orderedFrameSequence.onReducerError(orderedReduceTask, th);
             LOG.error()
                     .$("reduce error [error=").$(th)
                     .$(", id=").$(orderedFrameSequence.getId())
@@ -190,15 +191,14 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                     .$(", frameIndex=").$(orderedReduceTask.getFrameIndex())
                     .$(", frameCount=").$(orderedFrameSequence.getFrameCount())
                     .I$();
-            orderedFrameSequence.onReducerError(orderedReduceTask, th);
         } else if (unorderedFrameSequence != null) {
+            unorderedFrameSequence.setError(th);
             LOG.error()
                     .$("reduce error [error=").$(th)
                     .$(", id=").$(unorderedFrameSequence.getId())
                     .$(", frameIndex=").$(unorderedFrameIndex)
                     .$(", frameCount=").$(unorderedFrameSequence.getFrameCount())
                     .I$();
-            unorderedFrameSequence.setError(th);
         }
     }
 
@@ -373,6 +373,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
             }
         } catch (Throwable th) {
             if (frameSequence.isReducerFailureReportable(th)) {
+                frameSequence.onReducerError(reduceTask, th);
                 LOG.error()
                         .$("reduce error [error=").$(th)
                         .$(", id=").$(frameSequence.getId())
@@ -380,7 +381,6 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                         .$(", frameIndex=").$(reduceTask.getFrameIndex())
                         .$(", frameCount=").$(frameSequence.getFrameCount())
                         .I$();
-                frameSequence.onReducerError(reduceTask, th);
             }
             if (th instanceof Error error) {
                 // The error ends the fiber, so it leaves the next task of the lane staged, for the owner to end, see
@@ -465,13 +465,13 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
             }
         } catch (Throwable th) {
             if (frameSequence.isReducerFailureReportable(th)) {
+                frameSequence.setError(th);
                 LOG.error()
                         .$("reduce error [error=").$(th)
                         .$(", id=").$(frameSequence.getId())
                         .$(", frameIndex=").$(frameIndex)
                         .$(", frameCount=").$(frameSequence.getFrameCount())
                         .I$();
-                frameSequence.setError(th);
             }
             if (th instanceof Error error) {
                 throw error;

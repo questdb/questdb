@@ -897,8 +897,8 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                     logCapture.start();
                     try {
                         Assert.assertFalse("sweep must defer on " + caseName, job.cleanupTable(viewToken, predicate));
-                    } finally {
                         logCapture.drain();
+                    } finally {
                         logCapture.stop();
                     }
                     Assert.assertFalse("getWalWriter hook must have fired for " + caseName, shouldInjectAlter.get());
@@ -1020,9 +1020,9 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                 logCapture.start();
                 try {
                     Assert.assertFalse(job.cleanupTable(viewToken, predicate));
+                    logCapture.drain();
                 } finally {
                     TestFaultFunctionFactory.disarm();
-                    logCapture.drain();
                     logCapture.stop();
                 }
 
@@ -1115,8 +1115,8 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                     logCapture.start();
                     try {
                         Assert.assertFalse("first runNow() must defer on concurrent DROP COLUMN", job.runNow());
-                    } finally {
                         logCapture.drain();
+                    } finally {
                         logCapture.stop();
                     }
                     Assert.assertFalse("getWalWriter hook must have fired", shouldInjectDrop.get());

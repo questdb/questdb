@@ -140,6 +140,8 @@ and the cell's result at the revision under test.
 
 The VM cell is the regression test for the exact W>0 state. It disables durable epochs so an apply
 checkpoint cannot close the base WAL gap and records the base frontier before the six view refreshes.
+After them it flushes the commit, as a server's background flush would: left pending, the commit is
+overdue at the next one, which flushes both inline, so only every other iteration had `Wm < C`.
 A boundary counts only when it captures `Wm < C` and actually recovers with `F < C`; there no view
 may lead the recovered base while reporting valid. Any boundary that stops short reports
 `PRECONDITION_NOT_MET`; if every sampled
