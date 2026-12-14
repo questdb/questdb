@@ -27,7 +27,6 @@ package io.questdb.cairo.mv;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.file.BlockFileReader;
-import io.questdb.cairo.file.BlockFileUtils;
 import io.questdb.cairo.file.ReadableBlock;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.std.LongList;
@@ -321,27 +320,26 @@ public class MatViewStateReader implements Mutable {
 
     // The frozen-zone block holds the backfill frontier and the boundary floor, then the floor's LIMIT and the applied
     // backfill bucket end, which earlier builds did not write: a block that ends before a field carries its default.
-    // A block's length counts its header.
     private void readFrozenZoneBlock(ReadableBlock block) {
         backfillFrontier = block.getLong(0);
         frozenBoundaryFloor = block.getLong(Long.BYTES);
-        if (block.length() >= BlockFileUtils.BLOCK_HEADER_SIZE + 2L * Long.BYTES + Integer.BYTES) {
+        if (block.length() >= 2L * Long.BYTES + Integer.BYTES) {
             frozenBoundaryLimitHoursOrMonths = block.getInt(2L * Long.BYTES);
         }
-        if (block.length() >= BlockFileUtils.BLOCK_HEADER_SIZE + 3L * Long.BYTES + Integer.BYTES) {
+        if (block.length() >= 3L * Long.BYTES + Integer.BYTES) {
             backfillBucketEnd = block.getLong(2L * Long.BYTES + Integer.BYTES);
         }
     }
 
     // The marker follows the id in the block, and a block written before the marker existed ends at the id: such a
-    // block, like one that cannot hold the marker's length, carries none. A block's length counts its header.
+    // block, like one that cannot hold the marker's length, carries none.
     private static @Nullable CharSequence readBacklogLostReason(ReadableBlock block) {
-        return block.length() >= BlockFileUtils.BLOCK_HEADER_SIZE + 2L * Integer.BYTES ? block.getStr(Integer.BYTES) : null;
+        return block.length() >= 2L * Integer.BYTES ? block.getStr(Integer.BYTES) : null;
     }
 
     // A block shorter than the id, which no version writes, counts as carrying none: a failure to read the new
-    // fields loads them as unknown, never as an error. A block's length counts its header.
+    // fields loads them as unknown, never as an error.
     private static int readBaseTableId(ReadableBlock block) {
-        return block.length() >= BlockFileUtils.BLOCK_HEADER_SIZE + Integer.BYTES ? block.getInt(0) : MatViewState.BASE_TABLE_ID_UNKNOWN;
+        return block.length() >= Integer.BYTES ? block.getInt(0) : MatViewState.BASE_TABLE_ID_UNKNOWN;
     }
 }
