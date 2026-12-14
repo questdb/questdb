@@ -2639,6 +2639,13 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     block.putInt(definition.getPeriodDelay());
                     block.putChar(definition.getPeriodDelayUnit());
                     block.commit(MatViewDefinition.MAT_VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE);
+                    // A block the reader never reaches follows. Its length, 8 + 249 = 0x101, starts with the byte
+                    // 0x01, which a read past the extra block's payload would take for a true flag.
+                    block = writer.append();
+                    for (int i = 0; i < 249; i++) {
+                        block.putByte((byte) 0);
+                    }
+                    block.commit(MatViewDefinition.MAT_VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE + 1);
                     writer.commit();
                 }
 
