@@ -197,7 +197,12 @@ public class FrameImpl implements Frame {
         // Everything openColumn kept open dies with the frame; the next open starts with nothing cached, no
         // window and per-operation columns, whatever the previous one asked for. So does any flush not synced by
         // now: it belongs to a write being abandoned.
-        releaseKeptColumns();
+        Throwable failure = null;
+        try {
+            releaseKeptColumns();
+        } catch (Throwable th) {
+            failure = th;
+        }
         this.isSyncPending = false;
         this.isFloorUsedBytesToFileLength = true;
         this.isKeepingColumnsOpen = false;
@@ -223,6 +228,7 @@ public class FrameImpl implements Frame {
         } else {
             free();
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -574,12 +580,15 @@ public class FrameImpl implements Frame {
      * Closes every kept column on this frame while leaving the frame open for lazy re-opening via {@link #openColumn}.
      */
     public void releaseKeptColumns() {
-        Misc.freeObjListAndClear(keptColumns);
+        Throwable failure = Misc.freeObjListBestEffort(null, keptColumns);
+        keptColumns.clear();
         if (keptCoveringIndexWriters != null) {
-            Misc.freeObjListAndClear(keptCoveringIndexWriters);
+            failure = Misc.freeObjListBestEffort(failure, keptCoveringIndexWriters);
+            keptCoveringIndexWriters.clear();
         }
         hasKeptIndexedColumn = false;
         hasKeptPostingColumn = false;
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     /**

@@ -25,6 +25,7 @@
 package io.questdb.cairo.frm.file;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
@@ -258,15 +259,21 @@ public class CompositeFrameCache implements QuietCloseable {
      * entries in use to close on release.
      */
     public synchronized void evictAll(boolean isTrimUnused) {
+        Throwable failure = null;
         for (int i = 0, n = entries.length; i < n; i++) {
             final Entry e = entries[i];
             if (e.inUse) {
                 e.evictOnRelease = true;
                 e.isSkipTrimOnRelease = !isTrimUnused;
             } else {
-                evictEntry(e, isTrimUnused && e.target != null);
+                try {
+                    evictEntry(e, isTrimUnused && e.target != null);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
             }
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     /**
@@ -371,7 +378,8 @@ public class CompositeFrameCache implements QuietCloseable {
             boolean isTrimUnused
     ) {
         final boolean isTrim = isTrimUnused && (engine == null || !engine.isDurabilityFailed());
-        final boolean hasUnused = isTrim && target != null && target.hasUnusedReservation();
+        boolean hasUnused = false;
+        Throwable failure = null;
         if (target != null) {
             LOG.debug().$("closing cached partition frames [partitionTimestamp=").$ts(timestampDriver, partitionTimestamp)
                     .$(", nameTxn=").$(nameTxn)
@@ -379,17 +387,29 @@ public class CompositeFrameCache implements QuietCloseable {
                     .I$();
         }
         try {
-            // Close the read-only source BEFORE trimming target so its read-only mappings do not block ftruncate on Windows.
-            Misc.free(source);
-            if (target != null) {
-                target.resetReservation(isTrim);
+            if (isTrim && target != null) {
+                try {
+                    hasUnused = target.hasUnusedReservation();
+                } catch (Throwable th) {
+                    failure = th;
+                }
             }
-            Misc.free(target);
+            // Close the read-only source BEFORE trimming target so its read-only mappings do not block ftruncate on Windows.
+            failure = Misc.freeBestEffort(failure, source);
+            if (target != null) {
+                try {
+                    target.resetReservation(isTrim && failure == null);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+                failure = Misc.freeBestEffort(failure, target);
+            }
         } finally {
             if (hasUnused) {
                 evictPartitionDiskSize(partitionTimestamp, nameTxn);
             }
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     private void evictEntry(Entry e, boolean isTrimUnused) {

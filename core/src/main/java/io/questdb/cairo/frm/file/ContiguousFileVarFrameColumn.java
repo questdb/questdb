@@ -272,34 +272,36 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                 dataMapSize = 0;
             }
 
-            if (isTrimOnClose && dataFd != -1 && isAllocatedDataBytesKnown) {
-                ensureCommittedDataBytesKnown();
-            }
-            if (auxFd != -1) {
-                if (isTrimOnClose) {
+            try {
+                final boolean isDataTrimSafe = isTrimOnClose && dataFd != -1 && isAllocatedDataBytesKnown
+                        && ensureCommittedDataBytesKnown();
+                if (isTrimOnClose && auxFd != -1) {
                     // After the munmaps above; see ContiguousFileFixFrameColumn#close.
                     ContiguousFileFixFrameColumn.trimUnused(ff, auxFd, allocatedAuxBytes, usedAuxBytes, isAuxPartialTrimPending, columnIndex);
                 }
-                ff.close(auxFd);
-                auxFd = -1;
-            }
-            if (dataFd != -1) {
-                if (isTrimOnClose) {
+                if (isDataTrimSafe) {
                     ContiguousFileFixFrameColumn.trimUnused(ff, dataFd, allocatedDataBytes, usedDataBytes, isDataPartialTrimPending, columnIndex);
                 }
-                ff.close(dataFd);
-                dataFd = -1;
+            } finally {
+                if (auxFd != -1) {
+                    ff.close(auxFd);
+                    auxFd = -1;
+                }
+                if (dataFd != -1) {
+                    ff.close(dataFd);
+                    dataFd = -1;
+                }
+                isAuxPartialTrimPending = false;
+                isDataPartialTrimPending = false;
+                isTrimOnClose = false;
+                committedRowCount = -1;
+                isCommittedDataBytesKnown = false;
+                maxPreallocSize = 0;
+                auxPreallocStep = 0;
+                dataPreallocStep = 0;
+                writeBuffer.close();
+                closed = true;
             }
-            isAuxPartialTrimPending = false;
-            isDataPartialTrimPending = false;
-            isTrimOnClose = false;
-            committedRowCount = -1;
-            isCommittedDataBytesKnown = false;
-            maxPreallocSize = 0;
-            auxPreallocStep = 0;
-            dataPreallocStep = 0;
-            writeBuffer.close();
-            closed = true;
 
             if (recycleBin != null && !recycleBin.isClosed()) {
                 appendOffsetRowCount = 0;
@@ -481,6 +483,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
             this.columnTop = columnTop;
             this.columnIndex = columnIndex;
             this.appendOffsetRowCount = -1;
+            this.dataAppendOffsetBytes = -1;
             // A pooled column must not carry the previous owner's window into this open.
             this.logicalRowHi = Long.MAX_VALUE;
             this.mapRowHi = 0;
@@ -530,6 +533,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
             this.columnTop = columnTop;
             this.columnIndex = columnIndex;
             this.appendOffsetRowCount = -1;
+            this.dataAppendOffsetBytes = -1;
             // A pooled column must not carry the previous owner's window into this open.
             this.logicalRowHi = Long.MAX_VALUE;
             this.mapRowHi = 0;
@@ -644,14 +648,10 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                 && (allocatedAuxBytes > Files.ceilPageSize(usedAuxBytes) || isAuxPartialTrimPending)) {
             return true;
         }
-        if (dataFd != -1 && isAllocatedDataBytesKnown) {
-            if (isDataPartialTrimPending) {
-                return true;
-            }
-            if (allocatedDataBytes > Files.ceilPageSize(usedDataBytes)) {
-                ensureCommittedDataBytesKnown();
-                return allocatedDataBytes > Files.ceilPageSize(usedDataBytes);
-            }
+        if (dataFd != -1 && isAllocatedDataBytesKnown
+                && (isDataPartialTrimPending || allocatedDataBytes > Files.ceilPageSize(usedDataBytes))) {
+            return ensureCommittedDataBytesKnown()
+                    && (isDataPartialTrimPending || allocatedDataBytes > Files.ceilPageSize(usedDataBytes));
         }
         return false;
     }
@@ -659,9 +659,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
     @Override
     public void trimUnusedReservation() {
         if (!isReadOnly) {
-            if (dataFd != -1 && isAllocatedDataBytesKnown) {
-                ensureCommittedDataBytesKnown();
-            }
+            final boolean isDataTrimSafe = dataFd != -1 && isAllocatedDataBytesKnown && ensureCommittedDataBytesKnown();
             if (auxFd != -1 && isAllocatedAuxBytesKnown) {
                 final long trimmedAux = Files.ceilPageSize(usedAuxBytes);
                 if (allocatedAuxBytes > trimmedAux || isAuxPartialTrimPending) {
@@ -676,7 +674,7 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                     }
                 }
             }
-            if (dataFd != -1 && isAllocatedDataBytesKnown) {
+            if (isDataTrimSafe) {
                 final long trimmedData = Files.ceilPageSize(usedDataBytes);
                 if (allocatedDataBytes > trimmedData || isDataPartialTrimPending) {
                     if (dataMapAddr != 0) {
@@ -747,19 +745,31 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
         }
     }
 
-    private void ensureCommittedDataBytesKnown() {
+    private boolean ensureCommittedDataBytesKnown() {
         if (!isCommittedDataBytesKnown && committedRowCount >= 0) {
             final long committedRows = committedRowCount - columnTop;
             if (committedRows > 0 && auxFd != -1) {
                 if (appendOffsetRowCount == committedRows) {
+                    assert dataAppendOffsetBytes >= 0;
                     usedDataBytes = Math.max(usedDataBytes, Math.min(allocatedDataBytes, dataAppendOffsetBytes));
                 } else if (appendOffsetRowCount <= committedRows || usedDataBytes < dataAppendOffsetBytes) {
-                    final long committedDataBytes = columnTypeDriver.getDataVectorSizeAtFromFd(ff, auxFd, committedRows - 1);
-                    usedDataBytes = Math.max(usedDataBytes, Math.min(allocatedDataBytes, committedDataBytes));
+                    try {
+                        final long committedDataBytes = columnTypeDriver.getDataVectorSizeAtFromFd(ff, auxFd, committedRows - 1);
+                        usedDataBytes = Math.max(usedDataBytes, Math.min(allocatedDataBytes, committedDataBytes));
+                    } catch (CairoException e) {
+                        // Trim is best-effort: keep the data file untouched if we cannot read the committed floor.
+                        LOG.debug().$("could not inspect committed data bytes for trim [auxFd=").$(auxFd)
+                                .$(", columnIndex=").$(columnIndex)
+                                .$(", committedRows=").$(committedRows)
+                                .$(", errno=").$(e.getErrno())
+                                .I$();
+                        return false;
+                    }
                 }
             }
             isCommittedDataBytesKnown = true;
         }
+        return true;
     }
 
     /**
@@ -773,8 +783,17 @@ public class ContiguousFileVarFrameColumn implements FrameColumn {
                 if (committedRowCount < 0) {
                     usedDataBytes = Math.max(usedDataBytes, fileLength);
                     isCommittedDataBytesKnown = true;
-                } else if (committedRowCount <= columnTop) {
-                    isCommittedDataBytesKnown = true;
+                } else {
+                    final long committedRows = committedRowCount - columnTop;
+                    if (committedRows <= 0) {
+                        isCommittedDataBytesKnown = true;
+                    } else if (appendOffsetRowCount >= committedRows) {
+                        assert dataAppendOffsetBytes >= 0;
+                        // No bytes have been written to dataFd while isAllocatedDataBytesKnown is false, so the
+                        // cached data append offset at or above committedRows already equals the committed floor.
+                        usedDataBytes = Math.max(usedDataBytes, Math.min(fileLength, dataAppendOffsetBytes));
+                        isCommittedDataBytesKnown = true;
+                    }
                 }
                 isAllocatedDataBytesKnown = true;
                 if (size <= allocatedDataBytes) {

@@ -27,6 +27,7 @@ package io.questdb.test.cairo.composite;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnTopRecorder;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.CommitMode;
@@ -38,6 +39,7 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.frm.file.CompositeFrameCache;
 import io.questdb.cairo.frm.file.ContiguousFileFixFrameColumn;
 import io.questdb.cairo.frm.file.ContiguousFileVarFrameColumn;
+import io.questdb.cairo.frm.file.FrameImpl;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.mp.WorkerPool;
@@ -2461,6 +2463,375 @@ public class CompositePreallocationTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testAuxReadFailureDuringTrimEvictionCertifyAndUncachedClose() throws Exception {
+        final AuxReadFaultFacade ff = new AuxReadFaultFacade();
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "1M");
+
+            final String longPayload = "long-varchar-payload-0123456789-abcdefghijklmnopqrstuvwxyz-";
+
+            // 1. Fresh-frame certify() trim (cacheSize = 2, maxPreallocSize == 0 <= PAGE_SIZE):
+            //    dedup merge estimates dataBytes > 0 from source1's long varchars, then writes 0 data bytes
+            //    (inlined replacement). The initial reserve() reads s.i once; certify() must not re-read s.i.
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "2");
+            engine.resetFrameFactory();
+
+            execute("CREATE TABLE t_cert (ts TIMESTAMP, k INT, s VARCHAR) TIMESTAMP(ts) PARTITION BY HOUR WAL DEDUP UPSERT KEYS(ts, k)");
+            final TableToken certToken = engine.verifyTableName("t_cert");
+            ff.setPathNeedle(Files.SEPARATOR + certToken.getDirName() + Files.SEPARATOR);
+
+            final String initBatch = "SELECT dateadd('u', x::INT, '2026-01-01T10:00:00'::TIMESTAMP), x::INT, '"
+                    + longPayload + "' || x FROM long_sequence(120)";
+            execute("INSERT INTO t_cert " + initBatch);
+            drainWalQueue();
+            engine.releaseAllWriters();
+
+            final String inlineReplace = "SELECT dateadd('u', x::INT, '2026-01-01T10:00:00'::TIMESTAMP), x::INT, 'a' FROM long_sequence(120)";
+            execute("INSERT INTO t_cert " + inlineReplace);
+            // Allow the single reserve() lookup (6 readIntAsUnsignedLong calls on non-inlined VARCHAR row > 0);
+            // fail any subsequent .i read (e.g. from certify()).
+            ff.armFailAfter(6, false);
+            drainWalQueue();
+            ff.disarm();
+
+            Assert.assertFalse("table must not suspend after committed certify()", engine.getTableSequencerAPI().isSuspended(certToken));
+            Assert.assertEquals("expected exactly one reserve() aux lookup", 6, ff.getSuccessfulReads());
+            Assert.assertEquals("certify() must not re-read .i", 0, ff.getFailedReads());
+            assertPartitionHasNoExcessSlack(certToken, 0);
+            assertQuery("SELECT count() c, min(k) mn, max(k) mx, min(s) ms, max(s) xs FROM t_cert")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("c\tmn\tmx\tms\txs\n120\t1\t120\ta\ta\n");
+
+            // 2. Victim eviction (cacheSize = 1):
+            //    evict hour 10 from the 1-slot cache while all .i reads on hour 10 are armed to fail.
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "1");
+            engine.resetFrameFactory();
+
+            execute("CREATE TABLE t_evict (ts TIMESTAMP, k INT, s VARCHAR) TIMESTAMP(ts) PARTITION BY HOUR WAL DEDUP UPSERT KEYS(ts, k)");
+            final TableToken evictToken = engine.verifyTableName("t_evict");
+            ff.setPathNeedle(Files.SEPARATOR + evictToken.getDirName() + Files.SEPARATOR + "2026-01-01T10");
+
+            execute("INSERT INTO t_evict " + initBatch);
+            final String h11Init = "SELECT dateadd('u', x::INT, '2026-01-01T11:00:00'::TIMESTAMP), x::INT, '"
+                    + longPayload + "' || x FROM long_sequence(40)";
+            execute("INSERT INTO t_evict " + h11Init);
+            drainWalQueue();
+            engine.releaseAllWriters();
+
+            // Reopen hour 10 in cache with an inlined-only append: keeps s.d untouched (isAllocatedDataBytesKnown=false)
+            // while certifying the cached frame so the next commit runs with geometric preallocation (maxPreallocSize > PAGE_SIZE).
+            final String h10InlineWarm = "SELECT dateadd('u', x::INT, '2026-01-01T10:05:00'::TIMESTAMP), 500 + x::INT, 'b' FROM long_sequence(10)";
+            execute("INSERT INTO t_evict " + h10InlineWarm);
+            drainWalQueue();
+
+            // Reuse the cached frame for a dedup inline replace (reserve dataBytes > 0 allocates s.d geometrically,
+            // merge writes 0 data bytes). certify() skips trimming because maxPreallocSize > PAGE_SIZE, leaving the
+            // cached frame ready to trim on victim eviction.
+            execute("INSERT INTO t_evict " + inlineReplace);
+            drainWalQueue();
+
+            final String h11Append = "SELECT dateadd('u', x::INT, '2026-01-01T11:10:00'::TIMESTAMP), 1000 + x::INT, 'b' FROM long_sequence(40)";
+            execute("INSERT INTO t_evict " + h11Append);
+            ff.armFailAfter(0, false);
+            drainWalQueue();
+            ff.disarm();
+
+            Assert.assertFalse("table must not suspend on victim eviction", engine.getTableSequencerAPI().isSuspended(evictToken));
+            Assert.assertEquals("eviction must not read .i", 0, ff.getFailedReads());
+            assertPartitionHasNoExcessSlack(evictToken, 0);
+            assertQuery("SELECT count() c, min(k) mn, max(k) mx FROM t_evict")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("c\tmn\tmx\n210\t1\t1040\n");
+
+            // 3. Cache size 0 (ContiguousFileVarFrameColumn.close() trim):
+            //    reserve() reads s.i once; close() must not re-read s.i or leak fds.
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "0");
+            engine.resetFrameFactory();
+
+            execute("CREATE TABLE t_nocache (ts TIMESTAMP, k INT, s VARCHAR) TIMESTAMP(ts) PARTITION BY HOUR WAL DEDUP UPSERT KEYS(ts, k)");
+            final TableToken noCacheToken = engine.verifyTableName("t_nocache");
+            ff.setPathNeedle(Files.SEPARATOR + noCacheToken.getDirName() + Files.SEPARATOR);
+
+            execute("INSERT INTO t_nocache " + initBatch);
+            drainWalQueue();
+
+            execute("INSERT INTO t_nocache " + inlineReplace);
+            ff.armFailAfter(6, false);
+            drainWalQueue();
+            ff.disarm();
+
+            Assert.assertFalse("table must not suspend with cache size 0", engine.getTableSequencerAPI().isSuspended(noCacheToken));
+            Assert.assertEquals("expected exactly one reserve() aux lookup", 6, ff.getSuccessfulReads());
+            Assert.assertEquals("close() must not re-read .i", 0, ff.getFailedReads());
+            assertPartitionHasNoExcessSlack(noCacheToken, 0);
+            assertQuery("SELECT count() c, min(k) mn, max(k) mx, min(s) ms, max(s) xs FROM t_nocache")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("c\tmn\tmx\tms\txs\n120\t1\t120\ta\ta\n");
+        });
+    }
+
+    @Test
+    public void testVarColumnEnsureCommittedDataBytesFallbackOnAuxReadFailure() throws Exception {
+        final AuxReadFaultFacade ff = new AuxReadFaultFacade();
+        assertMemoryLeak(ff, () -> {
+            final long pageSize = Files.PAGE_SIZE;
+            // Create a real VARCHAR partition with 2 pages of committed data bytes, then extend s.d with 2 extra pages of slack.
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+            execute("CREATE TABLE t (ts TIMESTAMP, s VARCHAR, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final String longPayload = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            final long rowCount = (2 * pageSize) / longPayload.length() + 4;
+            execute("INSERT INTO t SELECT timestamp_sequence('2026-01-01T00:00:00', 1_000_000L), '"
+                    + longPayload + "', x FROM long_sequence(" + rowCount + ")");
+            final TableToken token = engine.verifyTableName("t");
+            engine.releaseAllWriters();
+
+            try (Path partDir = new Path()) {
+                partDir.of(configuration.getDbRoot()).concat(token.getDirName()).concat("2026-01-01");
+                final int dirLen = partDir.size();
+                final long committedDataLen = Files.length(partDir.concat("s.d").$());
+                partDir.trimTo(dirLen);
+                final long expectedTrimmedLen = Files.ceilPageSize(committedDataLen);
+                Assert.assertTrue("expected multi-page committed data", expectedTrimmedLen >= 2 * pageSize);
+
+                // Extend s.d by 2 extra pages to simulate preallocated tail slack left on disk.
+                final long slackLen = expectedTrimmedLen + 2 * pageSize;
+                final long growFd = TableUtils.openRW(ff, partDir.concat("s.d").$(), LOG, configuration.getWriterFileOpenOpts());
+                partDir.trimTo(dirLen);
+                try {
+                    Assert.assertTrue(ff.allocate(growFd, slackLen));
+                } finally {
+                    ff.close(growFd);
+                }
+                Assert.assertEquals(slackLen, Files.length(partDir.concat("s.d").$()));
+                partDir.trimTo(dirLen);
+
+                ff.setPathNeedle(Files.SEPARATOR + token.getDirName() + Files.SEPARATOR);
+
+                // Case 1: fallback path (reserve at row 0 < committedRowCount) with .i read returning CairoException.
+                //         hasUnusedReservation(), trimUnusedReservation(), and close() must not throw, must not
+                //         truncate live committed bytes, and must close both fds cleanly.
+                try (ContiguousFileVarFrameColumn varCol = new ContiguousFileVarFrameColumn(configuration)) {
+                    varCol.ofRW(partDir, "s", -1, ColumnType.VARCHAR, 0, 1);
+                    varCol.setCommittedRowCount(rowCount);
+                    varCol.setMaxPreallocSize(0);
+                    // Reserve from row 0 (< committedRowCount) so ensureDataAllocated leaves isCommittedDataBytesKnown=false.
+                    varCol.reserve(0, 1, pageSize, false);
+
+                    ff.armFailAfter(0, false);
+                    Assert.assertFalse("failed .i read must suppress data trim", varCol.hasUnusedReservation());
+                    Assert.assertEquals(1, ff.getFailedReads());
+
+                    varCol.trimUnusedReservation();
+                    Assert.assertEquals(2, ff.getFailedReads());
+                    Assert.assertEquals("failed .i read must leave s.d untouched", slackLen, Files.length(partDir.concat("s.d").$()));
+                    partDir.trimTo(dirLen);
+
+                    varCol.setTrimOnClose(true);
+                    varCol.close();
+                    Assert.assertEquals(3, ff.getFailedReads());
+                    Assert.assertEquals("failed .i read on close must leave s.d untouched", slackLen, Files.length(partDir.concat("s.d").$()));
+                    partDir.trimTo(dirLen);
+                    ff.disarm();
+                }
+
+                // Case 2: once the .i read fault clears on a live column, retry trims s.d to exact committed size.
+                try (ContiguousFileVarFrameColumn varCol = new ContiguousFileVarFrameColumn(configuration)) {
+                    varCol.ofRW(partDir, "s", -1, ColumnType.VARCHAR, 0, 1);
+                    varCol.setCommittedRowCount(rowCount);
+                    varCol.setMaxPreallocSize(0);
+                    varCol.reserve(0, 1, pageSize, false);
+
+                    ff.armFailAfter(0, false);
+                    Assert.assertFalse(varCol.hasUnusedReservation());
+                    Assert.assertEquals(1, ff.getFailedReads());
+                    ff.disarm();
+
+                    Assert.assertTrue("disarmed retry must detect unused slack", varCol.hasUnusedReservation());
+                    varCol.trimUnusedReservation();
+                    Assert.assertFalse(varCol.hasUnusedReservation());
+                    Assert.assertEquals(expectedTrimmedLen, Files.length(partDir.concat("s.d").$()));
+                    partDir.trimTo(dirLen);
+                }
+
+                // Case 2b: fallback path succeeds when s.d has no slack past committedDataBytes -> hasUnusedReservation() is false.
+                try (ContiguousFileVarFrameColumn varCol = new ContiguousFileVarFrameColumn(configuration)) {
+                    varCol.ofRW(partDir, "s", -1, ColumnType.VARCHAR, 0, 1);
+                    varCol.setCommittedRowCount(rowCount);
+                    varCol.setMaxPreallocSize(0);
+                    varCol.reserve(0, 1, pageSize, false);
+                    Assert.assertFalse("exact committed file has no unused reservation", varCol.hasUnusedReservation());
+                }
+
+                // Case 3: setCommittedRowCount matching appendOffsetRowCount uses cached dataAppendOffsetBytes without reading .i.
+                final long growFd2 = TableUtils.openRW(ff, partDir.concat("s.d").$(), LOG, configuration.getWriterFileOpenOpts());
+                partDir.trimTo(dirLen);
+                try {
+                    Assert.assertTrue(ff.allocate(growFd2, slackLen));
+                } finally {
+                    ff.close(growFd2);
+                }
+                try (ContiguousFileVarFrameColumn varCol = new ContiguousFileVarFrameColumn(configuration)) {
+                    varCol.ofRW(partDir, "s", -1, ColumnType.VARCHAR, 0, 1);
+                    varCol.setCommittedRowCount(rowCount);
+                    varCol.setMaxPreallocSize(0);
+                    varCol.reserve(rowCount, rowCount + 1, pageSize, false);
+                    // Re-arm committedRowCount after reserve() so ensureCommittedDataBytesKnown() takes the cached equality branch.
+                    varCol.setCommittedRowCount(rowCount);
+                    ff.armFailAfter(0, false);
+                    Assert.assertTrue(varCol.hasUnusedReservation());
+                    varCol.trimUnusedReservation();
+                    ff.disarm();
+                    Assert.assertEquals(0, ff.getFailedReads());
+                    Assert.assertEquals(expectedTrimmedLen, Files.length(partDir.concat("s.d").$()));
+                    partDir.trimTo(dirLen);
+                }
+
+                // Case 4: unexpected RuntimeException during trim still closes all fds and frames across
+                //         ContiguousFileVarFrameColumn.close(), FrameImpl.close(), and CompositeFrameCache.evictAll().
+                final long growFd3 = TableUtils.openRW(ff, partDir.concat("s.d").$(), LOG, configuration.getWriterFileOpenOpts());
+                partDir.trimTo(dirLen);
+                try {
+                    Assert.assertTrue(ff.allocate(growFd3, slackLen));
+                } finally {
+                    ff.close(growFd3);
+                }
+                try (ContiguousFileVarFrameColumn varCol = new ContiguousFileVarFrameColumn(configuration)) {
+                    varCol.ofRW(partDir, "s", -1, ColumnType.VARCHAR, 0, 1);
+                    varCol.setCommittedRowCount(rowCount);
+                    varCol.setMaxPreallocSize(0);
+                    varCol.reserve(0, 1, pageSize, false);
+                    varCol.setTrimOnClose(true);
+                    ff.armFailAfter(0, true);
+                    try {
+                        varCol.close();
+                        Assert.fail("expected RuntimeException");
+                    } catch (RuntimeException expected) {
+                        Assert.assertEquals("injected unexpected aux read failure", expected.getMessage());
+                    } finally {
+                        ff.disarm();
+                    }
+                }
+
+                // FrameImpl.close() direct test: column 1 (s VARCHAR) throws during close; column 2 (v LONG) must
+                // still close immediately and tgt must recycle cleanly with zero open fd delta.
+                final ColumnTopRecorder topRecorder = new ColumnTopRecorder();
+                try (TableReader reader = engine.getReader(token)) {
+                    final long partTs = reader.getPartitionTimestampByIndex(0);
+                    final long fdsBefore = Files.getOpenFileCount();
+                    final FrameImpl tgt = (FrameImpl) engine.getFrameFactory().openRW(
+                            partDir,
+                            partTs,
+                            reader.getMetadata(),
+                            reader.getColumnVersionReader(),
+                            topRecorder,
+                            rowCount
+                    );
+                    tgt.setKeepColumnsOpen(true);
+                    tgt.setFloorUsedBytesToFileLength(false);
+                    tgt.openColumn(0);
+                    final ContiguousFileVarFrameColumn vc = (ContiguousFileVarFrameColumn) tgt.openColumn(1);
+                    tgt.openColumn(2);
+                    vc.reserve(0, 1, pageSize, false);
+                    ff.armFailAfter(0, true);
+                    try {
+                        tgt.close();
+                        Assert.fail("expected RuntimeException from FrameImpl.close()");
+                    } catch (RuntimeException expected) {
+                        Assert.assertEquals("injected unexpected aux read failure", expected.getMessage());
+                        Assert.assertEquals("all kept column fds must close before FrameImpl.close() throws",
+                                fdsBefore, Files.getOpenFileCount());
+                    } finally {
+                        ff.disarm();
+                    }
+                }
+
+                // CompositeFrameCache.evictAll(true) with two populated entries:
+                // an unexpected exception on the first entry must still close its source, skip redundant target trim
+                // on that slot, close its target's columns, and evict and close the second cache entry before returning.
+                try (
+                        TableReader reader = engine.getReader(token);
+                        CompositeFrameCache cache = new CompositeFrameCache(2, MicrosTimestampDriver.INSTANCE)
+                ) {
+                    final long partTs = reader.getPartitionTimestampByIndex(0);
+                    final long fdsBefore = Files.getOpenFileCount();
+                    CompositeFrameCache.Entry entry0 = null;
+                    CompositeFrameCache.Entry entry1 = null;
+                    for (int slot = 0; slot < 2; slot++) {
+                        final FrameImpl src = (FrameImpl) engine.getFrameFactory().openRO(
+                                partDir,
+                                partTs,
+                                reader.getMetadata(),
+                                reader.getColumnVersionReader(),
+                                rowCount
+                        );
+                        src.setKeepColumnsOpen(true);
+                        src.openColumn(0);
+                        src.openColumn(1);
+                        src.openColumn(2);
+
+                        final FrameImpl tgt = (FrameImpl) engine.getFrameFactory().openRW(
+                                partDir,
+                                partTs,
+                                reader.getMetadata(),
+                                reader.getColumnVersionReader(),
+                                topRecorder,
+                                rowCount
+                        );
+                        tgt.setKeepColumnsOpen(true);
+                        tgt.setFloorUsedBytesToFileLength(false);
+                        final ContiguousFileFixFrameColumn tsCol = (ContiguousFileFixFrameColumn) tgt.openColumn(0);
+                        final ContiguousFileVarFrameColumn vc = (ContiguousFileVarFrameColumn) tgt.openColumn(1);
+                        tgt.openColumn(2);
+                        if (slot == 1) {
+                            // Make column 0 short-circuit hasUnusedReservation() == true so resetReservation(true)
+                            // hits column 1's injected RuntimeException inside closeDetachedFrames().
+                            tsCol.reserve(rowCount, rowCount + pageSize / Long.BYTES + 1, 0, false);
+                        }
+                        vc.reserve(0, 1, pageSize, false);
+
+                        final CompositeFrameCache.Entry entry = cache.acquire(partTs + slot, -1L, 0L, rowCount, 0L);
+                        Assert.assertNotNull(entry);
+                        cache.fill(entry, tgt, src);
+                        cache.release(entry, true, false, rowCount, false, 0L, 0L);
+                        if (slot == 0) {
+                            entry0 = entry;
+                        } else {
+                            entry1 = entry;
+                        }
+                    }
+
+                    ff.armFailAfter(0, true);
+                    try {
+                        cache.evictAll(true);
+                        Assert.fail("expected RuntimeException from evictAll");
+                    } catch (RuntimeException expected) {
+                        Assert.assertEquals("injected unexpected aux read failure", expected.getMessage());
+                        Assert.assertFalse("first slot must be cleared", entry0.isPopulated());
+                        Assert.assertFalse("second slot must be cleared before evictAll throws", entry1.isPopulated());
+                        Assert.assertEquals("second slot failure must attach as suppressed", 1, expected.getSuppressed().length);
+                        Assert.assertEquals("slot 0 skips secondary trim (1 read); slot 1 fails in resetReservation and close (2 reads)",
+                                3, ff.getFailedReads());
+                        Assert.assertEquals("all cached fds must close before evictAll throws",
+                                fdsBefore, Files.getOpenFileCount());
+                    } finally {
+                        ff.disarm();
+                    }
+                }
+            }
+
+            // Table data must remain intact after all fault injections.
+            assertQuery("SELECT count() FROM t")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n" + rowCount + "\n");
+        });
+    }
+
     private void assertPartitionHasNoExcessSlack(TableToken token, int partitionIndex) {
         final FilesFacade ff = configuration.getFilesFacade();
         try (TableReader reader = engine.getReader(token); Path path = new Path()) {
@@ -2609,6 +2980,88 @@ public class CompositePreallocationTest extends AbstractCairoTest {
         col.appendNulls(0, curRows, CommitMode.NOSYNC);
         col.trimUnusedReservation();
         return curRows;
+    }
+
+    private static class AuxReadFaultFacade extends TestFilesFacadeImpl {
+        private final AtomicInteger allowedReads = new AtomicInteger(Integer.MAX_VALUE);
+        private final AtomicInteger failedReads = new AtomicInteger();
+        private final AtomicBoolean isArmed = new AtomicBoolean();
+        private final AtomicBoolean isThrowRuntime = new AtomicBoolean();
+        private final AtomicReference<String> pathNeedle = new AtomicReference<>();
+        private final AtomicInteger successfulReads = new AtomicInteger();
+        private final ConcurrentHashMap<Long, Boolean> trackedAuxFds = new ConcurrentHashMap<>();
+
+        @Override
+        public boolean close(long fd) {
+            trackedAuxFds.remove(fd);
+            return super.close(fd);
+        }
+
+        @Override
+        public int errno() {
+            return isArmed.get() && failedReads.get() > 0 ? 5 : super.errno();
+        }
+
+        @Override
+        public long openRW(LPSZ name, int opts) {
+            final long fd = super.openRW(name, opts);
+            final String needle = pathNeedle.get();
+            if (fd > 0 && needle != null && Utf8s.containsAscii(name, needle)) {
+                final String path = Utf8s.stringFromUtf8Bytes(name);
+                if (path.endsWith(".i") || path.contains(".i.")) {
+                    trackedAuxFds.put(fd, Boolean.TRUE);
+                }
+            }
+            return fd;
+        }
+
+        @Override
+        public long readIntAsUnsignedLong(long fd, long offset) {
+            if (shouldFailRead(fd)) {
+                return -1;
+            }
+            return super.readIntAsUnsignedLong(fd, offset);
+        }
+
+        void armFailAfter(int allowCount, boolean isThrowRuntime) {
+            failedReads.set(0);
+            successfulReads.set(0);
+            allowedReads.set(allowCount);
+            this.isThrowRuntime.set(isThrowRuntime);
+            isArmed.set(true);
+        }
+
+        void disarm() {
+            isArmed.set(false);
+            isThrowRuntime.set(false);
+            allowedReads.set(Integer.MAX_VALUE);
+        }
+
+        int getFailedReads() {
+            return failedReads.get();
+        }
+
+        int getSuccessfulReads() {
+            return successfulReads.get();
+        }
+
+        void setPathNeedle(String needle) {
+            pathNeedle.set(needle);
+        }
+
+        private boolean shouldFailRead(long fd) {
+            if (isArmed.get() && trackedAuxFds.containsKey(fd)) {
+                if (allowedReads.getAndDecrement() <= 0) {
+                    failedReads.incrementAndGet();
+                    if (isThrowRuntime.get()) {
+                        throw new RuntimeException("injected unexpected aux read failure");
+                    }
+                    return true;
+                }
+                successfulReads.incrementAndGet();
+            }
+            return false;
+        }
     }
 
     private static class PartialEnospcFacade extends TestFilesFacadeImpl {
