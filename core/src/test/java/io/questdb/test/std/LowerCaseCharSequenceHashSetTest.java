@@ -148,4 +148,27 @@ public class LowerCaseCharSequenceHashSetTest {
             }
         }
     }
+
+    @Test
+    public void testTakePeakSize() {
+        final LowerCaseCharSequenceHashSet set = new LowerCaseCharSequenceHashSet();
+        Assert.assertEquals(0, set.takePeakSize());
+        for (int i = 0; i < 10; i++) {
+            set.add("k" + i);
+        }
+        Assert.assertEquals(10, set.takePeakSize());
+        set.clear();
+        Assert.assertEquals(10, set.takePeakSize());
+        Assert.assertEquals(0, set.takePeakSize());
+
+        for (int i = 0; i < 9; i++) {
+            set.add("k" + i);
+        }
+        set.remove("K3");
+        Assert.assertEquals(9, set.takePeakSize());
+        Assert.assertEquals(8, set.takePeakSize());
+        set.restoreInitialCapacity();
+        Assert.assertEquals(8, set.takePeakSize());
+        Assert.assertEquals(0, set.takePeakSize());
+    }
 }

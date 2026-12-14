@@ -51,23 +51,27 @@ public final class RetainedCapacity {
      * Ends a use that needed {@code used} and returns the capacity the structure keeps.
      */
     public int endUse(int used) {
+        return Math.max(floor, endUseRecentPeak(used));
+    }
+
+    /**
+     * Ends a use that needed {@code used} values and returns the most room a collection that grows by doubling keeps:
+     * twice the most values its recent uses needed, and never less than the floor. Doubling leaves a collection room
+     * for up to twice the values a use needed, as a hash set that doubles once it is full does.
+     */
+    public int endUseMaxCapacity(int used) {
+        final int recentPeak = endUseRecentPeak(used);
+        return Math.max(floor, recentPeak > Integer.MAX_VALUE / 2 ? Integer.MAX_VALUE : recentPeak * 2);
+    }
+
+    private int endUseRecentPeak(int used) {
         currentWindowPeak = Math.max(currentWindowPeak, used);
-        final int retained = Math.max(floor, Math.max(previousWindowPeak, currentWindowPeak));
+        final int recentPeak = Math.max(previousWindowPeak, currentWindowPeak);
         if (++useCount == WINDOW_USES) {
             previousWindowPeak = currentWindowPeak;
             currentWindowPeak = 0;
             useCount = 0;
         }
-        return retained;
-    }
-
-    /**
-     * Ends a use that needed {@code used} values and returns the most room a collection that grows by doubling keeps:
-     * the floor while it keeps no more than the floor, and twice what it keeps above the floor, as doubling leaves a
-     * collection room for up to twice the values its uses needed.
-     */
-    public int endUseMaxCapacity(int used) {
-        final int retained = endUse(used);
-        return retained > floor ? retained * 2 : floor;
+        return recentPeak;
     }
 }

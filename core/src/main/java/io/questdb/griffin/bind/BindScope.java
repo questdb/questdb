@@ -46,6 +46,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.Trimmable;
 
 /**
  * The binding state of one nesting depth: what the query binding at that depth holds while a sub-query of it binds
@@ -69,6 +70,7 @@ final class BindScope implements Mutable {
     QueryModel namedWindowScope;
     // A horizon projection prefers exact source spelling, otherwise its first resolved timestamp.
     int preferredTimestampColumnId = -1;
+    private final Meter meter = new Meter();
     private AggregateScope aggregate;
     private CursorScope cursor;
     private JoinScope join;
@@ -173,51 +175,7 @@ final class BindScope implements Mutable {
      * {@link OutputSchema#clearAndTrim()}.
      */
     int capacity() {
-        int capacity = Math.max(aliasSequences.capacity(), aliases.capacity());
-        capacity = Math.max(capacity, intrinsicTimestampColumnIds.capacity());
-        capacity = Math.max(capacity, joinNativeTimestampIds.capacity());
-        capacity = Math.max(capacity, projectionAliasIndexes.capacity());
-        capacity = Math.max(capacity, sourceProjectionIndexes.capacity());
-        if (aggregate != null) {
-            capacity = Math.max(capacity, aggregate.capacity());
-        }
-        if (cursor != null) {
-            capacity = Math.max(capacity, cursor.capacity());
-        }
-        if (join != null) {
-            capacity = Math.max(capacity, join.capacity());
-        }
-        if (nonTimestampReferenceIds != null) {
-            capacity = Math.max(capacity, nonTimestampReferenceIds.capacity());
-        }
-        if (orderOutputIndexes != null) {
-            capacity = Math.max(capacity, orderOutputIndexes.capacity());
-        }
-        if (outer != null) {
-            capacity = Math.max(capacity, outer.capacity());
-        }
-        if (pivot != null) {
-            capacity = Math.max(capacity, pivot.capacity());
-        }
-        if (sampleBy != null) {
-            capacity = Math.max(capacity, sampleBy.capacity());
-        }
-        if (selectAliasIndexes != null) {
-            capacity = Math.max(capacity, selectAliasIndexes.capacity());
-        }
-        if (substitution != null) {
-            capacity = Math.max(capacity, substitution.capacity());
-        }
-        if (translatingAliases != null) {
-            capacity = Math.max(capacity, translatingAliases.capacity());
-        }
-        if (translatingCopyIds != null) {
-            capacity = Math.max(capacity, translatingCopyIds.capacity());
-        }
-        if (window != null) {
-            capacity = Math.max(capacity, window.capacity());
-        }
-        return capacity;
+        return meter.capacity(this);
     }
 
     void clearCursor() {
@@ -430,6 +388,15 @@ final class BindScope implements Mutable {
         return substitution;
     }
 
+    /**
+     * The most values that a list, set or map of the scope or of one of its nested scopes held at once since the
+     * previous call, see {@link Trimmable#takePeakSize()}, which {@link BindScopeStack#clear()} trims
+     * the scope by.
+     */
+    int takePeakSize() {
+        return meter.takePeakSize(this);
+    }
+
     TranslatingAliases translatingAliases() {
         if (translatingAliases == null) {
             translatingAliases = new TranslatingAliases();
@@ -446,6 +413,54 @@ final class BindScope implements Mutable {
 
     WindowScope windowOrNull() {
         return window;
+    }
+
+    private void measure(Meter meter) {
+        meter.of(aliasSequences);
+        meter.of(aliases);
+        meter.of(intrinsicTimestampColumnIds);
+        meter.of(joinNativeTimestampIds);
+        meter.of(projectionAliasIndexes);
+        meter.of(sourceProjectionIndexes);
+        if (aggregate != null) {
+            aggregate.measure(meter);
+        }
+        if (cursor != null) {
+            cursor.measure(meter);
+        }
+        if (join != null) {
+            join.measure(meter);
+        }
+        if (nonTimestampReferenceIds != null) {
+            meter.of(nonTimestampReferenceIds);
+        }
+        if (orderOutputIndexes != null) {
+            meter.of(orderOutputIndexes);
+        }
+        if (outer != null) {
+            outer.measure(meter);
+        }
+        if (pivot != null) {
+            pivot.measure(meter);
+        }
+        if (sampleBy != null) {
+            sampleBy.measure(meter);
+        }
+        if (selectAliasIndexes != null) {
+            meter.of(selectAliasIndexes);
+        }
+        if (substitution != null) {
+            substitution.measure(meter);
+        }
+        if (translatingAliases != null) {
+            translatingAliases.measure(meter);
+        }
+        if (translatingCopyIds != null) {
+            meter.of(translatingCopyIds);
+        }
+        if (window != null) {
+            window.measure(meter);
+        }
     }
 
     static final class AggregateScope implements Mutable {
@@ -474,19 +489,6 @@ final class BindScope implements Mutable {
             selectExpressions.clear();
             substitutions.clear();
             isImplicitAggregation = false;
-        }
-
-        int capacity() {
-            int capacity = Math.max(columnMappings.capacity(), groupingKeyIndexes.capacity());
-            capacity = Math.max(capacity, groupingNodes.capacity());
-            capacity = Math.max(capacity, nodes.capacity());
-            capacity = Math.max(capacity, orderExpressions.capacity());
-            capacity = Math.max(capacity, projectionExpressions.capacity());
-            capacity = Math.max(capacity, projectionIndexes.capacity());
-            capacity = Math.max(capacity, selectExpressions.capacity());
-            capacity = Math.max(capacity, substitutions.capacity());
-            capacity = Math.max(capacity, hashes.capacity());
-            return capacity;
         }
 
         /**
@@ -520,6 +522,19 @@ final class BindScope implements Mutable {
             return -1;
         }
 
+        void measure(Meter meter) {
+            meter.of(columnMappings);
+            meter.of(groupingKeyIndexes);
+            meter.of(groupingNodes);
+            meter.of(nodes);
+            meter.of(orderExpressions);
+            meter.of(projectionExpressions);
+            meter.of(projectionIndexes);
+            meter.of(selectExpressions);
+            meter.of(substitutions);
+            meter.of(hashes);
+        }
+
         void removeNode(int index) {
             nodes.remove(index);
             hashes.removeIndex(index);
@@ -549,14 +564,13 @@ final class BindScope implements Mutable {
             sources.clear();
         }
 
-        int capacity() {
-            int capacity = columns.capacity();
-            capacity = Math.max(capacity, names.capacity());
-            capacity = Math.max(capacity, nodes.capacity());
-            capacity = Math.max(capacity, projectionSources.capacity());
-            capacity = Math.max(capacity, sourceIndexes.capacity());
-            capacity = Math.max(capacity, sources.capacity());
-            return capacity;
+        void measure(Meter meter) {
+            meter.of(columns);
+            meter.of(names);
+            meter.of(nodes);
+            meter.of(projectionSources);
+            meter.of(sourceIndexes);
+            meter.of(sources);
         }
     }
 
@@ -588,15 +602,14 @@ final class BindScope implements Mutable {
             windowJoinAggregateSteps.clear();
         }
 
-        int capacity() {
-            int capacity = derivedEqualities.capacity();
-            capacity = Math.max(capacity, hintAliasModels.capacity());
-            capacity = Math.max(capacity, hintAliases.capacity());
-            capacity = Math.max(capacity, onNodes.capacity());
-            capacity = Math.max(capacity, residualNodes.capacity());
-            capacity = Math.max(capacity, residualOrigins.capacity());
-            capacity = Math.max(capacity, windowJoinAggregateSteps.capacity());
-            return capacity;
+        void measure(Meter meter) {
+            meter.of(derivedEqualities);
+            meter.of(hintAliasModels);
+            meter.of(hintAliases);
+            meter.of(onNodes);
+            meter.of(residualNodes);
+            meter.of(residualOrigins);
+            meter.of(windowJoinAggregateSteps);
         }
     }
 
@@ -610,10 +623,9 @@ final class BindScope implements Mutable {
             scopes.clear();
         }
 
-        int capacity() {
-            int capacity = columnIds.capacity();
-            capacity = Math.max(capacity, scopes.capacity());
-            return capacity;
+        void measure(Meter meter) {
+            meter.of(columnIds);
+            meter.of(scopes);
         }
     }
 
@@ -633,13 +645,12 @@ final class BindScope implements Mutable {
             windowJoinAggregates.clear();
         }
 
-        int capacity() {
-            int capacity = forAliases.capacity();
-            capacity = Math.max(capacity, indexes.capacity());
-            capacity = Math.max(capacity, keyAliases.capacity());
-            capacity = Math.max(capacity, keyIndexes.capacity());
-            capacity = Math.max(capacity, windowJoinAggregates.capacity());
-            return capacity;
+        void measure(Meter meter) {
+            meter.of(forAliases);
+            meter.of(indexes);
+            meter.of(keyAliases);
+            meter.of(keyIndexes);
+            meter.of(windowJoinAggregates);
         }
     }
 
@@ -664,8 +675,8 @@ final class BindScope implements Mutable {
             to = null;
         }
 
-        int capacity() {
-            return fillBindings.capacity();
+        void measure(Meter meter) {
+            meter.of(fillBindings);
         }
     }
 
@@ -679,10 +690,9 @@ final class BindScope implements Mutable {
             nodes.clear();
         }
 
-        int capacity() {
-            int capacity = columns.capacity();
-            capacity = Math.max(capacity, nodes.capacity());
-            return capacity;
+        void measure(Meter meter) {
+            meter.of(columns);
+            meter.of(nodes);
         }
     }
 
@@ -701,12 +711,6 @@ final class BindScope implements Mutable {
             inputColumnIds.clear();
             names.clear();
             sequences.clear();
-        }
-
-        int capacity() {
-            int capacity = Math.max(columnIds.capacity(), inputColumnIds.capacity());
-            capacity = Math.max(capacity, names.capacity());
-            return Math.max(capacity, sequences.capacity());
         }
 
         CharSequence add(int columnId, CharSequence name, CharacterStore store) {
@@ -733,6 +737,13 @@ final class BindScope implements Mutable {
                 final int columnId = inputColumnIds.getQuick(i);
                 add(columnId, input.getColumnName(input.getColumnIndexById(columnId)), store);
             }
+        }
+
+        void measure(Meter meter) {
+            meter.of(columnIds);
+            meter.of(inputColumnIds);
+            meter.of(names);
+            meter.of(sequences);
         }
     }
 
@@ -790,24 +801,60 @@ final class BindScope implements Mutable {
             inputScopePlan = null;
         }
 
-        int capacity() {
-            int capacity = aliasCopies.capacity();
-            capacity = Math.max(capacity, aliasCopyColumns.capacity());
-            capacity = Math.max(capacity, aliasIds.capacity());
-            capacity = Math.max(capacity, aliasReferenceColumns.capacity());
-            capacity = Math.max(capacity, aliasReferences.capacity());
-            capacity = Math.max(capacity, aliasResolutions.capacity());
-            capacity = Math.max(capacity, columnIds.capacity());
-            capacity = Math.max(capacity, levelSpecs.capacity());
-            capacity = Math.max(capacity, levels.capacity());
-            capacity = Math.max(capacity, names.capacity());
-            capacity = Math.max(capacity, nodeIndexes.capacity());
-            capacity = Math.max(capacity, nodes.capacity());
-            capacity = Math.max(capacity, occurrences.capacity());
-            capacity = Math.max(capacity, orderExpressions.capacity());
-            capacity = Math.max(capacity, selectExpressions.capacity());
-            capacity = Math.max(capacity, selectIndexes.capacity());
-            return capacity;
+        void measure(Meter meter) {
+            meter.of(aliasCopies);
+            meter.of(aliasCopyColumns);
+            meter.of(aliasIds);
+            meter.of(aliasReferenceColumns);
+            meter.of(aliasReferences);
+            meter.of(aliasResolutions);
+            meter.of(columnIds);
+            meter.of(levelSpecs);
+            meter.of(levels);
+            meter.of(names);
+            meter.of(nodeIndexes);
+            meter.of(nodes);
+            meter.of(occurrences);
+            meter.of(orderExpressions);
+            meter.of(selectExpressions);
+            meter.of(selectIndexes);
+        }
+    }
+
+    /**
+     * Reads every list, set and map of a scope and of its nested scopes the same way, either the room each has or the
+     * most values each held since the previous reading, so that {@link #capacity()} and {@link #takePeakSize()} read
+     * the same collections.
+     */
+    private static final class Meter {
+        private boolean isPeak;
+        private int value;
+
+        int capacity(BindScope scope) {
+            return read(scope, false);
+        }
+
+        void of(LowerCaseCharSequenceIntHashMap map) {
+            value = Math.max(value, isPeak ? map.takePeakSize() : map.capacity());
+        }
+
+        void of(ObjIntHashMap<?> map) {
+            value = Math.max(value, isPeak ? map.takePeakSize() : map.capacity());
+        }
+
+        void of(Trimmable collection) {
+            value = Math.max(value, isPeak ? collection.takePeakSize() : collection.capacity());
+        }
+
+        int takePeakSize(BindScope scope) {
+            return read(scope, true);
+        }
+
+        private int read(BindScope scope, boolean isPeak) {
+            this.isPeak = isPeak;
+            value = 0;
+            scope.measure(this);
+            return value;
         }
     }
 }

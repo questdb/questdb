@@ -189,4 +189,25 @@ public class LowerCaseCharSequenceIntHashMapTest {
             }
         }
     }
+
+    @Test
+    public void testTakePeakSize() {
+        final LowerCaseCharSequenceIntHashMap map = new LowerCaseCharSequenceIntHashMap();
+        Assert.assertEquals(0, map.takePeakSize());
+        for (int i = 0; i < 10; i++) {
+            map.put("k" + i, i);
+        }
+        Assert.assertEquals(10, map.takePeakSize());
+        map.clear();
+        Assert.assertEquals(10, map.takePeakSize());
+        Assert.assertEquals(0, map.takePeakSize());
+
+        for (int i = 0; i < 9; i++) {
+            map.put("k" + i, i);
+        }
+        map.remove("K3");
+        Assert.assertEquals(9, map.takePeakSize());
+        Assert.assertEquals(8, map.takePeakSize());
+        Assert.assertEquals(8, map.keys().size());
+    }
 }

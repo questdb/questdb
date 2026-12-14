@@ -39,6 +39,7 @@ public class ObjIntHashMap<K> implements Iterable<ObjIntHashMap.Entry<K>>, Mutab
     private int free;
     private K[] keys;
     private int mask;
+    private int peakSize;
     private int[] values;
 
     public ObjIntHashMap() {
@@ -67,6 +68,9 @@ public class ObjIntHashMap<K> implements Iterable<ObjIntHashMap.Entry<K>>, Mutab
     @Override
     public final void clear() {
         if (free != capacity) {
+            if (size() > peakSize) {
+                peakSize = size();
+            }
             free = capacity;
             Arrays.fill(keys, null);
         }
@@ -131,6 +135,16 @@ public class ObjIntHashMap<K> implements Iterable<ObjIntHashMap.Entry<K>>, Mutab
 
     public int size() {
         return capacity - free;
+    }
+
+    /**
+     * Returns the most entries the map held at once since the previous call, or since it was created, and starts
+     * counting again, see {@link Trimmable#takePeakSize()}.
+     */
+    public int takePeakSize() {
+        final int peak = Math.max(peakSize, size());
+        peakSize = 0;
+        return peak;
     }
 
     public int valueAt(int index) {

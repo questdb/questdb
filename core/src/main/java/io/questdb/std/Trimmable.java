@@ -56,4 +56,11 @@ public interface Trimmable extends Mutable {
      * Empties the collection and gives it back the capacity it was created with.
      */
     void restoreInitialCapacity();
+
+    /**
+     * Returns the most values the collection held at once since the previous call, or since it was created, and starts
+     * counting again. Each operation that removes values first records how many the collection held, so the count
+     * holds however the user of the collection emptied it in between, see {@link RetainedRoom}.
+     */
+    int takePeakSize();
 }

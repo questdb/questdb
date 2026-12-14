@@ -214,6 +214,32 @@ public class CharSequenceHashSetTest {
         Assert.assertEquals(0, set.size());
     }
 
+    @Test
+    public void testTakePeakSize() {
+        final CharSequenceHashSet set = new CharSequenceHashSet();
+        Assert.assertEquals(0, set.takePeakSize());
+        for (int i = 0; i < 10; i++) {
+            set.add(Integer.toString(i));
+        }
+        Assert.assertEquals(10, set.takePeakSize());
+        set.clear();
+        Assert.assertEquals(10, set.takePeakSize());
+        Assert.assertEquals(0, set.takePeakSize());
+
+        for (int i = 0; i < 9; i++) {
+            set.add(Integer.toString(i));
+        }
+        set.add((CharSequence) null);
+        set.remove("3");
+        Assert.assertEquals(10, set.takePeakSize());
+        set.removeNull();
+        Assert.assertEquals(9, set.takePeakSize());
+        Assert.assertEquals(8, set.takePeakSize());
+        set.restoreInitialCapacity();
+        Assert.assertEquals(8, set.takePeakSize());
+        Assert.assertEquals(0, set.takePeakSize());
+    }
+
     private static void assertContents(CharSequenceHashSet set, ObjList<CharSequence> expected) {
         Assert.assertEquals(expected.size(), set.size());
         for (int i = 0; i < expected.size(); i++) {

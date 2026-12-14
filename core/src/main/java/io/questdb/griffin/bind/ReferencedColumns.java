@@ -38,7 +38,7 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.Mutable;
-import io.questdb.std.RetainedCapacity;
+import io.questdb.std.RetainedRoom;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -71,17 +71,15 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
     };
     private final PlanVisitor passedReads = this::passReferences;
     private final IntIntHashMap positions = new IntIntHashMap();
-    private final RetainedCapacity retainedCapacity = new RetainedCapacity(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final RetainedRoom positionsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
     private final PlanVisitor scans = this::markScan;
     private final PlanVisitor statedReads = this::collect;
     private int passedPosition;
-    private int peakSize;
 
     @Override
     public void clear() {
         reset();
-        positions.clearAndTrim(retainedCapacity.endUseMaxCapacity(peakSize));
-        peakSize = 0;
+        positionsRoom.clearAndTrim(positions);
     }
 
     @TestOnly
@@ -90,7 +88,6 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
     }
 
     void reset() {
-        peakSize = Math.max(peakSize, positions.size());
         positions.clear();
         passedPosition = 0;
     }
@@ -168,7 +165,6 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
      * the references that the binder folded away.
      */
     void mark(LogicalPlan plan, FunctionBinder binder) {
-        peakSize = Math.max(peakSize, positions.size());
         positions.clear();
         for (int i = 0, n = binder.getFoldedReferenceCount(); i < n; i++) {
             visitColumnId(binder.getFoldedReferenceColumnId(i), binder.getFoldedReferencePosition(i));

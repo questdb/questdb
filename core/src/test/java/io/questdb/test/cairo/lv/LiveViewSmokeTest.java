@@ -23977,6 +23977,96 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testRejectAnchorWithWindowedSubquery() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (ts TIMESTAMP, sym SYMBOL, x INT, c INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE t2 (ts TIMESTAMP, y INT, z INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String select = "SELECT ts, sym, sum(x) OVER w s FROM t1 "
+                    + "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION ";
+            final String create = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM BEGINNING AS " + select;
+            final String[] anchors = {
+                    "CASE WHEN c = 1 THEN (SELECT sum(y) OVER (ORDER BY z) FROM t2) END",
+                    "'a' || ('b' || (SELECT sum(y) OVER (ORDER BY z) FROM t2))",
+                    "ts::long + (SELECT sum(y) OVER (PARTITION BY z ORDER BY ts) FROM t2)",
+                    "ts::long + (SELECT sum(y) OVER w2 FROM t2 WINDOW w2 AS (PARTITION BY z ORDER BY ts))",
+                    "CASE WHEN c = 1 THEN (SELECT sum(y) OVER "
+                            + "(ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t2) END",
+                    "c + (SELECT max(y) FROM t2 WHERE z = (SELECT sum(y) OVER (ORDER BY z) FROM t2 LIMIT 1))",
+                    "ts::long + (SELECT sum(y) OVER "
+                            + "(PARTITION BY z ORDER BY ts ANCHOR EXPRESSION 'a' || ('b' || z)) FROM t2)"
+            };
+            for (String anchor : anchors) {
+                final String sql = create + anchor + ")";
+                assertExceptionNoLeakCheck(
+                        sql,
+                        sql.indexOf("(SELECT") + 1,
+                        "ANCHOR EXPRESSION must not contain subqueries"
+                );
+            }
+
+            final String inline = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM BEGINNING AS "
+                    + "SELECT ts, sym, sum(x) OVER (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION "
+                    + "CASE WHEN c = 1 THEN (SELECT sum(y) OVER (ORDER BY z) FROM t2) END) s FROM t1";
+            assertExceptionNoLeakCheck(
+                    inline,
+                    inline.indexOf("ANCHOR"),
+                    "ANCHOR is only supported on named WINDOW clauses"
+            );
+
+            final String deep = create
+                    + "(SELECT sum(y) OVER (PARTITION BY ".repeat(16) + 'z' + ") FROM t2)".repeat(16) + ")";
+            assertExceptionNoLeakCheck(deep, deep.lastIndexOf("(SELECT") + 1, "query is not allowed here");
+            final String unterminatedWindow = create
+                    + "CASE WHEN c = 1 THEN (SELECT sum(y) OVER (ORDER BY z FROM t2) END)";
+            assertExceptionNoLeakCheck(
+                    unterminatedWindow,
+                    unterminatedWindow.indexOf("FROM t2"),
+                    "'rows', 'range', 'groups', 'cumulative' or ')' expected"
+            );
+            final String unbalanced = create + "((SELECT sum(y) OVER (ORDER BY z) FROM t2))";
+            assertExceptionNoLeakCheck(
+                    unbalanced,
+                    unbalanced.length() - 1,
+                    "')' expected to close window specification"
+            );
+
+            final String query = select + "CASE WHEN c = 1 THEN (SELECT sum(y) OVER (ORDER BY z) FROM t2) END)";
+            assertExceptionNoLeakCheck(query, query.indexOf("ANCHOR"), "ANCHOR is only supported in a live view query");
+            final String matView = "CREATE MATERIALIZED VIEW mv AS " + query;
+            assertExceptionNoLeakCheck(
+                    matView,
+                    matView.indexOf("ANCHOR"),
+                    "ANCHOR is only supported in a live view query"
+            );
+            Assert.assertNull(engine.getTableTokenIfExists("lv"));
+            Assert.assertNull(engine.getTableTokenIfExists("mv"));
+
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS " + select + "timestamp_floor('1d', ts))");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                setCurrentMicros(0L);
+                execute("""
+                        INSERT INTO t1 VALUES
+                            ('2024-01-01T00:00:00.000000Z', 'a', 1, 1),
+                            ('2024-01-01T00:30:00.000000Z', 'b', 10, 1),
+                            ('2024-01-01T01:00:00.000000Z', 'a', 2, 1),
+                            ('2024-01-02T00:00:00.000000Z', 'a', 3, 1)
+                        """);
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                assertQuery("SELECT ts, sym, s FROM lv ORDER BY sym, ts").noLeakCheck().expectSize().returns("""
+                        ts\tsym\ts
+                        2024-01-01T00:00:00.000000Z\ta\t1.0
+                        2024-01-01T01:00:00.000000Z\ta\t3.0
+                        2024-01-02T00:00:00.000000Z\ta\t3.0
+                        2024-01-01T00:30:00.000000Z\tb\t10.0
+                        """);
+            }
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
     public void testRejectGeohashAnchorExpression() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, lon DOUBLE, lat DOUBLE, sym SYMBOL) " +

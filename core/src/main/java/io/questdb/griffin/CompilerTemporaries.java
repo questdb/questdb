@@ -109,30 +109,30 @@ public final class CompilerTemporaries implements Mutable {
      */
     @Override
     public void clear() {
-        argumentsRoom.clearAndTrim(arguments, arguments.size());
-        expressionsRoom.clearAndTrim(expressions, expressions.size());
-        functionsRoom.clearAndTrim(functions, functions.size());
-        idMapRoom.clearAndTrim(idMap, idMap.size());
-        idsRoom.clearAndTrim(ids, ids.size());
+        argumentsRoom.clearAndTrim(arguments);
+        expressionsRoom.clearAndTrim(expressions);
+        functionsRoom.clearAndTrim(functions);
+        idMapRoom.clearAndTrim(idMap);
+        idsRoom.clearAndTrim(ids);
         joinChildren.clear();
         joinChildrenPool.clear();
         joinDependencies.clear();
         joinTypes.clear();
-        namesRoom.clearAndTrim(names, names.size());
-        nodesRoom.clearAndTrim(nodes, nodes.size());
+        namesRoom.clearAndTrim(names);
+        nodesRoom.clearAndTrim(nodes);
         readyInputs.clear();
         scope.clearAndTrim();
-        sinkRoom.clearAndTrim(sink, sink.length());
+        sinkRoom.clearAndTrim(sink);
         stack.clear();
-        tokensRoom.clearAndTrim(tokens, tokens.size());
+        tokensRoom.clearAndTrim(tokens);
         uniqueNames.clear();
         for (int i = 0, n = intLists.size(); i < n; i++) {
             final IntList list = intLists.getQuick(i);
-            intListRooms.getQuick(i).clearAndTrim(list, list.size());
+            intListRooms.getQuick(i).clearAndTrim(list);
         }
         for (int i = 0, n = longLists.size(); i < n; i++) {
             final LongList list = longLists.getQuick(i);
-            longListRooms.getQuick(i).clearAndTrim(list, list.size());
+            longListRooms.getQuick(i).clearAndTrim(list);
         }
     }
 

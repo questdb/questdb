@@ -36,6 +36,7 @@ public abstract class AbstractIntHashSet implements Mutable {
     protected int free;
     protected int[] keys;
     protected int mask;
+    private int peakSize;
 
     public AbstractIntHashSet(int initialCapacity, double loadFactor) {
         this(initialCapacity, loadFactor, noEntryKey);
@@ -65,6 +66,9 @@ public abstract class AbstractIntHashSet implements Mutable {
     @Override
     public void clear() {
         if (free != capacity) {
+            if (size() > peakSize) {
+                peakSize = size();
+            }
             Arrays.fill(keys, noEntryKeyValue);
             free = capacity;
         }
@@ -96,6 +100,9 @@ public abstract class AbstractIntHashSet implements Mutable {
 
     public void removeAt(int index) {
         if (index < 0) {
+            if (size() > peakSize) {
+                peakSize = size();
+            }
             int from = -index - 1;
             erase(from);
             free++;
@@ -134,6 +141,16 @@ public abstract class AbstractIntHashSet implements Mutable {
         return capacity - free;
     }
 
+    /**
+     * Returns the most keys the set held at once since the previous call, or since it was created, and starts counting
+     * again, see {@link Trimmable#takePeakSize()}.
+     */
+    public int takePeakSize() {
+        final int peak = Math.max(peakSize, size());
+        peakSize = 0;
+        return peak;
+    }
+
     private int probe(int key, int index) {
         do {
             index = (index + 1) & mask;
@@ -155,6 +172,9 @@ public abstract class AbstractIntHashSet implements Mutable {
      * alongside the keys, which the subclass gives back itself, see {@link Trimmable#restoreInitialCapacity()}.
      */
     protected final void restoreInitialKeys() {
+        if (size() > peakSize) {
+            peakSize = size();
+        }
         free = capacity = initialCapacity;
         final int len = Numbers.ceilPow2((int) (capacity / loadFactor));
         keys = new int[len];

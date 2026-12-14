@@ -154,6 +154,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.Trimmable;
+import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -1841,7 +1842,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     | (isOrdering && isConstant && isNullCharOrderedAgainstNullOrChar(arg, args.getQuick(1 - i))
                     ? OverloadResolver.ARG_NULL_CHAR_ORDERED : 0)
                     | (isUntypedEmptyArrayLiteral(arg) ? OverloadResolver.ARG_UNTYPED_EMPTY_ARRAY : 0)
-                    | (isConstant && ColumnType.tagOf(type) == ColumnType.STRING && arg.getStrLen(null) > 1 ? OverloadResolver.ARG_MULTI_CHAR : 0));
+                    | (isConstant && isMultiCharText(arg, type) ? OverloadResolver.ARG_MULTI_CHAR : 0));
         }
         return OverloadResolver.resolve(overload, argTypes, argTraits, SqlKeywords.isCastKeyword(name), isWindowContext, argDistancesA, argDistancesB);
     }
@@ -1866,7 +1867,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     | (isOrdering && isConstant && isNullCharOrderedAgainstNullOrCharBound(arg, args.getQuick(1 - i))
                     ? OverloadResolver.ARG_NULL_CHAR_ORDERED : 0)
                     | (isUntypedEmptyArrayLiteral(arg) ? OverloadResolver.ARG_UNTYPED_EMPTY_ARRAY : 0)
-                    | (isMultiCharStringConstant(arg) ? OverloadResolver.ARG_MULTI_CHAR : 0));
+                    | (isMultiCharTextConstant(arg) ? OverloadResolver.ARG_MULTI_CHAR : 0));
         }
         return OverloadResolver.resolve(overload, argTypes, argTraits, SqlKeywords.isCastKeyword(name), isWindowContext, argDistancesA, argDistancesB);
     }
@@ -1946,11 +1947,15 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         };
     }
 
-    private static boolean isMultiCharStringConstant(BoundExpression arg) {
-        return arg instanceof ConstantExpression constant
-                && ColumnType.tagOf(constant.getDataType()) == ColumnType.STRING
-                && constant.getStrValue() != null
-                && constant.getStrValue().length() > 1;
+    private static boolean isMultiCharTextConstant(BoundExpression arg) {
+        if (!(arg instanceof ConstantExpression constant)) {
+            return false;
+        }
+        return switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.STRING -> constant.getStrValue() != null && constant.getStrValue().length() > 1;
+            case ColumnType.VARCHAR -> !isOneCharText(constant.getVarcharValue());
+            default -> false;
+        };
     }
 
     private static boolean isNullCharOrderedAgainstNullOrCharBound(BoundExpression arg, BoundExpression other) {
@@ -1961,6 +1966,16 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         }
         final int otherType = other.getDataType();
         return otherType == ColumnType.NULL || otherType == ColumnType.CHAR;
+    }
+
+    // True when an implicit cast of the VARCHAR text to CHAR succeeds, as SqlUtil.parseVarcharAsChar() reads it.
+    private static boolean isOneCharText(@Nullable Utf8Sequence text) {
+        try {
+            SqlUtil.parseVarcharAsChar(text);
+            return true;
+        } catch (NumericException e) {
+            return false;
+        }
     }
 
     private static boolean isUntypedEmptyArrayLiteral(BoundExpression expression) {
@@ -2287,6 +2302,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     // STRING ordering reads NULL <= NULL as true, CHAR ordering never holds for NULL. A NULL CHAR constant ordered
     // against NULL or CHAR keeps the CHAR semantics that a CHAR column gets.
+    private static boolean isMultiCharText(Function arg, int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.STRING -> arg.getStrLen(null) > 1;
+            case ColumnType.VARCHAR -> !isOneCharText(arg.getVarcharA(null));
+            default -> false;
+        };
+    }
+
     private static boolean isNullCharOrderedAgainstNullOrChar(Function arg, Function other) {
         if (ColumnType.tagOf(arg.getType()) != ColumnType.CHAR || arg.getChar(null) != Numbers.CHAR_NULL) {
             return false;

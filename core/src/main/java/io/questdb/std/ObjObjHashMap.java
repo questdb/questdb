@@ -39,6 +39,7 @@ public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>,
     private int free;
     private K[] keys;
     private int mask;
+    private int peakSize;
     private V[] values;
 
     public ObjObjHashMap() {
@@ -69,6 +70,9 @@ public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>,
     @Override
     public final void clear() {
         if (free != capacity) {
+            if (size() > peakSize) {
+                peakSize = size();
+            }
             Arrays.fill(keys, null);
             // like remove(), let go of the values, which a map that lives on would otherwise keep reachable
             Arrays.fill(values, null);
@@ -139,6 +143,9 @@ public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>,
     @Override
     @SuppressWarnings("unchecked")
     public void restoreInitialCapacity() {
+        if (size() > peakSize) {
+            peakSize = size();
+        }
         capacity = initialCapacity;
         keys = (K[]) new Object[Numbers.ceilPow2((int) (capacity / loadFactor))];
         values = (V[]) new Object[keys.length];
@@ -148,6 +155,13 @@ public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>,
 
     public int size() {
         return capacity - free;
+    }
+
+    @Override
+    public int takePeakSize() {
+        final int peak = Math.max(peakSize, size());
+        peakSize = 0;
+        return peak;
     }
 
     public V valueAt(int index) {
@@ -194,6 +208,9 @@ public class ObjObjHashMap<K, V> implements Iterable<ObjObjHashMap.Entry<K, V>>,
 
     private void removeAt(int index) {
         if (index < 0) {
+            if (size() > peakSize) {
+                peakSize = size();
+            }
             int from = -index - 1;
             erase(from);
             free++;

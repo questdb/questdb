@@ -698,6 +698,105 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRecurringLongChainsKeepDepthLimitRoom() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringSink chain = andChain(1_100);
+            assertRecurringStatementCreatesNoPooledObjects(
+                    "SELECT x FROM long_sequence(1) WHERE " + chain,
+                    SqlCompilerImpl::getExpressionDepthLimitCapacity
+            );
+            assertRecurringStatementCreatesNoPooledObjects(
+                    "SELECT x, row_number() OVER (PARTITION BY " + chain + ") n FROM long_sequence(1)",
+                    SqlCompilerImpl::getWindowDepthLimitCapacity
+            );
+        });
+    }
+
+    @Test
+    public void testRecurringNullRejectingFilterKeepsRoom() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE nr_a (x LONG)");
+            execute("CREATE TABLE nr_c (z LONG)");
+            execute("CREATE TABLE nr_d (k LONG)");
+            final StringSink sql = new StringSink();
+            sql.put("SELECT a.x, d.k FROM nr_a a CROSS JOIN nr_c c RIGHT JOIN nr_d d ON a.x = d.k WHERE a.x IN (");
+            for (int i = 0; i < 2_000; i++) {
+                sql.put(i > 0 ? ", " : "").put(i);
+            }
+            sql.put(')');
+            assertRecurringStatementCreatesNoPooledObjects(sql, SqlCompilerImpl::getNullRowEvaluatorCapacity);
+        });
+    }
+
+    @Test
+    public void testRecurringQuotedQualifiedNamesKeepSelectOverrideRoom() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringSink sql = new StringSink();
+            sql.put("SELECT ");
+            for (int i = 0; i < 1_000; i++) {
+                sql.put(i > 0 ? ", " : "").put("\"a.b").put(i).put('"');
+            }
+            sql.put(" FROM (SELECT ");
+            for (int i = 0; i < 1_000; i++) {
+                sql.put(i > 0 ? ", " : "").put(i).put(" AS \"a.b").put(i).put('"');
+            }
+            sql.put(')');
+            assertRecurringStatementCreatesNoPooledObjects(sql, SqlCompilerImpl::getSelectOverrideCapacity);
+        });
+    }
+
+    @Test
+    public void testRecurringReferencesOfFloorColumnsKeepRoom() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringSink create = new StringSink();
+            create.put("CREATE TABLE recurring_floor (");
+            final StringSink select = new StringSink();
+            select.put("SELECT ");
+            for (int i = 0; i < OutputSchema.MAX_RETAINED_CAPACITY; i++) {
+                create.put(i > 0 ? ", " : "").put('c').put(i).put(" INT");
+                select.put(i > 0 ? ", " : "").put('c').put(i);
+            }
+            create.put(')');
+            select.put(" FROM recurring_floor");
+            execute(create);
+            assertRecurringStatementCreatesNoPooledObjects(select, SqlCompilerImpl::getReferencedColumnsCapacity);
+        });
+    }
+
+    @Test
+    public void testRecurringWideProjectionKeepsBindScopeRoom() throws Exception {
+        assertMemoryLeak(() -> assertRecurringStatementCreatesNoPooledObjects(
+                wideSelect(2_000, true),
+                SqlCompilerImpl::getBindScopeCapacity
+        ));
+    }
+
+    @Test
+    public void testRecurringWideProjectionKeepsTemporaryRoom() throws Exception {
+        assertMemoryLeak(() -> assertRecurringStatementCreatesNoPooledObjects(
+                wideSelect(2_000, true),
+                SqlCompilerImpl::getTemporaryCollectionCapacity
+        ));
+    }
+
+    @Test
+    public void testRecurringWideTableScanKeepsTemporaryRoom() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringSink create = new StringSink();
+            create.put("CREATE TABLE recurring_wide (");
+            for (int i = 0; i < 1_000; i++) {
+                create.put(i > 0 ? ", " : "").put('c').put(i).put(" INT");
+            }
+            create.put(')');
+            execute(create);
+            assertRecurringStatementCreatesNoPooledObjects(
+                    "SELECT * FROM recurring_wide",
+                    SqlCompilerImpl::getTemporaryListCapacity
+            );
+        });
+    }
+
+    @Test
     public void testRecurringWideSelectCreatesNoPooledObjects() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_EXPRESSION_POOL_CAPACITY, "64");
@@ -1031,6 +1130,28 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowCallsReturnBindScopeRoom() throws Exception {
+        assertMemoryLeak(() -> {
+            final int count = OutputSchema.MAX_RETAINED_CAPACITY + 100;
+            final StringSink sql = new StringSink();
+            sql.put("SELECT ");
+            for (int i = 0; i < count; i++) {
+                sql.put("x + ").put(i).put(" a").put(i).put(", ");
+            }
+            sql.put("sum(a0) OVER () w FROM long_sequence(1)");
+            assertReturnsBindScopeRoom(sql);
+
+            sql.clear();
+            sql.put("SELECT ");
+            for (int i = 0; i < count; i++) {
+                sql.put(i > 0 ? " + " : "").put("sum(x + ").put(i).put(") OVER ()");
+            }
+            sql.put(" w FROM long_sequence(1)");
+            assertReturnsBindScopeRoom(sql);
+        });
+    }
+
+    @Test
     public void testWindowExpressionsRetainColumnCapacity() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_COLUMN_POOL_CAPACITY, "2");
@@ -1254,6 +1375,14 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
         });
     }
 
+    private static StringSink andChain(int terms) {
+        final StringSink sink = new StringSink();
+        for (int i = 0; i < terms; i++) {
+            sink.put(i > 0 ? " AND x <> " : "x <> ").put(i);
+        }
+        return sink;
+    }
+
     private static void assertKeepsCapacity(
             SqlCompilerImpl compiler,
             boolean isPooled,
@@ -1283,6 +1412,17 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
 
     private static void assertRecurringStatementCreatesNoPooledObjects(
             CharSequence sql,
+            ToIntFunction<SqlCompilerImpl> grownCapacity
+    ) throws SqlException {
+        final int floor;
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            floor = grownCapacity.applyAsInt(compiler);
+        }
+        assertRecurringStatementCreatesNoPooledObjects(sql, grownCapacity, floor);
+    }
+
+    private static void assertRecurringStatementCreatesNoPooledObjects(
+            CharSequence sql,
             ToIntFunction<SqlCompilerImpl> grownCapacity,
             int ceiling
     ) throws SqlException {
@@ -1290,13 +1430,27 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
             compileAndClose(compiler, sql);
             compiler.clear();
             Assert.assertTrue(grownCapacity.applyAsInt(compiler) > ceiling);
-            for (int i = 0, n = 3 * RetainedCapacity.WINDOW_USES; i < n; i++) {
-                final String retained = capacities(compiler);
+            final String retained = capacities(compiler);
+            // three uses a compile, an odd count, so a trim lands on each of them as the windows go by
+            for (int i = 0, n = 2 * RetainedCapacity.USES_TO_FLOOR; i < n; i++) {
                 compileAndClose(compiler, sql);
-                Assert.assertEquals(retained, capacities(compiler));
+                Assert.assertEquals("compiled " + i, retained, capacities(compiler));
                 compiler.clear();
+                Assert.assertEquals("cleared " + i, retained, capacities(compiler));
+                compiler.clear();
+                Assert.assertEquals("cleared again " + i, retained, capacities(compiler));
             }
             Assert.assertTrue(grownCapacity.applyAsInt(compiler) > ceiling);
+        }
+    }
+
+    private static void assertReturnsBindScopeRoom(CharSequence sql) throws SqlException {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            final int floor = compiler.getBindScopeCapacity();
+            compileAndClose(compiler, sql);
+            Assert.assertTrue(compiler.getBindScopeCapacity() > OutputSchema.MAX_RETAINED_CAPACITY);
+            clearPastRetention(compiler);
+            Assert.assertEquals(floor, compiler.getBindScopeCapacity());
         }
     }
 
@@ -1314,20 +1468,28 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     // the pools grow only by creating objects, so an unchanged capacity means the compile created none
     private static String capacities(SqlCompilerImpl compiler) {
         return "bindScopes=" + compiler.getBindScopeCount()
+                + ", bindScopeRoom=" + compiler.getBindScopeCapacity()
                 + ", characters=" + compiler.getCharacterStoreCapacity()
                 + ", characterSequences=" + compiler.getCharacterStorePoolCapacity()
+                + ", expressionDepthLimitRoom=" + compiler.getExpressionDepthLimitCapacity()
                 + ", functionBinderFrames=" + compiler.getFunctionBinderFrameCount()
                 + ", generationFrames=" + compiler.getGenerationFrameCount()
                 + ", joinEqualities=" + compiler.getJoinEqualityCapacity()
+                + ", nullRowEvaluatorRoom=" + compiler.getNullRowEvaluatorCapacity()
                 + ", planColumns=" + compiler.getPlanColumnPoolCapacity()
                 + ", planFunctions=" + compiler.getPlanFunctionPoolCapacity()
                 + ", planTables=" + compiler.getPlanTableCapacity()
                 + ", queryModels=" + compiler.getQueryModelPoolCapacity()
+                + ", referencedColumnsRoom=" + compiler.getReferencedColumnsCapacity()
                 + ", selectOverrides=" + compiler.getSelectOverridePoolSize()
+                + ", selectOverrideRoom=" + compiler.getSelectOverrideCapacity()
                 + ", sqlNodes=" + compiler.getSqlNodePoolCapacity()
                 + ", subqueries=" + compiler.getSubqueryPoolCapacity()
+                + ", temporaryCollectionRoom=" + compiler.getTemporaryCollectionCapacity()
+                + ", temporaryListRoom=" + compiler.getTemporaryListCapacity()
                 + ", viewLexers=" + compiler.getViewLexerCapacity()
                 + ", viewLexerSequences=" + compiler.getViewLexerMaxPoolCapacity()
+                + ", windowDepthLimitRoom=" + compiler.getWindowDepthLimitCapacity()
                 + ", windowExpressions=" + compiler.getWindowExpressionPoolCapacity()
                 + ", withClauseCopies=" + compiler.getWithClausesCopyPoolCapacity();
     }

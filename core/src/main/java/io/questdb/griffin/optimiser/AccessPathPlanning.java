@@ -89,6 +89,9 @@ import io.questdb.std.ObjList;
  * timestamp requirement of its consumer, which rejects what the generator cannot build.
  */
 final class AccessPathPlanning implements Mutable {
+    // The time a row merge of index keys spends to sift a row through one level of its heap, in postings that a frame
+    // merge drains into its bit set in the same time, as SymbolIndexTopKBenchmark measures it.
+    private static final double HEAP_LEVEL_POSTING_COST = 1.5;
     private static final int MODEL_NONE = -1;
     private final ObjList<LongList> capturedIntervals = new ObjList<>();
     private final IntList capturedTypes;
@@ -257,36 +260,10 @@ final class AccessPathPlanning implements Mutable {
     }
 
     /**
-     * True when the consumers of the scan stop after a prefix of its rows in table order: they order the rows by the
-     * native designated timestamp ascending first and keep a positive constant count of them, so that a sort over the
-     * scan stops once the timestamp passes the last row it keeps.
-     */
-    private static boolean isTableOrderPrefixRead(ScanPlan scan) {
-        final SortKeys order = scan.getRequestedOrder();
-        return order.size() > 0 && order.getColumnIds().getQuick(0) == scan.getNativeTimestampColumnId()
-                && order.getDirections().getQuick(0) == SortDirection.ASCENDING
-                && OperatorPlanning.isTopKCount(scan.getLimitLo(), scan.getLimitHi());
-    }
-
-    /**
      * The row count a filter over the scan may stop after, when the consumer's LIMIT is a plain count.
      */
     private static BoundExpression limitCount(ScanPlan scan) {
         return scan.getLimitHi() == null ? scan.getLimitLo() : null;
-    }
-
-    /**
-     * The order a read of a list of keys emits its rows in when it delivers no requested order: merged row by row in
-     * table order when the consumers require the order or stop after a prefix of it, see
-     * {@link #isTableOrderPrefixRead}, key by key within each page frame when an aggregate without keys folds the rows,
-     * and merged frame by frame in table order otherwise.
-     */
-    private static IndexOrder unrequestedIndexOrder(ScanPlan scan) {
-        return switch (scan.getRowOrder()) {
-            case REQUIRED -> IndexOrder.TABLE;
-            case ANY_SINGLE_GROUP -> IndexOrder.KEY_PER_FRAME;
-            case ANY -> isTableOrderPrefixRead(scan) ? IndexOrder.TABLE : IndexOrder.TABLE_PER_FRAME;
-        };
     }
 
     private void capture(boolean hasModel) {
@@ -378,6 +355,34 @@ final class AccessPathPlanning implements Mutable {
     }
 
     /**
+     * True when the consumers of the scan stop after a short prefix of its rows in table order: they order the rows by
+     * the native designated timestamp ascending first and keep a positive constant count of them, so that a sort over
+     * the scan stops once the timestamp passes the last row it keeps, and the count is short enough that a row by row
+     * merge of {@code keyCount} keys reads it faster than a merge of whole page frames.
+     * <p>
+     * The frame merge drains every posting of a page frame into a bit set before it returns the frame's first row. The
+     * row merge reads only the postings of the prefix, but sifts each of them through the {@code ceil(log2(keyCount))}
+     * levels of its heap, at {@link #HEAP_LEVEL_POSTING_COST} drained postings a level. Over a frame of {@code P}
+     * postings, the row merge reads a prefix of {@code R} postings faster only while
+     * {@code R * (1 + HEAP_LEVEL_POSTING_COST * levels) < P}. The rule bounds {@code P} by
+     * {@code cairo.sql.page.frame.max.rows}, the most rows a page frame holds, and {@code R} from below by the count,
+     * so the frame merge reads a count at or above the bound faster whatever the data. Below it, the row merge wins on
+     * a full frame of dense keys, where the frame merge drains postings the sort never reads, and loses at most its
+     * sifts on smaller frames, sparser keys or a selective residual.
+     */
+    private boolean isTableOrderPrefixRead(ScanPlan scan, int keyCount) {
+        final SortKeys order = scan.getRequestedOrder();
+        if (order.size() == 0 || order.getColumnIds().getQuick(0) != scan.getNativeTimestampColumnId()
+                || order.getDirections().getQuick(0) != SortDirection.ASCENDING
+                || !OperatorPlanning.isTopKCount(scan.getLimitLo(), scan.getLimitHi())) {
+            return false;
+        }
+        final int levels = 32 - Integer.numberOfLeadingZeros(Math.max(keyCount, 2) - 1);
+        final long count = LogicalPlans.limitValue((ConstantExpression) scan.getLimitLo());
+        return count * (1 + HEAP_LEVEL_POSTING_COST * levels) < configuration.getSqlPageFrameMaxRows();
+    }
+
+    /**
      * Drops a comparison of a column with itself that holds, and records where the first one that fails is.
      */
     private boolean isUnfoldedConjunct(BoundExpression conjunct) {
@@ -430,7 +435,8 @@ final class AccessPathPlanning implements Mutable {
             }
         }
         if (indexOrder == IndexOrder.NONE && keyCount != 1) {
-            indexOrder = unrequestedIndexOrder(scan);
+            // a read of excluded keys merges the other keys of the symbol table
+            indexOrder = unrequestedIndexOrder(scan, keyCount == 0 ? table.getSymbolCount(tableKeyIndex) : keyCount);
         }
         scan.setTimestampDropped(isTimestampDropped);
         final int truth = LogicalPlans.constantTruth(residual);
@@ -581,9 +587,10 @@ final class AccessPathPlanning implements Mutable {
             return false;
         }
         final int keyId = ((ColumnExpression) MatchSymbolFunctionFactory.positivePattern(pattern).argumentAt(0)).getColumnId();
+        final int symbolCount = table.getSymbolCount(tableColumnIndex(output, keyId));
         scan.setKeyPattern(pattern);
         scan.setIndexOrder(scan.isNativeTimestampOrderRequested() ? IndexOrder.TABLE
-                : unrequestedIndexOrder(scan), SortDirection.ASCENDING);
+                : unrequestedIndexOrder(scan, symbolCount), SortDirection.ASCENDING);
         scan.setAccessPath(ScanPlan.AccessPath.SYMBOL_PATTERN, residual);
         final boolean isCovering = context.getExecutionContext().isCoveringIndexEnabled() && !scan.hasHint(ScanPlan.HINT_NO_COVERING)
                 && !isNegated && table.isCovering(tableColumnIndex(output, keyId), tableColumnIndexes)
@@ -868,6 +875,20 @@ final class AccessPathPlanning implements Mutable {
      */
     private int tableColumnIndex(OutputSchema output, int columnId) {
         return tableColumnIndexes.getQuick(output.getColumnIndexById(columnId));
+    }
+
+    /**
+     * The order a read of a list of {@code keyCount} keys emits its rows in when it delivers no requested order: merged
+     * row by row in table order when the consumers require the order or stop after a short prefix of it, see
+     * {@link #isTableOrderPrefixRead}, key by key within each page frame when an aggregate without keys folds the rows,
+     * and merged frame by frame in table order otherwise.
+     */
+    private IndexOrder unrequestedIndexOrder(ScanPlan scan, int keyCount) {
+        return switch (scan.getRowOrder()) {
+            case REQUIRED -> IndexOrder.TABLE;
+            case ANY_SINGLE_GROUP -> IndexOrder.KEY_PER_FRAME;
+            case ANY -> isTableOrderPrefixRead(scan, keyCount) ? IndexOrder.TABLE : IndexOrder.TABLE_PER_FRAME;
+        };
     }
 
     /**

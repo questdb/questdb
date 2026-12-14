@@ -164,6 +164,32 @@ public class StringSinkTest {
     }
 
     @Test
+    public void testTakePeakSize() {
+        final StringSink sink = new StringSink();
+        Assert.assertEquals(0, sink.takePeakSize());
+        sink.put("abcdefghij");
+        Assert.assertEquals(10, sink.takePeakSize());
+        sink.clear();
+        Assert.assertEquals(10, sink.takePeakSize());
+        Assert.assertEquals(0, sink.takePeakSize());
+
+        sink.put("abcdefghi");
+        sink.clear(4);
+        Assert.assertEquals(9, sink.takePeakSize());
+        Assert.assertEquals(4, sink.takePeakSize());
+
+        sink.put("efgh");
+        sink.trimTo(2);
+        Assert.assertEquals(8, sink.takePeakSize());
+        Assert.assertEquals(2, sink.takePeakSize());
+
+        sink.put("cde");
+        sink.restoreInitialCapacity();
+        Assert.assertEquals(5, sink.takePeakSize());
+        Assert.assertEquals(0, sink.takePeakSize());
+    }
+
+    @Test
     public void testTrimTo() {
         StringSink ss = new StringSink();
         ss.put("1234567890");

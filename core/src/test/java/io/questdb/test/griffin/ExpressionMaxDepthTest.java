@@ -719,6 +719,32 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWindowInWindowSpecPastConfiguredLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            // the compiler predates the change of the limit, which its parser reads statement by statement
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 2);
+                assertQuery("SELECT x, sum(x) OVER "
+                        + "(PARTITION BY x + row_number() OVER (PARTITION BY x + 1 + 1 + 1)) FROM t")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .fails(82, "expression is too deeply nested [max=2]");
+                assertQuery("SELECT x, sum(x) OVER (ORDER BY ts ROWS BETWEEN "
+                        + "1 + row_number() OVER (ORDER BY x + 1 + 1 + 1) PRECEDING AND CURRENT ROW) FROM t")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .fails(90, "expression is too deeply nested [max=2]");
+                assertQuery("SELECT x, sum(x) OVER "
+                        + "(PARTITION BY x + row_number() OVER (PARTITION BY x + 1 + 1)) FROM t")
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .fails(38, "window function is not allowed in PARTITION BY clause");
+            }
+        });
+    }
+
     /**
      * Nests {@code operatorCount} operators over b, alternating AND and OR, each in its own parentheses.
      */

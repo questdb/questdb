@@ -50,6 +50,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
@@ -1225,6 +1226,51 @@ public class SqlBinderTest extends AbstractCairoTest {
                     assertRowsOnly(factory, "label\tid\na\t1\n");
                 }
             }
+        });
+    }
+
+    @Test
+    public void testVarcharTextComparedToLongBindsAsStringTextDoes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lp_vc (id INT, l LONG, c CHAR, s STRING, v VARCHAR)");
+            execute("""
+                    INSERT INTO lp_vc VALUES
+                        (1, 12, 'a', '12', '12'),
+                        (2, -5, 'é', '-5', '-5'),
+                        (3, null, null, null, null),
+                        (4, 7, '7', '7', '7')
+                    """);
+            final String[][] cases = {
+                    {"SELECT id FROM lp_vc WHERE l = '12'::VARCHAR", "id\n1\n"},
+                    {"SELECT id FROM lp_vc WHERE '-5'::VARCHAR = l", "id\n2\n"},
+                    {"SELECT id FROM lp_vc WHERE l != '12'::VARCHAR ORDER BY id", "id\n2\n3\n4\n"},
+                    {"SELECT id FROM lp_vc WHERE l <> '-5'::VARCHAR ORDER BY id", "id\n1\n3\n4\n"},
+                    {"SELECT id FROM lp_vc WHERE l = '9223372036854775807'::VARCHAR", "id\n"},
+                    {"SELECT id FROM lp_vc WHERE l = v ORDER BY id", "id\n1\n2\n3\n4\n"},
+                    {"SELECT id FROM lp_vc WHERE v != l ORDER BY id", "id\n"},
+                    {"SELECT id FROM lp_vc WHERE c = 'é'::VARCHAR", "id\n2\n"},
+                    {"SELECT id FROM lp_vc WHERE c = 'ab'::VARCHAR", "id\n"},
+            };
+            for (String[] c : cases) {
+                assertRowsOnly(c[0], c[1]);
+                assertSqlCursors(c[0].replace("::VARCHAR", "::STRING").replace(" v ", " s "), c[0]);
+            }
+            assertRowsOnly("SELECT id, nullif(c, 'ab'::VARCHAR) n FROM lp_vc ORDER BY id", "id\tn\n1\ta\n2\té\n3\t\n4\t7\n");
+            assertRowsOnly(
+                    "SELECT id, CASE l WHEN '12'::VARCHAR THEN 'twelve' WHEN '-5'::VARCHAR THEN 'minus five' ELSE 'other' END k FROM lp_vc ORDER BY id",
+                    "id\tk\n1\ttwelve\n2\tminus five\n3\tother\n4\tother\n"
+            );
+            assertException("SELECT CASE l WHEN '1.5' THEN 'x' ELSE 'y' END FROM lp_vc", -1, "inconvertible value: `1.5` [STRING -> LONG]");
+            assertException("SELECT CASE l WHEN '1.5'::VARCHAR THEN 'x' ELSE 'y' END FROM lp_vc", -1, "inconvertible value: `1.5` [VARCHAR -> LONG]");
+            bindVariableService.clear();
+            bindVariableService.setVarchar(0, new Utf8String("12"));
+            assertRowsOnly("SELECT id FROM lp_vc WHERE l = $1", "id\n1\n");
+            bindVariableService.setVarchar(0, new Utf8String("-5"));
+            assertRowsOnly("SELECT id FROM lp_vc WHERE $1 = l", "id\n2\n");
+            bindVariableService.clear();
+            assertException("SELECT id FROM lp_vc WHERE l = 'ab'::STRING", -1, "inconvertible value: `ab` [STRING -> LONG]");
+            assertException("SELECT id FROM lp_vc WHERE l = 'ab'::VARCHAR", -1, "inconvertible value: `ab` [VARCHAR -> LONG]");
+            assertException("SELECT id FROM lp_vc WHERE l = '\uD83D\uDE00'::VARCHAR", -1, "[VARCHAR -> LONG]");
         });
     }
 

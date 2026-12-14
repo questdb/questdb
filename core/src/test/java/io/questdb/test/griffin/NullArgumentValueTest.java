@@ -81,13 +81,20 @@ import java.util.TreeSet;
  * optimiser drops a NULL-extended row by that declaration alone.
  */
 public class NullArgumentValueTest extends AbstractCairoTest {
+    // the NULL of LONG, DATE and TIMESTAMP spelled plainly, with the L suffix and with underscores, the smallest LONG
+    // that is not NULL, the NULL of INT and the smallest INT that is not NULL, the NULL of DOUBLE and FLOAT, and the
+    // NULL of LONG256
+    private static final String[] SENTINEL_TEXTS = {
+            "-9223372036854775808", "-9223372036854775808L", "-9_223_372_036_854_775_808", "-9223372036854775807",
+            "-2147483648", "-2147483647", "NaN", "0x" + "8000000000000000".repeat(4)
+    };
     // the text of a constant that is not NULL, which a parameter of another type may convert: a number, an IPv4
     // address, the NULL IPv4 address, a subnet whose network bits are zero, a geohash of 20 bits, the empty text, a
-    // UUID, and the text of the NULL UUID
-    private static final String[] TEXTS = {
+    // UUID, the text of the NULL UUID, and the NULL of LONG, INT and DOUBLE as text spells them, see SENTINEL_TEXTS
+    private static final String[] TEXTS = withSentinelTexts(
             "3", "1.2.3.4", "0.0.0.0", "0.0.0.0/8", "sp05", "", "11111111-1111-1111-1111-111111111111",
             "80000000-0000-0000-8000-000000000000"
-    };
+    );
     // a sample argument is a value that is not NULL, the NULL of the parameter type, or the NULL literal for a type
     // without a NULL
     private static final int STATES = 3;
@@ -105,12 +112,12 @@ public class NullArgumentValueTest extends AbstractCairoTest {
         }
     };
     // the text a constant of a call over a NULL-extended row holds: a number, a time, an IPv4 address, the NULL IPv4
-    // address, a subnet whose network bits are zero, a geohash, a pattern, the empty text, a UUID, and the text of
-    // the NULL UUID
-    private static final String[] ROW_TEXTS = {
+    // address, a subnet whose network bits are zero, a geohash, a pattern, the empty text, a UUID, the text of the
+    // NULL UUID, and the NULL of LONG, INT and DOUBLE as text spells them, see SENTINEL_TEXTS
+    private static final String[] ROW_TEXTS = withSentinelTexts(
             "3", "2024-01-01T00:00:00.000000Z", "1.2.3.4", "0.0.0.0", "0.0.0.0/8", "sp05", "%a", "",
             "11111111-1111-1111-1111-111111111111", "80000000-0000-0000-8000-000000000000"
-    };
+    );
     private static final String[] STATE_NAMES = {"val", "null", "nullLiteral"};
     // the subnet argument of an IPv4 containment: a constant, a column that holds the text, or a bind variable set to
     // it, see checkContainment()
@@ -481,20 +488,56 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             // - a NULL-extended BYTE, SHORT or CHAR column reads as zero, which NullValue does not tell apart from
             //   another value that is not NULL: the CHAR comparisons, =(BB), =(EE), cast(Bt), cast(Et), in(Av), and
             //   the CHAR column side of =(AK), =(AS), =(AL), =(KA), =(SA), =(LA)
-            // - text that is not NULL parses to the NULL of GEOHASH, LONG256 or UUID, the empty text for one, which
-            //   NullValue reads as unknown: =(GS), =(HS), =(ZS), their swaps, and the negations of =(GS)
-            // - symbol or text that does not parse as a number compares unequal to a NULL number, while NullValue
-            //   reads its value as unknown: =(KL), =(LK), =(Is), =(sI)
+            // - text that is not NULL parses to the NULL of GEOHASH, LONG256 or UUID, such as the empty text and the
+            //   text of the NULL LONG256, which NullValue reads as unknown: =(GS), =(HS), =(ZS), their swaps, and the
+            //   negations of =(GS) and =(HS)
+            // - text that does not parse as a number compares unequal to a NULL INT, while NullValue reads its value
+            //   as unknown: =(Is), =(sI)
             // - or() over the NULL literal folds to the NULL constant, which reads as false only in a filter
             // - cancel_query() is administrative
             Assert.assertEquals(
-                    "[!=(AA), !=(AK), !=(AS), !=(BB), !=(EE), !=(GS), !=(KA), !=(SA), !=(SG), <(AA), <=(AA), <>(AA), "
-                            + "<>(AK), <>(AS), <>(BB), <>(EE), <>(GS), <>(KA), <>(SA), <>(SG), =(AA), =(AK), =(AL), "
-                            + "=(AS), =(BB), =(EE), =(GS), =(HS), =(Is), =(KA), =(KL), =(LA), =(LK), =(SA), =(SG), "
-                            + "=(SH), =(SZ), =(ZS), =(sI), >(AA), >=(AA), cancel_query(L), cast(Bt), cast(Et), in(Av), "
-                            + "or(TT)]",
+                    "[!=(AA), !=(AK), !=(AS), !=(BB), !=(EE), !=(GS), !=(HS), !=(KA), !=(SA), !=(SG), !=(SH), <(AA), "
+                            + "<=(AA), <>(AA), <>(AK), <>(AS), <>(BB), <>(EE), <>(GS), <>(HS), <>(KA), <>(SA), <>(SG), "
+                            + "<>(SH), =(AA), =(AK), =(AL), =(AS), =(BB), =(EE), =(GS), =(HS), =(Is), =(KA), =(LA), "
+                            + "=(SA), =(SG), =(SH), =(SZ), =(ZS), =(sI), >(AA), >=(AA), cancel_query(L), cast(Bt), "
+                            + "cast(Et), in(Av), or(TT)]",
                     kept.toString()
             );
+        });
+    }
+
+    @Test
+    public void testSymbolLongComparisonDeclaresTheValueItReturns() throws Exception {
+        assertMemoryLeak(() -> {
+            // = compares a symbol with the decimal text of a LONG, and a NULL LONG with a NULL symbol alone: no symbol
+            // equals a NULL LONG or INT, not even one that spells the NULL of LONG, in any form
+            final String[] texts = {
+                    "-9223372036854775808", "-9223372036854775808L", "-9_223_372_036_854_775_808",
+                    "-9223372036854775807", "-2147483648", "7", "abc", ""
+            };
+            final StringBuilder failures = new StringBuilder();
+            final TreeSet<String> checked = new TreeSet<>();
+            final ObjList<FunctionFactoryDescriptor> overloads = overloads();
+            for (int i = 0, n = overloads.size(); i < n; i++) {
+                final FunctionFactory factory = overloads.getQuick(i).getFactory();
+                final String signature = factory.getSignature();
+                final int symbolIndex = signature.endsWith("(KL)") ? 0 : signature.endsWith("(LK)") ? 1 : -1;
+                if (symbolIndex < 0) {
+                    continue;
+                }
+                checked.add(signature);
+                final boolean isEquality = signature.startsWith("=");
+                for (int columnType : new int[]{ColumnType.LONG, ColumnType.INT}) {
+                    for (String text : texts) {
+                        checkSymbolLong(factory, symbolIndex, new ConstantExpression().ofSymbol(text, 0), columnType,
+                                isEquality ? NullValue.FALSE : NullValue.TRUE, failures);
+                    }
+                    checkSymbolLong(factory, symbolIndex, new ConstantExpression().ofNullOfType(ColumnType.SYMBOL, 0),
+                            columnType, isEquality ? NullValue.TRUE : NullValue.FALSE, failures);
+                }
+            }
+            Assert.assertEquals("", failures.toString());
+            Assert.assertEquals("[!=(KL), !=(LK), <>(KL), <>(LK), =(KL), =(LK)]", checked.toString());
         });
     }
 
@@ -627,6 +670,58 @@ public class NullArgumentValueTest extends AbstractCairoTest {
         if (declared != expectedDeclared || isMatch != expectedMatch) {
             failures.append(ColumnType.nameOf(keyType)).append(" in '").append(((ConstantExpression) args.getQuick(1)).getText())
                     .append("': declares ").append(declared).append(", returns ").append(isMatch).append('\n');
+        }
+    }
+
+    /**
+     * Checks the value a comparison of a SYMBOL with a LONG declares over a symbol constant, the argument at
+     * {@code symbolIndex}, and a column of {@code columnType} on the row that holds NULL in it, as the optimiser reads
+     * its arguments, see {@link #valueAsParameter}, and the value the function it builds returns on that row, against
+     * {@code expected}.
+     */
+    private static void checkSymbolLong(
+            FunctionFactory factory,
+            int symbolIndex,
+            ConstantExpression symbol,
+            int columnType,
+            int expected,
+            StringBuilder failures
+    ) throws SqlException {
+        final ColumnExpression column = new ColumnExpression().of(0, columnType, 0);
+        final ObjList<BoundExpression> args = new ObjList<>();
+        final IntList values = new IntList();
+        final ObjList<Function> functions = new ObjList<>();
+        final IntList positions = new IntList();
+        for (int a = 0; a < 2; a++) {
+            if (a == symbolIndex) {
+                args.add(symbol);
+                values.add(valueAsParameter(symbol, ColumnType.SYMBOL, false));
+                functions.add(FunctionInstantiator.constantFunction(symbol));
+            } else {
+                args.add(column);
+                values.add(valueAsParameter(column, ColumnType.LONG, false));
+                functions.add(FunctionInstantiator.createColumnFunction(0, 0, columnType, true));
+            }
+            positions.add(0);
+        }
+        final int declared = factory.getNullArgumentValue(args, values);
+        final ObjList<Function> nulls = new ObjList<>();
+        nulls.add(Constants.getNullConstant(columnType));
+        Function function = null;
+        final boolean isTrue;
+        try (VirtualRecord row = new VirtualRecord(nulls)) {
+            function = factory.newInstance(0, functions, positions, configuration, sqlExecutionContext);
+            function.init(EMPTY_SYMBOL_TABLES, sqlExecutionContext);
+            isTrue = function.getBool(row);
+        } finally {
+            Misc.free(function);
+            Misc.freeObjList(functions);
+        }
+        if (declared != expected || isTrue != (expected == NullValue.TRUE)) {
+            failures.append(factory.getSignature()).append(' ')
+                    .append(symbol.isNull() ? "NULL" : "'" + symbol.getStr() + "'").append(" over NULL ")
+                    .append(ColumnType.nameOf(columnType)).append(": declares ").append(declared)
+                    .append(", returns ").append(isTrue).append('\n');
         }
     }
 
@@ -859,6 +954,13 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             default -> throw new AssertionError("no NULL check for " + ColumnType.nameOf(function.getType()));
         };
         return isNull ? NullValue.NULL : NullValue.NOT_NULL;
+    }
+
+    private static String[] withSentinelTexts(String... texts) {
+        final String[] all = new String[texts.length + SENTINEL_TEXTS.length];
+        System.arraycopy(texts, 0, all, 0, texts.length);
+        System.arraycopy(SENTINEL_TEXTS, 0, all, texts.length, SENTINEL_TEXTS.length);
+        return all;
     }
 
     /**

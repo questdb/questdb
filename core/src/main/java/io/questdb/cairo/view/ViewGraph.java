@@ -67,6 +67,15 @@ public class ViewGraph implements Mutable {
     }
 
     /**
+     * Returns the number of times the walks of {@link #collectLentColumns} on the calling thread or fiber have looked
+     * up whether the columns they collected lend a column. Tests check with it the cost of the walks.
+     */
+    @TestOnly
+    public static long getLentLookupCountForTesting() {
+        return tlReadWalk.get().lentLookupCount;
+    }
+
+    /**
      * Whether the columns {@link #collectLentColumns} collected lend the column.
      */
     public static boolean isLent(LowerCaseCharSequenceHashSet lentColumns, CharSequence columnName) {
@@ -135,7 +144,14 @@ public class ViewGraph implements Mutable {
             }
             return;
         }
-        walkReads(engine, view, tableName, columnNames, sink, startWalk());
+        final ReadWalk walk = startWalk();
+        if (columnNames != null) {
+            walk.lentLookupCount++;
+            if (sink.contains("*")) {
+                walk.firstUnlent = columnNames.size();
+            }
+        }
+        walkReads(engine, view, tableName, columnNames, sink, walk);
     }
 
     public void getDependentViews(TableToken tableToken, ObjList<TableToken> sink) {
@@ -274,11 +290,25 @@ public class ViewGraph implements Mutable {
         return false;
     }
 
-    private static boolean isEveryLent(LowerCaseCharSequenceHashSet lentColumns, ReadOnlyObjList<CharSequence> columnNames) {
-        for (int i = 0, n = columnNames.size(); i < n; i++) {
-            if (!isLent(lentColumns, columnNames.getQuick(i))) {
+    /**
+     * Whether the sink lends each column of the names. A walk only adds columns to the sink, and ends once it adds
+     * {@code *}, so a name the sink lends stays lent to the end of the walk: the method skips the names before
+     * {@link ReadWalk#firstUnlent}, which it found lent earlier in the walk, and looks up each name once per walk, and
+     * the first one the sink does not lend once per call. A walk into a sink that holds {@code *} already starts with
+     * every name lent, see {@link #collectLentColumns}.
+     */
+    private static boolean isEveryLent(
+            LowerCaseCharSequenceHashSet sink,
+            ReadOnlyObjList<CharSequence> columnNames,
+            ReadWalk walk
+    ) {
+        final int n = columnNames.size();
+        while (walk.firstUnlent < n) {
+            walk.lentLookupCount++;
+            if (!sink.contains(columnNames.getQuick(walk.firstUnlent))) {
                 return false;
             }
+            walk.firstUnlent++;
         }
         return true;
     }
@@ -286,6 +316,7 @@ public class ViewGraph implements Mutable {
     private static ReadWalk startWalk() {
         final ReadWalk walk = tlReadWalk.get();
         walk.visitedViews.clear();
+        walk.firstUnlent = 0;
         return walk;
     }
 
@@ -330,7 +361,7 @@ public class ViewGraph implements Mutable {
             if (sink == null || addReadColumns(columns, true, sink)) {
                 return true;
             }
-            if (columnNames != null && isEveryLent(sink, columnNames)) {
+            if (columnNames != null && isEveryLent(sink, columnNames, walk)) {
                 return true;
             }
         }
@@ -348,5 +379,7 @@ public class ViewGraph implements Mutable {
     private static final class ReadWalk {
         final LowerCaseCharSequenceHashSet visitedViews = new LowerCaseCharSequenceHashSet();
         long dependencyLookupCount;
+        int firstUnlent;
+        long lentLookupCount;
     }
 }

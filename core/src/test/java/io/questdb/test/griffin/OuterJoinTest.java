@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -324,6 +325,166 @@ public class OuterJoinTest extends AbstractCairoTest {
                                           condition: b.k=a.x
                                             Async Filter workers: 1
                                               filter: ip<<167772160'
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: b
+                            """);
+        });
+    }
+
+    @Test
+    public void testSymbolSpellingLongNullOnOuterJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x INT, l LONG, i INT)");
+            execute("CREATE TABLE b (k INT)");
+            execute("""
+                    INSERT INTO a VALUES
+                    (1, 5, 5),
+                    (2, 7, 7),
+                    (3, NULL, NULL),
+                    (5, 5, 5),
+                    (6, 7, 7)
+                    """);
+            execute("INSERT INTO b VALUES (1), (2), (3), (4)");
+            // = compares a SYMBOL with the decimal text of a LONG, so no symbol equals a NULL LONG, the text of
+            // Long.MIN_VALUE included. Key 1 matches a row that fails the predicate: filtering a first would replace
+            // it with a NULL-extended row, which passes it.
+            final String sentinel = """
+                    x\tk
+                    2\t2
+                    3\t3
+                    null\t4
+                    """;
+            final String sentinelFull = """
+                    x\tk
+                    6\tnull
+                    2\t2
+                    3\t3
+                    null\t4
+                    """;
+            final String nullOnly = """
+                    x\tk
+                    3\t3
+                    null\t4
+                    """;
+            final String seven = """
+                    x\tk
+                    2\t2
+                    """;
+            final String sevenFull = """
+                    x\tk
+                    6\tnull
+                    2\t2
+                    """;
+            final String[] shapes = {
+                    "(%2$s != a.%1$s) = (a.%1$s != 5)",
+                    "(%2$s <> a.%1$s) = (a.%1$s <> 5)",
+                    "(a.%1$s != %2$s) = (a.%1$s != 5)",
+                    "(a.%1$s = %2$s) = (a.%1$s = 5)",
+                    "(%2$s = a.%1$s) = (a.%1$s = 5)",
+                    "NOT (a.%1$s = %2$s OR a.%1$s = 5)",
+                    "NOT (%2$s = a.%1$s OR a.%1$s = 5)"
+            };
+            final String[][] texts = {
+                    {"-9223372036854775808", sentinel, sentinelFull},
+                    {"-9223372036854775808L", sentinel, sentinelFull},
+                    {"-9_223_372_036_854_775_808", sentinel, sentinelFull},
+                    {"7", nullOnly, nullOnly}
+            };
+            final String[] columns = {"l", "i"};
+            final String[] joins = {"a RIGHT JOIN b", "b LEFT JOIN a", "a FULL JOIN b"};
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int jit : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jit);
+                    for (String column : columns) {
+                        for (String[] text : texts) {
+                            for (String shape : shapes) {
+                                final String predicate = shape.formatted(column, "'" + text[0] + "'::SYMBOL");
+                                for (int j = 0; j < joins.length; j++) {
+                                    final String query = "SELECT a.x, b.k FROM " + joins[j] + " ON a.x = b.k WHERE "
+                                            + predicate + " ORDER BY b.k, a.x";
+                                    assertQuery(query).noLeakCheck().inferRandomAccess().returns(text[j < 2 ? 1 : 2]);
+                                    assertSqlCursors(
+                                            "SELECT x, k FROM (SELECT a.x, b.k, " + predicate + " m FROM " + joins[j]
+                                                    + " ON a.x = b.k LIMIT 100) WHERE m ORDER BY k, x",
+                                            query
+                                    );
+                                    bindVariableService.clear();
+                                    bindVariableService.setStr(0, text[0]);
+                                    assertQuery("SELECT a.x, b.k FROM " + joins[j] + " ON a.x = b.k WHERE "
+                                            + shape.formatted(column, "$1::SYMBOL") + " ORDER BY b.k, a.x")
+                                            .noLeakCheck()
+                                            .inferRandomAccess()
+                                            .returns(text[j < 2 ? 1 : 2]);
+                                    bindVariableService.clear();
+                                }
+                            }
+                        }
+                        for (int j = 0; j < joins.length; j++) {
+                            assertQuery("SELECT a.x, b.k FROM " + joins[j] + " ON a.x = b.k WHERE a." + column
+                                    + " = '7'::SYMBOL ORDER BY b.k, a.x")
+                                    .noLeakCheck()
+                                    .inferRandomAccess()
+                                    .returns(j < 2 ? seven : sevenFull);
+                        }
+                    }
+                    // a STRING converts to the number it spells, and the text of the NULL of the column's type
+                    // reads as NULL
+                    final String[][] nullTexts = {{"l", "'-9223372036854775808'"}, {"i", "'-2147483648'"}};
+                    for (String[] nullText : nullTexts) {
+                        for (String shape : shapes) {
+                            final String predicate = shape.formatted(nullText[0], nullText[1]);
+                            for (int j = 0; j < joins.length; j++) {
+                                final String query = "SELECT a.x, b.k FROM " + joins[j] + " ON a.x = b.k WHERE "
+                                        + predicate + " ORDER BY b.k, a.x";
+                                assertQuery(query).noLeakCheck().inferRandomAccess().returns(j < 2 ? seven : sevenFull);
+                                assertSqlCursors(
+                                        "SELECT x, k FROM (SELECT a.x, b.k, " + predicate + " m FROM " + joins[j]
+                                                + " ON a.x = b.k LIMIT 100) WHERE m ORDER BY k, x",
+                                        query
+                                );
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+            assertQuery("""
+                    SELECT a.x, b.k FROM a RIGHT JOIN b ON a.x = b.k
+                    WHERE ('-9223372036854775808'::SYMBOL != a.l) = (a.l != 5) ORDER BY b.k, a.x""")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort
+                              keys: [k, x]
+                                SelectedRecord
+                                    Filter filter: '-9223372036854775808'!=a.l=a.l!=5
+                                        Hash Right Outer Join Light
+                                          condition: b.k=a.x
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: b
+                            """);
+            assertQuery("SELECT a.x, b.k FROM a RIGHT JOIN b ON a.x = b.k WHERE a.l = '7'::SYMBOL ORDER BY b.k, a.x")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort
+                              keys: [k, x]
+                                SelectedRecord
+                                    Filter filter: '7'=a.l
+                                        Hash Right Outer Join Light
+                                          condition: b.k=a.x
+                                            Async Filter workers: 1
+                                              filter: '7'=l
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: a

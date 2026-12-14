@@ -2567,6 +2567,71 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowFunctionInWindowFrameBound() throws SqlException {
+        x(
+                "x sum over (order by ts rows between "
+                        + "y row_number over (partition by z order by ts) + preceding and current row)",
+                "sum(x) over (order by ts rows between "
+                        + "y + row_number() over (partition by z order by ts) preceding and current row)"
+        );
+    }
+
+    @Test
+    public void testWindowFunctionInWindowOrderBy() throws SqlException {
+        x(
+                "x sum over (order by y z row_number over (partition by a order by b) * + desc)",
+                "sum(x) over (order by y + z * row_number() over (partition by a order by b) desc)"
+        );
+    }
+
+    @Test
+    public void testWindowFunctionInWindowPartitionBy() throws SqlException {
+        x(
+                "x sum over (partition by a, b row_number over (partition by c order by d) +, e order by f)",
+                "sum(x) over (partition by a, b + row_number() over (partition by c order by d), e order by f)"
+        );
+    }
+
+    @Test
+    public void testWindowFunctionInWindowPartitionByManyLevels() throws SqlException {
+        final int levels = 16;
+        x(
+                "x sum over (partition by ".repeat(levels) + 'a' + ")".repeat(levels),
+                "sum(x) over (partition by ".repeat(levels) + 'a' + ")".repeat(levels)
+        );
+    }
+
+    @Test
+    public void testWindowFunctionInWindowPartitionByThreeLevels() throws SqlException {
+        x(
+                "x sum over (partition by a "
+                        + "y sum over (partition by b row_number over (partition by c order by d) +) +)",
+                "sum(x) over (partition by a "
+                        + "+ sum(y) over (partition by b + row_number() over (partition by c order by d)))"
+        );
+    }
+
+    @Test
+    public void testWindowFunctionInWindowSpecErrorsLeaveParserReusable() throws SqlException {
+        final String[][] failures = {
+                {"sum(x) over (partition by a + row_number() over (order by ), b)", "58", "Expression expected"},
+                {
+                        "sum(x) over (partition by a + row_number() over (partition by b",
+                        "62",
+                        "'order', ',' or ')' expected"
+                },
+                {"sum(x) over (partition by a + (row_number() over (partition by b order by c)", "30", "unbalanced ("}
+        };
+        for (String[] failure : failures) {
+            assertFail(failure[0], Integer.parseInt(failure[1]), failure[2]);
+            x(
+                    "x sum over (partition by a row_number over (partition by b order by c) +, d)",
+                    "sum(x) over (partition by a + row_number() over (partition by b order by c), d)"
+            );
+        }
+    }
+
+    @Test
     public void testWindowFunctionInsideCase() throws SqlException {
         // Note: leading space is due to how CASE expressions are serialized in RPN
         x(" x 0 > 1 row_number over (partition by x) case", "case when x > 0 then 1 else row_number() over (partition by x) end");

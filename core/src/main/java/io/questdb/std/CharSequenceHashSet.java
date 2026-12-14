@@ -220,6 +220,11 @@ public class CharSequenceHashSet extends AbstractCharSequenceHashSet implements 
     }
 
     @Override
+    public int takePeakSize() {
+        return list.takePeakSize();
+    }
+
+    @Override
     public void toSink(@NotNull CharSink<?> sink) {
         sink.put(list);
     }

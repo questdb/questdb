@@ -247,16 +247,12 @@ public final class BindScopeStack implements Mutable {
     }
 
     /**
-     * The scope of one depth with the room it needed in the recent uses of the depth, see {@link BindScope#capacity()}.
-     * Trimming it replaces the scope with an empty one.
+     * The scope of one depth with the room it needed in the recent uses of the depth, see {@link BindScope#capacity()}
+     * and {@link BindScope#takePeakSize()}. Trimming it replaces the scope with an empty one.
      */
     private static final class DepthScope implements Trimmable {
-        private final RetainedRoom room;
+        private final RetainedRoom room = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
         private BindScope scope = new BindScope();
-
-        private DepthScope() {
-            room = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY, scope.capacity());
-        }
 
         @Override
         public int capacity() {
@@ -271,6 +267,11 @@ public final class BindScopeStack implements Mutable {
         @Override
         public void restoreInitialCapacity() {
             scope = new BindScope();
+        }
+
+        @Override
+        public int takePeakSize() {
+            return scope.takePeakSize();
         }
     }
 }

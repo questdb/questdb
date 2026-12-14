@@ -37,6 +37,7 @@ public class ObjList<T> implements Sinkable, ReadOnlyObjList<T>, Trimmable {
     private static final Object[] EMPTY_ARRAY = new Object[0];
     private final int initialCapacity;
     private T[] buffer;
+    private int peakSize;
     private int pos = 0;
     // every slot at or past max(pos, staleLimit) is null, so clear() wipes no more than the slots in use
     private int staleLimit;
@@ -120,6 +121,9 @@ public class ObjList<T> implements Sinkable, ReadOnlyObjList<T>, Trimmable {
         final int limit = Math.max(pos, staleLimit);
         if (limit > 0) {
             Arrays.fill(buffer, 0, limit, null);
+        }
+        if (pos > peakSize) {
+            peakSize = pos;
         }
         pos = 0;
         staleLimit = 0;
@@ -289,6 +293,9 @@ public class ObjList<T> implements Sinkable, ReadOnlyObjList<T>, Trimmable {
         int last = pos - 1;
         T item = buffer[last];
         buffer[last] = null;
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = last;
         return item;
     }
@@ -301,6 +308,9 @@ public class ObjList<T> implements Sinkable, ReadOnlyObjList<T>, Trimmable {
         if (move > 0) {
             System.arraycopy(buffer, index + 1, buffer, index, move);
         }
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         buffer[--pos] = null;
     }
 
@@ -309,6 +319,9 @@ public class ObjList<T> implements Sinkable, ReadOnlyObjList<T>, Trimmable {
         int move = pos - from - (to - from) - 1;
         if (move > 0) {
             System.arraycopy(buffer, to + 1, buffer, from, move);
+        }
+        if (pos > peakSize) {
+            peakSize = pos;
         }
         pos = Math.max(0, pos - (to - from + 1));
         Arrays.fill(buffer, pos, buffer.length, null);
@@ -330,6 +343,9 @@ public class ObjList<T> implements Sinkable, ReadOnlyObjList<T>, Trimmable {
     @SuppressWarnings("unchecked")
     public void restoreInitialCapacity() {
         buffer = (T[]) (initialCapacity == 0 ? EMPTY_ARRAY : new Object[initialCapacity]);
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = 0;
         staleLimit = 0;
     }
@@ -347,6 +363,9 @@ public class ObjList<T> implements Sinkable, ReadOnlyObjList<T>, Trimmable {
 
     public void setAll(int count, T value) {
         checkCapacity(count);
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = count;
         Arrays.fill(buffer, value);
         staleLimit = buffer.length;
@@ -355,6 +374,9 @@ public class ObjList<T> implements Sinkable, ReadOnlyObjList<T>, Trimmable {
     public void setPos(int newPos) {
         checkCapacity(newPos);
         staleLimit = Math.max(staleLimit, pos);
+        if (pos > peakSize) {
+            peakSize = pos;
+        }
         pos = newPos;
     }
 
@@ -377,6 +399,13 @@ public class ObjList<T> implements Sinkable, ReadOnlyObjList<T>, Trimmable {
 
     public void sort(int from, int to, Comparator<T> cmp) {
         Arrays.sort(buffer, from, to, cmp);
+    }
+
+    @Override
+    public int takePeakSize() {
+        final int peak = Math.max(peakSize, pos);
+        peakSize = 0;
+        return peak;
     }
 
     @Override

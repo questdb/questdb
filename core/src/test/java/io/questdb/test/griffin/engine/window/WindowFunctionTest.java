@@ -23297,6 +23297,41 @@ public class WindowFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowSpecErrorNestedWindowFunction() throws Exception {
+        assertMemoryLeak(() -> {
+            createNestedWindowSpecTable();
+            assertQuery("SELECT sum(x) OVER (PARTITION BY sym || (sym || row_number() OVER (ORDER BY ts))) FROM t")
+                    .fails(37, "window function is not allowed in PARTITION BY clause");
+            assertQuery("SELECT sum(x) OVER w FROM t "
+                    + "WINDOW w AS (PARTITION BY sym || (sym || row_number() OVER (ORDER BY ts)))")
+                    .fails(58, "window function is not allowed in PARTITION BY clause");
+            assertQuery("SELECT sum(x) OVER "
+                    + "(ORDER BY CASE WHEN x = 1 THEN y * row_number() OVER (PARTITION BY sym) END) FROM t")
+                    .fails(29, "window function is not allowed in ORDER BY clause of window specification");
+            assertQuery("SELECT sum(x) OVER (ORDER BY ts ROWS BETWEEN "
+                    + "'1' || ('2' || row_number() OVER (ORDER BY ts)) PRECEDING AND CURRENT ROW) FROM t")
+                    .fails(60, "window function called in non-window context, make sure to add OVER clause");
+        });
+    }
+
+    @Test
+    public void testWindowSpecErrorNestedWindowedSubQuery() throws Exception {
+        assertMemoryLeak(() -> {
+            createNestedWindowSpecTable();
+            assertQuery("SELECT sum(x) OVER "
+                    + "(PARTITION BY CASE WHEN x = 1 THEN (SELECT sum(y) OVER (ORDER BY ts) FROM t) END) FROM t")
+                    .fails(55, "query is not allowed here");
+            assertQuery("SELECT sum(x) OVER (ORDER BY ts ROWS BETWEEN "
+                    + "1 + (2 * (SELECT sum(y) OVER (PARTITION BY sym ORDER BY ts) FROM t)) "
+                    + "PRECEDING AND CURRENT ROW) FROM t")
+                    .fails(55, "query is not allowed here");
+            assertQuery("SELECT sum(x) OVER w FROM t WINDOW w AS "
+                    + "(ORDER BY y || ('a' || (SELECT sum(y) OVER w2 FROM t WINDOW w2 AS (PARTITION BY sym))))")
+                    .fails(64, "query is not allowed here");
+        });
+    }
+
+    @Test
     public void testWindowSpecErrorOrderByEndOfInput() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table t (x int, ts timestamp) timestamp(ts)");
@@ -23347,6 +23382,42 @@ public class WindowFunctionTest extends AbstractCairoTest {
             execute("create table t (x int, ts timestamp) timestamp(ts)");
             assertQuery("SELECT sum(x) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW xyz) FROM t")
                     .fails(81, "')' expected to close window specification");
+        });
+    }
+
+    @Test
+    public void testWindowSpecNestedWindowBesideWindowedSubQueries() throws Exception {
+        assertMemoryLeak(() -> {
+            createNestedWindowSpecTable();
+            assertRowsOnly(
+                    "SELECT x FROM t WINDOW unused AS (PARTITION BY sym || (sym || row_number() OVER (ORDER BY ts)))",
+                    """
+                            x
+                            1
+                            2
+                            3
+                            4
+                            5
+                            """
+            );
+            assertRowsOnly(
+                    """
+                            SELECT ts, sym, x, rn, sum(x) OVER (PARTITION BY sym || 'k' ORDER BY ts) s
+                            FROM (SELECT ts, sym, x, row_number() OVER (PARTITION BY sym ORDER BY ts) rn FROM t)
+                            WHERE x < (SELECT max(r) FROM (SELECT rank() OVER (ORDER BY y) r FROM t))
+                                AND sym IN (
+                                    SELECT sym
+                                    FROM (SELECT sym, row_number() OVER (ORDER BY y DESC) n FROM t)
+                                    WHERE n = 1
+                                )
+                            ORDER BY ts
+                            """,
+                    """
+                            ts\tsym\tx\trn\ts
+                            2024-01-01T00:00:00.000000Z\ta\t1\t1\t1.0
+                            2024-01-01T00:00:02.000000Z\ta\t3\t2\t4.0
+                            """
+            );
         });
     }
 
@@ -23464,6 +23535,18 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     (1, 3, '2024-01-01T00:00:00.000000Z'),
                     (2, 1, '2024-01-01T00:01:00.000000Z'),
                     (3, 2, '2024-01-01T00:02:00.000000Z')
+                """);
+    }
+
+    private void createNestedWindowSpecTable() throws Exception {
+        execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, x INT, y INT) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO t VALUES
+                    ('2024-01-01T00:00:00.000000Z', 'a', 1, 10),
+                    ('2024-01-01T00:00:01.000000Z', 'b', 2, 20),
+                    ('2024-01-01T00:00:02.000000Z', 'a', 3, 30),
+                    ('2024-01-01T00:00:03.000000Z', 'b', 4, 40),
+                    ('2024-01-01T00:00:04.000000Z', 'a', 5, 50)
                 """);
     }
 

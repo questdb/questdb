@@ -50,7 +50,8 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * Equality operator between symbol and long value. Long value is cast to string representation before being
- * compared to the symbol.
+ * compared to the symbol, and a NULL long equals only a NULL symbol. The factory therefore reads each operand as its
+ * own type, see {@link #getComparedType()}: a symbol that spells {@link Numbers#LONG_NULL} is not NULL.
  */
 public class EqSymLongFunctionFactory implements EqualityFunctionFactory {
     @Override
@@ -65,11 +66,6 @@ public class EqSymLongFunctionFactory implements EqualityFunctionFactory {
             return bindContext.nextConstant().ofBoolean(longExpr.isNull(), position);
         }
         return null;
-    }
-
-    @Override
-    public short getComparedType() {
-        return ColumnType.LONG;
     }
 
     @Override

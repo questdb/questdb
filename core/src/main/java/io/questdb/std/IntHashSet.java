@@ -94,11 +94,8 @@ public class IntHashSet extends AbstractIntHashSet implements Sinkable, Trimmabl
 
     @Override
     public final void clear() {
-        if (free != capacity) {
-            Arrays.fill(keys, noEntryKeyValue);
-            free = capacity;
-            list.clear();
-        }
+        super.clear();
+        list.clear();
     }
 
     public boolean contains(int key) {

@@ -3327,6 +3327,146 @@ public class OrderByAdviceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTimestampLedTopKReadsIndexKeysPerFrameFromBreakEven() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000_000);
+        assertMemoryLeak(() -> {
+            createIndexedKeyTable();
+            assertTopKIndexOrderBreakEven("t", "sym IN ('a', 'b')", 399_999);
+            assertTopKIndexOrderBreakEven("t", "sym IN ('a', 'b', 'c')", 249_999);
+            assertTopKIndexOrderBreakEven("t", "sym IN ('a', 'b', 'c', 'd')", 249_999);
+            assertTopKIndexOrderBreakEven("t", "sym IN ('a', 'b', 'c', 'd', 'e')", 181_818);
+            assertTopKIndexOrderBreakEven("t", "sym IN (" + quotedKeys(8) + ")", 181_818);
+            assertTopKIndexOrderBreakEven("t", "sym IN (" + quotedKeys(9) + ")", 142_857);
+            assertTopKIndexOrderBreakEven("t", "sym IN (" + quotedKeys(512) + ")", 68_965);
+            assertTopKIndexOrderBreakEven("t", "sym IN (" + quotedKeys(513) + ")", 62_499);
+            assertTopKIndexOrderBreakEven("t", "sym != 'c'", 249_999);
+            assertTopKIndexOrderBreakEven("t", "sym NOT IN ('b', 'c')", 249_999);
+            assertTopKIndexOrderBreakEven("t", "sym LIKE 'a%'", 249_999);
+            execute("CREATE TABLE e (sym SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            assertTopKIndexOrderBreakEven("e", "sym != 'c'", 399_999);
+            assertTopKIndexOrderBreakEven("e", "sym LIKE 'a%'", 399_999);
+            execute("INSERT INTO e VALUES ('a', 1, '2024-01-01T00:00:01.000000Z')");
+            assertTopKIndexOrderBreakEven("e", "sym != 'c'", 399_999);
+            final String twoKeys = "SELECT ts, v FROM t WHERE sym IN ('a', 'b') ORDER BY ts, v LIMIT ";
+            assertIndexOrder(IndexOrder.TABLE_PER_FRAME, twoKeys + "1, 3");
+            assertIndexOrder(IndexOrder.TABLE_PER_FRAME, twoKeys + "-1");
+            bindVariableService.setLong(0, 1);
+            assertIndexOrder(IndexOrder.TABLE_PER_FRAME, twoKeys + "$1");
+        });
+    }
+
+    @Test
+    public void testTimestampLedTopKReadsSameRowsAcrossBreakEven() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 40);
+        assertMemoryLeak(() -> {
+            sqlExecutionContext.changePageFrameSizes(10, 40);
+            try {
+                execute("""
+                        CREATE TABLE t AS (
+                            SELECT (CASE
+                                        WHEN x > 100 AND x <= 200 THEN CASE WHEN x % 2 = 0 THEN 'd' END
+                                        WHEN x % 4 = 1 THEN 'a'
+                                        WHEN x % 4 = 2 THEN 'b'
+                                        WHEN x % 4 = 3 THEN 'c'
+                                    END)::SYMBOL sym,
+                                x v,
+                                (1_704_067_200_000_000 + (x - 1) / 100 * 86_400_000_000
+                                    + (x - 1) % 100 / 2 * 60_000_000)::TIMESTAMP ts
+                            FROM long_sequence(300)
+                        ), INDEX(sym) TIMESTAMP(ts) PARTITION BY DAY""");
+                assertQuery("SELECT sym, v, ts FROM t WHERE sym IN ('a', 'b', 'c') AND v > 1 ORDER BY ts, v LIMIT 9")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .withPlan("""
+                                Encode sort light lo: 9 partiallySorted: true
+                                  keys: [ts, v]
+                                    FilterOnValues
+                                        Table-order scan
+                                            Index forward scan on: sym deferred: true
+                                              symbolFilter: sym='c'
+                                              filter: 1<v
+                                            Index forward scan on: sym deferred: true
+                                              symbolFilter: sym='b'
+                                              filter: 1<v
+                                            Index forward scan on: sym deferred: true
+                                              symbolFilter: sym='a'
+                                              filter: 1<v
+                                        Frame forward scan on: t
+                                """)
+                        .returns("""
+                                sym\tv\tts
+                                b\t2\t2024-01-01T00:00:00.000000Z
+                                c\t3\t2024-01-01T00:01:00.000000Z
+                                a\t5\t2024-01-01T00:02:00.000000Z
+                                b\t6\t2024-01-01T00:02:00.000000Z
+                                c\t7\t2024-01-01T00:03:00.000000Z
+                                a\t9\t2024-01-01T00:04:00.000000Z
+                                b\t10\t2024-01-01T00:04:00.000000Z
+                                c\t11\t2024-01-01T00:05:00.000000Z
+                                a\t13\t2024-01-01T00:06:00.000000Z
+                                """);
+                assertQuery("SELECT sym, v, ts FROM t WHERE sym IN ('a', 'b', 'c') AND v > 1 ORDER BY ts, v LIMIT 10")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .withPlan("""
+                                Encode sort light lo: 10 partiallySorted: true
+                                  keys: [ts, v]
+                                    FilterOnValues
+                                        Table-order scan
+                                          filter: 1<v
+                                            Index forward scan on: sym deferred: true
+                                              filter: sym='c'
+                                            Index forward scan on: sym deferred: true
+                                              filter: sym='b'
+                                            Index forward scan on: sym deferred: true
+                                              filter: sym='a'
+                                        Frame forward scan on: t
+                                """)
+                        .returns("""
+                                sym\tv\tts
+                                b\t2\t2024-01-01T00:00:00.000000Z
+                                c\t3\t2024-01-01T00:01:00.000000Z
+                                a\t5\t2024-01-01T00:02:00.000000Z
+                                b\t6\t2024-01-01T00:02:00.000000Z
+                                c\t7\t2024-01-01T00:03:00.000000Z
+                                a\t9\t2024-01-01T00:04:00.000000Z
+                                b\t10\t2024-01-01T00:04:00.000000Z
+                                c\t11\t2024-01-01T00:05:00.000000Z
+                                a\t13\t2024-01-01T00:06:00.000000Z
+                                b\t14\t2024-01-01T00:06:00.000000Z
+                                """);
+                final String[] predicates = {
+                        "sym IN ('a', 'b', 'c')",
+                        "sym IN ('a', NULL)",
+                        "sym IN ('c', 'd')",
+                        "sym != 'd'",
+                        "sym NOT IN ('a', NULL)",
+                        "sym LIKE 'a%'"
+                };
+                final long[] maxRowMergeLimits = {9, 15, 15, 9, 9, 9};
+                final String[] limits = {"9", "10", "15", "16", "39", "40", "41", "300", "-9", "-10", "9, 40"};
+                final long[] bindLimits = {9, 10, -9};
+                for (int i = 0; i < predicates.length; i++) {
+                    final String predicate = predicates[i];
+                    assertTopKIndexOrderBreakEven("t", predicate + " AND v > 1", maxRowMergeLimits[i]);
+                    final String query = " sym, v, ts FROM t WHERE " + predicate + " AND v > 1 ORDER BY ts, v LIMIT ";
+                    for (String limit : limits) {
+                        assertSqlCursors("SELECT /*+ no_index(t) */" + query + limit, "SELECT" + query + limit);
+                    }
+                    for (long limit : bindLimits) {
+                        bindVariableService.setLong(0, limit);
+                        assertSqlCursors("SELECT /*+ no_index(t) */" + query + "$1", "SELECT" + query + "$1");
+                    }
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
     public void testTimestampLedTopKReadsIndexKeysRowByRow() throws Exception {
         assertMemoryLeak(() -> {
             createIndexedKeyTable();
@@ -3629,6 +3769,21 @@ public class OrderByAdviceTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * Asserts that a LIMIT of up to {@code maxRowMergeLimit} rows over the keys of the predicate, under ORDER BY the
+     * designated timestamp and another column, merges the keys row by row, and that one more row merges them a page
+     * frame at a time.
+     */
+    private static void assertTopKIndexOrderBreakEven(
+            String table,
+            String predicate,
+            long maxRowMergeLimit
+    ) throws Exception {
+        final String sql = "SELECT ts, v FROM " + table + " WHERE " + predicate + " ORDER BY ts, v LIMIT ";
+        assertIndexOrder(IndexOrder.TABLE, sql + maxRowMergeLimit);
+        assertIndexOrder(IndexOrder.TABLE_PER_FRAME, sql + (maxRowMergeLimit + 1));
+    }
+
     private static void createIndexedKeyTable() throws Exception {
         execute("CREATE TABLE t (sym SYMBOL INDEX, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
         execute("""
@@ -3646,6 +3801,17 @@ public class OrderByAdviceTest extends AbstractCairoTest {
 
     private static void createKeyTable(String name, String partitionBy) throws Exception {
         execute("CREATE TABLE " + name + " AS (SELECT x id, ('S' || (x % 3))::SYMBOL s, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(24)), INDEX(s) TIMESTAMP(ts) PARTITION BY " + partitionBy);
+    }
+
+    private static String quotedKeys(int count) {
+        final StringSink keys = new StringSink();
+        for (int i = 0; i < count; i++) {
+            if (i > 0) {
+                keys.put(", ");
+            }
+            keys.put("'k").put(i).put('\'');
+        }
+        return keys.toString();
     }
 
     /**

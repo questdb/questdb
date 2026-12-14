@@ -162,7 +162,7 @@ final class NullRowEvaluator implements Mutable {
         private final RetainedRoom room = new RetainedRoom(values.capacity());
 
         private void trim() {
-            room.clearAndTrim(values, values.size());
+            room.clearAndTrim(values);
         }
     }
 }

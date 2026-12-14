@@ -172,6 +172,40 @@ public class ObjListTest {
     }
 
     @Test
+    public void testTakePeakSize() {
+        final ObjList<String> list = new ObjList<>();
+        Assert.assertEquals(0, list.takePeakSize());
+        addValues(list, 10);
+        Assert.assertEquals(10, list.takePeakSize());
+        list.clear();
+        Assert.assertEquals(10, list.takePeakSize());
+        Assert.assertEquals(0, list.takePeakSize());
+
+        addValues(list, 9);
+        Assert.assertEquals("8", list.popLast());
+        Assert.assertEquals(9, list.takePeakSize());
+        list.remove(0);
+        Assert.assertEquals(8, list.takePeakSize());
+        Assert.assertEquals(2, list.remove("3"));
+        Assert.assertEquals(7, list.takePeakSize());
+        list.remove(0, 1);
+        Assert.assertEquals(6, list.takePeakSize());
+        list.setPos(1);
+        Assert.assertEquals(4, list.takePeakSize());
+        Assert.assertEquals(1, list.takePeakSize());
+
+        addValues(list, 5);
+        list.setAll(2, null);
+        Assert.assertEquals(6, list.takePeakSize());
+        Assert.assertEquals(2, list.takePeakSize());
+
+        addValues(list, 3);
+        list.restoreInitialCapacity();
+        Assert.assertEquals(5, list.takePeakSize());
+        Assert.assertEquals(0, list.takePeakSize());
+    }
+
+    @Test
     public void testZeroCapacityBulkGrowth() {
         final ObjList<String> inserted = new ObjList<>(0);
         inserted.insert(0, 2, "a");
@@ -206,6 +240,12 @@ public class ObjListTest {
         first.add("reused");
         Assert.assertEquals(list("reused"), first);
         Assert.assertEquals(list("other"), second);
+    }
+
+    private static void addValues(ObjList<String> list, int count) {
+        for (int i = 0; i < count; i++) {
+            list.add(Integer.toString(i));
+        }
     }
 
     private static void assertRestoresInitialCapacity(ObjList<Object> list, int initialCapacity) {

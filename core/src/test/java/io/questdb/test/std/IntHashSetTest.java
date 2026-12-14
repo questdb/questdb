@@ -181,4 +181,27 @@ public class IntHashSetTest {
         set.clear();
         Assert.assertEquals(128, set.getSlotCount());
     }
+
+    @Test
+    public void testTakePeakSize() {
+        final IntHashSet set = new IntHashSet();
+        Assert.assertEquals(0, set.takePeakSize());
+        for (int i = 0; i < 10; i++) {
+            set.add(i);
+        }
+        Assert.assertEquals(10, set.takePeakSize());
+        set.clear();
+        Assert.assertEquals(10, set.takePeakSize());
+        Assert.assertEquals(0, set.takePeakSize());
+
+        for (int i = 0; i < 9; i++) {
+            set.add(i);
+        }
+        set.remove(3);
+        Assert.assertEquals(9, set.takePeakSize());
+        Assert.assertEquals(8, set.takePeakSize());
+        set.restoreInitialCapacity();
+        Assert.assertEquals(8, set.takePeakSize());
+        Assert.assertEquals(0, set.takePeakSize());
+    }
 }

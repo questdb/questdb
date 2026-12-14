@@ -35,6 +35,7 @@ import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.ArgSwappingFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatingFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
@@ -45,6 +46,7 @@ import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
@@ -430,7 +432,7 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
             return OUTCOME_NONE;
         }
         int overloadDistance = ColumnType.overloadDistance(argTypeTag, sigArgTypeTag);
-        if (argTypeTag == ColumnType.STRING && sigArgTypeTag == ColumnType.CHAR) {
+        if ((argTypeTag == ColumnType.STRING || argTypeTag == ColumnType.VARCHAR) && sigArgTypeTag == ColumnType.CHAR) {
             if (isArgConstant) {
                 if ((argTraitBits & TRAIT_MULTI_CHAR) != 0) {
                     overloadDistance = ColumnType.OVERLOAD_NONE;
@@ -599,6 +601,21 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
             }
         }
         return false;
+    }
+
+    private static boolean isMultiCharText(Function arg, int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.STRING -> arg.getStrLen(null) > 1;
+            case ColumnType.VARCHAR -> {
+                try {
+                    SqlUtil.parseVarcharAsChar(arg.getVarcharA(null));
+                    yield false;
+                } catch (NumericException e) {
+                    yield true;
+                }
+            }
+            default -> false;
+        };
     }
 
     private static boolean isNullCharOrderedAgainstNullOrChar(Function arg, Function other) {
@@ -815,7 +832,7 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
                 | (function == CharTypeConstant.INSTANCE ? TRAIT_CHAR_TYPE : 0)
                 | (isNullCharOrdered ? TRAIT_NULL_CHAR_ORDERED : 0)
                 | (function instanceof ArrayConstant && ColumnType.decodeArrayElementType(arg.type) == ColumnType.UNDEFINED ? TRAIT_UNTYPED_EMPTY_ARRAY : 0)
-                | (isConstant && ColumnType.tagOf(arg.type) == ColumnType.STRING && function.getStrLen(null) > 1 ? TRAIT_MULTI_CHAR : 0);
+                | (isConstant && isMultiCharText(function, arg.type) ? TRAIT_MULTI_CHAR : 0);
     }
 
     private static FunctionFactory unwrap(FunctionFactory factory) {
@@ -1251,7 +1268,7 @@ public class OverloadNullTieBreakTest extends AbstractCairoTest {
                     | (arg == CharTypeConstant.INSTANCE ? TRAIT_CHAR_TYPE : 0)
                     | (isOrdering && isConstant && isNullCharOrderedAgainstNullOrChar(arg, args.getQuick(1 - i)) ? TRAIT_NULL_CHAR_ORDERED : 0)
                     | (arg instanceof ArrayConstant && ColumnType.decodeArrayElementType(type) == ColumnType.UNDEFINED ? TRAIT_UNTYPED_EMPTY_ARRAY : 0)
-                    | (isConstant && ColumnType.tagOf(type) == ColumnType.STRING && arg.getStrLen(null) > 1 ? TRAIT_MULTI_CHAR : 0));
+                    | (isConstant && isMultiCharText(arg, type) ? TRAIT_MULTI_CHAR : 0));
         }
     }
 

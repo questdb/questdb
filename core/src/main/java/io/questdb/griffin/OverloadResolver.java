@@ -41,7 +41,8 @@ final class OverloadResolver {
      */
     static final int ARG_CONSTANT = 1;
     /**
-     * The argument is a constant STRING longer than one character.
+     * The argument is a constant STRING or VARCHAR whose text an implicit cast to CHAR rejects: more than one
+     * character.
      */
     static final int ARG_MULTI_CHAR = 4;
     /**
@@ -250,7 +251,7 @@ final class OverloadResolver {
                     if (argIdx != 1 || !isCast) {
                         int overloadDistance = ColumnType.overloadDistance(argTypeTag, sigArgTypeTag); // NULL to any is 0
 
-                        if (argTypeTag == ColumnType.STRING && sigArgTypeTag == ColumnType.CHAR) {
+                        if ((argTypeTag == ColumnType.STRING || argTypeTag == ColumnType.VARCHAR) && sigArgTypeTag == ColumnType.CHAR) {
                             if (isArgConstant) {
                                 // string longer than 1 char can't be cast to char implicitly
                                 if ((argTraitBits & ARG_MULTI_CHAR) != 0) {

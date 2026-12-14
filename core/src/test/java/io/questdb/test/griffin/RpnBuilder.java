@@ -76,7 +76,6 @@ public class RpnBuilder implements ExpressionParserListener {
                 serializeExpressionToRpn(node.rhs);
                 sink.put(' ');
             }
-            sink.put(node.token);
         } else {
             // Use args for 3+ parameters
             ObjList<ExpressionNode> args = node.args;
@@ -85,7 +84,10 @@ public class RpnBuilder implements ExpressionParserListener {
                 serializeExpressionToRpn(args.getQuick(i));
             }
             if (args.size() > 0) sink.put(' ');
-            sink.put(node.token);
+        }
+        sink.put(node.token);
+        if (node.windowExpression != null) {
+            serializeWindowContext(node.windowExpression);
         }
     }
 

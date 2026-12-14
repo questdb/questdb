@@ -202,6 +202,29 @@ public class ObjObjHashMapTest {
     }
 
     // Puts count values into the map, and returns weak references to them, so that only the map keeps them.
+    @Test
+    public void testTakePeakSize() {
+        final ObjObjHashMap<Integer, String> map = new ObjObjHashMap<>();
+        Assert.assertEquals(0, map.takePeakSize());
+        for (int i = 0; i < 10; i++) {
+            map.put(i, Integer.toString(i));
+        }
+        Assert.assertEquals(10, map.takePeakSize());
+        map.clear();
+        Assert.assertEquals(10, map.takePeakSize());
+        Assert.assertEquals(0, map.takePeakSize());
+
+        for (int i = 0; i < 9; i++) {
+            map.put(i, Integer.toString(i));
+        }
+        map.remove(3);
+        Assert.assertEquals(9, map.takePeakSize());
+        Assert.assertEquals(8, map.takePeakSize());
+        map.restoreInitialCapacity();
+        Assert.assertEquals(8, map.takePeakSize());
+        Assert.assertEquals(0, map.takePeakSize());
+    }
+
     private static ObjList<WeakReference<Object>> putValues(ObjObjHashMap<Integer, Object> map, int count) {
         final ObjList<WeakReference<Object>> values = new ObjList<>();
         for (int i = 0; i < count; i++) {

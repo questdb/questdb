@@ -25,44 +25,28 @@
 package io.questdb.std;
 
 /**
- * Trims a reusable collection, each time it clears, to the room its recent uses needed, by the
- * {@link RetainedCapacity} policy: a use that grew the collection needed the room it grew it to; one that did not
- * needed no more than the room the collection had when the use began, and at least the values it holds at the end,
- * none when the use emptied it.
+ * Trims a reusable collection, each time a use of it ends, to the room its recent uses needed, by the
+ * {@link RetainedCapacity} policy: a use needed the most values the collection held at once during it, see
+ * {@link Trimmable#takePeakSize()}, and a collection that grows by doubling has room for up to twice as many.
  */
 public final class RetainedRoom {
     private final RetainedCapacity retainedCapacity;
-    private int startCapacity;
 
     /**
-     * Tracks a collection that has room for {@code capacity} values and keeps at least that much.
+     * Tracks a collection that keeps room for at least {@code floor} values, usually the room it was created with.
      */
-    public RetainedRoom(int capacity) {
-        this(capacity, capacity);
-    }
-
-    /**
-     * Tracks a collection that has room for {@code capacity} values and keeps at least {@code floor}.
-     */
-    public RetainedRoom(int floor, int capacity) {
+    public RetainedRoom(int floor) {
         this.retainedCapacity = new RetainedCapacity(floor);
-        this.startCapacity = capacity;
     }
 
     /**
-     * Ends a use that emptied {@code collection}, trims the collection to the room it keeps, and starts its next use.
+     * Ends a use of {@code collection}: empties it, and gives it back its initial capacity when it has more room than
+     * its recent uses needed.
      */
     public void clearAndTrim(Trimmable collection) {
-        clearAndTrim(collection, 0);
-    }
-
-    /**
-     * Ends a use of {@code collection}, which holds {@code size} values at the end, empties the collection and trims it
-     * to the room it keeps, and starts its next use.
-     */
-    public void clearAndTrim(Trimmable collection, int size) {
-        final int capacity = collection.capacity();
-        collection.clearAndTrim(retainedCapacity.endUse(capacity > startCapacity ? capacity : size));
-        startCapacity = collection.capacity();
+        collection.clear();
+        if (collection.capacity() > retainedCapacity.endUseMaxCapacity(collection.takePeakSize())) {
+            collection.restoreInitialCapacity();
+        }
     }
 }

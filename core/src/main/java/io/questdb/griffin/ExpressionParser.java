@@ -93,6 +93,9 @@ public class ExpressionParser {
     // rejects ANCHOR instead of parsing and silently dropping it; SqlParser turns
     // it on for a CREATE LIVE VIEW body and for a live-view re-compile.
     private boolean anchorAllowed = false;
+    // set while a parseWindowExpr() call builds its tree with windowExprTreeBuilder
+    private boolean isWindowExprTreeBuilderInUse;
+    private int maxExpressionDepth;
     private boolean stopOnTopINOperator = false;
 
     ExpressionParser(
@@ -112,6 +115,7 @@ public class ExpressionParser {
         this.characterStore = characterStore;
         this.windowExpressionPool = windowExpressionPool;
         this.paramCountStack = paramCountStack;
+        this.maxExpressionDepth = maxExpressionDepth;
         this.windowExprTreeBuilder = new WindowExprTreeBuilder(maxExpressionDepth);
     }
 
@@ -666,6 +670,12 @@ public class ExpressionParser {
      * Uses a separate tree builder to avoid state conflicts with the outer expression parsing.
      * Saves and restores parser state since we're calling parseExpr recursively.
      * {@code subQueryAllowed} lets the expression contain a sub-query; see {@link WindowExprTreeBuilder}.
+     * <p>
+     * A window function in the expression, or a sub-query with windows of its own, re-enters this method for the
+     * expressions of the inner window while {@link #windowExprTreeBuilder} still holds the operands of the
+     * enclosing expression, so the nested call builds its tree with a new builder. Only statements that fail to
+     * compile, and WINDOW definitions no window call reads, nest window expressions, so the method does not pool
+     * the nested builders.
      */
     private ExpressionNode parseWindowExpr(
             GenericLexer lexer,
@@ -685,15 +695,18 @@ public class ExpressionParser {
         int savedArgStackDepthStackBottom = argStackDepthStack.bottom();
         argStackDepthStack.setBottom(argStackDepthStack.sizeRaw());
 
-        final boolean savedSubQueryAllowed = windowExprTreeBuilder.subQueryAllowed;
+        final boolean isNested = isWindowExprTreeBuilderInUse;
+        final WindowExprTreeBuilder builder = isNested
+                ? new WindowExprTreeBuilder(maxExpressionDepth)
+                : windowExprTreeBuilder;
+        isWindowExprTreeBuilderInUse = true;
         try {
-            // Reuse the tree builder to avoid allocations
-            windowExprTreeBuilder.reset();
-            windowExprTreeBuilder.subQueryAllowed = subQueryAllowed;
-            parseExpr(lexer, windowExprTreeBuilder, sqlParserCallback, decls);
-            return windowExprTreeBuilder.getResult();
+            builder.reset();
+            builder.subQueryAllowed = subQueryAllowed;
+            parseExpr(lexer, builder, sqlParserCallback, decls);
+            return builder.getResult();
         } finally {
-            windowExprTreeBuilder.subQueryAllowed = savedSubQueryAllowed;
+            isWindowExprTreeBuilderInUse = isNested;
             // Restore stack bottoms. On an error unwind the inner parseExpr's catch already cleared
             // these stacks (bottom=0), so a saved bottom raised by an enclosing lambda frame can
             // exceed the emptied stack; clamp to avoid a masking IllegalStateException that would hide
@@ -2703,6 +2716,7 @@ public class ExpressionParser {
     }
 
     void setMaxExpressionDepth(int maxExpressionDepth) {
+        this.maxExpressionDepth = maxExpressionDepth;
         windowExprTreeBuilder.depthLimit.setMaxDepth(maxExpressionDepth);
     }
 

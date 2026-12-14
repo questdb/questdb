@@ -160,4 +160,27 @@ public class IntIntHashMapTest {
             Assert.assertEquals(-1, map.get(100));
         }
     }
+
+    @Test
+    public void testTakePeakSize() {
+        final IntIntHashMap map = new IntIntHashMap();
+        Assert.assertEquals(0, map.takePeakSize());
+        for (int i = 0; i < 10; i++) {
+            map.put(i, -i);
+        }
+        Assert.assertEquals(10, map.takePeakSize());
+        map.clear();
+        Assert.assertEquals(10, map.takePeakSize());
+        Assert.assertEquals(0, map.takePeakSize());
+
+        for (int i = 0; i < 9; i++) {
+            map.put(i, -i);
+        }
+        map.remove(3);
+        Assert.assertEquals(9, map.takePeakSize());
+        Assert.assertEquals(8, map.takePeakSize());
+        map.restoreInitialCapacity();
+        Assert.assertEquals(8, map.takePeakSize());
+        Assert.assertEquals(0, map.takePeakSize());
+    }
 }

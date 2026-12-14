@@ -85,4 +85,19 @@ public class ObjIntHashMapTest {
         }
         Assert.assertEquals(30, sum);
     }
+
+    @Test
+    public void testTakePeakSize() {
+        final ObjIntHashMap<String> map = new ObjIntHashMap<>();
+        Assert.assertEquals(0, map.takePeakSize());
+        for (int i = 0; i < 10; i++) {
+            map.put(Integer.toString(i), i);
+        }
+        Assert.assertEquals(10, map.takePeakSize());
+        map.clear();
+        Assert.assertEquals(10, map.takePeakSize());
+        Assert.assertEquals(0, map.takePeakSize());
+        map.put("a", 1);
+        Assert.assertEquals(1, map.takePeakSize());
+    }
 }
