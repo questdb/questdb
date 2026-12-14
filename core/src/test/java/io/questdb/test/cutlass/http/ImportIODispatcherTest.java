@@ -1111,6 +1111,21 @@ public class ImportIODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testImportIntoNewTableFailsWhenOtherTableDirIsItsLockFile() throws Exception {
+        // The import creates t as a non-WAL table, since it names no timestamp, and the directory of the
+        // non-WAL table t.lock is the lock file of t. No attempt can lock it, so the import answers with
+        // the error instead of running the upload again until the client goes away.
+        getSimpleTester().run((engine, context) -> {
+            engine.execute("CREATE TABLE \"t.lock\" (x INT)", context);
+            new SendAndReceiveRequestBuilder().execute(
+                    importRequest("name=t&fmt=json", SPLIT_UPLOAD_ROWS),
+                    importErrorResponse(true, "cannot lock table [table=t, lockFile=t.lock, reason=missing or owned by other process]")
+            );
+            Assert.assertNull(engine.getTableTokenIfExists("t"));
+        });
+    }
+
+    @Test
     public void testImportIntoNonWalTableFailsAtFailedO3Commit() throws Exception {
         // A non-WAL table whose intermediate O3 commit fails on storage: the import fails at that commit with its
         // error, in every atomicity mode, rather than going on while the writer's next commit silently rolls the

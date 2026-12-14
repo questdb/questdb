@@ -5174,7 +5174,9 @@ public class CairoEngine implements Closeable, WriterSource {
      * it throws {@link EntryUnavailableException} with the reason of the busy
      * pool: the table is busy, not taken. It throws so at once when a role
      * switch waits for the role-switch read lock that the execution holds, see
-     * {@link #isRoleSwitchWaitingForCurrentReadHold()}.
+     * {@link #isRoleSwitchWaitingForCurrentReadHold()}. When the lock file of
+     * the directory cannot be locked, which no attempt changes, it throws a
+     * {@link CairoException} at once instead, so that callers do not retry it.
      */
     private TableToken createTableOrViewOrMatViewUnsecure(
             SecurityContext securityContext,
@@ -5311,6 +5313,18 @@ public class CairoEngine implements Closeable, WriterSource {
                         }
                     }
                 } else {
+                    //noinspection StringEquality
+                    if (lockedReason == WriterPool.OWNERSHIP_REASON_MISSING) {
+                        // No attempt can lock the lock file of the table directory: another object of
+                        // the database root has its path, such as the directory of a non-WAL table named
+                        // after it, or something else holds its lock. The table is not busy, and the
+                        // callers retry a busy error, HTTP /exec without end.
+                        throw CairoException.nonCritical()
+                                .put("cannot lock table [table=").put(tableToken.getTableName())
+                                .put(", lockFile=").put(tableToken.getDirName()).put(".lock")
+                                .put(", reason=").put(lockedReason)
+                                .put(']');
+                    }
                     // The name was free, so the pools belong to an object that gave the name up, see
                     // createTableOrViewOrMatViewUnsecure(). Try again once the finally below gave the
                     // name back, unless a role switch waits for the role-switch read lock that this

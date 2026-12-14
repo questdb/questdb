@@ -24,7 +24,9 @@
 
 package io.questdb.test.cutlass.http;
 
+import io.questdb.DefaultHttpClientConfiguration;
 import io.questdb.DefaultServerConfiguration;
+import io.questdb.HttpClientConfiguration;
 import io.questdb.Metrics;
 import io.questdb.ServerConfiguration;
 import io.questdb.cairo.CairoConfiguration;
@@ -627,6 +629,35 @@ public class IODispatcherTest extends AbstractTest {
         getSimpleTester().run((engine, _) -> {
             testHttpClient.assertGet("{" + "\"query\":\"select simulate_crash('A') from long_sequence(5)\"," + "\"columns\":[{\"name\":\"simulate_crash\",\"type\":\"BOOLEAN\"}]," + "\"timestamp\":-1," + "\"dataset\":[[]]," + "\"count\":1," + "\"error\":\"simulated authorization exception\", " + "\"errorPos\":0" + "}", "select simulate_crash('A') from long_sequence(5)");
             Assert.assertEquals(0, engine.getMetrics().healthMetrics().unhandledErrorsCount());
+        });
+    }
+
+    @Test
+    public void testExecCreateTableFailsWhenOtherTableDirIsItsLockFile() throws Exception {
+        // The directory of the non-WAL table t.lock is the lock file of the non-WAL table t. No attempt
+        // can lock it, so /exec answers the CREATE with an error instead of running it again until the
+        // client goes away.
+        final HttpClientConfiguration clientConfiguration = new DefaultHttpClientConfiguration() {
+            @Override
+            public int getTimeout() {
+                // a request that the server keeps running fails the test instead of hanging it
+                return 30_000;
+            }
+        };
+        getSimpleTester().run((engine, sqlExecutionContext) -> {
+            engine.execute("CREATE TABLE \"t.lock\" (x INT)", sqlExecutionContext);
+            try (TestHttpClient client = new TestHttpClient(HttpClientFactory.newPlainTextInstance(clientConfiguration))) {
+                client.assertGetRegexp(
+                        "/exec",
+                        Pattern.quote("{\"query\":\"CREATE TABLE t (x INT)\",\"error\":\"Could not create table, cannot lock table "
+                                + "[table=t, lockFile=t.lock, reason=missing or owned by other process]\",\"position\":13}"),
+                        "CREATE TABLE t (x INT)",
+                        null,
+                        null,
+                        "400"
+                );
+            }
+            Assert.assertNull(engine.getTableTokenIfExists("t"));
         });
     }
 

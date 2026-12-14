@@ -662,6 +662,46 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateTableFailsWhenOtherTableDirIsItsLockFile() throws Exception {
+        // The lock file of the non-WAL table t is t.lock in the database root, which is the directory
+        // of the non-WAL table t.lock when table directory names are not mangled, as on the server. No
+        // attempt can lock it, so the create fails at once, and not as busy, which HTTP /exec retries.
+        configOverrideMangleTableDirNames(false);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE \"t.lock\" (x INT)");
+            final String error = "cannot lock table [table=t, lockFile=t.lock, reason=missing or owned by other process]";
+            assertExceptionNoLeakCheck("CREATE TABLE t (x INT)", 13, "Could not create table, " + error);
+            // not a success without a table
+            assertExceptionNoLeakCheck("CREATE TABLE IF NOT EXISTS t (x INT)", 27, "Could not create table, " + error);
+            assertExceptionNoLeakCheck("CREATE TABLE t AS (SELECT 1 x FROM long_sequence(1))", 13, error);
+            assertNull(engine.getTableTokenIfExists("t"));
+
+            // the create gave the name back
+            execute("DROP TABLE \"t.lock\"");
+            execute("CREATE TABLE t (x INT)");
+            assertQuery("SELECT * FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("x\n");
+        });
+    }
+
+    @Test
+    public void testCreateTableFailsWhenRegistryHoldsItsLockFile() throws Exception {
+        // The table name registry holds tables.d.lock in the database root for the life of the engine,
+        // the lock file of the non-WAL table tables.d when table directory names are not mangled.
+        configOverrideMangleTableDirNames(false);
+        assertMemoryLeak(() -> {
+            assertExceptionNoLeakCheck(
+                    "CREATE TABLE \"tables.d\" (x INT)",
+                    13,
+                    "Could not create table, cannot lock table [table=tables.d, lockFile=tables.d.lock, reason=missing or owned by other process]"
+            );
+            assertNull(engine.getTableTokenIfExists("tables.d"));
+        });
+    }
+
+    @Test
     public void testCreateTableFromLikeTableWithIndex() throws Exception {
         execute("create table tab (s symbol), index(s)");
         execute("create table x (like tab)");
