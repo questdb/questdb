@@ -67,6 +67,7 @@ import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlTimeoutException;
 import io.questdb.griffin.engine.ops.Operation;
@@ -256,6 +257,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      */
     public static volatile int DEBUG_FORCE_TRANSPORT_FAILURE_AFTER_BATCHES = 0;
     private final CairoEngine engine;
+    // composes the baseline message of an error in the variables, see sendQueryError()
+    private final StringSink errorMessageSink = new StringSink();
     private final int forceRecvFragmentationChunkSize;
     private final WebSocketFrameParser frameParser = new WebSocketFrameParser();
     private final HttpFullFatServerConfiguration httpConfiguration;
@@ -1681,6 +1684,9 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     circuitBreaker.of(context.getFd())
             );
             sqlCtx.initNow();
+            // For the log lines of the statements the query runs: the next query of the
+            // connection replaces them, as the end of a request clears them for /exec.
+            sqlCtx.setRequestVariables(decoder.variables.length() > 0 ? decoder.variables : null);
             // The breaker is shared with the plain-HTTP processors that may have served this
             // connection before the upgrade; /exec and /exp set per-statement timeouts on it,
             // so reset to the default, matching JsonQueryProcessor.
@@ -1704,10 +1710,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // occupy different cache slots. A SQL-only key can otherwise
             // return a factory whose bind signature does not match the
             // current request. Mirrors pgwire's TypesAndSelect design. The principal's
-            // select cache scope qualifies the key, see SecurityContext.getSelectCacheScope().
+            // select cache scope qualifies the key, see SecurityContext.getSelectCacheScope(),
+            // and so do the variables the query declares outside its text, whose values
+            // the compiled factory holds.
             final CharSequence cacheKey = SelectCacheKey.of(
                     sqlCtx.getSecurityContext().getSelectCacheScope(),
                     decoder.buildSelectCacheKey(state.getBindVariableService()),
+                    decoder.variables,
                     scopedSelectCacheKeySink
             );
             short compiledQueryType = CompiledQuery.SELECT;
@@ -1726,7 +1735,16 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     if (factory == null) {
                         try (SqlCompiler compiler = engine.getSqlCompiler()) {
                             final long compileStartNanos = nanosecondClock.getTicks();
-                            CompiledQuery cq = compiler.compile(decoder.sql, sqlCtx);
+                            // The variables reach this statement's compile and nothing else, as
+                            // they do for /exec: an operation that parses SQL when it executes,
+                            // such as CREATE TABLE AS, reads the text alone.
+                            sqlCtx.setQueryVariables(decoder.variables, decoder.sql);
+                            final CompiledQuery cq;
+                            try {
+                                cq = compiler.compile(decoder.sql, sqlCtx);
+                            } finally {
+                                sqlCtx.setQueryVariables(null, null);
+                            }
                             state.addQueryCompileNanos(nanosecondClock.getTicks() - compileStartNanos);
                             short type = cq.getType();
                             compiledQueryType = type;
@@ -2091,7 +2109,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             byte status,
             CharSequence msg
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        sendQueryErrorFrame(context, state, requestId, status, msg, false, QwpEgressMsgKind.NO_ERROR_POSITION);
+        sendQueryErrorFrame(context, state, requestId, status, msg, false, QwpEgressMsgKind.NO_ERROR_POSITION, false);
     }
 
     /**
@@ -2176,7 +2194,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION} the frame carries the
      * bare message and the position trailer, matching the {@code error} and
      * {@code position} of /exec; see {@link #errorMessage} and
-     * {@link #errorPosition}.
+     * {@link #errorPosition}. An error in the variables the request declared
+     * outside its SQL text has a position at or past
+     * {@link SqlParser#QUERY_VARIABLES_POSITION}, which the frame reports as
+     * the offset into the variables, with {@code error_source} saying so, as
+     * /exec reports it with {@code "errorSource":"variables"}.
      */
     private void sendQueryError(
             HttpConnectionContext context,
@@ -2185,7 +2207,22 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             byte status,
             Throwable e
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        sendQueryError(context, state, requestId, status, errorMessage(e, state.isErrorPositionRequested()), errorPosition(e));
+        int position = errorPosition(e);
+        CharSequence msg = errorMessage(e, state.isErrorPositionRequested());
+        // Only a statement sent with variables has positions that lie in them.
+        final boolean isErrorInVariables = position != QwpEgressMsgKind.NO_ERROR_POSITION
+                && SqlParser.isInQueryVariables(position);
+        if (isErrorInVariables) {
+            position -= SqlParser.QUERY_VARIABLES_POSITION;
+            if (!state.isErrorPositionRequested() && e instanceof SqlException sqlException) {
+                // The baseline message starts with the position in brackets, which the
+                // client reads as one in the text it sent.
+                errorMessageSink.clear();
+                errorMessageSink.put('[').put(position).put("] ").put(sqlException.getFlyweightMessage());
+                msg = errorMessageSink;
+            }
+        }
+        sendQueryErrorFrame(context, state, requestId, status, msg, true, position, isErrorInVariables);
     }
 
     /**
@@ -2193,7 +2230,9 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * current request asked for: the {@code position} under
      * {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION}, then the
      * {@code service_account} under
-     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}.
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}, then the
+     * {@code error_source} under {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES},
+     * which says the error does not lie in the variables.
      */
     private void sendQueryError(
             HttpConnectionContext context,
@@ -2203,7 +2242,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             CharSequence msg,
             int position
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        sendQueryErrorFrame(context, state, requestId, status, msg, true, position);
+        sendQueryErrorFrame(context, state, requestId, status, msg, true, position, false);
     }
 
     private void sendQueryErrorFrame(
@@ -2213,9 +2252,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             byte status,
             CharSequence msg,
             boolean hasTrailers,
-            int position
+            int position,
+            boolean isErrorInVariables
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         final boolean hasPosition = hasTrailers && state.isErrorPositionRequested();
+        final boolean hasErrorSource = hasTrailers && state.isVariablesRequested();
         final int serviceAccountSize = hasTrailers ? serviceAccountTrailerSize(state) : 0;
         HttpRawSocket rawSocket = context.getRawResponseSocket();
         long bufAddr = rawSocket.getBufferAddress();
@@ -2228,12 +2269,17 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         // for the trailers that follow the message.
         int msgCap = Math.min(0xFFFF, bufSize - QwpEgressFrameWriter.WS_HEADER_RESERVATION
                 - QwpConstants.HEADER_SIZE - 12 /* prelude bytes */ - (hasPosition ? Integer.BYTES : 0)
-                - serviceAccountSize);
+                - serviceAccountSize - (hasErrorSource ? Byte.BYTES : 0));
         long bodyEnd = hasPosition
                 ? QwpEgressFrameWriter.writeQueryError(bodyStart, requestId, status, msg, msgCap, position)
                 : QwpEgressFrameWriter.writeQueryError(bodyStart, requestId, status, msg, msgCap);
         if (hasTrailers) {
             bodyEnd = writeServiceAccountIfRequested(bodyEnd, state);
+        }
+        if (hasErrorSource) {
+            bodyEnd = QwpEgressFrameWriter.writeErrorSource(bodyEnd, isErrorInVariables
+                    ? QwpEgressMsgKind.ERROR_SOURCE_VARIABLES
+                    : QwpEgressMsgKind.ERROR_SOURCE_SQL);
         }
         int qwpSize = (int) (bodyEnd - qwpStart);
         int qwpPayloadLen = qwpSize - QwpConstants.HEADER_SIZE;

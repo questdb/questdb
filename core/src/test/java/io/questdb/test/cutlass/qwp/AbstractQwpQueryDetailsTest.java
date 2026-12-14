@@ -85,6 +85,19 @@ public abstract class AbstractQwpQueryDetailsTest extends AbstractQwpBootstrapTe
     }
 
     /**
+     * The body of /exec's answer for {@code sql}, with {@code params}, such as
+     * {@code &limit=0,1}, appended to the request's URL.
+     */
+    protected static String exec(String sql, String params) throws Exception {
+        final HttpRequest request = HttpRequest.newBuilder(URI.create(
+                        "http://127.0.0.1:" + HTTP_PORT + "/exec?query=" + URLEncoder.encode(sql, StandardCharsets.UTF_8) + params
+                ))
+                .timeout(Duration.ofSeconds(60))
+                .build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.ofString()).body();
+    }
+
+    /**
      * The row count /exec reports for {@code sql} with {@code count=true}.
      */
     protected static long execCount(String sql) throws Exception {
@@ -111,15 +124,6 @@ public abstract class AbstractQwpQueryDetailsTest extends AbstractQwpBootstrapTe
      */
     protected static boolean isJitCompiledOnExec(String sql) throws Exception {
         return Boolean.parseBoolean(find(EXEC_JIT, exec(sql, "&limit=0,1&explain=true")));
-    }
-
-    private static String exec(String sql, String params) throws Exception {
-        final HttpRequest request = HttpRequest.newBuilder(URI.create(
-                        "http://127.0.0.1:" + HTTP_PORT + "/exec?query=" + URLEncoder.encode(sql, StandardCharsets.UTF_8) + params
-                ))
-                .timeout(Duration.ofSeconds(60))
-                .build();
-        return httpClient.send(request, HttpResponse.BodyHandlers.ofString()).body();
     }
 
     private static String find(Pattern pattern, String json) {

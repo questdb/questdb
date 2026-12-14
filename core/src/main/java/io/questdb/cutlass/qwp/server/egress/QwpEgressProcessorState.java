@@ -1214,6 +1214,14 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return isStreamingPageFrameBackward;
     }
 
+    /**
+     * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES}:
+     * its {@code QUERY_ERROR} ends with the {@code error_source} trailer.
+     */
+    public boolean isVariablesRequested() {
+        return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_VARIABLES) != 0;
+    }
+
     public boolean isWsHandshakeSent() {
         return wsHandshakeSent;
     }

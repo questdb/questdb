@@ -98,6 +98,20 @@ public final class QwpEgressMsgKind {
     public static final int CAP_ZONE = 0x00000001;
     public static final byte CREDIT = 0x15;
     /**
+     * {@code error_source} value of the {@code QUERY_ERROR} trailer of
+     * {@link #QUERY_FLAG_VARIABLES}: the error does not lie in the variables.
+     * Its {@code position}, if any, points into the SQL text.
+     */
+    public static final byte ERROR_SOURCE_SQL = 0;
+    /**
+     * {@code error_source} value of the {@code QUERY_ERROR} trailer of
+     * {@link #QUERY_FLAG_VARIABLES}: the error lies in the variables the request
+     * declared outside its SQL text, and its {@code position}, if any, is the
+     * UTF-16 offset into the text of the variables, as /exec reports such an
+     * error with {@code "errorSource":"variables"}.
+     */
+    public static final byte ERROR_SOURCE_VARIABLES = 1;
+    /**
      * Server-to-client ack for successful non-SELECT queries (DDL, INSERT,
      * UPDATE, etc.). Body: {@code request_id:u64, op_type:u8, rows_affected:varint}.
      * The op_type byte is the corresponding {@code CompiledQuery.TYPE_*} constant so
@@ -253,6 +267,32 @@ public final class QwpEgressMsgKind {
      * {@link #CAP_QUERY_TIMEOUT}.
      */
     public static final int QUERY_FLAG_TIMEOUT = 0x02;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: compile the query with variables it
+     * declares outside its SQL text, as the {@code variables} parameter of /exec
+     * does. The request carries {@code variables:varint_len+utf8} after
+     * {@code query_flags}, behind the fields of the lower flag bits: after
+     * {@code service_account} when {@link #QUERY_FLAG_SERVICE_ACCOUNT} is set
+     * too. The text holds the assignments of a DECLARE block without the DECLARE
+     * keyword, such as {@code @lo := 10, @sym := 'BTC-USD'}, which the server
+     * reads as a DECLARE block that opens a query, or an INSERT of a query's rows,
+     * and which no other statement reads; see
+     * {@link io.questdb.griffin.SqlExecutionContext#getQueryVariables()}. Empty
+     * text, or one of blanks and comments alone, declares none.
+     * <p>
+     * A {@code QUERY_ERROR} then ends with {@code error_source:u8}, after the
+     * trailers of the other flags: {@link #ERROR_SOURCE_VARIABLES} when the error
+     * lies in the variables, and then the {@code position} of
+     * {@link #QUERY_FLAG_ERROR_POSITION} is the UTF-16 offset into their text,
+     * {@link #ERROR_SOURCE_SQL} otherwise. A {@code QUERY_ERROR} that the server
+     * sends without having read the request's flags (see
+     * {@link #QUERY_FLAG_ERROR_POSITION}) carries no trailer.
+     * <p>
+     * Clients set it only on a connection that negotiated version 3, when the
+     * server advertised {@link #CAP_QUERY_FLAGS}: servers that speak only version
+     * 1 do not know it, and would run the query without the variables.
+     */
+    public static final int QUERY_FLAG_VARIABLES = 0x400;
     public static final byte QUERY_REQUEST = 0x10;
     /**
      * Reset mask bit: clear the connection-scoped SYMBOL dict.

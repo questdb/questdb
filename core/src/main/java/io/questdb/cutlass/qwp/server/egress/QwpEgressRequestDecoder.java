@@ -69,6 +69,14 @@ public class QwpEgressRequestDecoder {
     public final StringSink serviceAccount = new StringSink();
     public final StringSink sql = new StringSink();
     /**
+     * The variables the query declares outside its SQL text, from the
+     * {@code variables} field that follows {@link #queryFlags} when it carries
+     * {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES}: empty when the request
+     * carries no field, see
+     * {@link io.questdb.griffin.SqlExecutionContext#getQueryVariables()}.
+     */
+    public final StringSink variables = new StringSink();
+    /**
      * Reusable sink passed to {@link BindVariableService#setStr}. The
      * implementation copies the value out, so we can safely reuse this
      * flyweight across binds.
@@ -182,7 +190,8 @@ public class QwpEgressRequestDecoder {
      * <p>
      * Populates {@link #requestId}, {@link #sql}, {@link #initialCredit},
      * {@link #queryFlags}, {@link #timeoutMs}, {@link #skipRows}, {@link #maxRows},
-     * {@link #serviceAccount}, and pushes bind parameters into {@code bindVars}.
+     * {@link #serviceAccount}, {@link #variables}, and pushes bind parameters
+     * into {@code bindVars}.
      */
     public void decodeQueryRequest(long payload, int payloadLen, BindVariableService bindVars)
             throws QwpParseException, SqlException {
@@ -193,6 +202,7 @@ public class QwpEgressRequestDecoder {
         maxRows = Long.MAX_VALUE;
         timeoutMs = 0;
         serviceAccount.clear();
+        variables.clear();
         if (p + 8 > limit) {
             throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA).put("QUERY_REQUEST: header truncated");
         }
@@ -242,7 +252,7 @@ public class QwpEgressRequestDecoder {
             p += varintScratch.bytesRead;
             // Flags that carry a field append it after the flags, in ascending
             // order of their bits: timeout_ms, then skip_rows, then max_rows,
-            // then service_account.
+            // then service_account, then variables.
             // Bytes after the known fields are ignored, as they are after the
             // flags of a baseline request. A decoded skip_rows or max_rows is
             // negative only when the unsigned varint is 2^63 or more, so the
@@ -300,6 +310,26 @@ public class QwpEgressRequestDecoder {
                 }
                 p += nameLen;
             }
+            if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_VARIABLES) != 0) {
+                if (p >= limit) {
+                    throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA)
+                            .put("QUERY_REQUEST: variables missing");
+                }
+                QwpVarint.decode(p, limit, varintScratch);
+                final long variablesLen = varintScratch.value;
+                p += varintScratch.bytesRead;
+                // As sql_len: a negative length is a varint with the sign bit set.
+                if (variablesLen < 0 || variablesLen > limit - p) {
+                    throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA)
+                            .put("QUERY_REQUEST: variables length out of range: ").put(variablesLen);
+                }
+                if (!Utf8s.utf8ToUtf16(p, p + variablesLen, variables)) {
+                    variables.clear();
+                    throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA)
+                            .put("QUERY_REQUEST: variables contain invalid UTF-8");
+                }
+                p += variablesLen;
+            }
         }
     }
 
@@ -323,6 +353,7 @@ public class QwpEgressRequestDecoder {
         maxRows = Long.MAX_VALUE;
         timeoutMs = 0;
         serviceAccount.clear();
+        variables.clear();
     }
 
     private long decodeBind(long start, long limit, int index, BindVariableService bindVars)

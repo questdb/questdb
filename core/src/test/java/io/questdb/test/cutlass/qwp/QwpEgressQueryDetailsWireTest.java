@@ -1247,6 +1247,94 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
     }
 
     @Test
+    public void testVariablesThatFailToDecodeGetBaselineError() throws Exception {
+        // A request whose variables do not decode gets the baseline QUERY_ERROR,
+        // which ends with its message: the request's flags are not applied.
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startFragmented();
+                 WireConnection conn = new WireConnection("")) {
+                final long flags = QwpEgressMsgKind.QUERY_FLAG_VARIABLES | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION;
+                // the flag without its field
+                final byte[] full = QwpWireTestFixtures.buildQueryRequest(1, "SELECT @lo", 0, flags, 0, 0, "", "");
+                conn.send(Arrays.copyOf(full, full.length - 1));
+                QueryError error = conn.readResponse(1).queryError();
+                Assert.assertEquals(QwpConstants.STATUS_PARSE_ERROR, error.status);
+                Assert.assertEquals("QUERY_REQUEST: variables missing", error.message);
+                error.assertEnd();
+
+                // the connection stays usable, and the next request's variables apply
+                conn.send(QwpWireTestFixtures.buildQueryRequest(2, "SELECT @lo FROM long_sequence(1)", 0, flags, 0, 0, "", "@lo := 7L"));
+                Response r = conn.readResponse(2);
+                assertSequence(r.longs, 7, 1);
+                r.resultEnd().assertEnd();
+            }
+        });
+    }
+
+    @Test
+    public void testVariablesTrailers() throws Exception {
+        // The error_source trailer ends a QUERY_ERROR, behind the trailers of the
+        // other flags, when the request declares variables: whether the error
+        // lies in them, whose position is then a UTF-16 index into them. It is
+        // the only trailer variables add: RESULT_END and EXEC_DONE carry none.
+        final String variables = "@s := '\u00e9\u20ac\uD83D\uDE00', @lo := 1 +";
+        final long flags = QwpEgressMsgKind.QUERY_FLAG_VARIABLES | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION;
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startFragmented();
+                 WireConnection conn = new WireConnection("")) {
+                // an error in the variables, at the ':=' of @lo: 18 UTF-16 units,
+                // against 23 UTF-8 bytes, precede it
+                final int position = variables.lastIndexOf(":=");
+                Assert.assertEquals(18, position);
+                Assert.assertEquals(23, variables.substring(0, position).getBytes(StandardCharsets.UTF_8).length);
+                conn.send(QwpWireTestFixtures.buildQueryRequest(1, "SELECT @lo", 0, flags, 0, 0, "", variables));
+                QueryError inVariables = conn.readResponse(1).queryError();
+                Assert.assertEquals(QwpConstants.STATUS_PARSE_ERROR, inVariables.status);
+                Assert.assertEquals("too few arguments for ':=' [found=1,expected=2]", inVariables.message);
+                Assert.assertEquals(position, inVariables.readPosition());
+                Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_VARIABLES, inVariables.readErrorSource());
+                inVariables.assertEnd();
+
+                // an error in the SQL text
+                conn.send(QwpWireTestFixtures.buildQueryRequest(2, "SELECT @lo FROM qd_missing", 0, flags, 0, 0, "", "@lo := 1"));
+                QueryError inSql = conn.readResponse(2).queryError();
+                Assert.assertEquals("table does not exist [table=qd_missing]", inSql.message);
+                Assert.assertEquals(16, inSql.readPosition());
+                Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_SQL, inSql.readErrorSource());
+                inSql.assertEnd();
+
+                // without the position, the message tells it, and the trailer is
+                // the only one
+                conn.send(QwpWireTestFixtures.buildQueryRequest(3, "SELECT @lo", 0,
+                        QwpEgressMsgKind.QUERY_FLAG_VARIABLES, 0, 0, "", variables));
+                QueryError bare = conn.readResponse(3).queryError();
+                Assert.assertEquals("[18] too few arguments for ':=' [found=1,expected=2]", bare.message);
+                Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_VARIABLES, bare.readErrorSource());
+                bare.assertEnd();
+
+                // behind the service account, here the principal's empty name
+                conn.send(QwpWireTestFixtures.buildQueryRequest(4, "SELECT @lo", 0,
+                        flags | QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT, 0, 0, "", "@lo := 1 +"));
+                QueryError behindAccount = conn.readResponse(4).queryError();
+                Assert.assertEquals(4, behindAccount.readPosition());
+                Assert.assertEquals("", behindAccount.readServiceAccount());
+                Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_VARIABLES, behindAccount.readErrorSource());
+                behindAccount.assertEnd();
+
+                // a result and a statement, with the variables applied
+                conn.send(QwpWireTestFixtures.buildQueryRequest(5, "SELECT @lo + x FROM long_sequence(2)", 0, flags, 0, 0, "", "@lo := 9L"));
+                Response result = conn.readResponse(5);
+                assertSequence(result.longs, 10, 2);
+                result.resultEnd().assertEnd();
+                conn.send(QwpWireTestFixtures.buildQueryRequest(6, "CREATE TABLE qd_vars (x INT)", 0, flags, 0, 0, "", "@lo := 1"));
+                ExecDone done = conn.readResponse(6).execDone();
+                Assert.assertEquals(0, done.rowsAffected);
+                done.assertEnd();
+            }
+        });
+    }
+
+    @Test
     public void testWindowAcrossBatchesWithCredit() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain serverMain = startFragmented();
@@ -1469,7 +1557,9 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                 QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS,
                 QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS,
                 QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP,
-                QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES
+                QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES,
+                QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT,
+                QwpEgressMsgKind.QUERY_FLAG_VARIABLES
         );
     }
 
@@ -1795,6 +1885,10 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
             super(rd);
             status = (byte) rd.u8();
             message = rd.utf8(rd.u16());
+        }
+
+        byte readErrorSource() {
+            return (byte) rd.u8();
         }
 
         int readPosition() {

@@ -93,6 +93,19 @@ public final class QwpEgressFrameWriter {
     }
 
     /**
+     * Writes the {@code error_source:u8} trailer of
+     * {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES} that ends a
+     * {@code QUERY_ERROR}: {@link QwpEgressMsgKind#ERROR_SOURCE_VARIABLES} or
+     * {@link QwpEgressMsgKind#ERROR_SOURCE_SQL}.
+     *
+     * @return address just past the trailer
+     */
+    public static long writeErrorSource(long bufAddr, byte errorSource) {
+        Unsafe.putByte(bufAddr, errorSource);
+        return bufAddr + 1;
+    }
+
+    /**
      * Writes the body of an {@code EXEC_DONE} frame: msg_kind + request_id +
      * op_type (CompiledQuery.TYPE_*) + rows_affected (varint). rows_affected is
      * unsigned on the wire, so it must not be negative: clients decoding it as
