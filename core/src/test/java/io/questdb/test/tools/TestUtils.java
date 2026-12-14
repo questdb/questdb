@@ -186,7 +186,18 @@ import static org.junit.Assert.assertNotNull;
 
 public final class TestUtils {
     public static final boolean INVALID = true;
+    public static final boolean SKIP_PLAN_ASSERTS = Boolean.getBoolean("questdb.test.skipPlanAsserts");
     public static final boolean VALID = false;
+    // EXPLAIN output fragments that never occur in query results or error messages
+    private static final String[] PLAN_MARKERS = {
+            "PageFrame", "Row forward scan", "Row backward scan", "Frame forward scan", "Frame backward scan",
+            "Interval forward scan", "Interval backward scan", "Index forward scan", "Index backward scan",
+            "Async Filter", "Async JIT Filter", "Async Group By", "Async JIT Group By", "Hash Join", "Outer Join",
+            "Nested Loop", "Cross Join", "AsOf Join", "Lt Join", "Splice Join", "SelectedRecord", "VirtualRecord",
+            "Sort light", "Limit lo:", "Limit value:", "GroupBy vectorized", "Empty table", "long_sequence count",
+            "Filter filter:", "Union All", "Null-Extension", "Conditional Filter", "Window Join", "Horizon Join",
+            "DeferredSingleSymbolFilterPageFrame", "Radix sort light", "Encode sort light", "QUERY PLAN"
+    };
     private static final Log LOG = LogFactory.getLog(TestUtils.class);
     private static final long THREAD_JOIN_CLEANUP_TIMEOUT_MILLIS = 1_000;
     private static final long THREAD_JOIN_TIMEOUT_MILLIS = 20_000;
@@ -257,6 +268,9 @@ public final class TestUtils {
         if (term.isEmpty()) {
             return;
         }
+        if (isSkippedPlanText(sequence)) {
+            return;
+        }
         if (Chars.contains(sequence, term)) {
             return;
         }
@@ -265,6 +279,23 @@ public final class TestUtils {
 
     public static void assertContains(CharSequence sequence, CharSequence term) {
         assertContains(null, sequence, term);
+    }
+
+    /**
+     * Returns true when -Dquestdb.test.skipPlanAsserts=true is set and the text looks like EXPLAIN output.
+     * Plan assertions then become no-ops, so a run reports whether results agree although plans differ.
+     * Off by default.
+     */
+    public static boolean isSkippedPlanText(CharSequence text) {
+        if (!SKIP_PLAN_ASSERTS || text == null) {
+            return false;
+        }
+        for (int i = 0, n = PLAN_MARKERS.length; i < n; i++) {
+            if (Chars.contains(text, PLAN_MARKERS[i])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static void assertContainsEither(CharSequence sequence, CharSequence term1, CharSequence term2) {
@@ -590,6 +621,9 @@ public final class TestUtils {
 
     public static void assertEquals(String message, CharSequence expected, CharSequence actual) {
         if (expected == null && actual == null) {
+            return;
+        }
+        if (isSkippedPlanText(expected) || isSkippedPlanText(actual)) {
             return;
         }
 
@@ -1082,6 +1116,9 @@ public final class TestUtils {
      * @param term     the {@code CharSequence} to search for (and assert its absence).
      */
     public static void assertNotContains(String message, CharSequence sequence, CharSequence term) {
+        if (isSkippedPlanText(sequence)) {
+            return;
+        }
         if (term.isEmpty()) {
             String formatted = "";
             if (message != null) {

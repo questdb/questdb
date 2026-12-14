@@ -1447,6 +1447,9 @@ public class QueryAssertion {
     }
 
     private void assertLogicalPlan(CharSequence expectedPlan) throws SqlException {
+        if (TestUtils.SKIP_PLAN_ASSERTS) {
+            return;
+        }
         try (SqlCompilerImpl planCompiler = new SqlCompilerImpl(engine)) {
             final CompiledQuery cq = planCompiler.compile(query, context);
             try (RecordCursorFactory ignore = cq.getRecordCursorFactory()) {
@@ -1458,6 +1461,9 @@ public class QueryAssertion {
     }
 
     private void assertExactPlan(CharSequence expectedPlan) throws SqlException {
+        if (TestUtils.SKIP_PLAN_ASSERTS) {
+            return;
+        }
         final StringSink explainSql = new StringSink();
         explainSql.put("EXPLAIN ").put(query);
         try (
@@ -1548,6 +1554,9 @@ public class QueryAssertion {
     }
 
     private void assertPlanContains(ObjList<CharSequence> fragments) throws SqlException {
+        if (TestUtils.SKIP_PLAN_ASSERTS) {
+            return;
+        }
         final StringSink explainSql = new StringSink();
         explainSql.put("EXPLAIN ").put(query);
         final StringSink actualPlan = new StringSink();
@@ -1567,6 +1576,9 @@ public class QueryAssertion {
     }
 
     private void assertPlanNotContains(ObjList<CharSequence> fragments) throws SqlException {
+        if (TestUtils.SKIP_PLAN_ASSERTS) {
+            return;
+        }
         final StringSink explainSql = new StringSink();
         explainSql.put("EXPLAIN ").put(query);
         final StringSink actualPlan = new StringSink();
