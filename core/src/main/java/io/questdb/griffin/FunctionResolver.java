@@ -450,6 +450,18 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
+     * Returns true for the bound {@code ARRAY[]} literal, which has no element type until a function assigns it one,
+     * as {@link ArrayConstant#isUntypedEmpty} does for the function built for it.
+     */
+    public static boolean isUntypedEmptyArrayLiteral(BoundExpression expression) {
+        return expression instanceof FunctionExpression call
+                && call.getArgumentCount() == 0
+                && call.getOverload() != null
+                && call.getOverload().getFactory() instanceof ArrayCreateFunctionFactory
+                && ColumnType.decodeArrayElementType(call.getDataType()) == ColumnType.UNDEFINED;
+    }
+
+    /**
      * Rejects an aggregate passed as the argument at the given index; the error releases every argument.
      */
     public static void rejectAggregateArgument(ObjList<Function> args, int index, int position) throws SqlException {
@@ -693,7 +705,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                 final short sigArgTypeTag = FunctionFactoryDescriptor.toTypeTag(sigArgType);
                 final short argTypeTag = ColumnType.tagOf(arg.getType());
 
-                if (isUntypedEmptyArrayLiteral(arg) && FunctionFactoryDescriptor.isArray(sigArgType)) {
+                if (ArrayConstant.isUntypedEmpty(arg) && FunctionFactoryDescriptor.isArray(sigArgType)) {
                     arg.assignType(
                             ColumnType.encodeArrayType(sigArgTypeTag, ColumnType.decodeArrayDimensionality(arg.getType())),
                             sqlExecutionContext.getBindVariableService()
@@ -1841,7 +1853,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     | (arg == CharTypeConstant.INSTANCE ? OverloadResolver.ARG_CHAR_TYPE : 0)
                     | (isOrdering && isConstant && isNullCharOrderedAgainstNullOrChar(arg, args.getQuick(1 - i))
                     ? OverloadResolver.ARG_NULL_CHAR_ORDERED : 0)
-                    | (isUntypedEmptyArrayLiteral(arg) ? OverloadResolver.ARG_UNTYPED_EMPTY_ARRAY : 0)
+                    | (ArrayConstant.isUntypedEmpty(arg) ? OverloadResolver.ARG_UNTYPED_EMPTY_ARRAY : 0)
                     | (isConstant && isMultiCharText(arg, type) ? OverloadResolver.ARG_MULTI_CHAR : 0));
         }
         return OverloadResolver.resolve(overload, argTypes, argTraits, SqlKeywords.isCastKeyword(name), isWindowContext, argDistancesA, argDistancesB);
@@ -1976,14 +1988,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         } catch (NumericException e) {
             return false;
         }
-    }
-
-    private static boolean isUntypedEmptyArrayLiteral(BoundExpression expression) {
-        return expression instanceof FunctionExpression call
-                && call.getArgumentCount() == 0
-                && call.getOverload() != null
-                && call.getOverload().getFactory() instanceof ArrayCreateFunctionFactory
-                && ColumnType.decodeArrayElementType(call.getDataType()) == ColumnType.UNDEFINED;
     }
 
     private static @Nullable BoundExpression maybeWrapBooleanSubquery(BoundExpression expression, PlanNodePools planNodes) {
@@ -2316,10 +2320,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         }
         final int otherType = other.getType();
         return otherType == ColumnType.NULL || otherType == ColumnType.CHAR;
-    }
-
-    private static boolean isUntypedEmptyArrayLiteral(Function function) {
-        return function instanceof ArrayConstant && ColumnType.decodeArrayElementType(function.getType()) == ColumnType.UNDEFINED;
     }
 
     private static SqlException invalidArgument(

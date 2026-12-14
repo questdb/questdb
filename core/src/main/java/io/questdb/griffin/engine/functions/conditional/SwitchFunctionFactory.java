@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.functions.conditional;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
@@ -38,6 +39,7 @@ import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
+import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.PlanSink;
@@ -50,13 +52,18 @@ import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
+import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.ByteConstant;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.griffin.engine.functions.constants.DateConstant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.engine.functions.constants.Long256Constant;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.constants.ShortConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
+import io.questdb.griffin.engine.functions.constants.UuidConstant;
+import io.questdb.griffin.engine.functions.eq.EqBinaryFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.EqDoubleArrayFunctionFactory;
 import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -73,8 +80,8 @@ import io.questdb.std.IntList;
 import io.questdb.std.IntObjHashMap;
 import io.questdb.std.Interval;
 import io.questdb.std.Long256;
-import io.questdb.std.Long256Acceptor;
 import io.questdb.std.Long256FromCharSequenceDecoder;
+import io.questdb.std.Long256Impl;
 import io.questdb.std.LongHashSet;
 import io.questdb.std.LongList;
 import io.questdb.std.LongObjHashMap;
@@ -83,6 +90,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import io.questdb.std.Uuid;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -96,10 +104,16 @@ public class SwitchFunctionFactory implements FunctionFactory {
     private static final IntMethod GET_INT = SwitchFunctionFactory::getInt;
     private static final LongMethod GET_LONG = SwitchFunctionFactory::getLong;
     private static final IntMethod GET_SHORT = SwitchFunctionFactory::getShort;
-    private static final Long256Acceptor NOOP_LONG256_ACCEPTOR = (l0, l1, l2, l3) -> {
-    };
+    // what readBoundEqualityKey() reads a WHEN constant of an equality-keyed switch as
+    private static final int EQUALITY_KEY_NULL = 0;
+    private static final int EQUALITY_KEY_UNEQUAL = 1;
+    private static final int EQUALITY_KEY_VALUE = 2;
     private static final FiberLocal<ComparedInstant> tlComparedInstant = new FiberLocal<>(ComparedInstant::new);
+    private static final FiberLocal<Decimal128> tlDecimal128Key = new FiberLocal<>(Decimal128::new);
+    private static final FiberLocal<Decimal256> tlDecimalKey = new FiberLocal<>(Decimal256::new);
     private static final FiberLocal<DoubleKeyIndex> tlDoubleKeys = new FiberLocal<>(DoubleKeyIndex::new);
+    private static final FiberLocal<Long256Impl> tlEqualityKeyBits = new FiberLocal<>(Long256Impl::new);
+    private static final FiberLocal<WideKeyIndex> tlEqualityKeys = new FiberLocal<>(WideKeyIndex::new);
     private static final FiberLocal<StringSink> tlKeyError = new FiberLocal<>(StringSink::new);
     private static final FiberLocal<IntList> tlKeyPositions = new FiberLocal<>(IntList::new);
     private static final FiberLocal<LongHashSet> tlLongKeySet = new FiberLocal<>(() -> new LongHashSet(16, LongHashSet.DEFAULT_LOAD_FACTOR, -1L));
@@ -117,7 +131,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) throws SqlException {
         if (args == null || args.size() < 2) {
-            throw SqlException.$(position, "switch can be used with 2 or more arguments");
+            throw SqlException.$(position, "switch requires at least 2 arguments");
         }
         int n = args.size();
         final IntList argTypes = bindContext.getScratchArgTypes();
@@ -139,8 +153,10 @@ public class SwitchFunctionFactory implements FunctionFactory {
         }
 
         final int keyType = keyTypeOfBound(args, n);
+        final boolean isEqualityKeyed = isEqualityKeyed(keyType);
         final int lookupType = ColumnType.tagOf(keyType) == ColumnType.FLOAT ? ColumnType.DOUBLE : keyType;
         final boolean isOperandKnown = isNullOperand && n > 1;
+        boolean hasNullKey = false;
         final LongList longKeys = tlLongKeys.get();
         final ObjList<CharSequence> strKeys = tlStrKeyList.get();
         final IntList keyPositions = tlKeyPositions.get();
@@ -155,7 +171,13 @@ public class SwitchFunctionFactory implements FunctionFactory {
             if (!arg.isConstant()) {
                 throw SqlException.$(constantPosition, "constant expected");
             }
-            if (isOperandKnown) {
+            if (isEqualityKeyed) {
+                checkEqualityKey(arg.getDataType(), FunctionResolver.isUntypedEmptyArrayLiteral(arg), keyType, constantPosition);
+                // over a NULL operand the switch converts the keys up to the first NULL one, see isNullKey()
+                if (isOperandKnown && !hasNullKey && arg instanceof ConstantExpression constant) {
+                    hasNullKey = readBoundEqualityKey(constant, keyType, constantPosition, tlEqualityKeyBits.get()) == EQUALITY_KEY_NULL;
+                }
+            } else if (isOperandKnown) {
                 checkConvertibleKey(arg.getDataType(), keyType, constantPosition);
             } else {
                 try {
@@ -177,7 +199,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
                     final StringSink keyErrorMessage = tlKeyError.get();
                     keyErrorMessage.clear();
                     keyErrorMessage.put(keyError.getFlyweightMessage());
-                    validateBoundEqualityArm(keyType, arg, constantPosition, keyErrorPosition, keyErrorMessage, bindContext);
+                    validateBoundEqualityArm(keyType, arg, keyErrorPosition, keyErrorMessage, bindContext);
                 }
             }
 
@@ -198,7 +220,11 @@ public class SwitchFunctionFactory implements FunctionFactory {
             CaseCommon.validateBoundCast(args.getQuick(n), argPositions.getQuick(n), returnType);
         }
 
-        if (!isOperandKnown) {
+        if (isEqualityKeyed) {
+            if (!isOperandKnown) {
+                checkBoundEqualityKeys(args, argPositions, n, keyType);
+            }
+        } else if (!isOperandKnown) {
             checkDuplicateBranches(keyType, longKeys, strKeys, keyPositions);
         }
         if (ColumnType.isNull(returnType)) {
@@ -225,8 +251,9 @@ public class SwitchFunctionFactory implements FunctionFactory {
     /**
      * Marks the branches the switch discards, see {@link #newInstance}: the THEN value and its WHEN constant when no key
      * value equals the constant, and the ELSE of a BOOLEAN key that has both a TRUE and a FALSE branch. The keys read as
-     * {@link #bindCall} reads them, so a WHEN constant no key value equals is the one the key lookup holds no key for. A
-     * switch over a NULL operand, and one that compares a WHEN constant with =, keeps every branch.
+     * {@link #bindCall} reads them, so a WHEN constant no key value equals is the one the key lookup holds no key for, or
+     * over an equality-keyed operand the one {@link #getEqualityKeyedFunction} leaves out. A switch over a NULL operand,
+     * and one that compares a WHEN constant with =, keeps every branch.
      */
     @Override
     public boolean markDiscardedArguments(@Transient ObjList<BoundExpression> args, BitSet discarded) {
@@ -238,8 +265,14 @@ public class SwitchFunctionFactory implements FunctionFactory {
         if (hasElse) {
             n--;
         }
-        final int keyType = args.getQuick(0).getDataType();
-        if (ColumnType.isNull(keyType) || !isKeyType(keyType)) {
+        final int keyType = boundKeyType(args.getQuick(0));
+        if (ColumnType.isNull(keyType)) {
+            return false;
+        }
+        if (isEqualityKeyed(keyType)) {
+            return markUnequalKeys(args, n, keyType, discarded);
+        }
+        if (!isKeyType(keyType)) {
             return false;
         }
         final int lookupType = ColumnType.tagOf(keyType) == ColumnType.FLOAT ? ColumnType.DOUBLE : keyType;
@@ -292,7 +325,9 @@ public class SwitchFunctionFactory implements FunctionFactory {
     /**
      * Builds the switch. The key looks up the WHEN constants its type holds exactly; every other WHEN constant is
      * compared with the = of the key and the constant, in WHEN order, over the key evaluated once per row. When that
-     * = does not resolve either, the switch reports the error of the key lookup.
+     * = does not resolve either, the switch reports the error of the key lookup. A switch over an equality-keyed
+     * operand, see {@link #isEqualityKeyed}, converts each WHEN constant the way = does and looks the operand's value
+     * up among them, see {@link #getEqualityKeyedFunction}.
      */
     public Function newInstance(
             int position,
@@ -303,11 +338,14 @@ public class SwitchFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         if (args == null || args.size() < 2) {
-            throw SqlException.$(position, "switch can be used with 2 or more arguments");
+            throw SqlException.$(position, "switch requires at least 2 arguments");
         }
         int n = args.size();
         final Function keyFunction = args.getQuick(0);
         final boolean isNullOperand = ColumnType.isNull(keyFunction.getType());
+        if (ArrayConstant.isUntypedEmpty(keyFunction)) {
+            assignDoubleArrayType(keyFunction, sqlExecutionContext);
+        }
 
         final IntList argTypes = ResultTypes.argTypes(args);
         final long fold = foldValueTypes(argTypes);
@@ -329,6 +367,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
 
         // a NULL operand, as in 'CASE null WHEN 1', has no type: its keys take the type of the first non-NULL one
         final int keyType = keyTypeOf(args, n);
+        final boolean isEqualityKeyed = isEqualityKeyed(keyType);
         // = compares a FLOAT at DOUBLE width, so a FLOAT operand looks its keys up as DOUBLE
         final int lookupType = ColumnType.tagOf(keyType) == ColumnType.FLOAT ? ColumnType.DOUBLE : keyType;
         final boolean isOperandKnown = isNullOperand && n > 1;
@@ -340,7 +379,12 @@ public class SwitchFunctionFactory implements FunctionFactory {
                 throw SqlException.$(argPositions.getQuick(i), "constant expected");
             }
             final int constantPosition = argPositions.getQuick(i);
-            if (isOperandKnown) {
+            if (isEqualityKeyed) {
+                checkEqualityKey(constant.getType(), ArrayConstant.isUntypedEmpty(constant), keyType, constantPosition);
+                if (isOperandKnown && nullKeyIndex < 0 && isNullKey(constant, constantPosition, keyType, sqlExecutionContext)) {
+                    nullKeyIndex = i;
+                }
+            } else if (isOperandKnown) {
                 if (nullKeyIndex < 0 && constant.isNullConstant()) {
                     nullKeyIndex = i;
                 }
@@ -407,11 +451,16 @@ public class SwitchFunctionFactory implements FunctionFactory {
         if (isOperandKnown) {
             return getNullOperandFunction(args, position, n, nullKeyIndex, keyFunction, returnType, elseBranch);
         }
-        final Function caseFunction = equalities == null
-                ? getKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch)
-                : getEqualityFunction(args, argPositions, position, n, equalities, returnType, elseBranch);
-        // The keys only picked the branch, and the CASE does not hold them, the = arms aside. Free them once it
-        // exists: on an earlier error the caller frees them with the rest of args.
+        final Function caseFunction;
+        if (isEqualityKeyed) {
+            caseFunction = getEqualityKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, sqlExecutionContext);
+        } else if (equalities == null) {
+            caseFunction = getKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch);
+        } else {
+            caseFunction = getEqualityFunction(args, argPositions, position, n, equalities, returnType, elseBranch);
+        }
+        // The keys left in args only picked the branch, and the CASE does not hold them, the = arms aside. Free them
+        // once it exists: on an earlier error the caller frees them with the rest of args.
         for (int i = 1, when = 0; i < n; i += 2, when++) {
             if (equalities == null || !equalities.isArm(when)) {
                 args.setQuick(i, Misc.free(args.getQuick(i)));
@@ -446,7 +495,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) throws SqlException {
         if (args == null || args.size() < 2) {
-            throw SqlException.$(position, "switch can be used with 2 or more arguments");
+            throw SqlException.$(position, "switch requires at least 2 arguments");
         }
         final IntList argTypes = bindContext.getScratchArgTypes();
         argTypes.clear();
@@ -587,9 +636,9 @@ public class SwitchFunctionFactory implements FunctionFactory {
     }
 
     private static int keyTypeOfBound(ObjList<BoundExpression> args, int n) {
-        int type = args.getQuick(0).getDataType();
+        int type = boundKeyType(args.getQuick(0));
         for (int i = 1; i < n && ColumnType.isNull(type); i += 2) {
-            type = args.getQuick(i).getDataType();
+            type = boundKeyType(args.getQuick(i));
         }
         return type;
     }
@@ -815,7 +864,6 @@ public class SwitchFunctionFactory implements FunctionFactory {
     private static void validateBoundEqualityArm(
             int keyType,
             BoundExpression arg,
-            int constantPosition,
             int keyErrorPosition,
             StringSink keyErrorMessage,
             BindCallContext bindContext
@@ -829,26 +877,6 @@ public class SwitchFunctionFactory implements FunctionFactory {
         }
         if (keyType == ColumnType.IPv4 && ColumnType.isVarcharOrString(constantType)) {
             throw SqlException.$(keyErrorPosition, keyErrorMessage);
-        }
-        if (arg instanceof ConstantExpression constant) {
-            final short constTag = ColumnType.tagOf(constantType);
-            if (ColumnType.isGeoHash(keyType) && (ColumnType.isVarcharOrString(constantType) || constTag == ColumnType.CHAR)) {
-                final CharSequence str = constant.getStr();
-                try {
-                    CastStrToGeoHashFunctionFactory.parseGeoHash(str, constantPosition, ColumnType.getGeoHashBits(keyType));
-                } catch (SqlException | ImplicitCastException e) {
-                    throw SqlException.$(keyErrorPosition, keyErrorMessage);
-                }
-            } else if (keyType == ColumnType.LONG256 && (ColumnType.isVarcharOrString(constantType) || constTag == ColumnType.CHAR)) {
-                final CharSequence str = constant.getStr();
-                if (str != null) {
-                    try {
-                        Long256FromCharSequenceDecoder.decode(str, 2, str.length(), NOOP_LONG256_ACCEPTOR);
-                    } catch (ImplicitCastException e) {
-                        throw SqlException.$(keyErrorPosition, keyErrorMessage);
-                    }
-                }
-            }
         }
     }
 
@@ -866,6 +894,58 @@ public class SwitchFunctionFactory implements FunctionFactory {
             fold = CaseCommon.foldValueType(fold, argTypes.getQuick(i), i);
         }
         return fold;
+    }
+
+    private static void assignDoubleArrayType(Function array, SqlExecutionContext sqlExecutionContext) throws SqlException {
+        array.assignType(doubleArrayTypeOf(array.getType()), sqlExecutionContext.getBindVariableService());
+    }
+
+    /**
+     * The type = compares a bound operand or WHEN constant as: the type of the ARRAY[] literal is the DOUBLE array its
+     * function takes once built, see {@link #assignDoubleArrayType}.
+     */
+    private static int boundKeyType(BoundExpression expression) {
+        return FunctionResolver.isUntypedEmptyArrayLiteral(expression)
+                ? doubleArrayTypeOf(expression.getDataType())
+                : expression.getDataType();
+    }
+
+    /**
+     * Reads the WHEN constants of a switch over an equality-keyed operand as the switch reads them, see
+     * {@link #getEqualityKeyedFunction}, and reports what it reports: a key that fails to convert, and a key that =
+     * finds equal to an earlier one. A key that is not a {@link ConstantExpression}, such as an array, is read only by
+     * the switch.
+     */
+    private static void checkBoundEqualityKeys(
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            int n,
+            int operandType
+    ) throws SqlException {
+        final WideKeyIndex keys = tlEqualityKeys.get();
+        keys.clear();
+        final Long256Impl bits = tlEqualityKeyBits.get();
+        for (int i = 1; i < n; i += 2) {
+            if (args.getQuick(i) instanceof ConstantExpression constant
+                    && readBoundEqualityKey(constant, operandType, argPositions.getQuick(i), bits) != EQUALITY_KEY_UNEQUAL
+                    && keys.add(bits.getLong0(), bits.getLong1(), bits.getLong2(), bits.getLong3()) > -1) {
+                throw SqlException.$(argPositions.getQuick(i), "duplicate branch");
+            }
+        }
+    }
+
+    private static void checkEqualityKey(int keyType, boolean isUntypedEmptyArray, int operandType, int position) throws SqlException {
+        if (!isEqualityKey(keyType, isUntypedEmptyArray, operandType)) {
+            throw SqlException.position(position)
+                    .put("type mismatch [expected=").put(ColumnType.nameOf(operandType))
+                    .put(", actual=").put(ColumnType.nameOf(keyType))
+                    .put(']');
+        }
+    }
+
+    // = types the ARRAY[] literal as a DOUBLE array of its own dimensionality
+    private static int doubleArrayTypeOf(int arrayType) {
+        return ColumnType.encodeArrayType(ColumnType.DOUBLE, ColumnType.decodeArrayDimensionality(arrayType));
     }
 
     private static byte getByte(Function function, Record record) {
@@ -1048,14 +1128,389 @@ public class SwitchFunctionFactory implements FunctionFactory {
     }
 
     /**
+     * Whether = compares the WHEN constant with a value of the operand's type as a value of that type.
+     *
+     * @param isUntypedEmptyArray whether the constant is the ARRAY[] literal, which = types as a DOUBLE array
+     */
+    private static boolean isEqualityKey(int keyType, boolean isUntypedEmptyArray, int operandType) {
+        if (ColumnType.isNull(keyType)) {
+            return true;
+        }
+        return switch (ColumnType.tagOf(operandType)) {
+            case ColumnType.UUID, ColumnType.LONG256 -> keyType == operandType || isText(keyType);
+            case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG ->
+                    ColumnType.isGeoHash(keyType) || isText(keyType);
+            case ColumnType.INTERVAL -> ColumnType.tagOf(keyType) == ColumnType.INTERVAL;
+            case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                 ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> DecimalUtil.getImplicitCastType(keyType) != 0;
+            // = compares a DOUBLE array with a DOUBLE array, or with the ARRAY[] literal it types as one
+            case ColumnType.ARRAY -> ColumnType.isArray(keyType)
+                    && (ColumnType.decodeArrayElementType(keyType) == ColumnType.DOUBLE || isUntypedEmptyArray);
+            default -> keyType == operandType;
+        };
+    }
+
+    /**
+     * The operand types that the switch matches as = does, by converting each WHEN constant the way = does and looking
+     * the operand's value up among them, see {@link #getEqualityKeyedFunction}.
+     */
+    private static boolean isEqualityKeyed(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.UUID, ColumnType.LONG128, ColumnType.LONG256,
+                 ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG,
+                 ColumnType.INTERVAL,
+                 ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                 ColumnType.DECIMAL128, ColumnType.DECIMAL256,
+                 ColumnType.BINARY -> true;
+            // = compares DOUBLE arrays only
+            case ColumnType.ARRAY -> ColumnType.decodeArrayElementType(type) == ColumnType.DOUBLE;
+            default -> false;
+        };
+    }
+
+    /**
+     * Whether = finds the WHEN constant equal to the NULL of the operand's type: the constant is NULL, or converts to
+     * NULL as NULL::char does for a UUID and '' for a GEOHASH.
+     */
+    private static boolean isNullKey(
+            Function key,
+            int keyPosition,
+            int operandType,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        final Function operandKey = toOperandKey(key, keyPosition, operandType, sqlExecutionContext);
+        final boolean isNull = operandKey != null && operandKey.isNullConstant();
+        if (operandKey != key) {
+            Misc.free(operandKey);
+        }
+        return isNull;
+    }
+
+    /**
+     * Whether the bits {@link #readBoundEqualityKey} reads a WHEN constant as are those of the NULL of the operand's
+     * type.
+     */
+    private static boolean isNullKeyBits(int operandType, Long256Impl bits) {
+        return switch (ColumnType.tagOf(operandType)) {
+            case ColumnType.UUID, ColumnType.LONG128, ColumnType.INTERVAL ->
+                    bits.getLong0() == Numbers.LONG_NULL && bits.getLong1() == Numbers.LONG_NULL;
+            case ColumnType.LONG256 -> Long256Impl.NULL_LONG256.equals(bits);
+            case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG ->
+                    bits.getLong0() == GeoHashes.NULL;
+            case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                 ColumnType.DECIMAL128, ColumnType.DECIMAL256 ->
+                    Decimal256.isNull(bits.getLong0(), bits.getLong1(), bits.getLong2(), bits.getLong3());
+            // the only constant of an array or BINARY operand is NULL, see readBoundEqualityKey()
+            default -> true;
+        };
+    }
+
+    /**
      * The type the keys are read as: the operand's, or for a NULL operand the first non-NULL key's.
      */
     private static int keyTypeOf(ObjList<Function> args, int n) {
         int type = args.getQuick(0).getType();
         for (int i = 1; i < n && ColumnType.isNull(type); i += 2) {
-            type = args.getQuick(i).getType();
+            final Function key = args.getQuick(i);
+            type = ArrayConstant.isUntypedEmpty(key) ? doubleArrayTypeOf(key.getType()) : key.getType();
         }
         return type;
+    }
+
+    /**
+     * Loads a WHEN constant of a DECIMAL operand into {@code sink} as {@link DecimalUtil#load} loads the constant
+     * function the switch is built with.
+     */
+    private static void loadBoundDecimalKey(ConstantExpression key, Decimal256 sink, Decimal128 decimal128) {
+        final int keyType = key.getDataType();
+        if (key.isNull()) {
+            sink.ofNull();
+            return;
+        }
+        switch (ColumnType.tagOf(keyType)) {
+            case ColumnType.DECIMAL8 -> sink.ofLong((byte) key.getLongValue(), ColumnType.getDecimalScale(keyType));
+            case ColumnType.DECIMAL16 -> sink.ofLong((short) key.getLongValue(), ColumnType.getDecimalScale(keyType));
+            case ColumnType.DECIMAL32 -> sink.ofLong((int) key.getLongValue(), ColumnType.getDecimalScale(keyType));
+            case ColumnType.DECIMAL64 -> sink.ofLong(key.getLongValue(), ColumnType.getDecimalScale(keyType));
+            case ColumnType.DECIMAL128 -> {
+                decimal128.of(key.getDecimalLh(), key.getLongValue(), ColumnType.getDecimalScale(keyType));
+                sink.of(decimal128, ColumnType.getDecimalScale(keyType));
+            }
+            case ColumnType.DECIMAL256 ->
+                    sink.of(key.getDecimalHh(), key.getDecimalHl(), key.getDecimalLh(), key.getLongValue(), ColumnType.getDecimalScale(keyType));
+            case ColumnType.INT -> sink.ofLong(key.getIntValue(), 0);
+            // BYTE, SHORT and LONG, see isEqualityKey()
+            default -> sink.ofLong(key.getLongValue(), 0);
+        }
+    }
+
+    /**
+     * Loads a WHEN constant of a DECIMAL operand at the operand's scale, where equal decimals have equal bits.
+     *
+     * @return false when no value of the operand's type equals the constant: it has more fractional digits than the
+     * operand's scale, or more digits than the operand's precision
+     */
+    private static boolean loadDecimalKey(Function key, int operandType, Decimal256 sink, Decimal128 decimal128) {
+        DecimalUtil.load(sink, decimal128, key, null);
+        return rescaleDecimalKey(sink, operandType);
+    }
+
+    /**
+     * Marks the branches of the WHEN constants of a switch over an equality-keyed operand that = finds unequal to every
+     * value of the operand's type, which {@link #getEqualityKeyedFunction} leaves out. The constants read as
+     * {@link #bindCall} reads them; when one of them does not, the binder rejects the call and nothing is marked.
+     */
+    private static boolean markUnequalKeys(ObjList<BoundExpression> args, int n, int operandType, BitSet discarded) {
+        discarded.clear();
+        boolean hasDiscarded = false;
+        final Long256Impl bits = tlEqualityKeyBits.get();
+        for (int i = 1; i < n; i += 2) {
+            final BoundExpression key = args.getQuick(i);
+            final int keyType = boundKeyType(key);
+            if (!isEqualityKey(key.getDataType(), FunctionResolver.isUntypedEmptyArrayLiteral(key), operandType)) {
+                return false;
+            }
+            final boolean isUnequal;
+            if (key instanceof ConstantExpression constant) {
+                try {
+                    isUnequal = readBoundEqualityKey(constant, operandType, 0, bits) == EQUALITY_KEY_UNEQUAL;
+                } catch (SqlException | ImplicitCastException e) {
+                    return false;
+                }
+            } else {
+                // the binder folds a constant to a ConstantExpression unless it is an array, BINARY or a value no
+                // constant function holds, and toOperandKey() finds only an array unequal by its type alone
+                isUnequal = ColumnType.isArray(operandType) && EqDoubleArrayFunctionFactory.isAlwaysUnequal(operandType, keyType);
+            }
+            if (isUnequal) {
+                discarded.set(i);
+                discarded.set(i + 1);
+                hasDiscarded = true;
+            }
+        }
+        return hasDiscarded;
+    }
+
+    private static KeyFinder newKeyFinder(int operandType) {
+        return switch (ColumnType.tagOf(operandType)) {
+            case ColumnType.UUID, ColumnType.LONG128 ->
+                    new WideKeyFinder((f, r, keys) -> keys.apply(f.getLong128Lo(r), f.getLong128Hi(r), 0, 0), true);
+            case ColumnType.LONG256 -> new WideKeyFinder((f, r, keys) -> {
+                final Long256 value = f.getLong256A(r);
+                return keys.apply(value.getLong0(), value.getLong1(), value.getLong2(), value.getLong3());
+            }, true);
+            case ColumnType.GEOBYTE -> new WideKeyFinder((f, r, keys) -> keys.apply(f.getGeoByte(r), 0, 0, 0), true);
+            case ColumnType.GEOSHORT -> new WideKeyFinder((f, r, keys) -> keys.apply(f.getGeoShort(r), 0, 0, 0), true);
+            case ColumnType.GEOINT -> new WideKeyFinder((f, r, keys) -> keys.apply(f.getGeoInt(r), 0, 0, 0), true);
+            case ColumnType.GEOLONG -> new WideKeyFinder((f, r, keys) -> keys.apply(f.getGeoLong(r), 0, 0, 0), true);
+            case ColumnType.INTERVAL -> new WideKeyFinder((f, r, keys) -> {
+                final Interval value = f.getInterval(r);
+                return keys.apply(value.getLo(), value.getHi(), 0, 0);
+            }, true);
+            case ColumnType.DECIMAL8 -> new WideKeyFinder((f, r, keys) -> keys.apply(f.getDecimal8(r), 0, 0, 0), true);
+            case ColumnType.DECIMAL16 ->
+                    new WideKeyFinder((f, r, keys) -> keys.apply(f.getDecimal16(r), 0, 0, 0), true);
+            case ColumnType.DECIMAL32 ->
+                    new WideKeyFinder((f, r, keys) -> keys.apply(f.getDecimal32(r), 0, 0, 0), true);
+            case ColumnType.DECIMAL64 ->
+                    new WideKeyFinder((f, r, keys) -> keys.apply(f.getDecimal64(r), 0, 0, 0), true);
+            case ColumnType.DECIMAL128 -> {
+                final Decimal128 value = new Decimal128();
+                yield new WideKeyFinder((f, r, keys) -> {
+                    f.getDecimal128(r, value);
+                    return keys.apply(value.getHigh(), value.getLow(), 0, 0);
+                }, false);
+            }
+            case ColumnType.DECIMAL256 -> {
+                final Decimal256 value = new Decimal256();
+                yield new WideKeyFinder((f, r, keys) -> {
+                    f.getDecimal256(r, value);
+                    return keys.apply(value.getHh(), value.getHl(), value.getLh(), value.getLl());
+                }, false);
+            }
+            // equal arrays need not have equal bits: = compares their DOUBLE elements with a tolerance
+            case ColumnType.ARRAY -> new LinearKeyFinder<>(Function::getArray, ArrayView::arrayEquals);
+            case ColumnType.BINARY -> new LinearKeyFinder<>(Function::getBin, EqBinaryFunctionFactory::isEqual);
+            default -> throw new AssertionError("not an equality-keyed type: " + ColumnType.nameOf(operandType));
+        };
+    }
+
+    /**
+     * Reads a WHEN constant of a switch over an equality-keyed operand as {@link #toOperandKey} converts it, and puts
+     * into {@code bits} what tells it from the other keys: the bits {@link #newKeyFinder} looks the converted key up by,
+     * or for a DECIMAL the key at the operand's scale.
+     *
+     * @return {@link #EQUALITY_KEY_UNEQUAL} when = finds the constant unequal to every value of the operand's type,
+     * else {@link #EQUALITY_KEY_NULL} or {@link #EQUALITY_KEY_VALUE}, as the converted key is NULL or not
+     */
+    private static int readBoundEqualityKey(ConstantExpression key, int operandType, int keyPosition, Long256Impl bits) throws SqlException {
+        final int keyType = key.getDataType();
+        final boolean isNullLiteral = ColumnType.isNull(keyType);
+        switch (ColumnType.tagOf(operandType)) {
+            case ColumnType.UUID, ColumnType.LONG128 -> {
+                if (isNullLiteral) {
+                    bits.setAll(Numbers.LONG_NULL, Numbers.LONG_NULL, 0, 0);
+                } else if (keyType == operandType) {
+                    bits.setAll(key.getLong128Lo(), key.getLong128Hi(), 0, 0);
+                } else {
+                    final CharSequence value = key.getStr();
+                    if (value == null) {
+                        bits.setAll(Numbers.LONG_NULL, Numbers.LONG_NULL, 0, 0);
+                    } else {
+                        try {
+                            Uuid.checkDashesAndLength(value);
+                            bits.setAll(Uuid.parseLo(value), Uuid.parseHi(value), 0, 0);
+                        } catch (NumericException e) {
+                            return EQUALITY_KEY_UNEQUAL;
+                        }
+                    }
+                }
+            }
+            case ColumnType.LONG256 -> {
+                if (keyType == operandType) {
+                    bits.copyFrom(key.getLong256Value());
+                } else {
+                    final CharSequence value = isNullLiteral ? null : key.getStr();
+                    if (value == null) {
+                        bits.copyFrom(Long256Impl.NULL_LONG256);
+                    } else {
+                        // = reads the digits after the '0x' prefix
+                        Long256FromCharSequenceDecoder.decode(value, 2, value.length(), bits::setAll);
+                    }
+                }
+            }
+            case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG -> {
+                if (isNullLiteral) {
+                    bits.setAll(GeoHashes.NULL, 0, 0, 0);
+                } else if (ColumnType.isGeoHash(keyType)) {
+                    if (keyType != operandType && !key.isNull()) {
+                        // a geohash of another precision equals no value, unless both are NULL
+                        return EQUALITY_KEY_UNEQUAL;
+                    }
+                    bits.setAll(key.isNull() ? GeoHashes.NULL : key.getLongValue(), 0, 0, 0);
+                } else {
+                    bits.setAll(CastStrToGeoHashFunctionFactory.parseGeoHash(key.getStr(), keyPosition, ColumnType.getGeoHashBits(operandType)), 0, 0, 0);
+                }
+            }
+            case ColumnType.INTERVAL -> {
+                if (isNullLiteral) {
+                    bits.setAll(Numbers.LONG_NULL, Numbers.LONG_NULL, 0, 0);
+                } else if (keyType == operandType) {
+                    bits.setAll(key.getLongValue(), key.getIntervalHi(), 0, 0);
+                } else {
+                    // an INTERVAL of another type equals no value
+                    return EQUALITY_KEY_UNEQUAL;
+                }
+            }
+            case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
+                 ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {
+                final Decimal256 decimal = tlDecimalKey.get();
+                loadBoundDecimalKey(key, decimal, tlDecimal128Key.get());
+                if (!rescaleDecimalKey(decimal, operandType)) {
+                    return EQUALITY_KEY_UNEQUAL;
+                }
+                bits.setAll(decimal.getHh(), decimal.getHl(), decimal.getLh(), decimal.getLl());
+            }
+            default -> {
+                // an array or BINARY constant that the binder holds as a ConstantExpression is NULL
+                assert key.isNull();
+                bits.setAll(0, 0, 0, 0);
+            }
+        }
+        return isNullKeyBits(operandType, bits) ? EQUALITY_KEY_NULL : EQUALITY_KEY_VALUE;
+    }
+
+    /**
+     * Rescales a decimal WHEN constant to the operand's scale, where equal decimals have equal bits.
+     *
+     * @return false when no value of the operand's type equals the constant: it has more fractional digits than the
+     * operand's scale, or more digits than the operand's precision
+     */
+    private static boolean rescaleDecimalKey(Decimal256 decimal, int operandType) {
+        try {
+            decimal.rescale(ColumnType.getDecimalScale(operandType));
+        } catch (NumericException e) {
+            return false;
+        }
+        return decimal.comparePrecision(ColumnType.getDecimalPrecision(operandType));
+    }
+
+    /**
+     * Converts a WHEN constant to the operand's type as = does to compare the two.
+     *
+     * @return the constant, when it is NULL, has the operand's type or is an array that = compares with the operand;
+     * else a constant of the operand's type; or null when = finds the constant unequal to every value of the operand's
+     * type
+     */
+    private static Function toOperandKey(
+            Function key,
+            int keyPosition,
+            int operandType,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        final int keyType = key.getType();
+        if (keyType == operandType || ColumnType.isNull(keyType)) {
+            return key;
+        }
+        switch (ColumnType.tagOf(operandType)) {
+            case ColumnType.UUID: {
+                final CharSequence value = key.getStrA(null);
+                if (value == null) {
+                    return Constants.getNullConstant(operandType);
+                }
+                try {
+                    Uuid.checkDashesAndLength(value);
+                    return new UuidConstant(Uuid.parseLo(value), Uuid.parseHi(value));
+                } catch (NumericException e) {
+                    return null;
+                }
+            }
+            case ColumnType.LONG256: {
+                final CharSequence value = key.getStrA(null);
+                if (value == null) {
+                    return Constants.getNullConstant(operandType);
+                }
+                final Long256Impl long256 = new Long256Impl();
+                // = reads the digits after the '0x' prefix
+                Long256FromCharSequenceDecoder.decode(value, 2, value.length(), long256::setAll);
+                return new Long256Constant(long256);
+            }
+            case ColumnType.GEOBYTE:
+            case ColumnType.GEOSHORT:
+            case ColumnType.GEOINT:
+            case ColumnType.GEOLONG:
+                if (ColumnType.isGeoHash(keyType)) {
+                    // a geohash of another precision equals no value, unless both are NULL
+                    return GeoHashes.getGeoLong(keyType, key, null) == GeoHashes.NULL ? Constants.getNullConstant(operandType) : null;
+                }
+                return CastStrToGeoHashFunctionFactory.newInstance(keyPosition, operandType, key);
+            case ColumnType.DECIMAL8:
+            case ColumnType.DECIMAL16:
+            case ColumnType.DECIMAL32:
+            case ColumnType.DECIMAL64:
+            case ColumnType.DECIMAL128:
+            case ColumnType.DECIMAL256: {
+                final Decimal256 decimal = sqlExecutionContext.getDecimal256();
+                if (!loadDecimalKey(key, operandType, decimal, sqlExecutionContext.getDecimal128())) {
+                    return null;
+                }
+                final int precision = ColumnType.getDecimalPrecision(operandType);
+                final int scale = ColumnType.getDecimalScale(operandType);
+                return decimal.isNull()
+                        ? DecimalUtil.createNullDecimalConstant(precision, scale)
+                        : DecimalUtil.createDecimalConstant(decimal, precision, scale);
+            }
+            case ColumnType.ARRAY:
+                if (ArrayConstant.isUntypedEmpty(key)) {
+                    assignDoubleArrayType(key, sqlExecutionContext);
+                }
+                // an operand whose dimensionality is not known until a bind variable is bound, as in 'a + $1',
+                // compares with the key at run time
+                return EqDoubleArrayFunctionFactory.isAlwaysUnequal(operandType, key.getType()) ? null : key;
+            default:
+                // an INTERVAL of another type equals no value
+                return null;
+        }
     }
 
     private static void removeBranch(ObjList<Function> args, int keyIndex) {
@@ -1221,6 +1676,69 @@ public class SwitchFunctionFactory implements FunctionFactory {
         final ObjList<Function> argsToPoke = new ObjList<>(1);
         argsToPoke.add(picker);
         return CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
+    }
+
+    /**
+     * Matches the operand as = does: the branch of the first WHEN constant that = finds equal to the operand's value is
+     * picked. Each constant is converted to the operand's type as = does, see {@link #toOperandKey}, and a constant
+     * that = finds unequal to every value has no branch.
+     */
+    private Function getEqualityKeyedFunction(
+            ObjList<Function> args,
+            IntList argPositions,
+            int position,
+            int n,
+            Function keyFunction,
+            int valueType,
+            Function elseBranch,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        final int operandType = keyFunction.getType();
+        final KeyFinder finder = newKeyFinder(operandType);
+        final ObjList<Function> keys = new ObjList<>();
+        final ObjList<Function> branches = new ObjList<>();
+        final ObjList<Function> unreachableBranches = new ObjList<>();
+        try {
+            for (int i = 1; i < n; i += 2) {
+                final Function key = toOperandKey(args.getQuick(i), argPositions.getQuick(i), operandType, sqlExecutionContext);
+                if (key == null) {
+                    unreachableBranches.add(args.getQuick(i + 1));
+                    continue;
+                }
+                if (key == args.getQuick(i)) {
+                    // the picker holds the key now
+                    args.setQuick(i, null);
+                }
+                keys.add(key);
+                if (finder.add(key) > -1) {
+                    throw SqlException.$(argPositions.getQuick(i), "duplicate branch");
+                }
+                branches.add(args.getQuick(i + 1));
+            }
+        } catch (Throwable th) {
+            Misc.freeObjList(keys);
+            throw th;
+        }
+
+        final Function elseB = getElseFunction(valueType, elseBranch);
+        final EqualityKeyedPicker picker = new EqualityKeyedPicker(keyFunction, finder, keys, branches, elseB);
+        final ObjList<Function> argsToPoke = new ObjList<>();
+        argsToPoke.addAll(branches);
+        argsToPoke.add(elseB);
+        // the picker holds the operand
+        argsToPoke.add(picker);
+        final Function caseFunction;
+        try {
+            caseFunction = CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
+        } catch (Throwable th) {
+            // the caller frees the operand with the rest of args
+            Misc.freeObjList(keys);
+            throw th;
+        }
+        // The branch of a constant that no value equals is never picked, and the CASE does not hold it. Free it once
+        // the CASE exists: on an earlier error the caller frees it with args.
+        Misc.freeObjList(unreachableBranches);
+        return caseFunction;
     }
 
     /**
@@ -1596,9 +2114,159 @@ public class SwitchFunctionFactory implements FunctionFactory {
         int getKey(Function function, Record record);
     }
 
+    /**
+     * Finds the first of the WHEN constants of a switch that = finds equal to the operand's value.
+     */
+    private interface KeyFinder {
+
+        /**
+         * Appends a key: NULL or a constant of the operand's type.
+         *
+         * @return the index of the first earlier key that = finds equal to the key, or -1 when there is none
+         */
+        int add(Function key);
+
+        /**
+         * Returns the index of the first key that = finds equal to the operand's value, or -1 when there is none.
+         */
+        int indexOf(Function operand, Record record);
+
+        boolean isThreadSafe();
+    }
+
     @FunctionalInterface
     private interface LongMethod {
         long getKey(Function function, Record record);
+    }
+
+    @FunctionalInterface
+    private interface ValueEquality<T> {
+        boolean isEqual(T value, T key);
+    }
+
+    @FunctionalInterface
+    private interface ValueReader<T> {
+        T read(Function function, Record record);
+    }
+
+    @FunctionalInterface
+    private interface WideKeyLookup {
+        int apply(long l0, long l1, long l2, long l3);
+    }
+
+    /**
+     * Passes the bits of a value to a lookup in the keys, as up to four longs.
+     */
+    @FunctionalInterface
+    private interface WideKeyReader {
+        int read(Function function, Record record, WideKeyLookup keys);
+    }
+
+    /**
+     * Picks the branch of the first WHEN constant that = finds equal to the operand's value. A function of the
+     * operand, which the CASE holds among its args in the operand's place: the keys are constants, so the CASE is
+     * constant, runtime constant or thread-safe as the operand is, unless reading the operand needs state of the
+     * picker's own. The CASE frees the keys with it.
+     */
+    private static class EqualityKeyedPicker extends IntFunction implements CaseFunctionPicker, UnaryFunction {
+        private final ObjList<Function> branches;
+        private final Function elseFunc;
+        private final KeyFinder finder;
+        private final Function keyFunction;
+        private final ObjList<Function> keys;
+
+        EqualityKeyedPicker(
+                Function keyFunction,
+                KeyFinder finder,
+                ObjList<Function> keys,
+                ObjList<Function> branches,
+                Function elseFunc
+        ) {
+            this.keyFunction = keyFunction;
+            this.finder = finder;
+            this.keys = keys;
+            this.branches = branches;
+            this.elseFunc = elseFunc;
+        }
+
+        @Override
+        public void close() {
+            Misc.freeObjList(keys);
+            UnaryFunction.super.close();
+        }
+
+        @Override
+        public Function getArg() {
+            return keyFunction;
+        }
+
+        @Override
+        public int getInt(Record rec) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return finder.isThreadSafe() && UnaryFunction.super.isThreadSafe();
+        }
+
+        @Override
+        public @NotNull Function pick(Record record) {
+            final int index = finder.indexOf(keyFunction, record);
+            return index > -1 ? branches.getQuick(index) : elseFunc;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val("switch(").val(keyFunction);
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                sink.val(',').val(keys.getQuick(i)).val(',').val(branches.getQuick(i));
+            }
+            sink.val(',').val(elseFunc).val(')');
+        }
+    }
+
+    /**
+     * Compares the operand's value with each key in turn, for a type whose equal values need not have equal bits.
+     */
+    private static class LinearKeyFinder<T> implements KeyFinder {
+        private final ValueEquality<T> equality;
+        private final ObjList<T> keys = new ObjList<>();
+        private final ValueReader<T> reader;
+
+        LinearKeyFinder(ValueReader<T> reader, ValueEquality<T> equality) {
+            this.reader = reader;
+            this.equality = equality;
+        }
+
+        @Override
+        public int add(Function key) {
+            final T value = reader.read(key, null);
+            final int index = indexOf(value);
+            if (index < 0) {
+                keys.add(value);
+            }
+            return index;
+        }
+
+        @Override
+        public int indexOf(Function operand, Record record) {
+            return indexOf(reader.read(operand, record));
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return true;
+        }
+
+        private int indexOf(T value) {
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                if (equality.isEqual(value, keys.getQuick(i))) {
+                    return i;
+                }
+            }
+            return -1;
+        }
     }
 
     /**
@@ -1886,6 +2554,39 @@ public class SwitchFunctionFactory implements FunctionFactory {
             toPlanSwitchPrefix(sink);
             sink.val('\'').val(strKey).val("',").val(branch);
             toPlanSwitchSuffix(sink);
+        }
+    }
+
+    /**
+     * Looks the operand's value up by its bits, see {@link WideKeyIndex}.
+     */
+    private static class WideKeyFinder implements KeyFinder {
+        private final WideKeyLookup add;
+        private final WideKeyLookup indexOf;
+        private final boolean isThreadSafe;
+        private final WideKeyReader reader;
+
+        WideKeyFinder(WideKeyReader reader, boolean isThreadSafe) {
+            final WideKeyIndex index = new WideKeyIndex();
+            this.add = index::add;
+            this.indexOf = index::indexOf;
+            this.reader = reader;
+            this.isThreadSafe = isThreadSafe;
+        }
+
+        @Override
+        public int add(Function key) {
+            return reader.read(key, null, add);
+        }
+
+        @Override
+        public int indexOf(Function operand, Record record) {
+            return reader.read(operand, record, indexOf);
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return isThreadSafe;
         }
     }
 

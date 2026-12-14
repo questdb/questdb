@@ -41,6 +41,17 @@ import org.jetbrains.annotations.Nullable;
 
 public class EqDoubleArrayFunctionFactory implements EqualityFunctionFactory {
 
+    /**
+     * Returns true when '=' finds no array of the one type equal to an array of the other: both
+     * types have known dimensionality, and it differs. An array bind variable has weak
+     * dimensionality until it is bound, so '=' compares it at run time.
+     */
+    public static boolean isAlwaysUnequal(int leftType, int rightType) {
+        final int leftDims = ColumnType.decodeWeakArrayDimensionality(leftType);
+        final int rightDims = ColumnType.decodeWeakArrayDimensionality(rightType);
+        return leftDims > 0 && rightDims > 0 && leftDims != rightDims;
+    }
+
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -49,9 +60,7 @@ public class EqDoubleArrayFunctionFactory implements EqualityFunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) {
-        final int leftDims = ColumnType.decodeWeakArrayDimensionality(args.getQuick(0).getDataType());
-        final int rightDims = ColumnType.decodeWeakArrayDimensionality(args.getQuick(1).getDataType());
-        if (leftDims > 0 && rightDims > 0 && leftDims != rightDims) {
+        if (isAlwaysUnequal(args.getQuick(0).getDataType(), args.getQuick(1).getDataType())) {
             return bindContext.nextConstant().ofBoolean(false, position);
         }
         return null;
@@ -77,9 +86,7 @@ public class EqDoubleArrayFunctionFactory implements EqualityFunctionFactory {
     ) throws SqlException {
         final Function left = args.getQuick(0);
         final Function right = args.getQuick(1);
-        final int leftDims = ColumnType.decodeWeakArrayDimensionality(left.getType());
-        final int rightDims = ColumnType.decodeWeakArrayDimensionality(right.getType());
-        if (leftDims > 0 && rightDims > 0 && leftDims != rightDims) {
+        if (isAlwaysUnequal(left.getType(), right.getType())) {
             left.close();
             right.close();
             return BooleanConstant.FALSE;

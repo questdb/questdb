@@ -786,8 +786,6 @@ public class PivotTest extends AbstractSqlParserTest {
 
     @Test
     public void testPivotForUuidColumn() throws Exception {
-        // The pre-migration planner rewrote PIVOT into a CASE switch, which rejected a UUID FOR
-        // column with "type UUID is not supported in 'switch' type of 'case' statement".
         assertMemoryLeak(() -> {
             execute("CREATE TABLE data (u UUID, val LONG)");
             execute("""
@@ -7927,6 +7925,38 @@ public class PivotTest extends AbstractSqlParserTest {
                             2025-01-01T00:00:00.009000Z	AAA098	-240.0
                             2025-01-01T00:00:00.009000Z	AAA099	160.0
                             2025-01-01T00:00:00.010000Z	AAA000	-636.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testPivotWithUuidType() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE data (grp SYMBOL, u UUID, val INT);");
+            execute("""
+                    INSERT INTO data VALUES
+                        ('A', '11111111-1111-1111-1111-111111111111', 10),
+                        ('A', '22222222-2222-2222-2222-222222222222', 20),
+                        ('A', '33333333-3333-3333-3333-333333333333', 25),
+                        ('B', '11111111-1111-1111-1111-111111111111', 30),
+                        ('B', NULL, 35),
+                        ('B', '22222222-2222-2222-2222-222222222222', 40);
+                    """);
+
+            assertQuery("""
+                    SELECT * FROM data
+                    PIVOT (
+                        SUM(val)
+                        FOR u IN ('11111111-1111-1111-1111-111111111111' AS one, '22222222-2222-2222-2222-222222222222' AS two)
+                        GROUP BY grp
+                    ) ORDER BY grp
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            grp\tone\ttwo
+                            A\t10\t20
+                            B\t30\t40
                             """);
         });
     }
