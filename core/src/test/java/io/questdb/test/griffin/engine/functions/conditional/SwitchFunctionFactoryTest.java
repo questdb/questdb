@@ -184,6 +184,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         WHEN ARRAY[3.0] THEN 'three' WHEN NULL THEN 'null' ELSE 'other' END k,
                         a = ARRAY[1.0, 2.0] eq
                     FROM t""")
+                    .noLeakCheck()
                     .expectSize()
                     .returns("""
                             x\tk\teq
@@ -242,6 +243,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x, CASE WHEN x = 1 THEN rnd_bin(4, 4, 0) END b FROM long_sequence(2))");
             assertQuery("SELECT x, CASE b WHEN NULL THEN 'null' ELSE 'other' END k, b = NULL eq FROM t")
+                    .noLeakCheck()
                     .expectSize()
                     .returns("""
                             x\tk\teq
@@ -992,7 +994,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                 };
                 for (String caseExpr : cases) {
                     final String sql = "SELECT " + caseExpr + " FROM t";
-                    assertQuery(sql).fails(sql.lastIndexOf("WHEN") + 5, "duplicate branch");
+                    assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf("WHEN") + 5, "duplicate branch");
                 }
             }
         });
@@ -1001,8 +1003,8 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     @Test
     public void testDecimalKeyEveryWidth() throws Exception {
         // A DECIMAL key matches as '=' does, at every width: a key of another scale or of an
-        // integer type matches the equal value, and NULL matches NULL. A key with more fractional
-        // digits than the column matches nothing.
+        // integer type matches the equal value, and NULL matches NULL. A key whose fractional
+        // digits beyond the column's scale are not all zero matches nothing.
         assertMemoryLeak(() -> {
             execute("""
                     CREATE TABLE t (
@@ -1160,6 +1162,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                 assertQuery("SELECT x, CASE d WHEN " + sentinel + " THEN 'sentinel' WHEN " + wide + " THEN 'wide'"
                         + " WHEN 1.01m THEN 'fraction' WHEN 1.00m THEN 'one' ELSE 'other' END k,"
                         + " d = " + sentinel + " eq_sentinel FROM " + table)
+                        .noLeakCheck()
                         .expectSize()
                         .returns("""
                                 x\tk\teq_sentinel
@@ -1168,6 +1171,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                                 3\tother\tfalse
                                 """);
                 assertQuery("SELECT x, CASE d WHEN " + sentinel + " THEN 'sentinel' WHEN NULL THEN 'null' ELSE 'other' END k FROM " + table)
+                        .noLeakCheck()
                         .expectSize()
                         .returns("""
                                 x\tk
@@ -1181,6 +1185,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             assertQuery("SELECT x, CASE d WHEN " + wideKey + " THEN 'overflow' WHEN " + rowKey + " THEN '10^65' ELSE 'other' END k,"
                     + " d = " + wideKey + " eq_overflow"
                     + " FROM (SELECT x, CASE x WHEN 1 THEN " + rowKey + " END::DECIMAL(76,10) d FROM long_sequence(2))")
+                    .noLeakCheck()
                     .expectSize()
                     .returns("""
                             x\tk\teq_overflow
@@ -1189,6 +1194,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             """);
             // a NULL operand has no type to read the keys at, and matches only the NULL key
             assertQuery("SELECT CASE NULL WHEN 1.5m THEN 'a' WHEN 100.25m THEN 'b' WHEN NULL THEN 'null' END k FROM long_sequence(1)")
+                    .noLeakCheck()
                     .expectSize()
                     .returns("k\nnull\n");
         });
@@ -1320,7 +1326,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     final String sql = "SELECT CASE " + column + " WHEN 1 THEN 1 WHEN " + row[0] + " THEN 2 ELSE 3 END FROM test";
                     // a cast reports the position of its '::'
                     final int castPosition = row[0].indexOf("::");
-                    assertQuery(sql).fails(
+                    assertQuery(sql).noLeakCheck().fails(
                             sql.indexOf(row[0]) + Math.max(castPosition, 0),
                             "type mismatch [expected=" + (column.equals("d") ? "DECIMAL(10,2)" : "DECIMAL(76,4)") + ", actual=" + row[1] + "]"
                     );
@@ -1741,7 +1747,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             };
             for (String[] row : operandKeysAndOffset) {
                 final String sql = "SELECT CASE " + row[0] + " WHEN " + row[1] + " THEN 1 WHEN " + row[2] + " THEN 2 END FROM t";
-                assertQuery(sql).fails(sql.lastIndexOf(" WHEN ") + 6 + Integer.parseInt(row[3]), "duplicate branch");
+                assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf(" WHEN ") + 6 + Integer.parseInt(row[3]), "duplicate branch");
             }
         });
     }
@@ -1848,12 +1854,12 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             for (String[] row : operandKeyAndMessage) {
                 final String sql = "SELECT CASE " + row[0] + " WHEN " + row[1] + " THEN 1 END FROM t";
                 // an array key reports the position of its '['
-                assertQuery(sql).fails(sql.lastIndexOf(" WHEN ") + 6 + Math.max(row[1].indexOf('['), 0), row[2]);
+                assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf(" WHEN ") + 6 + Math.max(row[1].indexOf('['), 0), row[2]);
             }
-            assertQuery("SELECT m = ARRAY[[]] FROM t").fails(9, "there is no matching operator `=` with the argument types: DOUBLE[][] = unknown");
+            assertQuery("SELECT m = ARRAY[[]] FROM t").noLeakCheck().fails(9, "there is no matching operator `=` with the argument types: DOUBLE[][] = unknown");
             // text too short for the operand's precision fails as it does with '='
             final String sql = "SELECT CASE g WHEN 'sp' THEN 1 END FROM t";
-            assertQuery(sql).fails(sql.indexOf("'sp'"), "string is too short to cast to chosen GEOHASH precision [len=2, precision=15]");
+            assertQuery(sql).noLeakCheck().fails(sql.indexOf("'sp'"), "string is too short to cast to chosen GEOHASH precision [len=2, precision=15]");
         });
     }
 
@@ -2064,10 +2070,11 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     SELECT x,
                         CASE g1 WHEN #s THEN 'geohash' WHEN 't' THEN 'char' WHEN #sp THEN 'wider' WHEN NULL THEN 'null' ELSE 'other' END k1,
                         CASE g3 WHEN #spx THEN 'geohash' WHEN 'tpxz' THEN 'longer text' WHEN #sp THEN 'narrower' WHEN '' THEN 'empty' ELSE 'other' END k3,
-                        CASE g6 WHEN #spxyz0 THEN 'geohash' WHEN 'tpxyz0' THEN 'text' WHEN cast(NULL AS GEOHASH(1c)) THEN 'null 1c' ELSE 'other' END k6,
+                        CASE g6 WHEN #spxyz0 THEN 'geohash' WHEN 'tpxyz0' THEN 'text' WHEN NULL::GEOHASH(1c) THEN 'null 1c' ELSE 'other' END k6,
                         CASE g8 WHEN #spxyz012 THEN 'geohash' WHEN 'tpxyz012'::varchar THEN 'varchar' WHEN NULL THEN 'null' ELSE 'other' END k8,
                         g3 = #sp eq_narrower, g3 = '' eq_empty
                     FROM t""")
+                    .noLeakCheck()
                     .expectSize()
                     .returns("""
                             x\tk1\tk3\tk6\tk8\teq_narrower\teq_empty
@@ -2424,6 +2431,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         WHEN NULL THEN 'null' ELSE 'other' END k,
                         l = 'zz' eq
                     FROM t""")
+                    .noLeakCheck()
                     .expectSize()
                     .returns("""
                             x\tk\teq
@@ -2448,21 +2456,31 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     b,
                     c,
                     case x
-                        when cast('0x00' as long256) then a
-                        when cast('0x00' as long256) then c
-                        when cast('0x00' as long256) then 350
+                        when cast('0x01' as long256) then a
+                        when '0x02' then c
+                        when 0x03 then 350
                         else b
                     end k
                 from tanc""")
                 .ddl("create table tanc as (" +
-                        "select rnd_long256() x," +
-                        " rnd_int() a," +
-                        " rnd_int() b," +
-                        " rnd_int() c" +
-                        " from long_sequence(20)" +
+                        "select (x % 4)::long256 x," +
+                        " x::int a," +
+                        " (x * 10)::int b," +
+                        " (x * 100)::int c" +
+                        " from long_sequence(8)" +
                         ")")
-                // the second key equals the first, as '=' finds them
-                .fails(104, "duplicate branch");
+                .expectSize()
+                .returns("""
+                        x\ta\tb\tc\tk
+                        0x01\t1\t10\t100\t1
+                        0x02\t2\t20\t200\t200
+                        0x03\t3\t30\t300\t350
+                        0x00\t4\t40\t400\t40
+                        0x01\t5\t50\t500\t5
+                        0x02\t6\t60\t600\t600
+                        0x03\t7\t70\t700\t350
+                        0x00\t8\t80\t800\t80
+                        """);
     }
 
     @Test
@@ -3544,7 +3562,6 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         """);
     }
 
-    // an integer key as an INT or LONG literal, a fractional one as a DECIMAL literal
     @Test
     public void testUuidKeyMatchesAsEquals() throws Exception {
         // A UUID, or text that '=' parses as one; text that is no UUID equals no value, as with '='.
@@ -3565,6 +3582,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         WHEN 'not a uuid' THEN 'invalid' WHEN 'a' THEN 'char' WHEN NULL THEN 'null' ELSE 'other' END k,
                         u = 'not a uuid' eq
                     FROM t""")
+                    .noLeakCheck()
                     .expectSize()
                     .returns("""
                             x\tk\teq
@@ -3579,6 +3597,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     SELECT x, CASE WHEN u = '11111111-1111-1111-1111-111111111111' THEN 'one'
                         WHEN u = 'not a uuid' THEN 'invalid' ELSE 'other' END k
                     FROM t""")
+                    .noLeakCheck()
                     .expectSize()
                     .returns("""
                             x\tk
@@ -3591,6 +3610,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
         });
     }
 
+    // an integer key as an INT or LONG literal, a fractional one as a DECIMAL literal
     private static String decimalKeyLiteral(BigDecimal key) {
         return key.scale() == 0 ? key.toPlainString() : key.toPlainString() + "m";
     }
