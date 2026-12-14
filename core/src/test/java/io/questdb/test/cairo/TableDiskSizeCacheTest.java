@@ -1281,7 +1281,10 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             assertMemoryLeak(() -> {
                 setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
                 setProperty(PropertyKey.CAIRO_TABLE_STORAGE_CACHE_TTL, 600_000);
-                setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, 16_384);
+                // Closing a column file truncates it to whole OS pages (64 KiB on Windows), so the triggers below
+                // change the directory size only when the append page spans several OS pages.
+                final long appendPageSize = 4 * Files.PAGE_SIZE;
+                setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, appendPageSize);
                 final long day = 86_400_000_000L;
                 final long t0 = 1_704_067_200_000_000L;
 
@@ -1382,8 +1385,9 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
                             writer = null;
                             restarted.releaseAllWriters();
                         } else {
-                            // Uncommitted appends grow column files of 2024-01-05 in place without bumping _txn.
-                            for (int i = 0; i < 4_000; i++) {
+                            // Uncommitted appends grow column files of 2024-01-05 in place without bumping _txn:
+                            // with the row already there, the 8-byte columns overflow their pre-extended append page.
+                            for (int i = 0, n = (int) (appendPageSize / Long.BYTES); i < n; i++) {
                                 final TableWriter.Row row = writer.newRow(t0 + 4 * day + 1 + i);
                                 row.putSym(1, "s1");
                                 row.putLong(2, i);
