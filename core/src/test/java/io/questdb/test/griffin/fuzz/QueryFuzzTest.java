@@ -1619,7 +1619,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
             // every other axis that reruns the query on the same tables reports the asymmetry as well
             final QueryRunner.Outcome erroring = QueryRunner.Outcome.error(SqlException.$(0, "rejected"), "rejected", false);
-            final QueryRunner.Outcome folded = QueryRunner.Outcome.ok(0, true, false, false, false, false, false, new boolean[0]);
+            final QueryRunner.Outcome folded = QueryRunner.Outcome.ok(0, true, false, false, false, false, false, false, new boolean[0]);
             final RowSetDigest empty = new RowSetDigest();
             for (String diffName : new String[]{"JIT divergence", "fused hash join GROUP BY divergence", "map page divergence", "stream GROUP BY divergence"}) {
                 Assert.assertTrue(diffName, runner.reconcilePair("q", folded, erroring, empty, empty, true, diffName, "a", "b").isFailed());
@@ -1659,6 +1659,12 @@ public class QueryFuzzTest extends AbstractCairoTest {
             final QueryRunner.Result result = runner.run(new GeneratedQuery(literal, true).withBind(bind, names, values));
             Assert.assertTrue(result.getFailure() != null ? result.getFailure().getMessage() : "", result.isSkipped());
             Assert.assertEquals("unsatisfiable-shortcircuit SqlException", result.getSkipReason());
+
+            // the literal form's count() of its Empty table returns one row
+            final QueryRunner.Result aggregate = runner.run(new GeneratedQuery(literal.replace("*", "count()"), true)
+                    .withBind(bind.replace("*", "count()"), names, values));
+            Assert.assertTrue(aggregate.getFailure() != null ? aggregate.getFailure().getMessage() : "", aggregate.isSkipped());
+            Assert.assertEquals("unsatisfiable-shortcircuit SqlException", aggregate.getSkipReason());
         });
     }
 
@@ -1691,13 +1697,46 @@ public class QueryFuzzTest extends AbstractCairoTest {
             Assert.assertTrue(result.getFailure() != null ? result.getFailure().getMessage() : "", result.isSkipped());
             Assert.assertEquals("unsatisfiable-shortcircuit SqlException", result.getSkipReason());
 
+            // a non-keyed aggregate of the Empty table returns one row, the aggregate of no rows
+            assertQuery("SELECT count() FROM short_primary" + where)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("Count\n    Empty table\n")
+                    .returns("count\n0\n");
+            for (String sql : new String[]{
+                    "SELECT count() FROM short_primary" + where,
+                    "SELECT first(sym) a0 FROM short_primary" + where + " ORDER BY a0 DESC LIMIT 3",
+                    "SELECT count_distinct(sym) a0 FROM short_primary" + where,
+                    "SELECT count() a0 FROM (SELECT sym s0, ts FROM short_primary" + where + ")"
+            }) {
+                final QueryRunner.Result aggregate = runner.run(new GeneratedQuery(sql, true));
+                Assert.assertEquals(
+                        aggregate.getFailure() != null ? aggregate.getFailure().getMessage() : sql,
+                        "unsatisfiable-shortcircuit SqlException",
+                        aggregate.getSkipReason()
+                );
+            }
+
             // without an Empty table in the plan of the side that returned no rows, the asymmetry is a divergence
             final SqlException rejected = SqlException.$(0, "rejected");
             final QueryRunner.Outcome erroring = QueryRunner.Outcome.error(rejected, "rejected", false);
-            final QueryRunner.Outcome scanned = QueryRunner.Outcome.ok(0, false, false, false, false, false, false, new boolean[0]);
+            final QueryRunner.Outcome scanned = QueryRunner.Outcome.ok(0, false, false, false, false, false, false, false, new boolean[0]);
             final RowSetDigest empty = new RowSetDigest();
             Assert.assertTrue(runner.reconcilePair("q", scanned, erroring, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
             Assert.assertTrue(runner.reconcilePair("q", erroring, scanned, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
+
+            // nor does one row prove it unless a non-keyed aggregate of the Empty table produced it: the CROSS JOIN's
+            // row joins the aggregate's with one of another input, and a second row comes from elsewhere
+            try (RecordCursorFactory factory = select("SELECT * FROM (SELECT count() c FROM short_primary" + where + ") CROSS JOIN (SELECT 1 x)")) {
+                Assert.assertFalse(QueryRunner.factoryHasAggregateOverEmptyTable(factory));
+            }
+            final QueryRunner.Outcome joined = QueryRunner.Outcome.ok(1, true, false, false, false, false, false, false, new boolean[0]);
+            final QueryRunner.Outcome twoRows = QueryRunner.Outcome.ok(2, true, true, false, false, false, false, false, new boolean[0]);
+            for (QueryRunner.Outcome succeeding : new QueryRunner.Outcome[]{joined, twoRows}) {
+                Assert.assertTrue(runner.reconcilePair("q", succeeding, erroring, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
+                Assert.assertTrue(runner.reconcilePair("q", erroring, succeeding, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
+            }
         });
     }
 
