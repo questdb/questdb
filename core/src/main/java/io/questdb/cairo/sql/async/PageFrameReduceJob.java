@@ -336,6 +336,7 @@ public class PageFrameReduceJob implements Job, QuietCloseable {
             }
         } catch (Throwable th) {
             if (frameSequence.isReducerFailureReportable(th)) {
+                frameSequence.onReducerError(task, th);
                 LOG.error()
                         .$("reduce error [error=").$(th)
                         .$(", id=").$(frameSequence.getId())
@@ -343,7 +344,6 @@ public class PageFrameReduceJob implements Job, QuietCloseable {
                         .$(", frameIndex=").$(task.getFrameIndex())
                         .$(", frameCount=").$(frameSequence.getFrameCount())
                         .I$();
-                frameSequence.onReducerError(task, th);
             }
         } finally {
             try {
