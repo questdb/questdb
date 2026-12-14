@@ -24,27 +24,480 @@
 
 package io.questdb.test.cutlass.http.processors;
 
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.processors.LineHttpProcessorConfiguration;
 import io.questdb.cutlass.http.processors.LineHttpTudCache;
 import io.questdb.cutlass.line.tcp.DefaultColumnTypes;
+import io.questdb.cutlass.line.tcp.LineProtocolException;
 import io.questdb.cutlass.line.tcp.LineTcpParser;
+import io.questdb.cutlass.line.tcp.LineWalAppender;
 import io.questdb.cutlass.line.tcp.SymbolCache;
 import io.questdb.cutlass.line.tcp.WalTableUpdateDetails;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.WeakClosableObjectPool;
+import io.questdb.std.datetime.CommonUtils;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.lang.ref.WeakReference;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 public class LineHttpTudCacheTest extends AbstractCairoTest {
+    // base max 12:00 and REFRESH LIMIT 1 HOUR put the view's boundary bucket floor at 11:00
+    private static final String MANAGED_ZONE_MESSAGE = "backfill row falls in or past the managed zone of materialized view [view=v, "
+            + "maxRowTs=2024-09-10T12:45:00.000000Z, rowBucket=[2024-09-10T12:00:00.000000Z, 2024-09-10T13:00:00.000000Z), "
+            + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+    // the failed remap of a WAL page of Files.PAGE_SIZE that RollbackFaultFacade injects, as the WAL writer reports it
+    private static final String MMAP_FAULT_REGEX = "io\\.questdb\\.cairo\\.CairoException: \\[-?\\d+] could not mmap column \\[fd=\\d+, size="
+            + Files.PAGE_SIZE + ']';
+    private static final String SERVER_TIMESTAMP_MESSAGE = "table: v; backfill row without a designated timestamp takes the server's time, "
+            + "which falls in or past the managed zone of the materialized view";
+
+    @Test
+    public void testAppendAuthorizesViewLineWithoutTimestampFirst() throws Exception {
+        // The appender refuses a view line without a timestamp after the insert authorization that the view's commit
+        // runs first: an identity without INSERT on the view gets its authorization refusal, as it does for a view
+        // line with a timestamp.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            final InsertRefusingContext refusingContext = new InsertRefusingContext("v");
+            refusingContext.isRefusing = true;
+            final long viewSeqTxn = seqTxn("v");
+            try (IlpRequest request = new IlpRequest()) {
+                final Throwable failure = request.appendFailure(refusingContext, "v,sym=a price=95.0");
+                Assert.assertTrue(failure instanceof CairoException);
+                final CairoException e = (CairoException) failure;
+                Assert.assertTrue(e.isAuthorizationError());
+                TestUtils.assertEquals("insert refused [table=v]", e.getFlyweightMessage());
+                Assert.assertTrue("the line reached the view's writer", request.failedLineTud.isFirstRow());
+                request.discard();
+            }
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+            drainWalAndMatViewQueues();
+            assertViewRowsUnchanged();
+        });
+    }
+
+    @Test
+    public void testAppendRefusesViewLineWithoutTimestamp() throws Exception {
+        // A view line without a timestamp takes the server's time, which lies past every floor of the frozen zone by at
+        // least the REFRESH LIMIT, at every replay: the appender refuses it as a line error before the row reaches the
+        // view's writer, and the request commits nothing. The connection's next request lands a frozen-zone view row.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "t x=1i " + micros("2024-09-10T00:00"));
+                final long tSeqTxn = seqTxn("t");
+                final long viewSeqTxn = seqTxn("v");
+                final Throwable failure = request.appendFailure(AllowAllSecurityContext.INSTANCE, "v,sym=a price=95.0");
+                Assert.assertTrue(failure instanceof LineProtocolException);
+                TestUtils.assertEquals(SERVER_TIMESTAMP_MESSAGE, ((LineProtocolException) failure).getFlyweightMessage());
+                Assert.assertTrue("the line reached the view's writer", request.failedLineTud.isFirstRow());
+                // a line error commits nothing: the request ends with the rollback of every table
+                request.clear();
+                Assert.assertEquals(tSeqTxn, seqTxn("t"));
+                Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+
+                request.append(AllowAllSecurityContext.INSTANCE, "v,sym=a price=7.0 " + micros("2024-09-10T08:00"));
+                request.commitAll();
+                Assert.assertEquals(tSeqTxn, seqTxn("t"));
+                Assert.assertEquals(viewSeqTxn + 1, seqTxn("v"));
+            }
+            drainWalAndMatViewQueues();
+            assertRowCount("t", 0);
+            assertQuery("v").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    sym\tprice\tts
+                    a\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testAppendTakesServerTimeForTableLineWithoutTimestamp() throws Exception {
+        // Only a materialized view refuses a line without a timestamp: a plain table's line without one takes the
+        // server's time and commits.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            currentMicros = parseFloorPartialTimestamp("2024-09-10T05:00");
+            try (IlpRequest request = new IlpRequest()) {
+                final long tSeqTxn = seqTxn("t");
+                request.append(AllowAllSecurityContext.INSTANCE, "t x=1i");
+                request.commitAll();
+                Assert.assertEquals(tSeqTxn + 1, seqTxn("t"));
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT x, ts FROM t").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    x\tts
+                    1\t2024-09-10T05:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testCommitAllAuthorizesViewBeforeValidating() throws Exception {
+        // The commit authorizes an insert before its validator reads the view's frozen zone. The check commitAll()
+        // runs ahead of the first commit keeps that order, so an identity without INSERT on the view gets its
+        // authorization refusal, not the managed-zone message, which carries the base table's latest bucket.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            final InsertRefusingContext refusingContext = new InsertRefusingContext("v");
+            refusingContext.isRefusing = true;
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "t x=1i " + micros("2024-09-10T00:00"));
+                request.append(refusingContext, "v,sym=a price=95.0 " + micros("2024-09-10T12:45"));
+                final long tSeqTxn = seqTxn("t");
+                final long viewSeqTxn = seqTxn("v");
+                final Throwable failure = request.commitAllFailure();
+                Assert.assertTrue(failure instanceof CairoException);
+                final CairoException e = (CairoException) failure;
+                Assert.assertTrue(e.isAuthorizationError());
+                TestUtils.assertEquals("insert refused [table=v]", e.getFlyweightMessage());
+                Assert.assertEquals(tSeqTxn, seqTxn("t"));
+                Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+                request.discard();
+            }
+            assertRowCount("t", 0);
+        });
+    }
+
+    @Test
+    public void testCommitAllRefusesManagedZoneViewRowBeforeFirstCommit() throws Exception {
+        // A view row in the managed zone refuses its request before any table of the request commits: the tables
+        // the request names before the view commit nothing either, so a client that sends the request again cannot
+        // commit them twice. The refusal carries the marker of a refusal that a later replay can pass, once refreshes,
+        // base rows and the clock move the boundary past the row: the client sends the request again.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "t x=1i " + micros("2024-09-10T00:00"));
+                request.append(AllowAllSecurityContext.INSTANCE, "t2 x=1i " + micros("2024-09-10T00:00"));
+                request.append(AllowAllSecurityContext.INSTANCE, "v,sym=a price=95.0 " + micros("2024-09-10T12:45"));
+                final long tSeqTxn = seqTxn("t");
+                final long t2SeqTxn = seqTxn("t2");
+                final long viewSeqTxn = seqTxn("v");
+                final Throwable failure = request.commitAllFailure();
+                Assert.assertTrue(failure instanceof CairoException);
+                final CairoException e = (CairoException) failure;
+                TestUtils.assertEquals(MANAGED_ZONE_MESSAGE, e.getFlyweightMessage());
+                Assert.assertTrue(e.isManagedZoneRefusal());
+                Assert.assertFalse(e.isSchemaMismatch());
+                Assert.assertEquals(tSeqTxn, seqTxn("t"));
+                Assert.assertEquals(t2SeqTxn, seqTxn("t2"));
+                Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+                request.discard();
+
+                // the connection's next request commits
+                request.append(AllowAllSecurityContext.INSTANCE, "t x=2i " + micros("2024-09-10T00:00"));
+                request.append(AllowAllSecurityContext.INSTANCE, "v,sym=a price=7.0 " + micros("2024-09-10T08:00"));
+                request.commitAll();
+                Assert.assertEquals(tSeqTxn + 1, seqTxn("t"));
+                Assert.assertEquals(t2SeqTxn, seqTxn("t2"));
+                Assert.assertEquals(viewSeqTxn + 1, seqTxn("v"));
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT x FROM t").noLeakCheck().expectSize().returns("x\n2\n");
+            assertRowCount("t2", 0);
+            assertQuery("v").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    sym\tprice\tts
+                    a\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testCommitAllSkipsDroppedViewEntry() throws Exception {
+        // A dropped table's rows are discarded, not committed, so the check ahead of the commits skips its entry as
+        // the commit loop does.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "t x=1i " + micros("2024-09-10T00:00"));
+                final WalTableUpdateDetails viewTud = request.append(AllowAllSecurityContext.INSTANCE, "v,sym=a price=95.0 " + micros("2024-09-10T12:45"));
+                viewTud.setIsDropped();
+                final long tSeqTxn = seqTxn("t");
+                final long viewSeqTxn = seqTxn("v");
+                request.commitAll();
+                Assert.assertEquals(tSeqTxn + 1, seqTxn("t"));
+                Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+            }
+            drainWalAndMatViewQueues();
+            assertRowCount("t", 1);
+        });
+    }
+
+    @Test
+    public void testCommitAllSkipsRowlessViewEntry() throws Exception {
+        // The connection keeps the view's entry from an earlier request, bound to that request's identity. A request
+        // that writes no view row does not commit the view, so it does not authorize the view's entry either.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            final InsertRefusingContext context = new InsertRefusingContext("v");
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(context, "v,sym=a price=7.0 " + micros("2024-09-10T08:00"));
+                request.commitAll();
+                request.clear();
+
+                context.isRefusing = true;
+                final long tSeqTxn = seqTxn("t");
+                request.append(context, "t x=1i " + micros("2024-09-10T00:00"));
+                request.commitAll();
+                Assert.assertEquals(tSeqTxn + 1, seqTxn("t"));
+            }
+            drainWalAndMatViewQueues();
+            assertRowCount("t", 1);
+        });
+    }
+
+    @Test
+    public void testCommitAllValidatesEachViewOnceBeforeItsCommit() throws Exception {
+        // The check ahead of the commits runs the view's validator once per request, whatever the view's row count,
+        // and once more at the view's own commit. A request without view rows does not run it, and a plain table's
+        // rows meet only its commit's validator.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            final TableToken viewToken = engine.verifyTableName("v");
+            final AtomicInteger validationCount = new AtomicInteger();
+            try (IlpRequest request = new IlpRequest()) {
+                final WalTableUpdateDetails viewTud = request.append(AllowAllSecurityContext.INSTANCE, "v,sym=a price=1.0 " + micros("2024-09-10T00:00"));
+                final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken);
+                final WalWriter viewWriter = (WalWriter) viewTud.getWriter();
+                viewWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                    validationCount.incrementAndGet();
+                    validator.validate(txnType, dedupMode, txnMinTs, txnMaxTs);
+                });
+                try {
+                    final long firstTs = micros("2024-09-10T00:00");
+                    for (int i = 1; i < 1_000; i++) {
+                        request.append(AllowAllSecurityContext.INSTANCE, "v,sym=a price=1.0 " + (firstTs + i * 1_000_000L));
+                    }
+                    request.commitAll();
+                    Assert.assertEquals(2, validationCount.get());
+
+                    final WalTableUpdateDetails plainTud = request.append(AllowAllSecurityContext.INSTANCE, "t x=1i " + micros("2024-09-10T00:00"));
+                    // the pool gives a plain table's writer no validator; this one counts the checks of its rows
+                    final WalWriter plainWriter = (WalWriter) plainTud.getWriter();
+                    final AtomicInteger plainValidationCount = new AtomicInteger();
+                    plainWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> plainValidationCount.incrementAndGet());
+                    try {
+                        request.commitAll();
+                    } finally {
+                        plainWriter.setPreCommitValidator(null);
+                    }
+                    Assert.assertEquals(2, validationCount.get());
+                    Assert.assertEquals(1, plainValidationCount.get());
+                } finally {
+                    // the pool's writer goes back with the validator the pool gives every view writer
+                    viewWriter.setPreCommitValidator(new MatViewBackfillValidator(engine, viewToken));
+                }
+            }
+            drainWalAndMatViewQueues();
+            assertRowCount("t", 1);
+            assertQuery("SELECT count() FROM v WHERE ts < '2024-09-10T01:00'").noLeakCheck().noRandomAccess().expectSize().returns("count\n1000\n");
+        });
+    }
+
+    @Test
+    public void testCommitAllViewRefusedAtCommitAfterEarlyCheck() throws Exception {
+        // The frozen zone can shrink between the check ahead of the commits and the view's own commit, as when a refresh
+        // starts in between and publishes its running floor. The commit's own check then refuses the view after the
+        // tables ahead of it committed: the refusal carries the marker of a refusal that a later replay can pass, so the
+        // client sends the request again, and the replay commits those tables again, the at-least-once cost of a retry.
+        // A validator that accepts its first call and refuses the second forces that order.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            final TableToken viewToken = engine.verifyTableName("v");
+            final AtomicInteger validationCount = new AtomicInteger();
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "t x=1i " + micros("2024-09-10T00:00"));
+                final WalTableUpdateDetails viewTud = request.append(AllowAllSecurityContext.INSTANCE, "v,sym=a price=7.0 " + micros("2024-09-10T08:00"));
+                final WalWriter viewWriter = (WalWriter) viewTud.getWriter();
+                viewWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                    if (validationCount.incrementAndGet() > 1) {
+                        throw CairoException.managedZoneRefusal().put("frozen zone moved [view=v]");
+                    }
+                });
+                try {
+                    final long tSeqTxn = seqTxn("t");
+                    final long viewSeqTxn = seqTxn("v");
+                    final Throwable failure = request.commitAllFailure();
+                    Assert.assertTrue(failure instanceof CairoException);
+                    final CairoException e = (CairoException) failure;
+                    TestUtils.assertEquals("frozen zone moved [view=v]", e.getFlyweightMessage());
+                    Assert.assertTrue(e.isManagedZoneRefusal());
+                    Assert.assertEquals(2, validationCount.get());
+                    Assert.assertEquals(tSeqTxn + 1, seqTxn("t"));
+                    Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+                } finally {
+                    viewWriter.setPreCommitValidator(new MatViewBackfillValidator(engine, viewToken));
+                }
+                request.discard();
+            }
+            drainWalAndMatViewQueues();
+            assertRowCount("t", 1);
+            assertQuery("SELECT count() FROM v WHERE ts = '2024-09-10T08:00'").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+        });
+    }
+
+    @Test
+    public void testCommitAllViewRefusedAtCommitAfterEarlyCheckRollbackFault() throws Exception {
+        // As testCommitAllViewRefusedAtCommitAfterEarlyCheck(), with Files.PAGE_SIZE / 16 + 1 view rows, whose 16-byte WAL
+        // timestamps span two WAL append pages of Files.PAGE_SIZE, and the rollback of the refused transaction failing:
+        // the files facade fails the mmap that remaps its first page. The refusal carries the fault as suppressed, which
+        // the table's entry logs with the refusal and both stack traces, and the WAL writer logs the fault, which
+        // distressed it, as a critical line with its stack trace. The request discards its rows, the pool expels the
+        // writer, and a new connection's request lands a frozen-zone row through a new one.
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        final RollbackFaultFacade ff = new RollbackFaultFacade();
+        assertMemoryLeak(ff, () -> {
+            createBackfillableView();
+            final TableToken viewToken = engine.verifyTableName("v");
+            final AtomicInteger validationCount = new AtomicInteger();
+            final AtomicReference<CairoException> refusal = new AtomicReference<>();
+            final long viewSeqTxn = seqTxn("v");
+            final LogCapture capture = new LogCapture();
+            try {
+                final int walId;
+                try (IlpRequest request = new IlpRequest()) {
+                    final long frozenLo = micros("2024-09-10T00:00");
+                    WalTableUpdateDetails viewTud = null;
+                    for (int i = 0, n = (int) (Files.PAGE_SIZE / 16 + 1); i < n; i++) {
+                        viewTud = request.append(AllowAllSecurityContext.INSTANCE, "v,sym=a price=1.0 " + (frozenLo + i));
+                    }
+                    final WalWriter viewWriter = (WalWriter) viewTud.getWriter();
+                    walId = viewWriter.getWalId();
+                    viewWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                        if (validationCount.incrementAndGet() > 1) {
+                            ff.faultThread = Thread.currentThread();
+                            refusal.set(CairoException.managedZoneRefusal().put("frozen zone moved [view=v]"));
+                            throw refusal.get();
+                        }
+                    });
+                    try {
+                        capture.start();
+                        final Throwable failure = request.commitAllFailure();
+                        Assert.assertSame(refusal.get(), failure);
+                        final CairoException e = (CairoException) failure;
+                        TestUtils.assertEquals("frozen zone moved [view=v]", e.getFlyweightMessage());
+                        Assert.assertTrue(e.isManagedZoneRefusal());
+                        final Throwable[] suppressed = e.getSuppressed();
+                        Assert.assertEquals(1, suppressed.length);
+                        Assert.assertTrue(suppressed[0] instanceof CairoException);
+                        final CairoException fault = (CairoException) suppressed[0];
+                        Assert.assertTrue(fault.isCritical());
+                        Assert.assertTrue(
+                                fault.getMessage(),
+                                Pattern.matches("could not mmap column \\[fd=\\d+, size=" + Files.PAGE_SIZE + ']', fault.getFlyweightMessage())
+                        );
+                        Assert.assertEquals(2, validationCount.get());
+                        Assert.assertEquals(1, ff.faultCount.get());
+                        Assert.assertTrue(viewWriter.isDistressed());
+                        Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+                    } finally {
+                        viewWriter.setPreCommitValidator(new MatViewBackfillValidator(engine, viewToken));
+                    }
+                    request.discard();
+                }
+                Assert.assertEquals(0, engine.getBusyWalWriterCount());
+                capture.drain();
+                assertLogCount(capture, "Z C i\\.q\\.c\\.w\\.WalWriter ", 1);
+                assertLogCount(
+                        capture,
+                        "Z C i\\.q\\.c\\.w\\.WalWriter could not roll back the refused transaction, WAL writer will be closed \\[table=v~\\d+, walId="
+                                + walId + ", ex=" + MMAP_FAULT_REGEX + "\\r?\\n(\\tat [^\\n]*\\n)+]\\r?\\n",
+                        1
+                );
+                assertLogCount(
+                        capture,
+                        "Z E i\\.q\\.c\\.l\\.t\\.TableUpdateDetails could not commit \\[table=v~\\d+, e="
+                                + Pattern.quote("io.questdb.cairo.CairoException: [-1] frozen zone moved [view=v]")
+                                + "\\r?\\n(\\tat [^\\n]*\\n)+\\tSuppressed: " + MMAP_FAULT_REGEX + "\\r?\\n",
+                        1
+                );
+            } finally {
+                capture.stop();
+            }
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "v,sym=a price=7.0 " + micros("2024-09-10T08:00"));
+                request.commitAll();
+            }
+            Assert.assertEquals(viewSeqTxn + 1, seqTxn("v"));
+            drainWalAndMatViewQueues();
+            // none of the refused rows landed
+            assertQuery("v").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    sym\tprice\tts
+                    a\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testGetTableUpdateDetailsRefusesViewWithPendingLimitAsRetriable() throws Exception {
+        // The backfill gate refuses a view without REFRESH LIMIT. While a SET REFRESH LIMIT waits in the view's WAL, the
+        // WAL apply opens the gate without user action, so the lookup refuses with the managed-zone marker, which the
+        // processor answers with a status the sender retries; without one on its way, with the line error that the
+        // sender does not retry. Once the limit applies, the connection's next request lands a frozen-zone row.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 0 HOUR");
+            drainWalAndMatViewQueues();
+            final String line = "v,sym=b price=7.0 " + micros("2024-09-10T08:00");
+            try (IlpRequest request = new IlpRequest()) {
+                final Throwable permanent = request.lookUpFailure(line);
+                Assert.assertTrue(permanent instanceof LineHttpTudCache.TableCreateException);
+                Assert.assertEquals("cannot modify materialized view", ((LineHttpTudCache.TableCreateException) permanent).getMsg());
+                TestUtils.assertEquals("v", ((LineHttpTudCache.TableCreateException) permanent).getToken());
+
+                execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+                final Throwable retriable = request.lookUpFailure(line);
+                Assert.assertTrue(retriable instanceof CairoException);
+                final CairoException e = (CairoException) retriable;
+                TestUtils.assertEquals("cannot modify materialized view until its REFRESH LIMIT applies [view=v]", e.getFlyweightMessage());
+                Assert.assertTrue(e.isManagedZoneRefusal());
+                Assert.assertFalse(e.isSchemaMismatch());
+                Assert.assertFalse(e.isCritical());
+                request.clear();
+
+                drainWalAndMatViewQueues();
+                final long viewSeqTxn = seqTxn("v");
+                request.append(AllowAllSecurityContext.INSTANCE, line);
+                request.commitAll();
+                Assert.assertEquals(viewSeqTxn + 1, seqTxn("v"));
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("v").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    sym\tprice\tts
+                    b\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
 
     @Test
     public void testResetAndDistressedClearReleaseFreedEntries() throws Exception {
@@ -83,6 +536,10 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
         });
     }
 
+    private static void assertLogCount(LogCapture capture, String regex, int expectedCount) {
+        Assert.assertEquals(regex, expectedCount, capture.countLoggedRE(regex));
+    }
+
     // Collects garbage until no referent is reachable, then asserts that none is. A full
     // collection, which System.gc() runs under the suite's ParallelGC, clears the weak
     // reference of every unreachable object; the retries cover a request the JVM skipped.
@@ -98,6 +555,20 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
             }
         }
         Assert.assertEquals(what, 0, reachableCount);
+    }
+
+    // A WAL base table with rows at 09:10 and 12:00 on 2024-09-10 and a view v of its 1h buckets with REFRESH LIMIT
+    // 1 HOUR: base max 12:00 puts the boundary bucket floor at 11:00. Plain WAL tables t and t2 take other rows.
+    private static void createBackfillableView() throws Exception {
+        execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("INSERT INTO base_price VALUES ('a', 1.0, '2024-09-10T09:10'), ('a', 2.0, '2024-09-10T12:00')");
+        execute("CREATE MATERIALIZED VIEW v AS (SELECT sym, last(price) price, ts FROM base_price SAMPLE BY 1h)");
+        drainWalAndMatViewQueues();
+        execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+        execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE t2 (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        drainWalAndMatViewQueues();
+        Assert.assertTrue(engine.isBackfillableMatView(engine.verifyTableName("v")));
     }
 
     // Parses one ILP line for the table and looks the table up with the parsed line, as
@@ -116,6 +587,10 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
         } finally {
             Unsafe.free(lo, line.length(), MemoryTag.NATIVE_DEFAULT);
         }
+    }
+
+    private static long micros(String timestamp) {
+        return parseFloorPartialTimestamp(timestamp);
     }
 
     // Opens an entry for each table, then frees them all with reset() or the distressed
@@ -142,5 +617,169 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
             cache.reset();
         }
         return refs;
+    }
+
+    private static long seqTxn(String tableName) {
+        return engine.getTableSequencerAPI().lastTxn(engine.verifyTableName(tableName));
+    }
+
+    private void assertRowCount(String tableName, long expectedCount) throws Exception {
+        assertQuery("SELECT count() FROM " + tableName).noLeakCheck().noRandomAccess().expectSize().returns("count\n" + expectedCount + "\n");
+    }
+
+    private void assertViewRowsUnchanged() throws Exception {
+        assertQuery("v").noLeakCheck().timestamp("ts").expectSize().returns("""
+                sym\tprice\tts
+                a\t1.0\t2024-09-10T09:00:00.000000Z
+                a\t2.0\t2024-09-10T12:00:00.000000Z
+                """);
+    }
+
+    // Refuses an insert into one table while isRefusing is set, as an identity without INSERT on it.
+    private static class InsertRefusingContext extends AllowAllSecurityContext {
+        private final String refusedTableName;
+        private volatile boolean isRefusing;
+
+        private InsertRefusingContext(String refusedTableName) {
+            this.refusedTableName = refusedTableName;
+        }
+
+        @Override
+        public void authorizeInsert(TableToken tableToken) {
+            if (isRefusing && tableToken.getTableName().equals(refusedTableName)) {
+                throw CairoException.authorization().put("insert refused [table=").put(tableToken.getTableName()).put(']');
+            }
+        }
+    }
+
+    // Fails the next mmap of the thread that a test arms it for, once, and counts the failures.
+    private static class RollbackFaultFacade extends TestFilesFacadeImpl {
+        private final AtomicInteger faultCount = new AtomicInteger();
+        private volatile Thread faultThread;
+
+        @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            if (faultThread == Thread.currentThread()) {
+                faultThread = null;
+                faultCount.incrementAndGet();
+                return FilesFacade.MAP_FAILED;
+            }
+            return super.mmap(fd, len, offset, flags, memoryTag);
+        }
+    }
+
+    // The table cache, the parser and the appender of one ILP/HTTP connection, as LineHttpProcessorState holds them.
+    // Lines append in micros, as the request's default precision.
+    private class IlpRequest implements AutoCloseable {
+        private final LineWalAppender appender;
+        private final LineHttpTudCache cache;
+        private final LineTcpParser parser = new LineTcpParser();
+        private final WeakClosableObjectPool<SymbolCache> symbolCachePool;
+        // the table entry of the line that appendFailure() appended
+        private WalTableUpdateDetails failedLineTud;
+
+        private IlpRequest() {
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            symbolCachePool = new WeakClosableObjectPool<>(
+                    () -> new SymbolCache(lineConfig.getMicrosecondClock(), lineConfig.getSymbolCacheWaitUsBeforeReload()),
+                    5
+            );
+            cache = new LineHttpTudCache(engine, true, true, new DefaultColumnTypes(lineConfig), PartitionBy.DAY);
+            appender = new LineWalAppender(
+                    true,
+                    false,
+                    CommonUtils.TIMESTAMP_UNIT_MICROS,
+                    configuration.getMaxFileNameLength(),
+                    configuration.getMaxSqlRecompileAttempts()
+            );
+        }
+
+        @Override
+        public void close() {
+            // closed in LineHttpProcessorState's order: the appender, the cache, the pool, the parser
+            appender.close();
+            cache.close();
+            symbolCachePool.close();
+            parser.close();
+        }
+
+        WalTableUpdateDetails append(SecurityContext securityContext, String line) throws Exception {
+            final String terminatedLine = line + '\n';
+            final long lo = TestUtils.toMemory(terminatedLine);
+            try {
+                Assert.assertEquals(LineTcpParser.ParseResult.MEASUREMENT_COMPLETE, parser.of(lo).parseMeasurement(lo + terminatedLine.length()));
+                final WalTableUpdateDetails tud = cache.getTableUpdateDetails(securityContext, parser, symbolCachePool);
+                appender.appendToWal(securityContext, parser, tud);
+                return tud;
+            } finally {
+                Unsafe.free(lo, terminatedLine.length(), MemoryTag.NATIVE_DEFAULT);
+            }
+        }
+
+        // Appends a line that must fail and returns what the append threw; failedLineTud keeps the line's table entry.
+        Throwable appendFailure(SecurityContext securityContext, String line) throws Exception {
+            final String terminatedLine = line + '\n';
+            final long lo = TestUtils.toMemory(terminatedLine);
+            try {
+                Assert.assertEquals(LineTcpParser.ParseResult.MEASUREMENT_COMPLETE, parser.of(lo).parseMeasurement(lo + terminatedLine.length()));
+                failedLineTud = cache.getTableUpdateDetails(securityContext, parser, symbolCachePool);
+                try {
+                    appender.appendToWal(securityContext, parser, failedLineTud);
+                } catch (Throwable th) {
+                    return th;
+                }
+            } finally {
+                Unsafe.free(lo, terminatedLine.length(), MemoryTag.NATIVE_DEFAULT);
+            }
+            throw new AssertionError("expected the append to fail: " + line);
+        }
+
+        // Looks up the table of a line whose lookup must fail, as LineHttpProcessorState does for every line, and returns
+        // what the lookup threw.
+        Throwable lookUpFailure(String line) {
+            final String terminatedLine = line + '\n';
+            final long lo = TestUtils.toMemory(terminatedLine);
+            try {
+                Assert.assertEquals(LineTcpParser.ParseResult.MEASUREMENT_COMPLETE, parser.of(lo).parseMeasurement(lo + terminatedLine.length()));
+                try {
+                    cache.getTableUpdateDetails(AllowAllSecurityContext.INSTANCE, parser, symbolCachePool);
+                } catch (Throwable th) {
+                    return th;
+                }
+            } finally {
+                Unsafe.free(lo, terminatedLine.length(), MemoryTag.NATIVE_DEFAULT);
+            }
+            throw new AssertionError("expected the lookup to fail: " + line);
+        }
+
+        // what LineHttpProcessorState.clear() does before the next request
+        void clear() {
+            cache.clear();
+        }
+
+        void commitAll() {
+            try {
+                cache.commitAll();
+            } catch (Throwable th) {
+                throw new AssertionError("commitAll() failed", th);
+            }
+        }
+
+        Throwable commitAllFailure() {
+            try {
+                cache.commitAll();
+            } catch (Throwable th) {
+                return th;
+            }
+            throw new AssertionError("expected commitAll() to fail");
+        }
+
+        // what LineHttpProcessorState.commit() does after a failed commitAll(), then the next clear(): frees every
+        // entry, and the pool rolls each writer back
+        void discard() {
+            cache.setDistressed();
+            cache.clear();
+        }
     }
 }

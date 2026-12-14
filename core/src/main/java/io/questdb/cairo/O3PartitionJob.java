@@ -503,11 +503,12 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         try {
             // The chain has nowhere left to grow, or the debug force-rewrite flag is on: assemble a fresh,
             // ordinary directory instead of letting the normal path write bytes for a plan nothing publishes.
-            // Plain folders and sources already due for squash cannot take a discretionary fresh version.
-            // Do not build a dedup index just to forecast a decision these paths cannot make.
+            // Plain folders and sources already due for squash cannot take a discretionary fresh version, but
+            // their dedup MERGEs still need the forecast: executeCompositePlan reserves file space by it, so a
+            // MERGE that rewrites nothing grows no file, and the MERGE reuses the index the forecast builds.
             final boolean isPendingSquashSource = tableWriter.isPendingSquashSource(partitionIndex);
             final boolean isCompositeSource = txReader.isPartitionComposite(partitionIndex) && !isPendingSquashSource;
-            if (isCompositeSource) {
+            if (isCompositeSource || (mergeCount > 0 && tableWriter.isCommitDedupMode())) {
                 forecastCompositePlan(pathToTable, partitionIndex, geometry, ctx.bounds, plan,
                         sortedTimestampsAddr, oooColumns, tableWriter, dedupColSinkAddr);
             }
@@ -953,9 +954,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         long appendTsHi = 0;
         long appendRowCount = 0;
 
-        // What the plan writes, worked out before it writes anything: the extent it reaches at most - exact unless
-        // a dedup drops rows - and the source rows it reads, so every column file can be grown once, up front,
-        // instead of once per action per column.
+        // What the plan writes, worked out before it writes anything: the extent it reaches - exact, as the forecast
+        // sized every dedup MERGE - and the source rows it reads, so every column file can be grown once, up front,
+        // instead of once per action per column. Space reserved and not written stays on disk when the trim is
+        // refused, as on Windows while a reader maps the file.
         long eMax = partitionE;
         o3RangesScratch.clear();
         pieceRangesScratch.clear();
@@ -970,7 +972,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 case MERGE -> {
                     final long pieceLo = O3CompositeMergeStrategy.getRowOffset(bounds, action.pieceIndex);
                     final long pieceRows = O3CompositeMergeStrategy.getRowCount(bounds, action.pieceIndex);
-                    eMax += pieceRows + action.getO3RowCount();
+                    eMax += action.projectedRows > -1 ? action.projectedRows : pieceRows + action.getO3RowCount();
                     o3RangesScratch.add(action.o3Lo, action.o3Hi + 1);
                     pieceRangesScratch.add(pieceLo, pieceLo + pieceRows);
                 }
@@ -1115,7 +1117,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         // Both sides added together: the merge's output when nothing dedups, its ceiling otherwise.
                         final long maxMergeRows = pieceRows + o3Rows;
                         long mergeRows = maxMergeRows;
-                        // The forecast's dedup index, when it built one, is the index this merge would build.
+                        // A dedup MERGE merges with the index the forecast sized it with.
                         final boolean isForecastIndex = action.mergeIndexAddr != 0;
                         final long indexSize = isForecastIndex ? 0 : maxMergeRows * TIMESTAMP_MERGE_ENTRY_BYTES;
                         final long mergeIndexAddr = isForecastIndex
@@ -1137,48 +1139,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                                         tableWriter.addDedupRowsRemoved(duplicates);
                                     }
                                     isNoop = action.isProjectedNoop;
-                                } else if (tableWriter.isCommitDedupMode()) {
-                                    // The piece's rows are addressed by FILE row, the frame the key
-                                    // columns and their tops are already in.
-                                    mergeRows = getDedupRows(
-                                            partitionTimestamp,
-                                            srcNameTxn,
-                                            tableWriter.getColumnVersionWriter(),
-                                            pieceTimestampAddr,
-                                            pieceLo,
-                                            pieceHi - 1,
-                                            sortedTimestampsAddr,
-                                            action.o3Lo,
-                                            action.o3Hi,
-                                            oooColumns,
-                                            tableWriter.getDedupCommitAddresses(),
-                                            dedupColSinkAddr,
-                                            tableWriter,
-                                            Path.getThreadLocal2(pathToTable),
-                                            mergeIndexAddr,
-                                            isPieceDedupSorted
-                                    );
-                                    final long duplicates = maxMergeRows - mergeRows;
-                                    if (duplicates > 0) {
-                                        tableWriter.addDedupRowsRemoved(duplicates);
-                                    }
-                                    // Every incoming row collided with one the piece holds. SKIP discards
-                                    // them, so the merge reproduces the piece; UPSERT reproduces it unless a
-                                    // non-key value differs. Read at the piece's own file base; when it
-                                    // agrees the action becomes a KEEP.
-                                    isNoop = mergeRows == pieceRows
-                                            && (tableWriter.isCommitDedupSkipMode() || tableWriter.checkDedupCommitIdenticalToPartition(
-                                            partitionTimestamp,
-                                            srcNameTxn,
-                                            pieceHi,
-                                            pieceLo,
-                                            pieceHi - 1,
-                                            action.o3Lo,
-                                            action.o3Hi,
-                                            mergeIndexAddr,
-                                            mergeRows
-                                    ));
                                 } else {
+                                    // The forecast sizes every dedup MERGE and leaves it the index, so only a
+                                    // merge that keeps every row gets here.
+                                    assert !tableWriter.isCommitDedupMode();
                                     Vect.mergeTwoLongIndexesAsc(
                                             pieceTimestampAddr,
                                             pieceLo,
