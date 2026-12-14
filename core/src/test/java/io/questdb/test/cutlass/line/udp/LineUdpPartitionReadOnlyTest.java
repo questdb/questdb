@@ -103,37 +103,38 @@ public class LineUdpPartitionReadOnlyTest extends AbstractLinePartitionReadOnlyT
 
                 // UDP gives no delivery receipt and the receiver commits when it gets to it: the checks
                 // wait for that commit
-                final LogCapture capture = new LogCapture();
-                capture.start();
-                try {
+                if (isWritableGrowthExpected) {
                     test.run();
                     sendComplete.await();
-
-                    if (isWritableGrowthExpected) {
-                        TestUtils.assertEventually(() -> {
-                            try (TableReader reader = engine.getReader(tableToken)) {
-                                Assert.assertEquals(partitionIsReadOnly.length, reader.getPartitionCount());
-                                for (int i = 0; i < partitionIsReadOnly.length; i++) {
-                                    if (!partitionIsReadOnly[i]) {
-                                        Assert.assertTrue(partitionSizes[i] < reader.getTxFile().getPartitionSize(i));
-                                    }
-                                }
-                            }
-                        });
-
+                    TestUtils.assertEventually(() -> {
                         try (TableReader reader = engine.getReader(tableToken)) {
+                            Assert.assertEquals(partitionIsReadOnly.length, reader.getPartitionCount());
                             for (int i = 0; i < partitionIsReadOnly.length; i++) {
-                                if (partitionIsReadOnly[i]) {
-                                    Assert.assertEquals(partitionSizes[i], reader.getTxFile().getPartitionSize(i));
+                                if (!partitionIsReadOnly[i]) {
+                                    Assert.assertTrue(partitionSizes[i] < reader.getTxFile().getPartitionSize(i));
                                 }
                             }
                         }
-                    } else {
+                    });
+
+                    try (TableReader reader = engine.getReader(tableToken)) {
+                        for (int i = 0; i < partitionIsReadOnly.length; i++) {
+                            if (partitionIsReadOnly[i]) {
+                                Assert.assertEquals(partitionSizes[i], reader.getTxFile().getPartitionSize(i));
+                            }
+                        }
+                    }
+                } else {
+                    final LogCapture capture = new LogCapture();
+                    capture.start();
+                    try {
+                        test.run();
+                        sendComplete.await();
                         // a commit into read-only partitions leaves the table as it was and logs this line
                         capture.waitFor("o3 ignoring write on read-only partition [table=" + tableName + ',');
+                    } finally {
+                        capture.stop();
                     }
-                } finally {
-                    capture.stop();
                 }
 
                 // check read only state, no changes

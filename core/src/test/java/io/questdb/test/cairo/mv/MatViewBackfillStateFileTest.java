@@ -6741,41 +6741,37 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
                     .put(Files.SEPARATOR).put(WalUtils.TXNLOG_FILE_NAME);
 
             // The load fails on the fault, so the view's state stays as the load created it, not read from _mv.s.
-            try {
-                if (isPromote) {
-                    demote();
+            if (isPromote) {
+                demote();
+                isFaultArmed.set(true);
+                try {
+                    promote();
+                } finally {
+                    isFaultArmed.set(false);
+                }
+                Assert.assertTrue(faultCount.get() > 0);
+                Assert.assertEquals(-1, viewState().getLastRefreshBaseTxn());
+                drainWalAndMatViewQueues();
+            } else {
+                engine.releaseInactive();
+                engine.releaseAllWriters();
+                try (
+                        CairoEngine restarted = new CairoEngine(configuration);
+                        SqlExecutionContext restartedContext = TestUtils.createSqlExecutionCtx(restarted)
+                ) {
+                    restarted.load();
                     isFaultArmed.set(true);
                     try {
-                        promote();
+                        restarted.buildViewGraphs();
                     } finally {
                         isFaultArmed.set(false);
                     }
                     Assert.assertTrue(faultCount.get() > 0);
-                    Assert.assertEquals(-1, viewState().getLastRefreshBaseTxn());
-                    drainWalAndMatViewQueues();
-                } else {
-                    engine.releaseInactive();
-                    engine.releaseAllWriters();
-                    try (
-                            CairoEngine restarted = new CairoEngine(configuration);
-                            SqlExecutionContext restartedContext = TestUtils.createSqlExecutionCtx(restarted)
-                    ) {
-                        restarted.load();
-                        isFaultArmed.set(true);
-                        try {
-                            restarted.buildViewGraphs();
-                        } finally {
-                            isFaultArmed.set(false);
-                        }
-                        Assert.assertTrue(faultCount.get() > 0);
-                        final MatViewState restartedState = restarted.getMatViewStateStore().getViewState(viewToken());
-                        Assert.assertNotNull(restartedState);
-                        Assert.assertEquals(-1, restartedState.getLastRefreshBaseTxn());
-                        drainWalAndMatViewQueues(restarted);
-                    }
+                    final MatViewState restartedState = restarted.getMatViewStateStore().getViewState(viewToken());
+                    Assert.assertNotNull(restartedState);
+                    Assert.assertEquals(-1, restartedState.getLastRefreshBaseTxn());
+                    drainWalAndMatViewQueues(restarted);
                 }
-            } finally {
-                isFaultArmed.set(false);
             }
 
             // _mv.s on disk must keep its real state instead of being overwritten with -1 / LONG_NULL / 0.
