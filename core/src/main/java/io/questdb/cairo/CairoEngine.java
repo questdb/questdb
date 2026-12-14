@@ -969,7 +969,8 @@ public class CairoEngine implements Closeable, WriterSource {
                             }
                         }
                     } catch (Throwable th) {
-                        final LogRecord rec = LOG.error().$("could not load view [view=").$(tableToken);
+                        // errorW: a full log ring must not drop the only record of why the view is missing
+                        final LogRecord rec = LOG.errorW().$("could not load view [view=").$(tableToken);
                         if (th instanceof CairoException ce) {
                             rec.$(", msg=").$(ce.getFlyweightMessage())
                                     .$(", errno=").$(ce.getErrno());
@@ -4754,7 +4755,8 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     private static void logMatViewLoadFailure(TableToken tableToken, Throwable th) {
-        final LogRecord rec = LOG.error().$("could not load materialized view [view=").$(tableToken);
+        // errorW: a full log ring must not drop the only record of why the view is missing
+        final LogRecord rec = LOG.errorW().$("could not load materialized view [view=").$(tableToken);
         if (th instanceof CairoException ce) {
             rec.$(", msg=").$safe(ce.getFlyweightMessage())
                     .$(", errno=").$(ce.getErrno());
