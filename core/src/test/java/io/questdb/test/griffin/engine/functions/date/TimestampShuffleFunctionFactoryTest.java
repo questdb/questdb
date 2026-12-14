@@ -130,8 +130,8 @@ public class TimestampShuffleFunctionFactoryTest extends AbstractFunctionFactory
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             assertException(
-                    "CREATE MATERIALIZED VIEW mv AS (SELECT ts, count() FROM t WHERE ts > timestamp_shuffle('2020-01-01', '2020-01-02') SAMPLE BY 1h)",
-                    69,
+                    "CREATE MATERIALIZED VIEW mv AS (SELECT ts, count() c FROM t WHERE ts > timestamp_shuffle('2020-01-01', '2020-01-02') SAMPLE BY 1h)",
+                    71,
                     "non-deterministic function cannot be used in materialized view: timestamp_shuffle"
             );
         });

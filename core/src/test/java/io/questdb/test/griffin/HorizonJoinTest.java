@@ -664,6 +664,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
         // access or the page frames it reads. The view is created, stays valid and holds the rows of its query over
         // the unindexed table, after the first refresh, after an incremental one, and after a full and an incremental
         // one that read the covering index themselves.
+        // A refresh runs its filters in parallel by default only on 4 or more cores.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, "true");
         assertMemoryLeak(() -> {
             final String leftType = leftTableTimestampType.getTypeName();
             final String rightType = rightTableTimestampType.getTypeName();
