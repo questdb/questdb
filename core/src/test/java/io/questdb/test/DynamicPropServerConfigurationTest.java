@@ -48,6 +48,7 @@ import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
 import io.questdb.cutlass.http.HttpRequestHandler;
 import io.questdb.cutlass.http.HttpRequestHandlerFactory;
 import io.questdb.cutlass.http.HttpServer;
+import io.questdb.cutlass.http.HttpServerConfiguration;
 import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.http.client.HttpClientException;
 import io.questdb.cutlass.http.client.HttpClientFactory;
@@ -769,6 +770,35 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                         "{\"query\":\"select length('qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq');\",\"columns\":[{\"name\":\"length('qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[150]],\"count\":1}",
                         query
                 );
+            }
+        });
+    }
+
+    @Test
+    public void testHttpRecvTimeSliceReload() throws Exception {
+        assertMemoryLeak(() -> {
+            try (FileWriter w = new FileWriter(serverConf)) {
+                w.write("http.net.bind.to=0.0.0.0:9001\n");
+            }
+
+            try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                serverMain.start();
+                final HttpServerConfiguration httpConfig = serverMain.getConfiguration().getHttpServerConfiguration();
+                Assert.assertEquals(HttpServerConfiguration.DEFAULT_RECV_TIME_SLICE_MICROS, httpConfig.getRecvTimeSliceMicros());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("http.net.bind.to=0.0.0.0:9001\n");
+                    w.write("http.recv.time.slice=250us\n");
+                }
+                assertReloadConfigEventually();
+                Assert.assertEquals(250, httpConfig.getRecvTimeSliceMicros());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("http.net.bind.to=0.0.0.0:9001\n");
+                    w.write("http.recv.time.slice=5ms\n");
+                }
+                assertReloadConfigEventually();
+                Assert.assertEquals(5_000, httpConfig.getRecvTimeSliceMicros());
             }
         });
     }

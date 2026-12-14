@@ -307,6 +307,11 @@ public class HttpServerConfigurationWrapper implements DynamicFiberWorkerPoolCon
     }
 
     @Override
+    public long getRecvTimeSliceMicros() {
+        return getDelegate().getRecvTimeSliceMicros();
+    }
+
+    @Override
     public byte getRequiredAuthType() {
         return getDelegate().getRequiredAuthType();
     }

@@ -30,6 +30,7 @@ import io.questdb.network.IODispatcherConfiguration;
 import io.questdb.std.ObjHashSet;
 
 public interface HttpServerConfiguration extends IODispatcherConfiguration, WorkerPoolConfiguration {
+    long DEFAULT_RECV_TIME_SLICE_MICROS = 1_000;
 
     /**
      * The host names this server serves when it runs without authentication;
@@ -68,6 +69,15 @@ public interface HttpServerConfiguration extends IODispatcherConfiguration, Work
     FactoryProvider getFactoryProvider();
 
     HttpContextConfiguration getHttpContextConfiguration();
+
+    /**
+     * Returns how many micros a single dispatcher turn can keep receiving and processing
+     * data before yielding back. It applies to ILP over HTTP request bodies and to QWP
+     * WebSocket ingestion. A value of zero or less still allows one read per turn.
+     */
+    default long getRecvTimeSliceMicros() {
+        return DEFAULT_RECV_TIME_SLICE_MICROS;
+    }
 
     byte getRequiredAuthType();
 

@@ -69,6 +69,7 @@ import io.questdb.std.ObjectPool;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.datetime.Clock;
+import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.DirectUtf8String;
@@ -121,6 +122,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     private final HttpMultipartContentParser multipartContentParser;
     private final long multipartIdleSpinCount;
     private final MultipartParserState multipartParserState = new MultipartParserState();
+    private final NanosecondClock nanosecondClock;
     private final NetworkFacade nf;
     private final CharSequenceObjHashMap<CharSequence> parsedCookies = new CharSequenceObjHashMap<>();
     private final boolean preAllocateBuffers;
@@ -147,6 +149,9 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     // true when the current request asks to close the connection after its response
     private boolean isConnectionCloseRequested;
     private boolean isProtocolSwitched = false;  // WebSocket protocol switch flag
+    // false until the first dispatcher turn starts, so code that receives on a context that no turn
+    // has started receives once
+    private boolean isRecvTurnStarted;
     // true when the authenticator has just verified the Authorization header of the request
     private boolean isRequestCredentialVerified;
     // true when the session of the request is to be opened, closed or extended once the request is authorized
@@ -159,6 +164,10 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     private int recvBufferReadSize;
     private int recvBufferSize;
     private long recvPos;
+    // how long a dispatcher turn may receive from the connection before its worker yields to other
+    // connections, see HttpServerConfiguration.getRecvTimeSliceMicros()
+    private long recvTimeSliceNanos;
+    private long recvTurnStartNanos;
     // the session sent with the request, null if there was none, or it expired or has been revoked
     private HttpSessionStore.SessionInfo requestSession;
     // the id of the session sent with the request, null if the request had no session cookie
@@ -231,6 +240,8 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             this.rejectProcessor = contextConfiguration.getFactoryProvider().getRejectProcessorFactory().getRejectProcessor(this);
             this.forceFragmentationReceiveChunkSize = contextConfiguration.getForceRecvFragmentationChunkSize();
             this.recvBufferReadSize = Math.min(forceFragmentationReceiveChunkSize, recvBufferSize);
+            this.nanosecondClock = contextConfiguration.getNanosecondClock();
+            this.recvTimeSliceNanos = toNanos(configuration.getRecvTimeSliceMicros());
             this.selectCache = selectCache;
         } catch (Throwable th) {
             // Reverse order of acquisition. multipartContentParser only delegates close() to the
@@ -257,6 +268,16 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     public void abandonRetry() {
         pendingRetry = false;
         receivedBytes = 0;
+    }
+
+    /**
+     * Starts the clock on the current receive task, which can run up to
+     * {@link HttpServerConfiguration#getRecvTimeSliceMicros()} and then should
+     * cooperatively yield back control.
+     */
+    public void beginRecvTurn() {
+        isRecvTurnStarted = true;
+        recvTurnStartNanos = nanosecondClock.getTicks();
     }
 
     @Override
@@ -512,6 +533,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
     public boolean handleClientOperation(int operation, HttpRequestProcessorSelector selector, RescheduleContext rescheduleContext)
             throws HeartBeatException, PeerIsSlowToReadException, ServerDisconnectException, PeerIsSlowToWriteException {
+        beginRecvTurn();
         boolean keepGoing = switch (operation) {
             case IOOperation.READ -> handleClientRecv(selector, rescheduleContext);
             case IOOperation.WRITE -> handleClientSend(selector);
@@ -523,6 +545,15 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             serveNextRequests(selector, rescheduleContext);
         }
         return keepGoing;
+    }
+
+    /**
+     * Keeps returning true while the current receive task's time window is still open.
+     * Once this returns false, the receive loop must finish any unfinished work on the data
+     * it has already received and yield back.
+     */
+    public boolean hasRecvTurnTimeLeft() {
+        return isRecvTurnStarted && nanosecondClock.getTicks() - recvTurnStartNanos < recvTimeSliceNanos;
     }
 
     @Override
@@ -631,6 +662,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
     @Override
     public boolean tryRerun(HttpRequestProcessorSelector selector, RescheduleContext rescheduleContext) throws PeerIsSlowToReadException, PeerIsSlowToWriteException, ServerDisconnectException {
+        beginRecvTurn();
         if (pendingRetry) {
             pendingRetry = false;
             HttpRequestProcessor processor = getHttpRequestProcessor(selector);
@@ -680,6 +712,11 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
     boolean hasPendingRetry() {
         return pendingRetry;
+    }
+
+    // converts micros to nanos and also coerces the value to stay within bounds.
+    private static long toNanos(long micros) {
+        return micros >= Long.MAX_VALUE / 1_000 ? Long.MAX_VALUE : Math.max(micros, 0) * 1_000;
     }
 
     private boolean authenticateQwpBrowser(HttpRequestProcessor processor) {
@@ -991,12 +1028,13 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                 }
             }
 
-            if (read == 0 || read == forceFragmentationReceiveChunkSize) {
-                // Schedule for read
-                throw registerDispatcherRead();
-            } else if (read < 0) {
+            if (read < 0) {
                 // client disconnected
                 return disconnectHttp(processor, DISCONNECT_REASON_KICKED_OUT_AT_RECV);
+            }
+            if (read == 0 || read == forceFragmentationReceiveChunkSize || !hasRecvTurnTimeLeft()) {
+                // no more data or we reached a receive cap
+                throw registerDispatcherRead();
             }
         }
     }
@@ -1057,12 +1095,13 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                 }
             }
 
-            if (read == 0 || read == forceFragmentationReceiveChunkSize) {
-                // Schedule for read
-                throw registerDispatcherRead();
-            } else if (read < 0) {
+            if (read < 0) {
                 // client disconnected
                 return disconnectHttp(processor, DISCONNECT_REASON_KICKED_OUT_AT_RECV);
+            }
+            if (read == 0 || read == forceFragmentationReceiveChunkSize || !hasRecvTurnTimeLeft()) {
+                // no more data or we reached a receive cap
+                throw registerDispatcherRead();
             }
         }
     }
@@ -1610,14 +1649,16 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return processor != null ? processor : rejectProcessor;
     }
 
-    // Serves the requests that follow on this connection until no whole request is left to read. Before
-    // each, it ends the connection when the server does not keep connections alive, or when the request
-    // just served asked to close it.
+    // Serves the requests waiting on this connection until there are no more requests that can be
+    // read in full right away, or the time is up for this receive turn.
     private void serveNextRequests(HttpRequestProcessorSelector selector, RescheduleContext rescheduleContext)
             throws PeerIsSlowToReadException, ServerDisconnectException, PeerIsSlowToWriteException {
         do {
             if (!keepConnectionAlive()) {
                 throw disconnectOnceSent();
+            }
+            if (!hasRecvTurnTimeLeft()) {
+                throw registerDispatcherRead();
             }
         } while (handleClientRecv(selector, rescheduleContext));
     }
@@ -1688,6 +1729,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         }
         // re-read buffer sizes in case the config was reloaded
         responseSink.of(socket, configuration.getSendBufferSize());
+        recvTimeSliceNanos = toNanos(configuration.getRecvTimeSliceMicros());
         headerParser.reopen(configuration.getHttpContextConfiguration().getRequestHeaderBufferSize());
         multipartContentHeaderParser.reopen(configuration.getHttpContextConfiguration().getMultipartHeaderBufferSize());
 
