@@ -1078,7 +1078,7 @@ public class WalWriterFuzzTest extends AbstractFuzzTest {
         // after setTestParams(), which can set the test up again, with another default symbol index type and a new
         // files facade
         node1.setProperty(PropertyKey.CAIRO_DEFAULT_SYMBOL_INDEX_TYPE, "BITMAP");
-        fuzzer.setPurgeLogFaultProbability(1, 7691099082681958L, 1795450685759L);
+        fuzzer.setPurgeLogFaultProbability(1, 7691099082681958L, 1795450685759L, FailureFileFacade.TableFailureKind.PAGE_ALLOCATE);
         fullRandomFuzz(rnd);
         final int firedCount = fuzzer.getFiredPurgeLogFaultCount(false, FailureFileFacade.TableFailureKind.PAGE_ALLOCATE);
         Assert.assertTrue("page allocation faults fired on the column purge log: " + firedCount, firedCount > 0);
