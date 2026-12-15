@@ -468,11 +468,13 @@ public class PlanFactsTest extends AbstractCairoTest {
         assertUndecided(step::getFilterAlgorithm, "JoinInput.filterAlgorithm");
         assertUndecided(step::getJoinedRowFilter, "JoinInput.joinedRowFilter");
         assertUndecided(step::getMatchFilter, "JoinInput.matchFilter");
+        assertUndecided(step::getSlaveFilter, "JoinInput.slaveFilter");
         assertUndecided(step::getTimeFrameKey, "JoinInput.timeFrameKey");
         step.setAlgorithm(JoinInput.Algorithm.HASH);
         Assert.assertNull(step.getKeyCheck());
         Assert.assertNull(step.getJoinedRowFilter());
         Assert.assertNull(step.getMatchFilter());
+        Assert.assertNull(step.getSlaveFilter());
         Assert.assertNull(step.getTimeFrameKey());
         Assert.assertNull(step.getFilterAlgorithm());
         Assert.assertNull(step.getTimeFrameScan());

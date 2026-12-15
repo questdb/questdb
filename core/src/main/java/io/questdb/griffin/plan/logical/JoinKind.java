@@ -42,7 +42,13 @@ public enum JoinKind {
      * that step: each row the step NULL-extends on its master side joins once, with this input's columns NULL, and
      * every other row joins each row of the input. The step's master side holds no row when the input holds none.
      */
-    OUTER_CROSS;
+    OUTER_CROSS,
+    /**
+     * A key-less LEFT input of the master side of the RIGHT or FULL step it follows, which join ordering moved past
+     * that step: each row the step NULL-extends on its master side joins once, with this input's columns NULL and
+     * without its ON clause evaluating, and every other row joins as in a LEFT step.
+     */
+    OUTER_LEFT;
 
     /**
      * True when the step does not commute with the steps around it: every kind but INNER and CROSS.
@@ -63,6 +69,14 @@ public enum JoinKind {
      */
     public boolean isNulling() {
         return isSlaveNulling() || isMasterNulling();
+    }
+
+    /**
+     * True when the step reads off the RIGHT or FULL step it directly follows which rows that step NULL-extended on its
+     * master side.
+     */
+    public boolean isMasterNullExtensionRead() {
+        return this == OUTER_CROSS || this == OUTER_LEFT;
     }
 
     /**
@@ -92,7 +106,7 @@ public enum JoinKind {
      * True when the step can emit rows whose own columns are NULL-extended.
      */
     public boolean isSlaveNulling() {
-        return this == LEFT_OUTER || this == FULL_OUTER || this == ASOF || this == LT || this == SPLICE || this == OUTER_CROSS;
+        return this == LEFT_OUTER || this == FULL_OUTER || this == ASOF || this == LT || this == SPLICE || isMasterNullExtensionRead();
     }
 
     /**

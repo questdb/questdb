@@ -398,6 +398,9 @@ final class ProjectionFactoryGenerator {
                         if (step.getMatchFilter() != null) {
                             addColumnReferences(frame, step.getMatchFilter(), 1);
                         }
+                        if (step.getSlaveFilter() != null) {
+                            addColumnReferences(frame, step.getSlaveFilter(), 1);
+                        }
                         if (step.getJoinedRowFilter() != null) {
                             addColumnReferences(frame, step.getJoinedRowFilter(), 1);
                         }

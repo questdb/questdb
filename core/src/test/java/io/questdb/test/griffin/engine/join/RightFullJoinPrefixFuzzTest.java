@@ -55,7 +55,8 @@ import java.util.regex.Pattern;
  * so the optimiser plans the prefix as written, time-series joins included. The queries use standard
  * SQL: every ON clause reads tables joined before it, and every name resolves to one table. The
  * forward-read queries are the exception: an INNER join reads the table of a later INNER join, which
- * QuestDB applies where that table joins, and their nested form writes the conjunct there. The data
+ * QuestDB applies where that table joins, and their nested form writes the conjunct there. QuestDB rejects
+ * such a read when a RIGHT or FULL join separates the two. The data
  * holds NULL keys and rows that do not match. A reference may fail only where it cannot express its
  * query, see isUnsupportedReference(); any other failure of either query fails the test.
  * An ON clause may also hold a conjunct cX = cY + cZ or cX = cY - cZ over earlier tables, mostly in an INNER
@@ -77,11 +78,10 @@ import java.util.regex.Pattern;
  * RIGHT or FULL join must not stop at the LIMIT.
  * A WHERE conjunct, or a conjunct of an INNER join after a RIGHT or FULL join, may name a column but fold to
  * $1 > 0, a runtime constant that gates the joins below it once per execution, see appendFoldedPredicate().
- * Half of the LEFT joins have no join key, and SqlOptimiser may run such a LEFT join after the RIGHT and FULL
- * joins written after it, see OuterJoinNullCheck. Outside the queries that favour outer joins, the joins after the
+ * Half of the LEFT joins have no join key, and the planner may run such a LEFT join after the RIGHT or FULL
+ * join written after it, see JoinKind.OUTER_LEFT. Outside the queries that favour outer joins, the joins after the
  * first of them leave it movable, and the folded predicate alone, in the ON clause of an INNER join after such an
- * outer join or in the WHERE, gates the outer join below the LEFT join, see
- * testQueriesPlanFoldedPredicateGateBelowKeylessLeftJoin().
+ * outer join or in the WHERE, gates both joins, see testQueriesPlanFoldedPredicateGateNextToKeylessLeftJoin().
  */
 public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
     // a join of the flat form: its type and the number of its table
@@ -91,7 +91,7 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
     // the end of the predicate of appendFoldedPredicate()
     private static final String FOLDED_PREDICATE_END = " IS NULL AND false) OR $1 > 0)";
     // queries of the fuzz test whose flat form reads a later table in the ON clause of an INNER join
-    private static final int FORWARD_READ_QUERY_COUNT = 300;
+    private static final int FORWARD_READ_QUERY_COUNT = 1_000;
     // a FULL join whose slave a later INNER join ties to an earlier table, with WHERE on the slave only
     private static final Pattern FULL_JOIN_SLAVE_ONLY_REJECTED = Pattern.compile(
             "FULL JOIN t(\\d) ON [^J]*\\d JOIN t(\\d) ON c\\d = c\\2 AND c\\1 = c\\2 [^W]*WHERE c\\1 > 0$"
@@ -279,11 +279,10 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
 
     @Test
     public void testQueriesCoverFoldedConjunctsAfterKeylessLeftJoin() {
-        // A LEFT join without join keys may run after the RIGHT and FULL joins written after it and checks them for
-        // each of its rows, see OuterJoinNullCheck. The folded predicate in the ON clause of an INNER join after such
+        // A LEFT join without join keys may run after a RIGHT or FULL join written after it and checks that join for
+        // each of its rows, see JoinKind.OUTER_LEFT. The folded predicate in the ON clause of an INNER join after such
         // an outer join gates the joins up to the INNER join, and the RIGHT or FULL join that ends the query returns
-        // rows from the gate while it is false. Before the check skipped an outer join that a false gate kept
-        // closed, the LEFT join failed with "outer join cursor is not open". A hundredth of the queries suffices for
+        // its own rows alone while the gate is false. A hundredth of the queries suffices for
         // that shape: it needs a LEFT join without =, a RIGHT or FULL join and an INNER join that line up.
         final Rnd rnd = new Rnd(42, 4242);
         int foldedCount = 0;
@@ -378,24 +377,27 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testQueriesPlanFoldedPredicateGateBelowKeylessLeftJoin() throws Exception {
-        // The query text cannot tell whether SqlOptimiser runs a LEFT join without join keys after a RIGHT or FULL
-        // join written after it, nor whether the folded predicate gates that outer join alone, so this test reads
-        // the plans. A false gate between the two joins keeps the outer join closed, and OuterJoinNullCheck.of()
-        // then leaves out the join that it lists; before it did, the LEFT join failed with "outer join cursor is
-        // not open". A fiftieth of the queries suffices for each of the INNER join and the WHERE form: some six of
-        // the 300 queries of a fuzz run, each of which runs twice, with values of $1 that close the gate half the time.
+    public void testQueriesPlanFoldedPredicateGateNextToKeylessLeftJoin() throws Exception {
+        // The query text cannot tell whether the planner runs a LEFT join without join keys after a RIGHT or FULL
+        // join written after it, nor where the gate of the folded predicate sits, so this test reads the plans. A
+        // false gate above the LEFT join keeps both joins closed, and one below it empties the left side of the
+        // outer join, whose record the LEFT join reads to find the rows that the outer join NULL-extends. A hundredth
+        // of the queries suffices for a gate above, and half of that for one below, which the generator does not aim
+        // for: one or more of the 300 queries of a fuzz run, each of which runs twice, with values of $1 that close
+        // the gate half the time.
         assertMemoryLeak(() -> {
             createTables();
             bindVariableService.clear();
             bindVariableService.setInt(0, 0);
             bindVariableService.setInt(1, 0);
-            final int innerJoinGateCount = countFoldedPredicateGatesBelowKeylessLeftJoin(false);
-            final int whereGateCount = countFoldedPredicateGatesBelowKeylessLeftJoin(true);
+            final int innerJoinGateCount = countFoldedPredicateGatesNextToKeylessLeftJoin(false, true);
+            final int whereGateCount = countFoldedPredicateGatesNextToKeylessLeftJoin(true, true);
+            final int gateBelowCount = countFoldedPredicateGatesNextToKeylessLeftJoin(false, false);
             final String counts = "innerJoinGate=" + innerJoinGateCount + ", whereGate=" + whereGateCount
-                    + " of " + FOLDED_PREDICATE_CORPUS_SIZE;
-            Assert.assertTrue(counts, innerJoinGateCount * 50 >= FOLDED_PREDICATE_CORPUS_SIZE);
-            Assert.assertTrue(counts, whereGateCount * 50 >= FOLDED_PREDICATE_CORPUS_SIZE);
+                    + ", gateBelow=" + gateBelowCount + " of " + FOLDED_PREDICATE_CORPUS_SIZE;
+            Assert.assertTrue(counts, innerJoinGateCount * 100 >= FOLDED_PREDICATE_CORPUS_SIZE);
+            Assert.assertTrue(counts, whereGateCount * 100 >= FOLDED_PREDICATE_CORPUS_SIZE);
+            Assert.assertTrue(counts, gateBelowCount * 200 >= FOLDED_PREDICATE_CORPUS_SIZE);
         });
     }
 
@@ -643,8 +645,8 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
         // position in onTables of the last RIGHT or FULL join so far, which NULL-extends the tables before it
         int outerJoined = -1;
         // index of the LEFT join without join keys that the joins after it leave movable: no ON clause reads its
-        // table, and they are INNER, CROSS and LEFT joins and RIGHT and FULL joins with a join key, so SqlOptimiser
-        // may run it after those outer joins, see OuterJoinNullCheck
+        // table, and they are INNER, CROSS and LEFT joins and RIGHT and FULL joins with a join key, so the planner
+        // may run it after the first of those outer joins, see JoinKind.OUTER_LEFT
         int movableLeftJoined = -1;
         // a RIGHT or FULL join written after the movable LEFT join so far
         boolean isOuterJoinAfterMovableLeftJoin = false;
@@ -711,8 +713,8 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
                     join.append('c').append(impliedKeyMaster).append(" = c").append(tables[joined])
                             .append(" AND c").append(impliedKeySlave).append(" = c").append(tables[joined]);
                 } else if (!isImpliedKeyHeavy && joinType.equals("LEFT JOIN") && rnd.nextBoolean()) {
-                    // half of the LEFT joins have no join key, so that SqlOptimiser often runs such a nested loop
-                    // LEFT join after the RIGHT and FULL joins written after it, see OuterJoinNullCheck, and the joins
+                    // half of the LEFT joins have no join key, so that the planner often runs such a nested loop
+                    // LEFT join after a RIGHT or FULL join written after it, see JoinKind.OUTER_LEFT, and the joins
                     // after the first of them leave it movable in the queries that do not favour outer joins
                     appendKeylessCondition(rnd, join, onTables, onTableCount);
                     if (!isOuterJoinHeavy && movableLeftJoined == -1) {
@@ -823,8 +825,8 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
 
     // True when the flat query writes a LEFT join without = in its ON clause, a RIGHT or FULL join after it, and
     // the folded predicate of appendFoldedPredicate() after that: in the WHERE when isWhere is set, else in the ON
-    // clause of a later INNER join. SqlOptimiser may run such a LEFT join after the outer join, see
-    // OuterJoinNullCheck, and the gate of the folded predicate then sits between the two joins.
+    // clause of a later INNER join. The planner may run such a LEFT join after the outer join, see
+    // JoinKind.OUTER_LEFT, below the gate of the folded predicate.
     private static boolean hasFoldedPredicateAfterKeylessLeftJoin(String flat, boolean isWhere) {
         final int whereIndex = flat.indexOf(" WHERE ");
         final int end = whereIndex == -1 ? flat.length() : whereIndex;
@@ -858,41 +860,27 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
         return isWhere && isOuterJoinAfterLeftJoin && flat.indexOf(FOLDED_PREDICATE_END, end) != -1;
     }
 
-    // True when the plan of the flat query runs a nested loop LEFT join with an OuterJoinNullCheck above the gate of
-    // the folded predicate, and the gate holds a RIGHT or FULL join that the query writes after the LEFT join, which
-    // the check lists. The second child of a join, its slave, is the last of its lines, and the last table that
-    // they scan is the slave table of the LEFT join and the one that an outer join hashes.
-    private static boolean hasFoldedPredicateGateBelowOuterJoinCheck(String flat, PlanSink plan) {
+    // True when the plan runs a nested loop LEFT join that checks the RIGHT or FULL join below it, with the gate of the
+    // folded predicate above the LEFT join, or else below it.
+    private static boolean hasFoldedPredicateGateNextToOuterJoinCheck(PlanSink plan, boolean isGateAbove) {
         final int lineCount = plan.getLineCount();
         final String[] lines = new String[lineCount];
         for (int i = 0; i < lineCount; i++) {
             lines[i] = plan.getLine(i + 1).toString();
         }
-        for (int leftJoin = 0; leftJoin < lineCount; leftJoin++) {
-            if (!lines[leftJoin].trim().equals("Nested Loop Left Join")) {
+        // the gate of $1 > 0, which the folded predicate folds to; a filter with more conjuncts prints them
+        final String gate = "Filter filter: 0<$0::int";
+        final String check = "outerJoinCheck: true";
+        for (int i = 0; i < lineCount; i++) {
+            final boolean isCheck = lines[i].trim().equals(check);
+            if (!isCheck && !lines[i].trim().equals(gate) || isCheck == isGateAbove) {
                 continue;
             }
-            final int leftJoinEnd = planNodeEnd(lines, leftJoin);
-            boolean hasOuterJoinCheck = false;
-            for (int i = leftJoin + 1; i < leftJoinEnd && planIndent(lines[i]) == planIndent(lines[leftJoin]) + 2; i++) {
-                hasOuterJoinCheck |= lines[i].trim().equals("outerJoinCheck: true");
-            }
-            if (!hasOuterJoinCheck) {
-                continue;
-            }
-            final int leftJoinWritten = flat.indexOf(" LEFT JOIN " + lastScannedTable(lines, leftJoin, leftJoinEnd) + ' ');
-            Assert.assertNotEquals(flat, -1, leftJoinWritten);
-            for (int gate = leftJoin + 1; gate < leftJoinEnd; gate++) {
-                // the gate of $1 > 0, which the folded predicate folds to; a filter with more conjuncts prints them
-                if (!lines[gate].trim().equals("Filter filter: 0<$0::int")) {
-                    continue;
-                }
-                for (int outerJoin = gate + 1, gateEnd = planNodeEnd(lines, gate); outerJoin < gateEnd; outerJoin++) {
-                    final String node = lines[outerJoin].trim();
-                    if ((node.startsWith("Hash Right Outer Join") || node.startsWith("Hash Full Outer Join"))
-                            && flat.indexOf(" JOIN " + lastScannedTable(lines, outerJoin, planNodeEnd(lines, outerJoin)) + ' ') > leftJoinWritten) {
-                        return true;
-                    }
+            // the check is an attribute of its join, which ends where the gate would if it stood in its place
+            final int end = isCheck ? planNodeEnd(lines, i - 2) : planNodeEnd(lines, i);
+            for (int k = i + 1; k < end; k++) {
+                if (lines[k].trim().equals(isGateAbove ? check : gate)) {
+                    return true;
                 }
             }
         }
@@ -1025,17 +1013,6 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
         return referenceIndex == PREFIX_SUB_QUERY && Chars.startsWith(message, "Invalid column: ");
     }
 
-    // the table that the last of the plan lines from start to end scans
-    private static String lastScannedTable(String[] lines, int start, int end) {
-        for (int i = end - 1; i >= start; i--) {
-            final int on = lines[i].lastIndexOf(" on: ");
-            if (on != -1) {
-                return lines[i].substring(on + " on: ".length());
-            }
-        }
-        throw new AssertionError("no table scan in the plan lines " + start + " to " + end);
-    }
-
     // the number of rows that a LIMIT of generateLimit() keeps of rowCount rows
     private static int limitedRowCount(String limit, int rowCount) {
         final String bounds = limit.substring(" LIMIT ".length());
@@ -1080,6 +1057,20 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
         return String.join("\n", rows);
     }
 
+    // An INNER join cannot read a table that joins after a RIGHT or FULL join: applied there, the conjunct would drop
+    // the rows that the outer join NULL-extends. Returns false when the flat query has no such read.
+    private boolean assertForwardReadAcrossOuterJoinFails(String flat) throws Exception {
+        final FlatJoins joins = FlatJoins.of(flat);
+        final int reader = joins.getForwardReader();
+        final int target = joins.getForwardTarget(reader);
+        if (!joins.hasOuterJoinBetween(reader, target)) {
+            return false;
+        }
+        final String column = "c" + joins.tables.get(target);
+        assertExceptionNoLeakCheck(flat, flat.indexOf(column), "join condition references a table joined later [column=" + column + ']');
+        return true;
+    }
+
     private void assertFlatJoinReturnsRowsOf(
             int referenceIndex,
             int queryCount,
@@ -1105,6 +1096,9 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
                 );
                 final String flat = queries[0];
                 final String reference = queries[referenceIndex];
+                if (isForwardReadHeavy && assertForwardReadAcrossOuterJoinFails(flat)) {
+                    continue;
+                }
                 // a query with bind variables runs with two sets of values
                 final boolean hasBindVariables = flat.contains("$1");
                 for (int run = 0, runs = hasBindVariables ? 2 : 1; run < runs; run++) {
@@ -1146,10 +1140,10 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
         });
     }
 
-    // The queries of a fixed seed whose plan puts the gate of the folded predicate below a LEFT join without join keys
-    // and above a RIGHT or FULL join that the LEFT join checks, see hasFoldedPredicateGateBelowOuterJoinCheck(), with
-    // the folded predicate in the WHERE of the WHERE-heavy queries, or else in the ON clause of an INNER join.
-    private int countFoldedPredicateGatesBelowKeylessLeftJoin(boolean isWhereHeavy) throws SqlException {
+    // The queries of a fixed seed whose plan puts the gate of the folded predicate above, or else below, a LEFT join
+    // without join keys that checks an outer join, see hasFoldedPredicateGateNextToOuterJoinCheck(), with the folded
+    // predicate in the WHERE of the WHERE-heavy queries, or else in the ON clause of an INNER join.
+    private int countFoldedPredicateGatesNextToKeylessLeftJoin(boolean isWhereHeavy, boolean isGateAbove) throws SqlException {
         final Rnd rnd = new Rnd(42, 4242);
         int count = 0;
         for (int i = 0; i < FOLDED_PREDICATE_CORPUS_SIZE; i++) {
@@ -1161,7 +1155,7 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
                 continue;
             }
             try {
-                if (hasFoldedPredicateGateBelowOuterJoinCheck(flat, getPlanSink(flat))) {
+                if (hasFoldedPredicateGateNextToOuterJoinCheck(getPlanSink(flat), isGateAbove)) {
                     count++;
                 }
             } catch (SqlException e) {
@@ -1280,6 +1274,16 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
         boolean hasKeyedOuterJoinBetween(int lo, int hi) {
             for (int i = lo + 1; i < hi; i++) {
                 if (isOuterJoin(i) && KEY_CONJUNCT.matcher(onClauses.get(i)).find()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // a RIGHT or FULL join strictly between the joins at lo and hi
+        boolean hasOuterJoinBetween(int lo, int hi) {
+            for (int i = lo + 1; i < hi; i++) {
+                if (isOuterJoin(i)) {
                     return true;
                 }
             }
