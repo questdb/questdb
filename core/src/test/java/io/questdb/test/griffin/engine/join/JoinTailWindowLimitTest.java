@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
@@ -52,13 +53,17 @@ import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.ConcurrentAssociativeCache;
+import io.questdb.std.DefaultConcurrentCacheConfiguration;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -79,6 +84,7 @@ import java.util.regex.Pattern;
  * cancellation paths, and the number of page frames a read stops after.
  */
 public class JoinTailWindowLimitTest extends AbstractCairoTest {
+    private static final int FUZZ_QUERIES = Integer.getInteger(FuzzConfig.QUERIES_PROP, 200);
     // the plan of a scan that returns its last rows first: "Last Rows", or a parallel filter, that shows the limit
     // and reads its page frames in the order opposite to the scan's, here a backward scan of a table in timestamp order
     private static final Pattern LAST_ROWS_READ = lastRowsRead("Row backward scan");
@@ -878,6 +884,125 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFuzzNegativeLimitsAndNegativeRanges() throws Exception {
+        // A negative LIMIT, or a range of negative bounds, over two-table joins, filters of either table, and ORDER BY
+        // ts DESC, over page frames of two rows, returns the rows of the same query without the LIMIT the bounds keep.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 2);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 1);
+        assertMemoryLeak(() -> {
+            for (int t = 0; t < 4; t++) {
+                execute("CREATE TABLE f" + t + " (id INT, k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO f" + t + " SELECT x::INT, "
+                        + "CASE WHEN (x + " + t + ") % 5 = 0 THEN NULL ELSE ((x * " + (t + 2) + ") % 4) END, "
+                        + "CASE WHEN (x + " + t + ") % 4 = 0 THEN NULL ELSE ((x * 3 + " + t + ") % 6) END, "
+                        + "timestamp_sequence('2024-01-01T20:00:00.000000Z'::TIMESTAMP + " + (t * 500_000L) + ", 2_000_000_000L) "
+                        + "FROM long_sequence(" + (6 + t * 2) + ")");
+            }
+
+            final int callerJit = sqlExecutionContext.getJitMode();
+            final boolean callerParallel = sqlExecutionContext.isParallelFilterEnabled();
+            final StringSink expectedSink = new StringSink();
+            try {
+                for (int i = 0; i < FUZZ_QUERIES; i++) {
+                    final int t0 = rnd.nextInt(4);
+                    int t1 = rnd.nextInt(4);
+                    if (t1 == t0) {
+                        t1 = (t0 + 1) % 4;
+                    }
+                    final StringBuilder sql = new StringBuilder("SELECT f").append(t0).append(".id, f").append(t1).append(".v FROM f").append(t0);
+                    final int joinKind = rnd.nextInt(5);
+                    switch (joinKind) {
+                        case 0 ->
+                                sql.append(" JOIN f").append(t1).append(" ON f").append(t0).append(".k = f").append(t1).append(".k");
+                        case 1 ->
+                                sql.append(" LEFT JOIN f").append(t1).append(" ON f").append(t0).append(".k = f").append(t1).append(".k");
+                        case 2 -> sql.append(" ASOF JOIN f").append(t1);
+                        case 3 -> sql.append(" LT JOIN f").append(t1);
+                        default -> sql.append(" CROSS JOIN f").append(t1);
+                    }
+                    final boolean hasMasterFilter = rnd.nextBoolean();
+                    final boolean hasPostFilter = rnd.nextBoolean();
+                    if (hasMasterFilter || hasPostFilter) {
+                        sql.append(" WHERE ");
+                        if (hasMasterFilter) {
+                            sql.append("f").append(t0).append(".v > ").append(rnd.nextInt(4));
+                        }
+                        if (hasMasterFilter && hasPostFilter) {
+                            sql.append(" AND ");
+                        }
+                        if (hasPostFilter) {
+                            sql.append("f").append(t1).append(".v > ").append(rnd.nextInt(4));
+                        }
+                    }
+                    if (joinKind <= 1 && rnd.nextInt(4) == 0) {
+                        sql.append(" ORDER BY f").append(t0).append(".ts DESC");
+                    }
+
+                    final boolean isRange = rnd.nextBoolean();
+                    final int lo = -(1 + rnd.nextInt(10));
+                    final int hi = isRange ? -(rnd.nextInt(10)) : 0;
+                    final String limitClause = isRange ? " LIMIT " + lo + ", " + hi : " LIMIT " + lo;
+
+                    sqlExecutionContext.setJitMode(rnd.nextBoolean() ? SqlJitMode.JIT_MODE_ENABLED : SqlJitMode.JIT_MODE_DISABLED);
+                    sqlExecutionContext.setParallelFilterEnabled(rnd.nextBoolean());
+
+                    // The planner may plan the query without the LIMIT another way, which orders the rows of one
+                    // master row differently, so the LIMIT reads the bounds from bind variables: the rows that one
+                    // factory returns for the bounds are those it returns for bounds that keep every row, sliced.
+                    final List<String> allRows = queryRows(sql.toString());
+                    final int normLo = isRange ? Math.min(lo, hi) : lo;
+                    final int normHi = isRange ? Math.max(lo, hi) : 0;
+                    final String boundSql = sql + " LIMIT $1, $2";
+                    try (RecordCursorFactory factory = select(boundSql)) {
+                        bindVariableService.clear();
+                        bindVariableService.setLong(0, 0);
+                        bindVariableService.setLong(1, 1_000_000);
+                        final List<String> everyRow = new ArrayList<>();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            final StringSink rowSink = new StringSink();
+                            CursorPrinter.println(cursor, factory.getMetadata(), rowSink, false, false);
+                            for (String row : rowSink.toString().split("\n")) {
+                                if (!row.isEmpty()) {
+                                    everyRow.add(row);
+                                }
+                            }
+                        }
+                        final List<String> sortedAll = new ArrayList<>(allRows);
+                        sortedAll.sort(null);
+                        final List<String> sortedEvery = new ArrayList<>(everyRow);
+                        sortedEvery.sort(null);
+                        Assert.assertEquals("query=" + boundSql, sortedAll, sortedEvery);
+                        final int start = Math.max(0, everyRow.size() + normLo);
+                        final int end = Math.max(start, Math.min(everyRow.size(), everyRow.size() + normHi));
+                        bindVariableService.setLong(0, lo);
+                        bindVariableService.setLong(1, isRange ? hi : 0);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertCursorTwoPass(formatExpected(expectedSink, "id\tv", everyRow, start, end), cursor, factory.getMetadata());
+                        } catch (AssertionError e) {
+                            throw new AssertionError("query=" + boundSql + ", bounds=" + limitClause + ": " + e.getMessage(), e);
+                        }
+                    }
+                    // the constant LIMIT returns as many rows of the query
+                    final String limitedSql = sql + limitClause;
+                    final List<String> limitedRows = queryRows(limitedSql);
+                    final int start = Math.max(0, allRows.size() + normLo);
+                    final int end = Math.max(start, Math.min(allRows.size(), allRows.size() + normHi));
+                    Assert.assertEquals("query=" + limitedSql, end - start, limitedRows.size());
+                    final List<String> remainingRows = new ArrayList<>(allRows);
+                    for (String row : limitedRows) {
+                        Assert.assertTrue("query=" + limitedSql + ", extra row=" + row, remainingRows.remove(row));
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(callerJit);
+                sqlExecutionContext.setParallelFilterEnabled(callerParallel);
+            }
+        });
+    }
+
+    @Test
     public void testHashJoinFiltersItsRows() throws Exception {
         // The hash join evaluates the second ON conjunct itself, over the rows of w: the key equates t.k with w.k. It
         // holds for the keys 11 and 12, so rows 5, 6 and 8 of t join, and row 5 fails t.x > 1. The last rows of t join
@@ -1323,6 +1448,199 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     Assert.assertEquals(defaultBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT));
                 }
             }
+        });
+    }
+
+    @Test
+    public void testOomOnFirstReadAndOnPartialBuffers() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final long leakBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 2)) {
+                ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService);
+                // The first read of a filtered LIMIT runs out of memory: the cursor frees what it read, the factory keeps
+                // the buffer of the filter, cairo.sql.max.negative.limit row ids, and reads the rows again.
+                try (RecordCursorFactory factory = engine.select("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -1000", ctx)) {
+                    final long offloadBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Unsafe.setRssMemLimit(Unsafe.getRssMemUsed());
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("expected OOM on the first read");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isOutOfMemory());
+                        } finally {
+                            Unsafe.setRssMemLimit(0);
+                        }
+                    }
+                    Assert.assertEquals(offloadBefore + 80_000, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+                    Assert.assertEquals(leakBefore, engine.getMetrics().healthMetrics().readerLeakCounter());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        assertCursor("id\tk\n4\t10\n6\t11\n7\t10\n8\t12\n", cursor, factory.getMetadata(), true);
+                    }
+                }
+
+                // q2 matches the rows of big from 5_000 to 14_999 seconds with v = 1, and the later ones with v = 0, which
+                // the filter drops, so the LIMIT reads older rows of big: 9_000 row ids, 72_000 bytes, fit under the
+                // limit, the 144_016 bytes of the ring do not.
+                execute("CREATE TABLE big AS (SELECT x::INT id, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("CREATE TABLE q2 (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO q2 VALUES (1, 5_000_000_000::TIMESTAMP), (0, 15_000_000_000::TIMESTAMP)");
+                try (RecordCursorFactory factory = engine.select("SELECT b.id, q2.v FROM big b ASOF JOIN q2 WHERE q2.v > 0 LIMIT -9_000", ctx)) {
+                    final long defaultBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 128 * 1024L);
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("expected OOM on the ring of the master rows");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isOutOfMemory());
+                        } finally {
+                            Unsafe.setRssMemLimit(0);
+                        }
+                    }
+                    Assert.assertEquals(defaultBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT));
+                    Assert.assertEquals(leakBefore, engine.getMetrics().healthMetrics().readerLeakCounter());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // the last 9_000 of the rows with ids from 5_001 to 15_000
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        long count = 0;
+                        long firstId = -1;
+                        long lastId = -1;
+                        while (cursor.hasNext()) {
+                            lastId = cursor.getRecord().getInt(0);
+                            if (count++ == 0) {
+                                firstId = lastId;
+                            }
+                            Assert.assertEquals(1, cursor.getRecord().getInt(1));
+                        }
+                        Assert.assertEquals(9_000, count);
+                        Assert.assertEquals(6_001, firstId);
+                        Assert.assertEquals(15_000, lastId);
+                    }
+                    Assert.assertEquals(defaultBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testTailWindowBuffersFollowTheLimit() throws Exception {
+        // The LIMIT allocates the master rows it keeps only when the last rows of the master join too few rows, and frees
+        // them when the cursor closes; the read of the last rows of an unfiltered master allocates nothing. The parallel
+        // filter of a filtered master keeps its buffer of cairo.sql.max.negative.limit row ids, as for any negative LIMIT.
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 1_000_000);
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            execute("CREATE TABLE empty_t (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final long offloadBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+            final long defaultBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+            for (String sql : new String[]{
+                    "SELECT e.id, w.k FROM empty_t e JOIN w ON e.k = w.k LIMIT -1_000_000",
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE $1 = 1 LIMIT -1_000_000",
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE $1 = 1 AND t.x > 1 LIMIT -1_000_000",
+                    "EXPLAIN SELECT t.id, w.k FROM t JOIN w ON t.k = w.k LIMIT -1_000_000",
+                    "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -1_000_000"
+            }) {
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 0);
+                try (RecordCursorFactory factory = select(sql)) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(sql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                        while (cursor.hasNext()) {
+                            // drain
+                        }
+                        Assert.assertEquals(sql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    }
+                    Assert.assertEquals(sql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    Assert.assertEquals(sql, 0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defaultBaseline);
+                }
+            }
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select("SELECT e.id, w.k FROM empty_t e JOIN w ON e.k = w.k WHERE e.x > 1 LIMIT -1_000_000")) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                Assert.assertEquals(8L * 1_000_000, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defaultBaseline);
+            }
+            Assert.assertEquals(offloadBaseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD));
+
+            // One factory over the bounds -10_000, -1 and 5, and more: the rows the bounds keep of the five rows of the
+            // query, and nothing left allocated after each read.
+            final String expectedAll = "id\tv\n4\t5\n5\t5\n6\t6\n7\t6\n8\t6\n";
+            try (RecordCursorFactory factory = select("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT $1")) {
+                final Object[][] runs = {
+                        {-10_000L, expectedAll, true},
+                        {-1L, "id\tv\n8\t6\n", true},
+                        {5L, expectedAll, false},
+                        {-2L, "id\tv\n7\t6\n8\t6\n", true},
+                        {3L, "id\tv\n4\t5\n5\t5\n6\t6\n", false},
+                        {-100L, expectedAll, true}
+                };
+                for (Object[] run : runs) {
+                    assertBindSingle(factory, (Long) run[0], (String) run[1], (Boolean) run[2]);
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defaultBaseline);
+                }
+            }
+
+            // A LIMIT that reads older master rows allocates and frees the same on each read of one factory.
+            execute("CREATE TABLE big AS (SELECT x::INT id, (x % 100)::INT k, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            try (RecordCursorFactory factory = select("SELECT b.id, w.k FROM big b JOIN w ON b.k = w.k LIMIT -900")) {
+                assertCursorRowCount(factory, sqlExecutionContext, 800);
+                final long mallocBefore = Unsafe.getMallocCount();
+                final long reallocBefore = Unsafe.getReallocCount();
+                final long freeBefore = Unsafe.getFreeCount();
+                assertCursorRowCount(factory, sqlExecutionContext, 800);
+                final long mallocs = Unsafe.getMallocCount() - mallocBefore;
+                final long reallocs = Unsafe.getReallocCount() - reallocBefore;
+                final long frees = Unsafe.getFreeCount() - freeBefore;
+                for (int i = 0; i < 20; i++) {
+                    final long m = Unsafe.getMallocCount();
+                    final long r = Unsafe.getReallocCount();
+                    final long f = Unsafe.getFreeCount();
+                    assertCursorRowCount(factory, sqlExecutionContext, 800);
+                    Assert.assertEquals(mallocs, Unsafe.getMallocCount() - m);
+                    Assert.assertEquals(reallocs, Unsafe.getReallocCount() - r);
+                    Assert.assertEquals(frees, Unsafe.getFreeCount() - f);
+                    Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defaultBaseline);
+                }
+            }
+
+            // 16 cached factories after the bounds -10_000, -1 and 5 hold no memory of the LIMIT.
+            try (ConcurrentAssociativeCache<RecordCursorFactory> cache =
+                         new ConcurrentAssociativeCache<>(new DefaultConcurrentCacheConfiguration() {
+                             @Override
+                             public int getBlocks() {
+                                 return 32;
+                             }
+
+                             @Override
+                             public int getRows() {
+                                 return 4;
+                             }
+                         })) {
+                for (int i = 0; i < 16; i++) {
+                    final String sql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > " + (-i) + " LIMIT $1";
+                    final RecordCursorFactory factory = select(sql);
+                    for (long bound : new long[]{-10_000, -1, 5}) {
+                        bindVariableService.clear();
+                        bindVariableService.setLong(0, bound);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                                // drain
+                            }
+                        }
+                    }
+                    cache.put(sql, factory);
+                }
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - offloadBaseline);
+                Assert.assertEquals(0L, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defaultBaseline);
+            }
+            bindVariableService.clear();
         });
     }
 

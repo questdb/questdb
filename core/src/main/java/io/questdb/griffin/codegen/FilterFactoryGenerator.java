@@ -588,6 +588,7 @@ final class FilterFactoryGenerator implements Mutable {
      * another factory of the same scan, such as one of a source read, reads every row of it.
      */
     MasterSuffixLimitFunction instantiateMasterSuffixLimit(GenerationFrame frame, SqlExecutionContext executionContext) throws SqlException {
+        assert frame.isMasterSuffixMasterBuilding : "a build other than the master input of its join takes the MASTER_SUFFIX LIMIT";
         final LimitPlan limit = frame.masterSuffixLimit;
         final OutputSchema input = frame.masterSuffixScan.getOutput();
         frame.masterSuffixLimit = null;
