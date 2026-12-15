@@ -83,6 +83,10 @@ public class DirectUtf8Sink implements MutableUtf8Sink, BorrowableUtf8Sink, Dire
         sink.close();
     }
 
+    public boolean closeIfOversized(long maxBytes) {
+        return sink.closeIfOversized(maxBytes);
+    }
+
     @Override
     public boolean isAscii() {
         return sink.isAscii();
@@ -157,6 +161,10 @@ public class DirectUtf8Sink implements MutableUtf8Sink, BorrowableUtf8Sink, Dire
 
     public void reopen() {
         sink.reopen();
+    }
+
+    public void reopen(long minCapacity) {
+        sink.reopen(minCapacity);
     }
 
     public void reserve(long minCapacity) {

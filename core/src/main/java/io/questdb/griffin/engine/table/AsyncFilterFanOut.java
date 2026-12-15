@@ -256,8 +256,12 @@ public class AsyncFilterFanOut implements QuietCloseable {
                 task.setDeferredError(fanOutError);
             }
         } finally {
-            if (slot != -1) {
-                locks.releaseSlot(slot);
+            try {
+                (slot == -1 ? ownerFanOut : workerFanOuts.getQuick(slot)).releaseOversizedBuffers();
+            } finally {
+                if (slot != -1) {
+                    locks.releaseSlot(slot);
+                }
             }
         }
     }

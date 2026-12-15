@@ -138,6 +138,13 @@ public interface UnnestSource {
     int init(Record baseRecord);
 
     /**
+     * Releases oversized scratch buffers whose capacity exceeds {@code maxBytes}, keeping
+     * any bound {@link MemoryTracker} attached so subsequent frames reuse this source.
+     */
+    default void releaseOversizedBuffers(long maxBytes) {
+    }
+
+    /**
      * Binds the per-query {@link MemoryTracker} to charge runtime allocations to,
      * or {@code null} to detach after releasing tracked buffers.
      */

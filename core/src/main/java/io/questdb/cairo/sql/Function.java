@@ -162,6 +162,15 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
         }
     }
 
+    static void releaseOversizedBuffers(ObjList<? extends Function> functions, long maxBytes) {
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            final Function fn = functions.getQuick(i);
+            if (fn != null) {
+                fn.releaseOversizedBuffers(maxBytes);
+            }
+        }
+    }
+
     default void assignType(int type, BindVariableService bindVariableService) throws SqlException {
         throw new UnsupportedOperationException();
     }
@@ -503,6 +512,15 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     }
 
     default void offerStateTo(Function that) {
+    }
+
+    /**
+     * Releases oversized scratch buffers retained by this function and its children whose
+     * capacity exceeds {@code maxBytes}, while keeping initialized execution state and any
+     * bound {@link io.questdb.std.MemoryTracker} attached so subsequent rows and frames
+     * keep running without re-initializing.
+     */
+    default void releaseOversizedBuffers(long maxBytes) {
     }
 
     /**

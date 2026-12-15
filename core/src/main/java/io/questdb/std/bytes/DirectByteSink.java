@@ -131,6 +131,20 @@ public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByt
     }
 
     /**
+     * Releases the native buffer when its allocated capacity exceeds {@code maxBytes},
+     * keeping any bound {@link MemoryTracker} attached for a subsequent {@link #reopen()}.
+     *
+     * @return {@code true} if the call deflated the buffer, {@code false} otherwise
+     */
+    public boolean closeIfOversized(long maxBytes) {
+        if (impl != 0 && allocatedCapacity() > maxBytes) {
+            deflate();
+            return true;
+        }
+        return false;
+    }
+
+    /**
      * Low-level access to ensure that at least `required` bytes are available for writing.
      * Returns the address of the first writable byte.
      * Use in conjunction with {@link #advance(long)}.
@@ -279,9 +293,26 @@ public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByt
 
     public void reopen() {
         if (impl == 0) {
-            inflate();
+            inflate(initialCapacity);
         } else {
             clear();
+        }
+    }
+
+    /**
+     * Reopens the native buffer with at least {@code minCapacity} bytes when closed,
+     * or clears and reserves {@code minCapacity} bytes when already open.
+     */
+    public void reopen(long minCapacity) {
+        assert minCapacity >= 0;
+        if (minCapacity > Integer.MAX_VALUE) {
+            throw CairoException.critical(0).put("buffer overflow, buffer capacity is requested to be over 2 GiB");
+        }
+        if (impl == 0) {
+            inflate(Math.max(minCapacity, initialCapacity));
+        } else {
+            clear();
+            reserve(minCapacity);
         }
     }
 
@@ -378,16 +409,20 @@ public class DirectByteSink implements DirectByteSequence, BorrowableAsNativeByt
     }
 
     private void inflate() {
-        final long expectedCapacity = Math.max(initialCapacity, 32L);
+        inflate(initialCapacity);
+    }
+
+    private void inflate(long capacity) {
+        final long expectedCapacity = Math.max(capacity, 32L);
         if (memoryTracker != null) {
             Unsafe.reserveMem(expectedCapacity, memoryTag, memoryTracker);
         }
-        impl = implCreate(initialCapacity);
+        impl = implCreate(capacity);
         if (impl == 0) {
             if (memoryTracker != null) {
                 Unsafe.releaseMem(expectedCapacity, memoryTracker);
             }
-            throw CairoException.nonCritical().setOutOfMemory(true).put("could not allocate direct byte sink [maxCapacity=").put(initialCapacity).put(']');
+            throw CairoException.nonCritical().setOutOfMemory(true).put("could not allocate direct byte sink [maxCapacity=").put(capacity).put(']');
         }
         final long allocated = allocatedCapacity();
         Unsafe.recordMemAlloc(allocated, memoryTag);

@@ -48,6 +48,7 @@ public class UnnestFanOut implements RecordFanOut, QuietCloseable {
     private final ObjList<Function> functions;
     private final ObjList<UnnestSource> sources;
     private int initializedFunctionCount;
+    private long maxRetainedBufferBytes = UnnestRecordCursorFactory.DEFAULT_MAX_RETAINED_FAN_OUT_BUFFER_BYTES;
 
     public UnnestFanOut(ObjList<Function> functions, ObjList<UnnestSource> sources) {
         this.functions = functions;
@@ -103,6 +104,10 @@ public class UnnestFanOut implements RecordFanOut, QuietCloseable {
      */
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         final MemoryTracker memoryTracker = executionContext.getMemoryTracker();
+        maxRetainedBufferBytes = UnnestRecordCursorFactory.maxRetainedFanOutBufferBytes(
+                memoryTracker,
+                executionContext.getSharedQueryWorkerCount() + 1
+        );
         for (int i = 0, n = sources.size(); i < n; i++) {
             sources.getQuick(i).setMemoryTracker(memoryTracker);
         }
@@ -122,6 +127,16 @@ public class UnnestFanOut implements RecordFanOut, QuietCloseable {
             }
             throw th;
         }
+    }
+
+    @Override
+    public void releaseOversizedBuffers() {
+        UnnestRecordCursorFactory.releaseOversizedSourcesAndFunctions(
+                sources,
+                functions,
+                initializedFunctionCount,
+                maxRetainedBufferBytes
+        );
     }
 
     private static Throwable addFailure(Throwable failure, Throwable th) {

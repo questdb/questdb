@@ -24,6 +24,7 @@
 
 package io.questdb.test.std.json;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.log.LogFactory;
 import io.questdb.std.MemoryTag;
@@ -41,6 +42,7 @@ import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.GcUtf8String;
+import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.AfterClass;
 import org.junit.Assert;
@@ -938,6 +940,122 @@ public class SimdJsonParserTest {
         }
         // queryAndExtractArray0() and extractAllArrayElements0() pass five arguments each on the stack
         Assert.assertTrue(stackArgumentCount >= 10);
+    }
+
+    @Test
+    public void testParserCloseIfOversized() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long openBefore = SimdJsonParser.getOpenCount();
+            final long totalBefore = SimdJsonParser.getTotalOpenCount();
+            final String smallDoc = "{\"a\":42}";
+            final long smallNeeded = 5L * smallDoc.length() + SimdJsonParser.SIMDJSON_PADDING;
+            final String largeDoc = "{\"a\":99,\"pad\":\"" + "x".repeat(2048) + "\"}";
+            final long largeNeeded = 5L * largeDoc.length() + SimdJsonParser.SIMDJSON_PADDING;
+
+            final GcUtf8String ptrA = path2Pointer(".a");
+            try (
+                    LimitedMemoryTracker tracker = new LimitedMemoryTracker(largeNeeded + 1024);
+                    SimdJsonParser p = new SimdJsonParser(true);
+                    SimdJsonResult r = new SimdJsonResult(false);
+                    DirectUtf8Sink smallSink = new DirectUtf8Sink(smallDoc.length() + SimdJsonParser.SIMDJSON_PADDING);
+                    DirectUtf8Sink largeSink = new DirectUtf8Sink(largeDoc.length() + SimdJsonParser.SIMDJSON_PADDING)
+            ) {
+                smallSink.put(smallDoc);
+                largeSink.put(largeDoc);
+                p.setMemoryTracker(tracker);
+
+                // Never-opened parser stays closed (even for negative maxBytes); freshly reopened empty
+                // parser (capacityBytes == 0) stays open at maxBytes == 0 and closes at maxBytes == -1.
+                Assert.assertFalse(p.closeIfOversized(0));
+                Assert.assertFalse(p.closeIfOversized(-1L));
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+
+                p.reopen();
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+                Assert.assertFalse(p.closeIfOversized(0));
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+                Assert.assertTrue(p.closeIfOversized(-1L));
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+                Assert.assertFalse(p.closeIfOversized(-1L));
+
+                p.reopen();
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+
+                // Parse small doc: exact capacity boundary keeps parser warm without reopening.
+                Assert.assertEquals(42, p.queryPointerLong(smallSink, ptrA, r));
+                Assert.assertEquals(SimdJsonError.SUCCESS, r.getError());
+                Assert.assertEquals(smallNeeded, tracker.getUsed());
+                Assert.assertFalse(p.closeIfOversized(smallNeeded));
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+                Assert.assertEquals(smallNeeded, tracker.getUsed());
+                Assert.assertEquals(42, p.queryPointerLong(smallSink, ptrA, r));
+                Assert.assertEquals(totalBefore + 2, SimdJsonParser.getTotalOpenCount());
+
+                // OOM on a larger doc leaves capacityBytes at smallNeeded so the parser stays warm.
+                tracker.setLimit(smallNeeded + 16);
+                try {
+                    p.queryPointerLong(largeSink, ptrA, r);
+                    Assert.fail("expected query memory limit exceeded");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+                Assert.assertFalse(p.closeIfOversized(smallNeeded));
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+
+                // Grow parser to largeDoc, parse a smaller doc afterward to verify capacityBytes keeps
+                // the high-water mark instead of shrinking, then deflate when capacity exceeds threshold.
+                tracker.setLimit(largeNeeded + 1024);
+                Assert.assertEquals(99, p.queryPointerLong(largeSink, ptrA, r));
+                Assert.assertEquals(SimdJsonError.SUCCESS, r.getError());
+                Assert.assertEquals(largeNeeded, tracker.getUsed());
+                Assert.assertEquals(42, p.queryPointerLong(smallSink, ptrA, r));
+                Assert.assertEquals(SimdJsonError.SUCCESS, r.getError());
+                Assert.assertEquals(largeNeeded, tracker.getUsed());
+                Assert.assertFalse(p.closeIfOversized(largeNeeded));
+                Assert.assertTrue(p.closeIfOversized(largeNeeded - 1));
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+                Assert.assertEquals(0, tracker.getUsed());
+                Assert.assertFalse(p.closeIfOversized(0));
+                Assert.assertFalse(p.closeIfOversized(-1L));
+
+                // Subsequent small parse lazily reopens and charges only smallNeeded to the same tracker.
+                Assert.assertEquals(42, p.queryPointerLong(smallSink, ptrA, r));
+                Assert.assertEquals(SimdJsonError.SUCCESS, r.getError());
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+                Assert.assertEquals(totalBefore + 3, SimdJsonParser.getTotalOpenCount());
+                Assert.assertEquals(smallNeeded, tracker.getUsed());
+                // Capacity was reset on close(), so the reopened small parser stays warm below largeNeeded.
+                Assert.assertFalse(p.closeIfOversized(largeNeeded - 1));
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+
+                p.close();
+                p.setMemoryTracker(null);
+            }
+
+            // Untracked parser (memoryTracker == null) still tracks capacityBytes and closes when oversized.
+            try (
+                    SimdJsonParser untracked = new SimdJsonParser(true);
+                    SimdJsonResult r = new SimdJsonResult(false);
+                    DirectUtf8Sink largeSink = new DirectUtf8Sink(largeDoc.length() + SimdJsonParser.SIMDJSON_PADDING);
+                    DirectUtf8Sink smallSink = new DirectUtf8Sink(smallDoc.length() + SimdJsonParser.SIMDJSON_PADDING)
+            ) {
+                largeSink.put(largeDoc);
+                smallSink.put(smallDoc);
+                Assert.assertEquals(99, untracked.queryPointerLong(largeSink, ptrA, r));
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+                // Parsing a tiny doc after a large doc must preserve the high-water mark for untracked parsers too.
+                Assert.assertEquals(42, untracked.queryPointerLong(smallSink, ptrA, r));
+                Assert.assertFalse(untracked.closeIfOversized(largeNeeded));
+                Assert.assertTrue(untracked.closeIfOversized(largeNeeded - 1));
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+                Assert.assertFalse(untracked.closeIfOversized(0));
+                Assert.assertEquals(42, untracked.queryPointerLong(smallSink, ptrA, r));
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+                Assert.assertFalse(untracked.closeIfOversized(largeNeeded - 1));
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+            }
+            Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+        });
     }
 
     @Test

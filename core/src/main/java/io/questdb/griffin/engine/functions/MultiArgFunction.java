@@ -171,6 +171,11 @@ public interface MultiArgFunction extends Function {
     }
 
     @Override
+    default void releaseOversizedBuffers(long maxBytes) {
+        Function.releaseOversizedBuffers(args(), maxBytes);
+    }
+
+    @Override
     default boolean shouldMemoize() {
         final ObjList<Function> args = args();
         for (int i = 0, n = args.size(); i < n; i++) {

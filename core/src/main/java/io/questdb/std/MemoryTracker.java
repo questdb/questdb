@@ -117,6 +117,26 @@ public abstract class MemoryTracker implements Closeable {
         }
     }
 
+    /**
+     * Returns the narrowest positive limit active on this tracker (across query, Resource Group,
+     * and process scopes), or {@code 0} when no scope has a configured limit.
+     */
+    public final long getEffectiveLimit() {
+        final long base = nativeAddress;
+        if (base == 0) {
+            return 0;
+        }
+        final long queryLimit = Unsafe.getLongVolatile(base + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
+        if (Unsafe.getLongVolatile(base + RESOURCE_MEMORY_MAGIC_OFFSET) != RESOURCE_MEMORY_MAGIC) {
+            return Math.max(queryLimit, 0L);
+        }
+        return narrowestPositiveLimit(
+                queryLimit,
+                Unsafe.getLongVolatile(base + RESOURCE_MEMORY_GROUP_OFFSET),
+                Unsafe.getLongVolatile(base + RESOURCE_MEMORY_PROCESS_OFFSET)
+        );
+    }
+
     public final long getLimit() {
         return Unsafe.getLongVolatile(nativeAddress + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
     }
@@ -307,23 +327,29 @@ public abstract class MemoryTracker implements Closeable {
     }
 
     private static long calculateUnpublishedThreshold(long base, long groupAddress, long processAddress) {
-        long narrowestLimit = Long.MAX_VALUE;
-        final long queryLimit = Unsafe.getLongVolatile(base + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
-        final long groupLimit = Unsafe.getLongVolatile(groupAddress + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
-        final long processLimit = Unsafe.getLongVolatile(processAddress + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
-        if (queryLimit > 0) {
-            narrowestLimit = queryLimit;
-        }
-        if (groupLimit > 0) {
-            narrowestLimit = Math.min(narrowestLimit, groupLimit);
-        }
-        if (processLimit > 0) {
-            narrowestLimit = Math.min(narrowestLimit, processLimit);
-        }
-        if (narrowestLimit == Long.MAX_VALUE) {
+        final long narrowestLimit = narrowestPositiveLimit(
+                Unsafe.getLongVolatile(base + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET),
+                groupAddress,
+                processAddress
+        );
+        if (narrowestLimit == 0) {
             return RESOURCE_MEMORY_MAX_UNPUBLISHED_BYTES;
         }
         return Math.max(1, Math.min(RESOURCE_MEMORY_MAX_UNPUBLISHED_BYTES, narrowestLimit / 1024));
+    }
+
+    private static long narrowestPositiveLimit(long queryLimit, long groupAddress, long processAddress) {
+        assert groupAddress != 0 && processAddress != 0;
+        long narrowest = queryLimit > 0 ? queryLimit : Long.MAX_VALUE;
+        final long groupLimit = Unsafe.getLongVolatile(groupAddress + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
+        final long processLimit = Unsafe.getLongVolatile(processAddress + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
+        if (groupLimit > 0) {
+            narrowest = Math.min(narrowest, groupLimit);
+        }
+        if (processLimit > 0) {
+            narrowest = Math.min(narrowest, processLimit);
+        }
+        return narrowest == Long.MAX_VALUE ? 0 : narrowest;
     }
 
     private synchronized void freeNativeAllocators() {

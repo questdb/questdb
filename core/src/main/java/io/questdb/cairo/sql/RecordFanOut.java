@@ -42,4 +42,11 @@ public interface RecordFanOut {
      * @return the rows that the factories above the scan return for the row, or fewer
      */
     long getFanOut(Record scanRecord);
+
+    /**
+     * Releases oversized per-frame scratch buffers while keeping initialized execution state
+     * and any bound {@link io.questdb.std.MemoryTracker} attached for subsequent frames.
+     */
+    default void releaseOversizedBuffers() {
+    }
 }

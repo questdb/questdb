@@ -43,6 +43,7 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
     public static final int SIMDJSON_PADDING;
     private static final AtomicLong OPEN_COUNT = new AtomicLong();
     private static final AtomicLong TOTAL_OPEN_COUNT = new AtomicLong();
+    private long capacityBytes;
     private long impl;
     private @Nullable MemoryTracker memoryTracker;
     private long trackedBytes;
@@ -81,6 +82,7 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
 
     @Override
     public void close() {
+        capacityBytes = 0;
         if (impl != 0) {
             destroy(impl);
             impl = 0;
@@ -91,6 +93,20 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
             trackedBytes = 0;
             Unsafe.releaseMem(toRelease, memoryTracker);
         }
+    }
+
+    /**
+     * Destroys the native parser and releases tracked memory when its estimated buffer capacity
+     * exceeds {@code maxBytes}, keeping any bound {@link MemoryTracker} attached for lazy reopen.
+     *
+     * @return {@code true} if the call closed the parser, {@code false} otherwise
+     */
+    public boolean closeIfOversized(long maxBytes) {
+        if (impl != 0 && capacityBytes > maxBytes) {
+            close();
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -370,15 +386,16 @@ public class SimdJsonParser implements QuietCloseable, Reopenable {
     }
 
     private void prepareForDocument(int jsonSize) {
-        if (memoryTracker != null) {
-            // simdjson::ondemand::parser retains internal buffers sized to the largest parsed
-            // document (uint32_t structural_indexes[len] + uint8_t string_buf[len + padding])
-            // until destroy(). Reserve growth against the per-query tracker before entering C++.
-            final long needed = 5L * jsonSize + SIMDJSON_PADDING;
-            if (needed > trackedBytes) {
-                Unsafe.reserveMem(needed - trackedBytes, MemoryTag.NATIVE_DEFAULT, memoryTracker);
-                trackedBytes = needed;
-            }
+        // simdjson::ondemand::parser retains internal buffers sized to the largest parsed
+        // document (uint32_t structural_indexes[len] + uint8_t string_buf[len + padding])
+        // until destroy(). Reserve growth against the per-query tracker before entering C++.
+        final long needed = 5L * jsonSize + SIMDJSON_PADDING;
+        if (memoryTracker != null && needed > trackedBytes) {
+            Unsafe.reserveMem(needed - trackedBytes, MemoryTag.NATIVE_DEFAULT, memoryTracker);
+            trackedBytes = needed;
+        }
+        if (needed > capacityBytes) {
+            capacityBytes = needed;
         }
         if (impl == 0) {
             openImpl();

@@ -36,8 +36,15 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordFanOut;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.IntFunction;
+import io.questdb.griffin.engine.functions.MultiArgFunction;
+import io.questdb.griffin.engine.functions.QuaternaryFunction;
+import io.questdb.griffin.engine.functions.TernaryFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.engine.functions.json.JsonExtractFunction;
@@ -45,6 +52,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.json.SimdJsonParser;
 import io.questdb.std.json.SimdJsonResult;
@@ -732,6 +740,329 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
             } finally {
                 pool.halt();
             }
+        });
+    }
+
+    @Test
+    public void testReleaseOversizedBuffersPreservesPointerTrackerAndCompositeForwarding() throws Exception {
+        assertMemoryLeak(() -> {
+            final long openBefore = SimdJsonParser.getOpenCount();
+            final String largeInner = "{\"a\":\"[10]\",\"pad\":\"" + "x".repeat(70 * 1024) + "\"}";
+            final String largeOuter = "{\"inner\":" + largeInner + ",\"pad\":\"" + "y".repeat(70 * 1024) + "\"}";
+            final String smallDoc = "{\"inner\":{\"a\":\"[20]\"}}";
+            final String smallIntDoc = "{\"n\":7}";
+            final String largeIntDoc = "{\"n\":42,\"pad\":\"" + "z".repeat(70 * 1024) + "\"}";
+            final String largePathDoc = "{\"p\":\"$.a\",\"pad\":\"" + "p".repeat(70 * 1024) + "\"}";
+            final String nonPow2Doc = "{\"k\":\"ok\",\"pad\":\"" + "q".repeat(513 * 1024) + "\"}";
+
+            final Utf8Sequence[] currentDoc = new Utf8Sequence[1];
+            final VarcharFunction docFn = new VarcharFunction() {
+                @Override
+                public Utf8Sequence getVarcharA(Record rec) {
+                    return currentDoc[0];
+                }
+
+                @Override
+                public Utf8Sequence getVarcharB(Record rec) {
+                    return currentDoc[0];
+                }
+            };
+            final VarcharFunction runtimeConstPathDocFn = new VarcharFunction() {
+                @Override
+                public Utf8Sequence getVarcharA(Record rec) {
+                    return new Utf8String(largePathDoc);
+                }
+
+                @Override
+                public Utf8Sequence getVarcharB(Record rec) {
+                    return new Utf8String(largePathDoc);
+                }
+
+                @Override
+                public boolean isRuntimeConstant() {
+                    return true;
+                }
+            };
+
+            final QueryRegistry registry = engine.getQueryRegistry();
+            final JsonExtractFunction outer = new JsonExtractFunction(
+                    ColumnType.VARCHAR,
+                    docFn,
+                    new VarcharConstant(new Utf8String("$.inner")),
+                    1024 * 1024
+            );
+            // Path child is itself a runtime-constant JsonExtractFunction so path.releaseOversizedBuffers() is verified.
+            final JsonExtractFunction pathExtract = new JsonExtractFunction(
+                    ColumnType.VARCHAR,
+                    runtimeConstPathDocFn,
+                    new VarcharConstant(new Utf8String("$.p")),
+                    1024 * 1024
+            );
+            final JsonExtractFunction nested = new JsonExtractFunction(
+                    ColumnType.VARCHAR,
+                    outer,
+                    pathExtract,
+                    1024 * 1024
+            );
+            final JsonExtractFunction intExtract = new JsonExtractFunction(
+                    ColumnType.INT,
+                    docFn,
+                    new VarcharConstant(new Utf8String("$.n")),
+                    1024 * 1024
+            );
+            // Distinct JsonExtractFunction instances in every Ternary/Quaternary slot so omitting any single
+            // forwarding call leaves non-zero tracked buffers and fails the assertion.
+            final JsonExtractFunction ternaryLeft = new JsonExtractFunction(
+                    ColumnType.INT,
+                    docFn,
+                    new VarcharConstant(new Utf8String("$.n")),
+                    1024 * 1024
+            );
+            final JsonExtractFunction ternaryRight = new JsonExtractFunction(
+                    ColumnType.INT,
+                    docFn,
+                    new VarcharConstant(new Utf8String("$.n")),
+                    1024 * 1024
+            );
+            final JsonExtractFunction quat0 = new JsonExtractFunction(
+                    ColumnType.INT,
+                    docFn,
+                    new VarcharConstant(new Utf8String("$.n")),
+                    1024 * 1024
+            );
+            final JsonExtractFunction quat2 = new JsonExtractFunction(
+                    ColumnType.INT,
+                    docFn,
+                    new VarcharConstant(new Utf8String("$.n")),
+                    1024 * 1024
+            );
+            final JsonExtractFunction quat3 = new JsonExtractFunction(
+                    ColumnType.INT,
+                    docFn,
+                    new VarcharConstant(new Utf8String("$.n")),
+                    1024 * 1024
+            );
+
+            class UnaryWrapper extends IntFunction implements UnaryFunction {
+                @Override
+                public Function getArg() {
+                    return nested;
+                }
+
+                @Override
+                public int getInt(Record rec) {
+                    return 0;
+                }
+            }
+            final UnaryFunction unary = new UnaryWrapper();
+            class BinaryWrapper extends IntFunction implements BinaryFunction {
+                @Override
+                public int getInt(Record rec) {
+                    return 0;
+                }
+
+                @Override
+                public Function getLeft() {
+                    return unary;
+                }
+
+                @Override
+                public Function getRight() {
+                    return intExtract;
+                }
+            }
+            final BinaryFunction binary = new BinaryWrapper();
+            class TernaryWrapper extends IntFunction implements TernaryFunction {
+                @Override
+                public Function getCenter() {
+                    return binary;
+                }
+
+                @Override
+                public int getInt(Record rec) {
+                    return 0;
+                }
+
+                @Override
+                public Function getLeft() {
+                    return ternaryLeft;
+                }
+
+                @Override
+                public Function getRight() {
+                    return ternaryRight;
+                }
+            }
+            final TernaryFunction ternary = new TernaryWrapper();
+            class QuaternaryWrapper extends IntFunction implements QuaternaryFunction {
+                @Override
+                public Function getFunc0() {
+                    return quat0;
+                }
+
+                @Override
+                public Function getFunc1() {
+                    return ternary;
+                }
+
+                @Override
+                public Function getFunc2() {
+                    return quat2;
+                }
+
+                @Override
+                public Function getFunc3() {
+                    return quat3;
+                }
+
+                @Override
+                public int getInt(Record rec) {
+                    return 0;
+                }
+            }
+            final QuaternaryFunction quaternary = new QuaternaryWrapper();
+            final ObjList<Function> multiArgs = new ObjList<>();
+            multiArgs.add(quaternary);
+            class MultiArgWrapper extends IntFunction implements MultiArgFunction {
+                @Override
+                public ObjList<Function> args() {
+                    return multiArgs;
+                }
+
+                @Override
+                public int getInt(Record rec) {
+                    return 0;
+                }
+            }
+            final MultiArgFunction multi = new MultiArgWrapper();
+
+            final RecordFanOut defaultFanOut = scanRecord -> 1L;
+            defaultFanOut.releaseOversizedBuffers();
+
+            long queryId = -1L;
+            long queryId2 = -1L;
+            boolean isQueryIdUnmounted = false;
+            try {
+                queryId = registry.registerOwner("deflate-oversized", sqlExecutionContext);
+                final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
+                Assert.assertNotNull(tracker);
+                multi.init(null, sqlExecutionContext);
+                // init() evaluated pathExtract (70 KiB doc); deflate it before checking the small-doc baseline.
+                Assert.assertTrue(tracker.getUsed() > 64 * 1024L);
+                multi.releaseOversizedBuffers(64 * 1024L);
+                Assert.assertEquals(0L, tracker.getUsed());
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+
+                // Small docs stay warm when below maxBytes (both fast-path zero-copy and slow-path).
+                try (DirectUtf8Sink prePadded = new DirectUtf8Sink(smallDoc.length() + SimdJsonParser.SIMDJSON_PADDING)) {
+                    prePadded.put(smallDoc);
+                    currentDoc[0] = prePadded;
+                    TestUtils.assertEquals("[20]", nested.getVarcharA(null));
+                }
+                currentDoc[0] = new Utf8String(smallIntDoc);
+                Assert.assertEquals(7, intExtract.getInt(null));
+                final long smallUsed = tracker.getUsed();
+                Assert.assertTrue(smallUsed > 0 && smallUsed < 64 * 1024L);
+                multi.releaseOversizedBuffers(64 * 1024L);
+                Assert.assertEquals(smallUsed, tracker.getUsed());
+
+                // Large docs inflate every slot's parser/sinks above 64 KiB (including outer/nested stateA + stateB).
+                currentDoc[0] = new Utf8String(largeOuter);
+                TestUtils.assertEquals("[10]", nested.getVarcharA(null));
+                TestUtils.assertEquals("[10]", nested.getVarcharB(null));
+                currentDoc[0] = new Utf8String(largeIntDoc);
+                Assert.assertEquals(42, intExtract.getInt(null));
+                Assert.assertEquals(42, ternaryLeft.getInt(null));
+                Assert.assertEquals(42, ternaryRight.getInt(null));
+                Assert.assertEquals(42, quat0.getInt(null));
+                Assert.assertEquals(42, quat2.getInt(null));
+                Assert.assertEquals(42, quat3.getInt(null));
+                Assert.assertTrue(tracker.getUsed() > 1024 * 1024L);
+
+                // Releasing oversized buffers through the composite tree deflates every parser/jsonSink/destUtf8Sink
+                // back to 0 while keeping pointer and memoryTracker intact for immediate reuse without init().
+                multi.releaseOversizedBuffers(64 * 1024L);
+                Assert.assertEquals(0L, tracker.getUsed());
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+
+                // Reopening a deflated destUtf8Sink on a 513 KiB pre-padded doc allocates exact reserveCapacity
+                // (513 KiB + 64 B) in a single malloc rather than rounding up to next_pow2 (1 MiB).
+                try (
+                        JsonExtractFunction exactDestFn = new JsonExtractFunction(
+                                ColumnType.VARCHAR,
+                                docFn,
+                                new VarcharConstant(new Utf8String("$.k")),
+                                1024 * 1024
+                        );
+                        DirectUtf8Sink prePaddedNonPow2 = new DirectUtf8Sink(nonPow2Doc.length() + SimdJsonParser.SIMDJSON_PADDING)
+                ) {
+                    prePaddedNonPow2.put(nonPow2Doc);
+                    exactDestFn.init(null, sqlExecutionContext);
+                    currentDoc[0] = prePaddedNonPow2;
+                    TestUtils.assertEquals("ok", exactDestFn.getVarcharA(null));
+                    final long expectedParser = 5L * nonPow2Doc.length() + SimdJsonParser.SIMDJSON_PADDING;
+                    final long expectedDest = nonPow2Doc.length() + SimdJsonParser.SIMDJSON_PADDING;
+                    Assert.assertEquals(expectedParser + expectedDest, tracker.getUsed());
+                    exactDestFn.releaseOversizedBuffers(64 * 1024L);
+                    Assert.assertEquals(0L, tracker.getUsed());
+                    TestUtils.assertEquals("ok", exactDestFn.getVarcharA(null));
+                    Assert.assertEquals(expectedParser + expectedDest, tracker.getUsed());
+                    exactDestFn.cursorClosed();
+                    Assert.assertEquals(0L, tracker.getUsed());
+                }
+
+                currentDoc[0] = new Utf8String(smallDoc);
+                TestUtils.assertEquals("[20]", nested.getVarcharA(null));
+                TestUtils.assertEquals("[20]", nested.getVarcharB(null));
+                currentDoc[0] = new Utf8String(smallIntDoc);
+                Assert.assertEquals(7, intExtract.getInt(null));
+                Assert.assertTrue(tracker.getUsed() > 0 && tracker.getUsed() < 64 * 1024L);
+
+                multi.cursorClosed();
+                Assert.assertEquals(0L, tracker.getUsed());
+
+                // Keep queryId mounted-off (unregistered only at teardown) so queryId2 receives a distinct
+                // MemoryTracker instance, verifying persistent jsonSink re-binds from tracker to tracker2.
+                registry.unmountOwner(queryId, sqlExecutionContext);
+                isQueryIdUnmounted = true;
+                queryId2 = registry.registerOwner("deflate-oversized-2", sqlExecutionContext);
+                final MemoryTracker tracker2 = sqlExecutionContext.getMemoryTracker();
+                Assert.assertNotNull(tracker2);
+                Assert.assertNotSame(tracker, tracker2);
+
+                multi.init(null, sqlExecutionContext);
+                multi.releaseOversizedBuffers(64 * 1024L);
+                Assert.assertEquals(0L, tracker.getUsed());
+                Assert.assertEquals(0L, tracker2.getUsed());
+
+                currentDoc[0] = new Utf8String(largeIntDoc);
+                Assert.assertEquals(42, intExtract.getInt(null));
+                final long expectedParser = 5L * largeIntDoc.length() + SimdJsonParser.SIMDJSON_PADDING;
+                final long expectedJsonSink = largeIntDoc.length() + SimdJsonParser.SIMDJSON_PADDING;
+                Assert.assertEquals(0L, tracker.getUsed());
+                Assert.assertEquals(expectedParser + expectedJsonSink, tracker2.getUsed());
+
+                multi.cursorClosed();
+                Assert.assertEquals(0L, tracker.getUsed());
+                Assert.assertEquals(0L, tracker2.getUsed());
+            } finally {
+                multi.close();
+                if (queryId2 > -1L && registry.getEntry(queryId2) != null) {
+                    registry.unregister(queryId2, sqlExecutionContext);
+                }
+                if (queryId > -1L && registry.getEntry(queryId) != null) {
+                    if (isQueryIdUnmounted) {
+                        registry.mountOwner(queryId, sqlExecutionContext);
+                    }
+                    registry.unregister(queryId, sqlExecutionContext);
+                }
+            }
+
+            // Calling releaseOversizedBuffers() after close() (null MultiArg entries and null parser/sinks)
+            // is a safe no-op.
+            multi.releaseOversizedBuffers(0L);
+            nested.releaseOversizedBuffers(0L);
+            Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
         });
     }
 

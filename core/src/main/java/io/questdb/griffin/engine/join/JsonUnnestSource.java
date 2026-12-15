@@ -222,9 +222,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
             bulkResultsCapacity = 0;
         }
         failure = Misc.freeBestEffort(failure, stringBuf);
-        final DirectUtf8Sink jsonSinkToFree = jsonSink;
-        jsonSink = null;
-        failure = Misc.freeBestEffort(failure, jsonSinkToFree);
+        failure = Misc.freeBestEffort(failure, jsonSink);
         failure = Misc.freeBestEffort(failure, parser);
         failure = Misc.freeBestEffort(failure, result);
         setMemoryTracker(null);
@@ -511,6 +509,31 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
     }
 
     @Override
+    public void releaseOversizedBuffers(long maxBytes) {
+        currentElementCount = 0;
+        jsonSeq = null;
+        if (bulkResultsPtr != 0) {
+            final long bulkBytes = (long) bulkResultsCapacity * columnCount * COLUMN_RESULT_SIZE;
+            if (bulkBytes > maxBytes) {
+                bulkResultsPtr = Unsafe.free(
+                        bulkResultsPtr,
+                        bulkBytes,
+                        MemoryTag.NATIVE_DEFAULT,
+                        memoryTracker
+                );
+                bulkResultsCapacity = 0;
+            }
+        }
+        if (stringBuf != null) {
+            stringBuf.closeIfOversized(maxBytes);
+        }
+        if (jsonSink != null) {
+            jsonSink.closeIfOversized(maxBytes);
+        }
+        parser.closeIfOversized(maxBytes);
+    }
+
+    @Override
     public void setMemoryTracker(@Nullable MemoryTracker memoryTracker) {
         assert bulkResultsPtr == 0 || memoryTracker == this.memoryTracker : "JsonUnnestSource still holds tracked bulkResultsPtr";
         this.memoryTracker = memoryTracker;
@@ -623,22 +646,10 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
             }
             final int requiredCapacity = size + SimdJsonParser.SIMDJSON_PADDING;
             if (jsonSink == null) {
-                @SuppressWarnings("resource") final DirectUtf8Sink sink = new DirectUtf8Sink(
-                        requiredCapacity,
-                        false
-                );
-                sink.setMemoryTracker(memoryTracker);
-                try {
-                    sink.reopen();
-                } catch (Throwable th) {
-                    Misc.free(sink);
-                    throw th;
-                }
-                jsonSink = sink;
-            } else {
-                jsonSink.clear();
-                jsonSink.reserve(requiredCapacity);
+                jsonSink = new DirectUtf8Sink(SimdJsonParser.SIMDJSON_PADDING, false);
+                jsonSink.setMemoryTracker(memoryTracker);
             }
+            jsonSink.reopen(requiredCapacity);
             jsonSink.put(json);
             jsonSeq = jsonSink;
         }

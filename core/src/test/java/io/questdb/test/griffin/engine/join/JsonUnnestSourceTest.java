@@ -588,6 +588,132 @@ public class JsonUnnestSourceTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testReleaseOversizedBuffers() throws Exception {
+        assertMemoryLeak(() -> {
+            final DocumentFunction document = new DocumentFunction();
+            final StringBuilder large = new StringBuilder("[");
+            for (int i = 0; i < 8_000; i++) {
+                if (i > 0) {
+                    large.append(',');
+                }
+                large.append("{\"v\":").append(i).append('}');
+            }
+            large.append(']');
+            final String largeJson = large.toString();
+
+            final long openBefore = SimdJsonParser.getOpenCount();
+            final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+            try (
+                    LimitedMemoryTracker tracker = new LimitedMemoryTracker(Long.MAX_VALUE);
+                    DirectUtf8Sink prePaddedSmall = new DirectUtf8Sink(128);
+                    JsonUnnestSource countOnly = JsonUnnestSource.newCountOnly(document);
+                    JsonUnnestSource full = newSource(document)
+            ) {
+                prePaddedSmall.put("[7,8]");
+                Assert.assertTrue(prePaddedSmall.tailPadding() >= SimdJsonParser.SIMDJSON_PADDING);
+
+                // Count-only source: pre-padded (jsonSink == null), small slow-path (kept), oversized (deflated).
+                countOnly.setMemoryTracker(tracker);
+                document.value = prePaddedSmall;
+                Assert.assertEquals(2, countOnly.count(null));
+                countOnly.releaseOversizedBuffers(64 * 1024L);
+                Assert.assertEquals(openBefore + 1, SimdJsonParser.getOpenCount());
+
+                // First slow-path parse lazily constructs jsonSink and charges both parser and jsonSink to tracker.
+                final String smallSlow = "[1,2,3]";
+                document.value = new Utf8String(smallSlow);
+                Assert.assertEquals(3, countOnly.count(null));
+                final long expectedSmallParser = 5L * smallSlow.length() + SimdJsonParser.SIMDJSON_PADDING;
+                final long expectedSmallJsonSink = smallSlow.length() + SimdJsonParser.SIMDJSON_PADDING;
+                final long smallUsed = tracker.getUsed();
+                Assert.assertEquals(expectedSmallParser + expectedSmallJsonSink, smallUsed);
+                countOnly.releaseOversizedBuffers(64 * 1024L);
+                Assert.assertEquals(smallUsed, tracker.getUsed());
+
+                document.value = new Utf8String(largeJson);
+                Assert.assertEquals(8_000, countOnly.count(null));
+                Assert.assertTrue(tracker.getUsed() > 64 * 1024L);
+                countOnly.releaseOversizedBuffers(64 * 1024L);
+                Assert.assertEquals(0, tracker.getUsed());
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+
+                // Reopening a deflated jsonSink on a non-power-of-two doc allocates exact (size + 64), not ceilPow2.
+                document.value = new Utf8String(largeJson);
+                Assert.assertEquals(8_000, countOnly.count(null));
+                final long expectedLargeParser = 5L * largeJson.length() + SimdJsonParser.SIMDJSON_PADDING;
+                final long expectedLargeJsonSink = largeJson.length() + SimdJsonParser.SIMDJSON_PADDING;
+                Assert.assertEquals(expectedLargeParser + expectedLargeJsonSink, tracker.getUsed());
+                countOnly.releaseOversizedBuffers(64 * 1024L);
+                Assert.assertEquals(0, tracker.getUsed());
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+
+                // Count-only remains immediately usable with the same tracker attached.
+                document.value = new Utf8String("[10,20]");
+                Assert.assertEquals(2, countOnly.count(null));
+                Assert.assertTrue(tracker.getUsed() > 0 && tracker.getUsed() < 1024);
+                countOnly.clear();
+                Assert.assertEquals(0, tracker.getUsed());
+
+                // Full source: bulkResultsPtr (8000 * 24 = 192 KiB > 64 KiB), parser, jsonSink, and stringBuf.
+                full.setMemoryTracker(tracker);
+                document.value = new Utf8String("[100,200]");
+                Assert.assertEquals(2, full.init(null));
+                Assert.assertEquals(200, full.getInt(0, 1));
+                final long smallFullUsed = tracker.getUsed();
+                // Above threshold keeps bulkResultsPtr, stringBuf, jsonSink, and parser warm.
+                full.releaseOversizedBuffers(64 * 1024L);
+                Assert.assertEquals(smallFullUsed, tracker.getUsed());
+                // After releaseOversizedBuffers, currentElementCount is reset so stale rows are not readable.
+                Assert.assertEquals(Numbers.INT_NULL, full.getInt(0, 1));
+
+                document.value = new Utf8String(largeJson);
+                Assert.assertEquals(8_000, full.init(null));
+                Assert.assertEquals(7_999, full.getInt(0, 7_999));
+                // Exact bulkResultsPtr capacity boundary (8000 elements * 24 B = 192,000 B):
+                // bulkBytes == maxBytes keeps bulkResultsPtr while deflating the larger parser (> 450 KiB);
+                // maxBytes == bulkBytes - 1 frees bulkResultsPtr alone (jsonSink 128 KiB and stringBuf 4 KiB stay).
+                final long exactBulkBytes = 8_000L * 24L;
+                full.releaseOversizedBuffers(exactBulkBytes);
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+                final long usedAtBulkBoundary = tracker.getUsed();
+                Assert.assertTrue(usedAtBulkBoundary > exactBulkBytes);
+                full.releaseOversizedBuffers(exactBulkBytes - 1L);
+                Assert.assertEquals(usedAtBulkBoundary - exactBulkBytes, tracker.getUsed());
+                // Dropping maxBytes to 64 KiB also frees jsonSink (128 KiB), leaving only stringBuf (4 KiB).
+                full.releaseOversizedBuffers(64 * 1024L);
+                Assert.assertEquals(JsonUnnestSource.DEFAULT_MAX_JSON_UNNEST_VALUE_SIZE, tracker.getUsed());
+                Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+
+                // Deflating with maxBytes = 1024 also closes stringBuf and drops tracker usage to 0.
+                full.releaseOversizedBuffers(1024L);
+                Assert.assertEquals(0, tracker.getUsed());
+
+                // Subsequent init() re-allocates small buffers cleanly (reusing persistent jsonSink)
+                // and extracts values accurately; clear() + switching tracker re-binds persistent jsonSink.
+                document.value = new Utf8String("[55,66,77]");
+                Assert.assertEquals(3, full.init(null));
+                Assert.assertEquals(77, full.getInt(0, 2));
+                Assert.assertTrue(tracker.getUsed() > 0 && tracker.getUsed() < 8 * 1024);
+                full.clear();
+                Assert.assertEquals(0, tracker.getUsed());
+
+                try (LimitedMemoryTracker tracker2 = new LimitedMemoryTracker(Long.MAX_VALUE)) {
+                    full.setMemoryTracker(tracker2);
+                    document.value = new Utf8String("[88,99]");
+                    Assert.assertEquals(2, full.init(null));
+                    Assert.assertEquals(99, full.getInt(0, 1));
+                    Assert.assertTrue(tracker2.getUsed() > 0);
+                    Assert.assertEquals(0, tracker.getUsed());
+                    full.clear();
+                    Assert.assertEquals(0, tracker2.getUsed());
+                }
+            }
+            Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+            Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+        });
+    }
+
     private static int init(JsonUnnestSource source, DocumentFunction document, String doc) {
         document.value = new Utf8String(doc);
         return source.init(null);

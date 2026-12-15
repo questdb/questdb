@@ -136,6 +136,13 @@ public interface TernaryFunction extends Function {
     }
 
     @Override
+    default void releaseOversizedBuffers(long maxBytes) {
+        getLeft().releaseOversizedBuffers(maxBytes);
+        getCenter().releaseOversizedBuffers(maxBytes);
+        getRight().releaseOversizedBuffers(maxBytes);
+    }
+
+    @Override
     default boolean shouldMemoize() {
         return getLeft().shouldMemoize() || getCenter().shouldMemoize() || getRight().shouldMemoize();
     }

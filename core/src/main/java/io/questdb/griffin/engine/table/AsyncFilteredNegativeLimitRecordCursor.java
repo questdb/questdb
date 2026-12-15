@@ -332,7 +332,11 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
                                         ((AsyncFilterAtom) frameSequence.getAtom()).clearFanOut();
                                         isFanOutCounted = false;
                                     }
-                                    collectFanOutRows(task.getFrameMemory(), frameRows, frameRowCount);
+                                    try {
+                                        collectFanOutRows(task.getFrameMemory(), frameRows, frameRowCount);
+                                    } finally {
+                                        fanOut.releaseOversizedBuffers();
+                                    }
                                 }
                             } else if (hasDescendingOrder) {
                                 for (long i = 0; i < frameRowCount && rowCount < rowLimit; i++, rowCount++) {

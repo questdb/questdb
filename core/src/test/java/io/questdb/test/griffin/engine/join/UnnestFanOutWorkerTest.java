@@ -52,6 +52,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
+import io.questdb.std.json.SimdJsonParser;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
@@ -1183,6 +1184,285 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJsonExtractNegativeLimitDeflatesOversizedBuffersBetweenFrames() throws Exception {
+        // Wave 1 probes Frame 0 alone (currentDispatchLimit == 1), inflating json_extract() to
+        // ~25 MiB (20 MiB SimdJsonParser + 4 MiB jsonSink + 1 MiB destUtf8Sink) for a 4 MiB doc.
+        // Frame 1 is a Parquet partition whose filter() decode needs ~6 MiB and yields 0 UNNEST rows.
+        // Under a 28 MiB limit, per-frame deflation keeps Wave 1 (25 MiB), Wave 2 (~6 MiB), and final
+        // owner extraction (25 MiB) under 28 MiB.
+        withPool(context -> {
+            createNativeAndParquetBigJsonTable(
+                    "t_json_extract_deflate",
+                    new Utf8String("{\"a\":[10]}"),
+                    new Utf8String("{\"a\":[]}"),
+                    makeJsonObjectWithTinyArray(30, 4 * 1024 * 1024 - 128)
+            );
+            final String sql = "SELECT t.x, u.v, length(t.pad) pad_len FROM t_json_extract_deflate t CROSS JOIN UNNEST(json_extract(t.doc, '$.a') COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2";
+            assertNegativeLimitDeflatesAcrossParquetFrame(context, sql);
+        });
+    }
+
+    @Test
+    public void testJsonExtractRuntimeConstEqSurvivesPerFrameDeflation() throws Exception {
+        // EqVarcharFunctionFactory.HalfRuntimeConstFunc must copy right.getVarcharA(null) into its
+        // own sink rather than aliasing JsonExtractFunction's destUtf8Sink, which per-frame buffer
+        // deflation closes (impl = 0L) between frames.
+        withPool(context -> {
+            final long baseDay = 1_704_067_200_000_000L;
+            final long dayMicros = 86_400_000_000L;
+            final String bigVal = "b".repeat(66 * 1024);
+            execute("CREATE TABLE t_rt_eq (x INT, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            try (TableWriter writer = engine.getWriter(engine.verifyTableName("t_rt_eq"), "t_rt_eq")) {
+                final String[] vals = {"foo", "", "日本語🚀", null, bigVal, "foo", "other", "foo", "other", "foo", "other", "foo"};
+                for (int i = 0; i < vals.length; i++) {
+                    final TableWriter.Row row = writer.newRow(baseDay + i * dayMicros);
+                    row.putInt(0, i + 1);
+                    if (vals[i] != null) {
+                        row.putVarchar(1, new Utf8String(vals[i]));
+                    }
+                    row.append();
+                }
+                writer.commit();
+            }
+
+            final String parallelEqSql = "SELECT t.x, u.e FROM t_rt_eq t CROSS JOIN UNNEST(CASE WHEN t.v = json_extract($1, '$.a') THEN ARRAY[10.0] ELSE ARRAY[20.0] END) AS u(e) WHERE t.x > 0 LIMIT -12";
+            final String ownerSeqNeqSql = "SELECT t.x, u.v FROM t_rt_eq t CROSS JOIN UNNEST(CASE WHEN (SELECT max(x) FROM t_rt_eq) > 0 AND t.v != json_extract($1, '$.a') THEN '[1]'::VARCHAR ELSE '[2]'::VARCHAR END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -1";
+            final String exactBoundaryJson = makeJsonObjectWithStringValue("foo", 65_473);
+            final String emptyValJson = makeJsonObjectWithStringValue("", 70 * 1024);
+            final String utf8ValJson = makeJsonObjectWithStringValue("日本語🚀", 70 * 1024);
+            final String missingKeyJson = "{\"other\":1,\"p\":\"" + "p".repeat(70 * 1024) + "\"}";
+            final String largeExtractedValJson = "{\"a\":\"" + bigVal + "\"}";
+            final String unlimitedTriggerJson = makeJsonObjectWithStringValue("foo", 2_500 * 1024);
+
+            final String expectedFoo = """
+                    x\te
+                    1\t10.0
+                    2\t20.0
+                    3\t20.0
+                    4\t20.0
+                    5\t20.0
+                    6\t10.0
+                    7\t20.0
+                    8\t10.0
+                    9\t20.0
+                    10\t10.0
+                    11\t20.0
+                    12\t10.0
+                    """;
+
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                context.setJitMode(jitMode);
+                try (RecordCursorFactory factory = select(parallelEqSql, context)) {
+                    Assert.assertNotNull(findScanAtom(factory).getFanOut());
+
+                    // Under an 8 MiB memory limit (64 KiB floor at 4 workers), exact boundary 65,473 B
+                    // triggers destUtf8Sink deflation between frames.
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L * 1024 * 1024);
+                    try {
+                        bindVariableService.clear();
+                        bindVariableService.setVarchar(0, new Utf8String(exactBoundaryJson));
+                        assertGatedFactoryRows(factory, context, expectedFoo);
+
+                        bindVariableService.clear();
+                        bindVariableService.setVarchar(0, new Utf8String(emptyValJson));
+                        assertGatedFactoryRows(factory, context, """
+                                x\te
+                                1\t20.0
+                                2\t10.0
+                                3\t20.0
+                                4\t20.0
+                                5\t20.0
+                                6\t20.0
+                                7\t20.0
+                                8\t20.0
+                                9\t20.0
+                                10\t20.0
+                                11\t20.0
+                                12\t20.0
+                                """);
+
+                        bindVariableService.clear();
+                        bindVariableService.setVarchar(0, new Utf8String(utf8ValJson));
+                        assertGatedFactoryRows(factory, context, """
+                                x\te
+                                1\t20.0
+                                2\t20.0
+                                3\t10.0
+                                4\t20.0
+                                5\t20.0
+                                6\t20.0
+                                7\t20.0
+                                8\t20.0
+                                9\t20.0
+                                10\t20.0
+                                11\t20.0
+                                12\t20.0
+                                """);
+
+                        bindVariableService.clear();
+                        bindVariableService.setVarchar(0, new Utf8String(missingKeyJson));
+                        assertGatedFactoryRows(factory, context, """
+                                x\te
+                                1\t20.0
+                                2\t20.0
+                                3\t20.0
+                                4\t10.0
+                                5\t20.0
+                                6\t20.0
+                                7\t20.0
+                                8\t20.0
+                                9\t20.0
+                                10\t20.0
+                                11\t20.0
+                                12\t20.0
+                                """);
+
+                        // Extracted string itself > 64 KiB exercises HalfRuntimeConstFunc.cursorClosed() capacity reset.
+                        bindVariableService.clear();
+                        bindVariableService.setVarchar(0, new Utf8String(largeExtractedValJson));
+                        assertGatedFactoryRows(factory, context, """
+                                x\te
+                                1\t20.0
+                                2\t20.0
+                                3\t20.0
+                                4\t20.0
+                                5\t10.0
+                                6\t20.0
+                                7\t20.0
+                                8\t20.0
+                                9\t20.0
+                                10\t20.0
+                                11\t20.0
+                                12\t20.0
+                                """);
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                    }
+
+                    // Under default unlimited mode (2 MiB cap), raising the string buffer max above 2 MiB
+                    // ensures a 2.5 MiB JSON bind parameter genuinely inflates and deflates destUtf8Sink.
+                    setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, 4 * 1024 * 1024);
+                    try (RecordCursorFactory unlimitedFactory = select(parallelEqSql, context)) {
+                        Assert.assertNotNull(findScanAtom(unlimitedFactory).getFanOut());
+                        bindVariableService.clear();
+                        bindVariableService.setVarchar(0, new Utf8String(unlimitedTriggerJson));
+                        assertGatedFactoryRows(unlimitedFactory, context, expectedFoo);
+                    } finally {
+                        setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, 1024 * 1024);
+                    }
+                }
+
+                // Owner-sequential path (subquery forces workerFanOut == null) with != on 1 row.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8L * 1024 * 1024);
+                try (RecordCursorFactory factory = select(ownerSeqNeqSql, context)) {
+                    Assert.assertNull(findScanAtom(factory).getFanOut());
+                    bindVariableService.clear();
+                    bindVariableService.setVarchar(0, new Utf8String(exactBoundaryJson));
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        assertCursorTwoPass("x\tv\n12\t2\n", cursor, factory.getMetadata());
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+            }
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
+    public void testJsonExtractWrappedAndOwnerSequentialDeflatesOversizedBuffersBetweenFrames() throws Exception {
+        // Composite wrappers (Unary/Binary/Ternary/MultiArg) must forward per-frame oversized buffer
+        // deflation to nested json_extract() calls, and sequential owner counting (when a subquery
+        // disables per-worker fan-out copies) must deflate ownerFanOut between frames as well.
+        withPool(context -> {
+            createNativeAndParquetBigJsonTable(
+                    "t_json_wrap_deflate",
+                    new Utf8String("{\"a\":[10]}"),
+                    new Utf8String("{\"a\":[]}"),
+                    makeJsonObjectWithTinyArray(30, 4 * 1024 * 1024 - 128)
+            );
+
+            final String expected = """
+                    x\tv\tpad_len
+                    1\t10\t0
+                    3\t30\t0
+                    """;
+            final String[] parallelWrappedQueries = {
+                    "SELECT t.x, u.v, length(t.pad) pad_len FROM t_json_wrap_deflate t CROSS JOIN UNNEST(CASE WHEN t.x > 0 THEN json_extract(t.doc, '$.a') ELSE '[]' END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2",
+                    "SELECT t.x, u.v, length(t.pad) pad_len FROM t_json_wrap_deflate t CROSS JOIN UNNEST(coalesce(json_extract(t.doc, '$.a'), '[]') COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2",
+                    "SELECT t.x, u.v, length(t.pad) pad_len FROM t_json_wrap_deflate t CROSS JOIN UNNEST(replace(json_extract(t.doc, '$.a'), '30', '30')::VARCHAR COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2",
+                    "SELECT t.x, u.v, length(t.pad) pad_len FROM t_json_wrap_deflate t CROSS JOIN UNNEST(trim(json_extract(t.doc, '$.a')) COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2"
+            };
+            final String ownerSequentialSql = "SELECT t.x, u.v, length(t.pad) pad_len FROM t_json_wrap_deflate t CROSS JOIN UNNEST(CASE WHEN (SELECT max(x) FROM t_json_wrap_deflate) > 0 THEN json_extract(t.doc, '$.a') ELSE '[]' END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2";
+
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 28L * 1024 * 1024);
+            try {
+                for (String sql : parallelWrappedQueries) {
+                    try (RecordCursorFactory factory = select(sql, context)) {
+                        Assert.assertNotNull(sql, findScanAtom(factory).getFanOut());
+                        assertGatedFactoryRows(factory, context, expected);
+                    }
+                }
+                // Subquery forces owner-only sequential collectFanOutRows() (workerFanOut == null).
+                try (RecordCursorFactory factory = select(ownerSequentialSql, context)) {
+                    Assert.assertNull(findScanAtom(factory).getFanOut());
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        assertCursorTwoPass(expected, cursor, factory.getMetadata());
+                    }
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+            }
+
+            // Owner counting of empty-array 4 MiB frames must deflate buffers above the active cap
+            // before cursor close: > 2 MiB (parser + 4 MiB jsonSink) under default limit = 0, and
+            // > 179.2 KiB (including 1 MiB destUtf8Sink) under a 28 MiB query memory limit (4 workers).
+            final long baseDay = 1_704_067_200_000_000L;
+            final long dayMicros = 86_400_000_000L;
+            execute("CREATE TABLE t_json_empty_big (x INT, doc VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final Utf8String emptyBigDoc = new Utf8String("{\"a\":[],\"pad\":\"" + "p".repeat(4 * 1024 * 1024 - 128) + "\"}");
+            try (TableWriter writer = engine.getWriter(engine.verifyTableName("t_json_empty_big"), "t_json_empty_big")) {
+                for (int d = 0; d < 2; d++) {
+                    final TableWriter.Row row = writer.newRow(baseDay + d * dayMicros);
+                    row.putInt(0, d + 1);
+                    row.putVarchar(1, emptyBigDoc);
+                    row.append();
+                }
+                writer.commit();
+            }
+            final String emptyOwnerSql = "SELECT t.x, u.v FROM t_json_empty_big t CROSS JOIN UNNEST(CASE WHEN (SELECT max(x) FROM t_json_empty_big) > 0 THEN json_extract(t.doc, '$.a') ELSE '[]' END COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2";
+            final long openBefore = SimdJsonParser.getOpenCount();
+            final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+            try (RecordCursorFactory factory = select(emptyOwnerSql, context)) {
+                Assert.assertNull(findScanAtom(factory).getFanOut());
+
+                // Default limit = 0 (2 MiB cap): 20 MiB parser and 4 MiB jsonSink deflate; 1 MiB destUtf8Sink stays within cap.
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    Assert.assertFalse(cursor.hasNext());
+                    Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+                    final long sinkDelta = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore;
+                    Assert.assertTrue(
+                            "expected 4 MiB jsonSink deflated and 1 MiB destUtf8Sink warm under limit=0, delta=" + sinkDelta,
+                            sinkDelta >= 1024 * 1024L && sinkDelta <= 1024 * 1024L + 4096L
+                    );
+                }
+
+                // Active 28 MiB limit (~179.2 KiB cap at 4 workers): 1 MiB destUtf8Sink also deflates while cursor is open.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 28L * 1024 * 1024);
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    Assert.assertFalse(cursor.hasNext());
+                    Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+                    final long sinkDelta = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore;
+                    Assert.assertTrue("expected all oversized sinks deflated under limit, delta=" + sinkDelta, sinkDelta < 4096L);
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+            }
+            Assert.assertEquals(openBefore, SimdJsonParser.getOpenCount());
+        });
+    }
+
+    @Test
     public void testJsonExtractWrappedInMultiArgFunctionDeflatesAfterCursorClose() throws Exception {
         // MultiArgFunction wrappers (CASE, 3-arg coalesce, ARRAY[...]) must forward cursorClosed()
         // to nested JsonExtractFunction instances on both the owner and per-worker fan-out copies so
@@ -1309,6 +1589,23 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJsonNegativeLimitDeflatesOversizedBuffersBetweenFrames() throws Exception {
+        // Bare UNNEST(t.doc COLUMNS(v INT)) counterpart: Wave 1 inflates JsonUnnestSource to ~24 MiB
+        // (20 MiB SimdJsonParser + 4 MiB jsonSink) on Frame 0; Wave 2 decodes Frame 1's 6 MiB Parquet
+        // partition (0 UNNEST rows). Under a 28 MiB limit, per-frame deflation keeps every phase under 28 MiB.
+        withPool(context -> {
+            createNativeAndParquetBigJsonTable(
+                    "t_json_raw_deflate",
+                    new Utf8String("[{\"v\":10}]"),
+                    new Utf8String("[]"),
+                    makeSingleElementJsonArray(30, 4 * 1024 * 1024 - 128)
+            );
+            final String sql = "SELECT t.x, u.v, length(t.pad) pad_len FROM t_json_raw_deflate t CROSS JOIN UNNEST(t.doc COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -2";
+            assertNegativeLimitDeflatesAcrossParquetFrame(context, sql);
+        });
+    }
+
+    @Test
     public void testJsonNegativeLimitEmptyTableReleasesCleanly() throws Exception {
         withPool(context -> {
             execute("CREATE TABLE te_empty (id INT, x INT, j VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1316,6 +1613,161 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
             for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
                 context.setJitMode(jitMode);
                 assertRows(context, sql, JSON_HEADER);
+            }
+        });
+    }
+
+    @Test
+    public void testJsonNegativeLimitRetentionAdaptsToMemoryLimit() throws Exception {
+        // Per-buffer retention scales with effectiveLimit / (32 * (W + 1)), clamped to [64 KiB, 2 MiB].
+        // Verify unlimited (2 MiB), generous limit (512 MiB -> 2 MiB), upper ceiling clamp (1 GiB -> 2 MiB),
+        // worker-scaled proportional cap (28 MiB at 4 workers -> 179.2 KiB), lower floor clamp (4 MiB -> 64 KiB),
+        // lifting the limit back to 0, and a null MemoryTracker.
+        withPool(context -> {
+            final long baseDay = 1_704_067_200_000_000L;
+            final long dayMicros = 86_400_000_000L;
+            final int frameCount = 25;
+            final Utf8String hitDoc10k = makeJsonObjectWithTinyArray(10, 10 * 1024);
+            final Utf8String emptyDoc10k = new Utf8String("{\"a\":[],\"p\":\"" + "x".repeat(10 * 1024 - 16) + "\"}");
+            final Utf8String hitDoc = makeJsonObjectWithTinyArray(10, 70 * 1024);
+            final Utf8String emptyDoc = new Utf8String("{\"a\":[],\"p\":\"" + "x".repeat(70 * 1024 - 16) + "\"}");
+            final Utf8String hitDoc500k = makeJsonObjectWithTinyArray(10, 500 * 1024);
+            final Utf8String emptyDoc500k = new Utf8String("{\"a\":[],\"p\":\"" + "x".repeat(500 * 1024 - 16) + "\"}");
+            final Utf8String rawArr = makeSingleElementJsonArray(10, 70 * 1024);
+            execute("CREATE TABLE t_json_warm_adapt (x INT, doc VARCHAR, doc10k VARCHAR, doc500k VARCHAR, arr VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            try (TableWriter writer = engine.getWriter(engine.verifyTableName("t_json_warm_adapt"), "t_json_warm_adapt")) {
+                for (int d = 0; d < frameCount; d++) {
+                    final TableWriter.Row row = writer.newRow(baseDay + d * dayMicros);
+                    row.putInt(0, d + 1);
+                    row.putVarchar(1, d == 0 ? hitDoc : emptyDoc);
+                    row.putVarchar(2, d == 0 ? hitDoc10k : emptyDoc10k);
+                    row.putVarchar(3, d == 0 ? hitDoc500k : emptyDoc500k);
+                    row.putVarchar(4, rawArr);
+                    row.append();
+                }
+                writer.commit();
+            }
+
+            final String extractSql = "SELECT t.x, u.v FROM t_json_warm_adapt t CROSS JOIN UNNEST(json_extract(t.doc, '$.a') COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -1";
+            final String extractExpected = "x\tv\n1\t10\n";
+            try (RecordCursorFactory factory = select(extractSql, context)) {
+                final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                Assert.assertNotNull(fanOut);
+
+                // Unlimited (limit = 0): parsers stay warm across all 25 frames.
+                long opensBefore = SimdJsonParser.getTotalOpenCount();
+                assertGatedFactoryRows(factory, context, extractExpected);
+                Assert.assertTrue(fanOut.getWorkerCountedRowCount() > 0);
+                long opensUnlimited = SimdJsonParser.getTotalOpenCount() - opensBefore;
+                Assert.assertTrue(
+                        "expected warm parsers under limit=0, totalOpens=" + opensUnlimited,
+                        opensUnlimited > 0 && opensUnlimited <= WORKER_COUNT + 4
+                );
+
+                // Generous limit (512 MiB -> 2 MiB cap at 4 workers): parsers still stay warm across all 25 frames.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512L * 1024 * 1024);
+                try {
+                    opensBefore = SimdJsonParser.getTotalOpenCount();
+                    assertGatedFactoryRows(factory, context, extractExpected);
+                    long opensGenerousLimit = SimdJsonParser.getTotalOpenCount() - opensBefore;
+                    Assert.assertTrue(
+                            "expected warm parsers under generous 512 MiB limit, totalOpens=" + opensGenerousLimit,
+                            opensGenerousLimit > 0 && opensGenerousLimit <= WORKER_COUNT + 4
+                    );
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+
+                // Worker-scaled limit (28 MiB / (32 * 5) = 179.2 KiB < 358 KiB parser < 896 KiB = 28 MiB / 32):
+                // deflates per frame only when divided by copyCount (W + 1).
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 28L * 1024 * 1024);
+                try {
+                    opensBefore = SimdJsonParser.getTotalOpenCount();
+                    assertGatedFactoryRows(factory, context, extractExpected);
+                    long opensProportional = SimdJsonParser.getTotalOpenCount() - opensBefore;
+                    Assert.assertTrue(
+                            "expected per-frame deflation under 28 MiB limit with copyCount scaling, totalOpens=" + opensProportional,
+                            opensProportional >= frameCount
+                    );
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+
+                // Back to unlimited (limit = 0): same cached factory keeps parsers warm again.
+                opensBefore = SimdJsonParser.getTotalOpenCount();
+                assertGatedFactoryRows(factory, context, extractExpected);
+                long opensUnlimitedAgain = SimdJsonParser.getTotalOpenCount() - opensBefore;
+                Assert.assertTrue(
+                        "expected warm parsers after lifting limit, totalOpens=" + opensUnlimitedAgain,
+                        opensUnlimitedAgain > 0 && opensUnlimitedAgain <= WORKER_COUNT + 4
+                );
+
+                // Null MemoryTracker also selects the default 2 MiB cap and keeps parsers warm.
+                try (SqlExecutionContextImpl noTrackerContext = new SqlExecutionContextImpl(engine, WORKER_COUNT) {
+                    @Override
+                    public @Nullable MemoryTracker getMemoryTracker() {
+                        return null;
+                    }
+                }) {
+                    noTrackerContext.with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null);
+                    opensBefore = SimdJsonParser.getTotalOpenCount();
+                    assertGatedFactoryRows(factory, noTrackerContext, extractExpected);
+                    long opensNullTracker = SimdJsonParser.getTotalOpenCount() - opensBefore;
+                    Assert.assertTrue(
+                            "expected warm parsers with null MemoryTracker, totalOpens=" + opensNullTracker,
+                            opensNullTracker > 0 && opensNullTracker <= WORKER_COUNT + 4
+                    );
+                }
+            }
+
+            // Lower floor clamp: at 4 MiB (4 MiB / 160 = 26.2 KiB, clamped up to 64 KiB),
+            // a 10 KiB doc (~51 KiB parser <= 64 KiB) stays warm instead of thrashing per frame.
+            final String floorSql = "SELECT t.x, u.v FROM t_json_warm_adapt t CROSS JOIN UNNEST(json_extract(t.doc10k, '$.a') COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -1";
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L * 1024 * 1024);
+            try (RecordCursorFactory factory = select(floorSql, context)) {
+                final long opensBefore = SimdJsonParser.getTotalOpenCount();
+                assertGatedFactoryRows(factory, context, extractExpected);
+                final long opensFloor = SimdJsonParser.getTotalOpenCount() - opensBefore;
+                Assert.assertTrue(
+                        "expected 64 KiB lower floor to keep 51 KiB parser warm at 4 MiB limit, totalOpens=" + opensFloor,
+                        opensFloor > 0 && opensFloor <= WORKER_COUNT + 4
+                );
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+            }
+
+            // Upper ceiling clamp: at 1 GiB (1 GiB / 160 = 6.4 MiB, clamped down to 2 MiB),
+            // a 500 KiB doc (~2.5 MiB parser > 2 MiB) still deflates per frame.
+            final String ceilingSql = "SELECT t.x, u.v FROM t_json_warm_adapt t CROSS JOIN UNNEST(json_extract(t.doc500k, '$.a') COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -1";
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024L * 1024 * 1024);
+            try (RecordCursorFactory factory = select(ceilingSql, context)) {
+                final long opensBefore = SimdJsonParser.getTotalOpenCount();
+                assertGatedFactoryRows(factory, context, extractExpected);
+                final long opensCeiling = SimdJsonParser.getTotalOpenCount() - opensBefore;
+                Assert.assertTrue(
+                        "expected 2 MiB upper ceiling to deflate 2.5 MiB parser at 1 GiB limit, totalOpens=" + opensCeiling,
+                        opensCeiling >= frameCount
+                );
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+            }
+
+            // Bare UNNEST(t.arr COLUMNS(v INT)) on 70 KiB arrays also stays warm under limit = 0.
+            final String rawSql = "SELECT t.x, u.v FROM t_json_warm_adapt t CROSS JOIN UNNEST(t.arr COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -25";
+            final StringBuilder rawExpected = new StringBuilder("x\tv\n");
+            for (int d = 1; d <= frameCount; d++) {
+                rawExpected.append(d).append("\t10\n");
+            }
+            try (RecordCursorFactory factory = select(rawSql, context)) {
+                final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                Assert.assertNotNull(fanOut);
+                final long opensBefore = SimdJsonParser.getTotalOpenCount();
+                assertGatedFactoryRows(factory, context, rawExpected.toString());
+                final long rawOpens = SimdJsonParser.getTotalOpenCount() - opensBefore;
+                Assert.assertTrue(
+                        "expected warm parsers for bare UNNEST under limit=0, totalOpens=" + rawOpens,
+                        rawOpens > 0 && rawOpens <= WORKER_COUNT + 4
+                );
             }
         });
     }
@@ -2123,6 +2575,57 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
         assertRows(context, sql, expected);
     }
 
+    private void assertNegativeLimitDeflatesAcrossParquetFrame(SqlExecutionContextImpl context, String sql) throws Exception {
+        final String expected = """
+                x\tv\tpad_len
+                1\t10\t0
+                3\t30\t0
+                """;
+        for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+            context.setJitMode(jitMode);
+            assertRows(context, sql, expected);
+            try (RecordCursorFactory factory = select(sql, context)) {
+                final AsyncFilterFanOut fanOut = findScanAtom(factory).getFanOut();
+                Assert.assertNotNull(fanOut);
+                final long defBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                final long sinkBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+
+                // Positive control: 20 MiB is below single-frame 24-25 MiB and must still reject with OOM.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 20L * 1024 * 1024);
+                try {
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.fail("expected query memory limit exceeded at 20 MiB");
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    }
+                    Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+
+                // 28 MiB fits Wave 1 (24-25 MiB) and Wave 2 (~6 MiB) separately, but fails if Wave 1
+                // retains its buffers across frames into Wave 2's Parquet decode.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 28L * 1024 * 1024);
+                try {
+                    assertGatedFactoryRows(factory, context, expected);
+                    Assert.assertEquals(0, fanOut.getLocks().getAcquiredSlotCount());
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - defBefore);
+                    Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK) - sinkBefore);
+
+                    assertRows(context, sql, expected);
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+            }
+        }
+    }
+
     private void assertRows(SqlExecutionContextImpl context, String sql, String expected) throws Exception {
         assertQuery(sql)
                 .withContext(context)
@@ -2217,6 +2720,39 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
                 """);
     }
 
+    private static void createNativeAndParquetBigJsonTable(
+            String tableName,
+            Utf8String day0Doc,
+            Utf8String day1Doc,
+            Utf8String day2Doc
+    ) throws SqlException {
+        final long baseDay = 1_704_067_200_000_000L;
+        final long dayMicros = 86_400_000_000L;
+        execute("CREATE TABLE " + tableName + " (x INT, doc VARCHAR, pad VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        try (TableWriter writer = engine.getWriter(engine.verifyTableName(tableName), tableName)) {
+            final TableWriter.Row r0 = writer.newRow(baseDay);
+            r0.putInt(0, 1);
+            r0.putVarchar(1, day0Doc);
+            r0.putVarchar(2, new Utf8String(""));
+            r0.append();
+
+            final TableWriter.Row r1 = writer.newRow(baseDay + dayMicros);
+            r1.putInt(0, 2);
+            r1.putVarchar(1, day1Doc);
+            r1.putVarchar(2, makeAsciiVarchar(6 * 1024 * 1024));
+            r1.append();
+
+            final TableWriter.Row r2 = writer.newRow(baseDay + 2 * dayMicros);
+            r2.putInt(0, 3);
+            r2.putVarchar(1, day2Doc);
+            r2.putVarchar(2, new Utf8String(""));
+            r2.append();
+
+            writer.commit();
+        }
+        execute("ALTER TABLE " + tableName + " CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-02' AND ts < '2024-01-03'");
+    }
+
     // the filter of the scan of the first table of the level, below the joins and UNNEST
     private static int findDispatchedTaskCount(RecordCursorFactory factory) {
         RecordCursorFactory current = factory;
@@ -2246,6 +2782,14 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
         throw new AssertionError("no parallel filter");
     }
 
+    private static Utf8String makeAsciiVarchar(int totalBytes) {
+        final StringBuilder sb = new StringBuilder(totalBytes);
+        for (int i = 0; i < totalBytes; i++) {
+            sb.append((char) ('a' + (i % 26)));
+        }
+        return new Utf8String(sb.toString());
+    }
+
     private static Utf8String makeJsonArrayOfApproxBytes(int targetBytes) {
         final StringBuilder sb = new StringBuilder(targetBytes + 64);
         sb.append('[');
@@ -2271,6 +2815,30 @@ public class UnnestFanOutWorkerTest extends AbstractCairoTest {
         }
         sb.append(suffix);
         return sb.toString();
+    }
+
+    private static String makeJsonObjectWithStringValue(String value, int totalBytes) {
+        final String prefix = "{\"a\":\"" + value + "\",\"p\":\"";
+        final String suffix = "\"}";
+        final StringBuilder sb = new StringBuilder(totalBytes);
+        sb.append(prefix);
+        for (int i = 0, n = Math.max(0, totalBytes - prefix.length() - suffix.length()); i < n; i++) {
+            sb.append((char) ('a' + (i % 26)));
+        }
+        sb.append(suffix);
+        return sb.toString();
+    }
+
+    private static Utf8String makeJsonObjectWithTinyArray(int value, int totalBytes) {
+        final String prefix = "{\"a\":[" + value + "],\"p\":\"";
+        final String suffix = "\"}";
+        final StringBuilder sb = new StringBuilder(totalBytes);
+        sb.append(prefix);
+        for (int i = 0, n = Math.max(0, totalBytes - prefix.length() - suffix.length()); i < n; i++) {
+            sb.append((char) ('a' + (i % 26)));
+        }
+        sb.append(suffix);
+        return new Utf8String(sb.toString());
     }
 
     private static Utf8String makeSingleElementJsonArray(int value, int totalBytes) {

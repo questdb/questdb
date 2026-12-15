@@ -518,6 +518,16 @@ public class JsonExtractFunction implements BinaryFunction {
     }
 
     @Override
+    public void releaseOversizedBuffers(long maxBytes) {
+        this.stateA.deflateIfOversized(maxBytes);
+        if (this.stateB != null) {
+            this.stateB.deflateIfOversized(maxBytes);
+        }
+        json.releaseOversizedBuffers(maxBytes);
+        path.releaseOversizedBuffers(maxBytes);
+    }
+
+    @Override
     public boolean shouldMemoize() {
         return true;
     }

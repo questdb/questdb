@@ -144,6 +144,12 @@ public interface BinaryFunction extends Function {
     }
 
     @Override
+    default void releaseOversizedBuffers(long maxBytes) {
+        getLeft().releaseOversizedBuffers(maxBytes);
+        getRight().releaseOversizedBuffers(maxBytes);
+    }
+
+    @Override
     default boolean shouldMemoize() {
         return getLeft().shouldMemoize() || getRight().shouldMemoize();
     }

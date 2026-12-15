@@ -45,11 +45,22 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory implements RecordFanOut {
+    // Under unlimited queries (or generous memory limits), retain up to 2 MiB per buffer so
+    // sub-400 KiB JSON documents keep their parser and sinks warm across frames while multi-MiB
+    // documents still deflate.
+    static final long DEFAULT_MAX_RETAINED_FAN_OUT_BUFFER_BYTES = 2 * 1024 * 1024L;
+    // Lower bound under tight query or Resource Group memory limits so oversized JSON scratch
+    // buffers deflate between frames instead of starving subsequent Parquet decodes or workers.
+    private static final long MIN_RETAINED_FAN_OUT_BUFFER_BYTES = 64 * 1024L;
+    // Reserve at most ~3/32 of the effective memory limit across all fan-out copies
+    // (up to 3 retained buffers per copy: parser, jsonSink, and destUtf8Sink).
+    private static final long RETENTION_LIMIT_DIVISOR = 32L;
     private final ObjList<CharSequence> columnNames;
     private final boolean hasOrdinality;
     private RecordCursorFactory baseFactory;
     private UnnestRecordCursor cursor;
     private ObjList<Function> functions;
+    private long maxRetainedFanOutBufferBytes = DEFAULT_MAX_RETAINED_FAN_OUT_BUFFER_BYTES;
     private ObjList<UnnestSource> sources;
 
     public UnnestRecordCursorFactory(
@@ -86,6 +97,10 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
         int initializedFunctions = 0;
         try {
             final MemoryTracker memoryTracker = executionContext.getMemoryTracker();
+            maxRetainedFanOutBufferBytes = maxRetainedFanOutBufferBytes(
+                    memoryTracker,
+                    executionContext.getSharedQueryWorkerCount() + 1
+            );
             for (int i = 0, n = sources.size(); i < n; i++) {
                 sources.getQuick(i).setMemoryTracker(memoryTracker);
             }
@@ -167,6 +182,11 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
     }
 
     @Override
+    public void releaseOversizedBuffers() {
+        releaseOversizedSourcesAndFunctions(sources, functions, functions.size(), maxRetainedFanOutBufferBytes);
+    }
+
+    @Override
     public void toPlan(PlanSink sink) {
         sink.type("Unnest");
         sink.attr("columns").val(columnNames);
@@ -227,6 +247,29 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
             }
         }
         return maxArrayLen;
+    }
+
+    static long maxRetainedFanOutBufferBytes(@Nullable MemoryTracker memoryTracker, int copyCount) {
+        final long limit = memoryTracker != null ? memoryTracker.getEffectiveLimit() : 0L;
+        if (limit <= 0L) {
+            return DEFAULT_MAX_RETAINED_FAN_OUT_BUFFER_BYTES;
+        }
+        final long budget = limit / (RETENTION_LIMIT_DIVISOR * Math.max(1, copyCount));
+        return Math.clamp(budget, MIN_RETAINED_FAN_OUT_BUFFER_BYTES, DEFAULT_MAX_RETAINED_FAN_OUT_BUFFER_BYTES);
+    }
+
+    static void releaseOversizedSourcesAndFunctions(
+            ObjList<UnnestSource> sources,
+            ObjList<Function> functions,
+            int initializedFunctionCount,
+            long maxBytes
+    ) {
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            sources.getQuick(i).releaseOversizedBuffers(maxBytes);
+        }
+        for (int i = 0; i < initializedFunctionCount; i++) {
+            functions.getQuick(i).releaseOversizedBuffers(maxBytes);
+        }
     }
 
     private static Throwable addFailure(Throwable failure, Throwable th) {

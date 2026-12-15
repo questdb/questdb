@@ -108,13 +108,29 @@ public class JsonExtractSupportingState extends SqlExecutionResource implements 
     public void deflate() {
         jsonSeq = null;
         Throwable failure = Misc.freeBestEffort(null, destUtf8Sink);
-        final DirectUtf8Sink jsonSinkToFree = jsonSink;
-        jsonSink = null;
-        failure = Misc.freeBestEffort(failure, jsonSinkToFree);
+        failure = Misc.freeBestEffort(failure, jsonSink);
         failure = Misc.freeBestEffort(failure, parser);
         failure = Misc.freeBestEffort(failure, simdJsonResult);
         setMemoryTracker(null);
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    /**
+     * Releases scratch buffers whose capacity exceeds {@code maxBytes}, keeping
+     * {@code memoryTracker} attached and {@code simdJsonResult} intact so the caller can
+     * continue parsing subsequent frames without re-initializing.
+     */
+    public void deflateIfOversized(long maxBytes) {
+        jsonSeq = null;
+        if (destUtf8Sink != null) {
+            destUtf8Sink.closeIfOversized(maxBytes);
+        }
+        if (jsonSink != null) {
+            jsonSink.closeIfOversized(maxBytes);
+        }
+        if (parser != null) {
+            parser.closeIfOversized(maxBytes);
+        }
     }
 
     public void init(SqlExecutionContext executionContext) {
@@ -142,8 +158,7 @@ public class JsonExtractSupportingState extends SqlExecutionResource implements 
 
     public DirectUtf8Sink prepareDestUtf8Sink(int requiredCapacity) {
         assert destUtf8Sink != null;
-        destUtf8Sink.reopen();
-        destUtf8Sink.reserve(requiredCapacity);
+        destUtf8Sink.reopen(requiredCapacity);
         return destUtf8Sink;
     }
 
@@ -154,34 +169,24 @@ public class JsonExtractSupportingState extends SqlExecutionResource implements 
         }
         final int requiredCapacity = size + SimdJsonParser.SIMDJSON_PADDING;
         if (jsonSink == null) {
-            @SuppressWarnings("resource") final DirectUtf8Sink sink = new DirectUtf8Sink(
-                    requiredCapacity,
-                    false
-            );
-            sink.setMemoryTracker(memoryTracker);
-            try {
-                sink.reopen();
-            } catch (Throwable th) {
-                Misc.free(sink);
-                throw th;
-            }
-            jsonSink = sink;
-        } else {
-            jsonSink.clear();
-            jsonSink.reserve(requiredCapacity);
+            jsonSink = new DirectUtf8Sink(SimdJsonParser.SIMDJSON_PADDING, false);
+            jsonSink.setMemoryTracker(memoryTracker);
         }
+        jsonSink.reopen(requiredCapacity);
         jsonSink.put(json);
         jsonSeq = jsonSink;
     }
 
     private void setMemoryTracker(@Nullable MemoryTracker tracker) {
-        assert jsonSink == null;
         this.memoryTracker = tracker;
         if (parser != null) {
             parser.setMemoryTracker(tracker);
         }
         if (destUtf8Sink != null) {
             destUtf8Sink.setMemoryTracker(tracker);
+        }
+        if (jsonSink != null) {
+            jsonSink.setMemoryTracker(tracker);
         }
     }
 }

@@ -157,6 +157,14 @@ public interface QuaternaryFunction extends Function {
     }
 
     @Override
+    default void releaseOversizedBuffers(long maxBytes) {
+        getFunc0().releaseOversizedBuffers(maxBytes);
+        getFunc1().releaseOversizedBuffers(maxBytes);
+        getFunc2().releaseOversizedBuffers(maxBytes);
+        getFunc3().releaseOversizedBuffers(maxBytes);
+    }
+
+    @Override
     default boolean shouldMemoize() {
         return getFunc0().shouldMemoize()
                 || getFunc1().shouldMemoize()

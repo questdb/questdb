@@ -129,6 +129,11 @@ public interface UnaryFunction extends Function {
     }
 
     @Override
+    default void releaseOversizedBuffers(long maxBytes) {
+        getArg().releaseOversizedBuffers(maxBytes);
+    }
+
+    @Override
     default boolean shouldMemoize() {
         return getArg().shouldMemoize();
     }
