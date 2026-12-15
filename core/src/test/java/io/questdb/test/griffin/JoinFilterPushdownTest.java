@@ -187,18 +187,17 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                             Encode sort
                               keys: [k1]
                                 SelectedRecord
-                                    Filter filter: a.u='22222222-2222-2222-2222-222222222222'
-                                        Hash Right Outer Join Light
-                                          condition: b.k=a.k
+                                    Hash Join Light
+                                      condition: b.k=a.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: nu_b
+                                        Hash
                                             Async JIT Filter workers: 1
                                               filter: u='22222222-2222-2222-2222-222222222222'
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: nu_a
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: nu_b
                             """)
                     .returns("""
                             k\tk1
@@ -259,7 +258,8 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                             4\t2\t4
                             """);
             assertQuery("SELECT d.k, a.x, c.z FROM nr_d d LEFT JOIN nr_a a ON a.x = d.k CROSS JOIN nr_c c WHERE a.x + a.y > 3 ORDER BY 1, 2, 3")
-                    .withPlanNotContaining("filter: 3<x+y")
+                    .withPlanContaining("filter: 3<x+y")
+                    .withPlanNotContaining("Outer Join")
                     .returns("""
                             k\tx\tz
                             2\t2\t1
@@ -273,11 +273,10 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testNullRejectingCopyKeepsGuardsBeforeTheirCondition() throws Exception {
-        // The guards keep a.s > 100 from reading 'bad', the text of a row 2, which b row 2 joins. No guard fails
-        // on the row that the join NULL-extends, and a.s > 100 is false on it, so the copy holds the guards and
-        // the condition in their written order: the WHERE clause drops the rows of b that lose their match to
-        // the copy as it drops b row 9, which matches no row of a.
+    public void testReducedOuterJoinKeepsGuardsBeforeTheirCondition() throws Exception {
+        // The guards keep a.s > 100 from reading 'bad', the text of a row 2, which b row 2 joins. a.s > 100 is false
+        // on the rows that the join NULL-extends, so the join is an INNER JOIN, and the guards and the condition
+        // filter a in their written order.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ga (id INT, s STRING)");
             execute("INSERT INTO ga VALUES (1, '200'), (2, 'bad'), (3, NULL)");
@@ -285,19 +284,20 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
             execute("INSERT INTO gb VALUES (1, 10), (2, 20), (9, 90)");
             final String query = "SELECT a.id, b.id bid FROM ga a %s JOIN gb b ON a.id = b.id WHERE %s ORDER BY bid";
             final String guard = "(a.s ~ '^[0-9]+$' OR a.id = $1)";
-            final String copiedGuard = "filter: ((s ~ ^[0-9]+$ or id=$0::int) and ";
+            final String pushedGuard = "filter: ((s ~ ^[0-9]+$ or id=$0::int) and ";
             for (String join : new String[]{"RIGHT", "FULL"}) {
                 for (int bindValue : new int[]{999, Numbers.INT_NULL}) {
                     bindVariableService.clear();
                     bindVariableService.setInt(0, bindValue);
                     assertQuery(query.formatted(join, guard + " AND a.s > 100"))
                             .noLeakCheck()
-                            .withPlanContaining(copiedGuard + "100<s")
+                            .withPlanContaining(pushedGuard + "100<s")
                             .returns("id\tbid\n1\t1\n");
-                    // the conjunct of b, which the RIGHT JOIN preserves, filters b, and the copy skips it
+                    // the conjunct of b filters b, whichever side the join preserved
                     assertQuery(query.formatted(join, guard + " AND b.val > 5 AND a.s > 100"))
                             .noLeakCheck()
-                            .withPlanContaining(copiedGuard + "100<s", "RIGHT".equals(join) ? "filter: 5<val" : "and 5<b.val and ")
+                            .withPlanContaining(pushedGuard + "100<s", "filter: 5<val\n")
+                            .withPlanNotContaining("Outer Join")
                             .returns("id\tbid\n1\t1\n");
                 }
                 // a second guard drops row 2, which the first one keeps for $1 = 2
@@ -305,75 +305,81 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                 bindVariableService.setInt(0, 2);
                 assertQuery(query.formatted(join, guard + " AND (a.id < 2 OR a.s IS NULL) AND a.s > 100"))
                         .noLeakCheck()
-                        .withPlanContaining(copiedGuard + "(id<2 or ")
+                        .withPlanContaining(pushedGuard + "(id<2 or ")
                         .returns("id\tbid\n1\t1\n");
             }
-            // neither conjunct is false on the row that the join NULL-extends, so nothing is copied, and the
+            // neither conjunct is false on the row that the join NULL-extends, so the join stays RIGHT, and the
             // second keeps b row 9 when $1 is NULL
             final String unrejected = query.formatted("RIGHT", guard + " AND (a.s IS NULL OR a.id > 0)");
             bindVariableService.clear();
             bindVariableService.setInt(0, 999);
             assertQuery(unrejected)
                     .noLeakCheck()
+                    .withPlanContaining("Hash Right Outer Join Light\n")
                     .withPlanNotContaining("filter: ((s ~")
                     .returns("id\tbid\n1\t1\n");
             bindVariableService.setInt(0, Numbers.INT_NULL);
             assertQuery(unrejected)
                     .noLeakCheck()
+                    .withPlanContaining("Hash Right Outer Join Light\n")
                     .withPlanNotContaining("filter: ((s ~")
                     .returns("id\tbid\n1\t1\nnull\t9\n");
         });
     }
 
     @Test
-    public void testNullRejectingCopyStopsAtConjunctFailingOnNullExtendedRow() throws Exception {
-        // Reading CHAR NULL, '\0', as a number fails, so the copy ends before ca.ch < 9: the join keeps the rows
-        // of cb whose match the copy would drop, and the WHERE clause evaluates ca.ch < 9 on real rows only.
+    public void testReducedOuterJoinEvaluatesFailingConjunctOnRealRowsOnly() throws Exception {
+        // Reading CHAR NULL, '\0', as a number fails. ca.id > 1 is false on the rows that the RIGHT JOIN NULL-extends,
+        // so the join is an INNER JOIN, which forms no such row: the conjunct reads the rows of ca alone, and cb row
+        // 3, which matches none, fails nothing.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ca (id INT, ch CHAR)");
             execute("INSERT INTO ca VALUES (1, '1'), (2, '5')");
             execute("CREATE TABLE cb (id INT)");
-            execute("INSERT INTO cb VALUES (1), (2)");
+            execute("INSERT INTO cb VALUES (1), (2), (3)");
             final String query = "SELECT ca.id, cb.id bid FROM ca RIGHT JOIN cb ON ca.id = cb.id WHERE %s ORDER BY bid";
             assertQuery(query.formatted("ca.ch < 9 AND ca.id > 1"))
                     .noLeakCheck()
-                    .withPlanNotContaining("filter: 1<id")
+                    .withPlanContaining("filter: (ch<9 and 1<id)\n")
+                    .withPlanNotContaining("Outer Join")
                     .returns("id\tbid\n2\t2\n");
             assertQuery(query.formatted("ca.id > 1 AND ca.ch < 9"))
                     .noLeakCheck()
-                    .withPlanContaining("filter: 1<id\n")
+                    .withPlanContaining("filter: (1<id and ch<9)\n")
+                    .withPlanNotContaining("Outer Join")
                     .returns("id\tbid\n2\t2\n");
+            // nothing rejects the NULL-extended row of cb row 3, so the conjunct reads its NULL
+            assertQuery(query.formatted("ca.ch < 9"))
+                    .noLeakCheck()
+                    .failsWith("[CHAR -> ");
         });
     }
 
     @Test
-    public void testNullRejectingCopyStopsAtMixedConjunctFailingOnNullExtendedRow() throws Exception {
-        // ma.ch < mb.n reads CHAR NULL, '\0', as a number, which fails, on each row that the join NULL-extends
-        // before ma.v > 10 drops it. A copy of ma.v > 10 would NULL-extend mb row 1, so the pass makes none.
-        // Written after ma.v > 10, the conjunct never runs on such a row, and the copy filters ma.
+    public void testReducedOuterJoinEvaluatesFailingMixedConjunctOnRealRowsOnly() throws Exception {
+        // ma.ch < mb.n fails on CHAR NULL, '\0', which it reads as a number. ma.v > 10 is false on the rows that the
+        // RIGHT JOIN NULL-extends, so the join is an INNER JOIN and forms no such row, in whichever order the WHERE
+        // clause names the conjuncts.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ma (id INT, ch CHAR, v INT)");
             execute("INSERT INTO ma VALUES (1, '1', 5), (2, '5', 20)");
             execute("CREATE TABLE mb (id INT, n INT)");
             execute("INSERT INTO mb VALUES (1, 5), (2, 9)");
-            final String mixedFirst = "SELECT ma.id, mb.id bid FROM ma RIGHT JOIN mb ON ma.id = mb.id WHERE ma.ch < mb.n AND ma.v > 10 ORDER BY bid";
-            final String mixedLast = "SELECT ma.id, mb.id bid FROM ma RIGHT JOIN mb ON ma.id = mb.id WHERE ma.v > 10 AND ma.ch < mb.n ORDER BY bid";
-            assertQuery(mixedFirst)
-                    .noLeakCheck()
-                    .withPlanNotContaining("filter: 10<v")
-                    .returns("id\tbid\n2\t2\n");
-            assertQuery(mixedLast)
-                    .noLeakCheck()
-                    .withPlanContaining("filter: 10<v\n")
-                    .returns("id\tbid\n2\t2\n");
-            // mb row 3 matches no row of ma
-            execute("INSERT INTO mb VALUES (3, 1)");
-            assertQuery(mixedFirst)
+            final String query = "SELECT ma.id, mb.id bid FROM ma RIGHT JOIN mb ON ma.id = mb.id WHERE %s ORDER BY bid";
+            for (int i = 0; i < 2; i++) {
+                for (String where : new String[]{"ma.ch < mb.n AND ma.v > 10", "ma.v > 10 AND ma.ch < mb.n"}) {
+                    assertQuery(query.formatted(where))
+                            .noLeakCheck()
+                            .withPlanContaining("filter: 10<v\n")
+                            .withPlanNotContaining("Outer Join")
+                            .returns("id\tbid\n2\t2\n");
+                }
+                // mb row 3 matches no row of ma
+                execute("INSERT INTO mb VALUES (3, 1)");
+            }
+            assertQuery(query.formatted("ma.ch < mb.n"))
                     .noLeakCheck()
                     .failsWith("[CHAR -> ");
-            assertQuery(mixedLast)
-                    .noLeakCheck()
-                    .returns("id\tbid\n2\t2\n");
         });
     }
 
@@ -634,31 +640,30 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                             Encode sort
                               keys: [v, x]
                                 SelectedRecord
-                                    Filter filter: u.k=5
-                                        Hash Right Outer Join Light
-                                          condition: d.x=c.x
-                                            Hash Join Light
-                                              condition: c.k=u.k
-                                                Filter filter: k=5
-                                                    Union All
+                                    Hash Join Light
+                                      condition: d.x=c.x
+                                        Hash Join Light
+                                          condition: c.k=u.k
+                                            Filter filter: k=5
+                                                Union All
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: tc_a
+                                                    VirtualRecord
+                                                      functions: [k+0,v]
                                                         PageFrame
                                                             Row forward scan
-                                                            Frame forward scan on: tc_a
-                                                        VirtualRecord
-                                                          functions: [k+0,v]
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: tc_b
-                                                Hash
-                                                    Async JIT Filter workers: 1
-                                                      filter: k=5
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: tc_c
+                                                            Frame forward scan on: tc_b
                                             Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: tc_d
+                                                Async JIT Filter workers: 1
+                                                  filter: k=5
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: tc_c
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tc_d
                             """)
                     .returns("""
                             v\tx\tdx

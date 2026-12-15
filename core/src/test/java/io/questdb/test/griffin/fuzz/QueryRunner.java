@@ -1886,17 +1886,18 @@ public class QueryRunner {
      * the fused plan disabled must not render the fused operator, or the axis compares a plan with
      * itself and proves nothing; that is a harness failure, reported as such.
      */
-    private Result runFusedVariant(GeneratedQuery query, Outcome bJ, Outcome bF) {
+    Result runFusedVariant(GeneratedQuery query, Outcome bJ, Outcome bF) {
         fusedAxisRuns++;
         if (bF.hasFusedHashJoin) {
             return Result.failed(query.sql(), new AssertionError(
                     "the fused hash join GROUP BY is disabled but the plan still uses it: " + query.sql()));
         }
         if (isFullJoin(query)) {
-            // The fused planner accepts INNER, LEFT and RIGHT joins only, so both runs of a FULL
-            // join take the ordinary plan. Leaving it out of the counts keeps the selected share
-            // that QueryFuzzTest guards about the joins the planner can fuse.
-            if (bJ.hasFusedHashJoin) {
+            // The fused planner accepts INNER, LEFT and RIGHT joins only. A WHERE that drops rows the
+            // FULL join NULL-extends turns it into one of these, so the ordinary plan of the other run
+            // tells whether a FULL join is left. Leaving the query out of the counts keeps the selected
+            // share that QueryFuzzTest guards about the joins the planner can fuse.
+            if (bJ.hasFusedHashJoin && bF.hasFullHashJoin) {
                 return Result.failed(query.sql(), new AssertionError(
                         "the fused hash join GROUP BY ran a FULL join, which it does not support: " + query.sql()));
             }
@@ -2113,7 +2114,8 @@ public class QueryRunner {
             return Outcome.ok(rowsRead, Chars.indexOf(plan, 0, plan.length(), "Empty table") >= 0,
                     factoryHasAggregateOverEmptyTable(factory), planUsesIndex(plan), usesParquet, isFusedHashJoinPlan(plan),
                     hasFusedEmptyInnerBuild,
-                    Chars.indexOf(plan, 0, plan.length(), "Stream Group By") >= 0, fpColumnMask);
+                    Chars.indexOf(plan, 0, plan.length(), "Stream Group By") >= 0,
+                    Chars.indexOf(plan, 0, plan.length(), "Hash Full Outer Join") >= 0, fpColumnMask);
         } catch (CursorCheckException e) {
             throw e;
         } catch (SqlException e) {
@@ -2495,7 +2497,8 @@ public class QueryRunner {
      * when the plan holds an {@code Empty table}, which the code generator returns
      * without compiling the rest of that scan, its WHERE filter included, and
      * {@code hasAggregateOverEmptyTable} when a non-keyed aggregate of one produces
-     * the run's rows, see {@link #factoryHasAggregateOverEmptyTable}.
+     * the run's rows, see {@link #factoryHasAggregateOverEmptyTable}. {@code hasFullHashJoin}
+     * is true when the plan runs a FULL hash join.
      */
     record Outcome(
             int rowsRead,
@@ -2509,6 +2512,7 @@ public class QueryRunner {
             boolean hasFusedHashJoin,
             boolean hasFusedEmptyInnerBuild,
             boolean hasStreamGroupBy,
+            boolean hasFullHashJoin,
             boolean isOverflowPastLimit,
             boolean[] fpColumnMask,
             Throwable failure,
@@ -2521,15 +2525,15 @@ public class QueryRunner {
         }
 
         static Outcome error(Throwable t, String message, boolean usesParquet, boolean hasFusedHashJoin, boolean isOverflowPastLimit) {
-            return new Outcome(0, false, false, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
+            return new Outcome(0, false, false, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
         }
 
         static Outcome ok(int rowsRead, boolean hasIndex, boolean hasPushedLimit, boolean hasEarlyExitGroupBy, boolean hasBlockingAggregation, boolean usesParquet) {
-            return new Outcome(rowsRead, false, false, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, false, EMPTY_FP_MASK, null, null, null);
+            return new Outcome(rowsRead, false, false, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, false, false, EMPTY_FP_MASK, null, null, null);
         }
 
-        static Outcome ok(int rowsRead, boolean hasEmptyTable, boolean hasAggregateOverEmptyTable, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean[] fpColumnMask) {
-            return new Outcome(rowsRead, hasEmptyTable, hasAggregateOverEmptyTable, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, false, fpColumnMask, null, null, null);
+        static Outcome ok(int rowsRead, boolean hasEmptyTable, boolean hasAggregateOverEmptyTable, boolean hasIndex, boolean usesParquet, boolean hasFusedHashJoin, boolean hasFusedEmptyInnerBuild, boolean hasStreamGroupBy, boolean hasFullHashJoin, boolean[] fpColumnMask) {
+            return new Outcome(rowsRead, hasEmptyTable, hasAggregateOverEmptyTable, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, hasFullHashJoin, false, fpColumnMask, null, null, null);
         }
     }
 

@@ -43,6 +43,52 @@ import org.junit.Test;
 
 public class OuterJoinTest extends AbstractCairoTest {
     @Test
+    public void testFullJoinReducedByWhereRunsFusedGroupBy() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (sym SYMBOL, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r (sym SYMBOL, k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO l VALUES
+                    ('a', 1, '2024-01-01'),
+                    ('a', NULL, '2024-01-02'),
+                    ('b', 3, '2024-01-03'),
+                    ('c', 4, '2024-01-04'),
+                    (NULL, 5, '2024-01-05')
+                    """);
+            execute("""
+                    INSERT INTO r VALUES
+                    ('a', 1, 5, '2024-01-01'),
+                    ('a', NULL, 6, '2024-01-02'),
+                    ('b', 3, 7, '2024-01-03'),
+                    ('d', 4, 9, '2024-01-04'),
+                    (NULL, 5, 9, '2024-01-05'),
+                    ('b', 8, NULL, '2024-01-06')
+                    """);
+            final String query = "SELECT max(l.ts) a0, count() a1, count(r.k) a2, count(l.k) a3 FROM l FULL JOIN r ON r.sym = l.sym";
+            // each conjunct drops the rows one side NULL-extends: 2 x 2 pairs of a, 1 of b and 1 of NULL are left
+            assertQuery(query + " WHERE l.ts < '2024-10-05' AND r.lk > 4")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Async JIT Hash Join Group By", "logicalJoinType: inner")
+                    .returns("a0\ta1\ta2\ta3\n2024-01-05T00:00:00.000000Z\t6\t4\t4\n");
+            // row d of r keeps its NULL-extended row
+            assertQuery(query + " WHERE r.lk > 4")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Hash Right Outer Join Light")
+                    .returns("a0\ta1\ta2\ta3\n2024-01-05T00:00:00.000000Z\t7\t5\t4\n");
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Hash Full Outer Join Light")
+                    .returns("a0\ta1\ta2\ta3\n2024-01-05T00:00:00.000000Z\t9\t6\t6\n");
+        });
+    }
+
+    @Test
     public void testInListTextThatConvertsToNullOnOuterJoin() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (x INT, ip IPv4, d DOUBLE, l LONG, h LONG256)");
@@ -164,18 +210,17 @@ public class OuterJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [k]
                                 SelectedRecord
-                                    Filter filter: a.ts in [1704153600000000,1704239999999999]
-                                        Hash Right Outer Join Light
-                                          condition: b.k=a.x
+                                    Hash Join Light
+                                      condition: b.k=a.x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: b
+                                        Hash
                                             Async JIT Filter workers: 1
                                               filter: ts in [1704153600000000,1704239999999999]
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: a
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: b
                             """);
             final String[] bound = {"a.ts IN $1", "a.ts IN ($1, '2024-01-02')"};
             final String[] boundExpected = {nullOnly, nullOrSecondDay};
@@ -325,18 +370,17 @@ public class OuterJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [k]
                                 SelectedRecord
-                                    Filter filter: a.ip<<167772160'
-                                        Hash Right Outer Join Light
-                                          condition: b.k=a.x
+                                    Hash Join Light
+                                      condition: b.k=a.x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: b
+                                        Hash
                                             Async Filter workers: 1
                                               filter: ip<<167772160'
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: a
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: b
                             """);
         });
     }
@@ -485,18 +529,17 @@ public class OuterJoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [k, x]
                                 SelectedRecord
-                                    Filter filter: '7'=a.l
-                                        Hash Right Outer Join Light
-                                          condition: b.k=a.x
-                                            Async Filter workers: 1
-                                              filter: '7'=l
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: a
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: b
+                                    Hash Join Light
+                                      condition: b.k=a.x
+                                        Async Filter workers: 1
+                                          filter: '7'=l
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
                             """);
         });
     }
@@ -544,7 +587,7 @@ public class OuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testNullRejectingOnCopiesBelowNullingJoin() throws Exception {
+    public void testNullRejectingOnReducesNullingJoin() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE nr_a (k INT, s SYMBOL, v VARCHAR, ts TIMESTAMP, x DOUBLE, i INT, ip IPv4)");
             execute("""
@@ -585,9 +628,10 @@ public class OuterJoinTest extends AbstractCairoTest {
                         JOIN nr_b b ON b.k = a.k AND %s
                         ORDER BY c.k
                         """.formatted(predicate[0]);
-                // the copy of the ON conjunct filters nr_a below the RIGHT JOIN that NULL-extends it
+                // the ON conjunct drops every row the RIGHT JOIN NULL-extends, so all joins are INNER and it filters nr_a
                 assertQuery(sql)
-                        .withPlanContaining("Hash Right Outer Join Light", "\n                              filter: ")
+                        .withPlanContaining("condition: b.k=a.k\n", "condition: c.k=a.k\n", "condition: d.k=a.k\n", "filter: ")
+                        .withPlanNotContaining("Outer Join", "Filter filter:")
                         .returns(predicate[1]);
             }
         });
@@ -2209,7 +2253,9 @@ public class OuterJoinTest extends AbstractCairoTest {
                                     4	null
                                     5	null
                                     """);
-                    assertRows(prefix + "l.k=r.k WHERE r.v IN (11,31) ORDER BY lid,rid", isFullFat, plan,
+                    // the WHERE drops every row without a match in r, so only the rows of r are left to NULL-extend
+                    assertRows(prefix + "l.k=r.k WHERE r.v IN (11,31) ORDER BY lid,rid", isFullFat,
+                            "Hash Right Outer Join" + (isFullFat ? "" : " Light"),
                             """
                                     lid	rid
                                     1	10
