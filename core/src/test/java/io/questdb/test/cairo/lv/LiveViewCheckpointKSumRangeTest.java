@@ -69,8 +69,9 @@ import org.junit.Test;
  * {@link #testBoundedRangeFramesDeclareRingCheckpoint()} pins the disposition per frame
  * shape. {@link #testBoundedRangeSurvivesRestartAndRepair()} proves the durable ring
  * round-trips: the views restore from the timeline after a restart, share chunk pages across
- * roots, and survive out-of-order corrections; the last one resumes every view from a sealed
- * root, so the repair itself restores the ring. {@link
+ * roots, and survive out-of-order corrections. The deep corrections localize the repair of the
+ * narrow views and resume the wide one from a sealed root; the last one resumes every view, so
+ * the repair itself restores the ring. {@link
  * #testBoundedRangeRepairCopiesStateAsideWithoutIsolatedRuntime()} drives the in-RAM form
  * through the repair's copy-aside overlay. {@link
  * #testBoundedRangeRestoresExactValuesAcrossRestart()} pins restored values against
@@ -356,7 +357,7 @@ public class LiveViewCheckpointKSumRangeTest extends AbstractLiveViewTest {
                 setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1_000_000);
                 driveRefreshToQuiescence(job);
                 assertViewsMatchRecompute(NARROW_VIEWS);
-                assertRepairLocalized(NARROW_VIEWS);
+                assertRepairDisposition("localized rebuild", null, NARROW_VIEWS);
 
                 // The forward drain after the repair runs on whatever the copy-aside put back,
                 // so a state image that lost a pair or the running sum shows up here.
@@ -595,15 +596,34 @@ public class LiveViewCheckpointKSumRangeTest extends AbstractLiveViewTest {
                 // Out-of-order rows deep in history at fresh sub-second timestamps (no
                 // designated-timestamp tie with an existing row) force the repair path. The
                 // second one is a NULL, which the ring never stores.
+                //
+                // A repair takes the route that reads less. The newest root below both
+                // corrections is the one at second 199, so a resume reads the 160 seconds up to
+                // the head at second 359. A localized rebuild reads the frame's width on each
+                // side of the correction: 12 seconds for lv_excl, 20 for lv_lag and 120 for
+                // lv_issue, which all beat the resume. lv_cur's 200 seconds above the correction
+                // run past the head, so its rebuild would read 342 seconds for the first
+                // correction and 326 for the second, and it resumes.
                 commitOutOfOrderHalfSecond(job, DEEP_SECOND_A, "a", "4242");
                 driveRefreshToQuiescence(job);
                 assertViewsMatchRecompute(VIEWS);
-                assertRepairLocalized(VIEWS);
+                assertRepairDisposition("localized rebuild", null, NARROW_VIEWS);
+                assertRepairDisposition("resume from anchor", "resume cheaper", "lv_cur");
+                // Of these repairs, only a rebuild that stops below the head builds the isolated
+                // runtime. The view caches it, so only the first repair after the restart proves
+                // the route.
+                for (String view : NARROW_VIEWS) {
+                    Assert.assertNotNull(
+                            view + " must repair through its isolated runtime",
+                            engine.getLiveViewRegistry().getViewInstance(view).getRepairRuntime()
+                    );
+                }
 
                 commitOutOfOrderHalfSecond(job, DEEP_SECOND_B, "b", "null");
                 driveRefreshToQuiescence(job);
                 assertViewsMatchRecompute(VIEWS);
-                assertRepairLocalized(VIEWS);
+                assertRepairDisposition("localized rebuild", null, NARROW_VIEWS);
+                assertRepairDisposition("resume from anchor", "resume cheaper", "lv_cur");
 
                 // A short tail, then a correction just above the root sealed below it: replaying
                 // the tail from that root reads fewer base rows than rebuilding the frame's
@@ -615,18 +635,7 @@ public class LiveViewCheckpointKSumRangeTest extends AbstractLiveViewTest {
                 commitOutOfOrderHalfSecond(job, tailSecond, "a", "77");
                 driveRefreshToQuiescence(job);
                 assertViewsMatchRecompute(VIEWS);
-                for (String view : VIEWS) {
-                    final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(view);
-                    Assert.assertNotNull(view, instance);
-                    Assert.assertEquals(
-                            view + " must resume from a sealed root",
-                            "resume from anchor",
-                            LiveViewCheckpointRepairPlan.dispositionName(
-                                    instance.getCheckpointRepairLastDisposition(),
-                                    instance.getCheckpointRepairLastDenialReason()
-                            )
-                    );
-                }
+                assertRepairDisposition("resume from anchor", "resume cheaper", VIEWS);
 
                 // And the in-order path keeps going on the state the repairs left behind.
                 commitSeconds(job, tailSecond + TAIL_ROWS, ROWS_PER_COMMIT);
@@ -744,7 +753,9 @@ public class LiveViewCheckpointKSumRangeTest extends AbstractLiveViewTest {
         );
     }
 
-    private void assertRepairLocalized(String[] views) {
+    // The last repair of every named view took the route `expectedDisposition` names, for the
+    // denial `expectedDenial` names. A localized rebuild is denied nothing, which reads as null.
+    private void assertRepairDisposition(String expectedDisposition, String expectedDenial, String... views) {
         for (String view : views) {
             final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(view);
             Assert.assertNotNull(view, instance);
@@ -753,17 +764,13 @@ public class LiveViewCheckpointKSumRangeTest extends AbstractLiveViewTest {
             // whole view from its START FROM boundary.
             Assert.assertEquals(view, LiveViewInstance.REPAIR_PLAN_RANGE, instance.getCheckpointRepairDependencyPlans());
             final int denial = instance.getCheckpointRepairLastDenialReason();
-            final String disposition = LiveViewCheckpointRepairPlan.dispositionName(
-                    instance.getCheckpointRepairLastDisposition(),
-                    denial
+            final String denialName = LiveViewCheckpointRepairPlan.denialReasonName(denial);
+            Assert.assertEquals(
+                    view + " took the wrong repair route [denial=" + denialName + ']',
+                    expectedDisposition,
+                    LiveViewCheckpointRepairPlan.dispositionName(instance.getCheckpointRepairLastDisposition(), denial)
             );
-            Assert.assertNotNull(view + " must have run a repair", disposition);
-            Assert.assertNotEquals(
-                    view + " must localize the repair [denial="
-                            + LiveViewCheckpointRepairPlan.denialReasonName(denial) + ']',
-                    "boundary rebuild",
-                    disposition
-            );
+            Assert.assertEquals(view + ": the repair's denial", expectedDenial, denialName);
         }
     }
 
