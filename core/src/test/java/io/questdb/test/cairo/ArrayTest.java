@@ -5467,12 +5467,6 @@ public class ArrayTest extends AbstractCairoTest {
         // while the levels one rebuilds it in the decoder, so only the latter could drift from the
         // layout the fast path assumes. The last row stays native, putting both frame types in one
         // scan.
-        // The empty array is pinned on a native frame below rather than here, because the levels
-        // encoding loses it: an ARRAY[] stored in a partition that also holds a NULL array reads back
-        // as a one-element [null]. That is the decoder writing a shape of 1, not this path
-        // misreading it - the fast path's assert agrees with the shape header, and plain SELECT arr
-        // reproduces it on an unmodified master without going near getArrayDimLen0() at all. The raw
-        // encoding, which is the default, round-trips ARRAY[] correctly.
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(rawArrayEncoding));
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango (ts TIMESTAMP, arr DOUBLE[]) TIMESTAMP(ts) PARTITION BY DAY");
@@ -5481,6 +5475,7 @@ public class ArrayTest extends AbstractCairoTest {
                     ('1970-01-01T00:00:00.000000Z', ARRAY[1.0, 2.0, 3.0]),
                     ('1970-01-01T00:00:01.000000Z', ARRAY[9.0]),
                     ('1970-01-01T00:00:02.000000Z', NULL),
+                    ('1970-01-01T00:00:03.000000Z', ARRAY[]),
                     ('1970-01-02T00:00:00.000000Z', ARRAY[4.0, 5.0])
                     """);
             execute("ALTER TABLE tango CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
@@ -5492,7 +5487,39 @@ public class ArrayTest extends AbstractCairoTest {
                             3\t1.0
                             1\t9.0
                             null\tnull
+                            0\tnull
                             2\t4.0
+                            """);
+
+            // Also verify 1D, 2D, and 3D empty arrays round-trip cleanly alongside NULL and non-empty rows.
+            execute("CREATE TABLE tango_nd (ts TIMESTAMP, k INT, a1 DOUBLE[], a2 DOUBLE[][], a3 DOUBLE[][][]) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tango_nd VALUES
+                    ('1970-01-01T00:00:00.000000Z', 1, ARRAY[1.0, 2.0], ARRAY[[1.0, 2.0]], ARRAY[[[1.0]]]),
+                    ('1970-01-01T00:00:01.000000Z', 2, NULL, NULL, NULL),
+                    ('1970-01-01T00:00:02.000000Z', 3, ARRAY[], ARRAY[], ARRAY[]),
+                    ('1970-01-01T00:00:03.000000Z', 4, ARRAY[null], ARRAY[[null]], ARRAY[[[null]]]),
+                    ('1970-01-02T00:00:00.000000Z', 5, ARRAY[3.0], ARRAY[[3.0]], ARRAY[[[3.0]]])
+                    """);
+            execute("ALTER TABLE tango_nd CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+            assertQuery("SELECT k, a1, a2, a3 FROM tango_nd")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\ta1\ta2\ta3
+                            1\t[1.0,2.0]\t[[1.0,2.0]]\t[[[1.0]]]
+                            2\tnull\tnull\tnull
+                            3\t[]\t[]\t[]
+                            4\t[null]\t[[null]]\t[[[null]]]
+                            5\t[3.0]\t[[3.0]]\t[[[3.0]]]
+                            """);
+            // Filtered scan selecting NULL and empty array rows.
+            assertQuery("SELECT k, a1, a2, a3 FROM tango_nd WHERE k IN (2, 3)")
+                    .noLeakCheck()
+                    .returns("""
+                            k\ta1\ta2\ta3
+                            2\tnull\tnull\tnull
+                            3\t[]\t[]\t[]
                             """);
 
             // The empty array pins the +1 in the size-to-length conversion: its data entry is the
@@ -5509,6 +5536,7 @@ public class ArrayTest extends AbstractCairoTest {
                             null
                             """);
             execute("DROP TABLE tango_native");
+            execute("DROP TABLE tango_nd");
             execute("DROP TABLE tango");
         });
     }

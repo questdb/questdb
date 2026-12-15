@@ -364,6 +364,21 @@ fn decode_array_rows_2d<T: DataPageSlicer>(
 }
 
 #[inline]
+fn append_array_empty(
+    aux_mem: &mut AcVec<u8>,
+    data_mem: &mut AcVec<u8>,
+    dim: usize,
+) -> ParquetResult<usize> {
+    let shape_size = align8b(4 * dim);
+    let data_start = data_mem.len();
+    data_mem.reserve(shape_size)?;
+    aux_mem.extend_from_slice(&data_start.to_le_bytes())?;
+    aux_mem.extend_from_slice(&shape_size.to_le_bytes())?;
+    data_mem.resize(data_start + shape_size, 0)?;
+    Ok(shape_size)
+}
+
+#[inline]
 fn read_and_append_one_row_1d<T: DataPageSlicer>(
     levels_iter: &mut LevelsIterator,
     max_def_level: u32,
@@ -389,6 +404,10 @@ fn read_and_append_one_row_1d<T: DataPageSlicer>(
     if first_def == 0 {
         append_array_null(&mut buffers.aux_vec, &buffers.data_vec)?;
         return Ok(Some(0));
+    }
+    if first_def == 1 && max_def_level >= 3 {
+        let value_size = append_array_empty(&mut buffers.aux_vec, &mut buffers.data_vec, 1)?;
+        return Ok(Some(value_size));
     }
 
     let mut element_count = 1usize;
@@ -486,6 +505,10 @@ fn read_and_append_one_row_2d<T: DataPageSlicer>(
         append_array_null(&mut buffers.aux_vec, &buffers.data_vec)?;
         return Ok(Some(0));
     }
+    if first_def == 1 && max_def_level >= 4 {
+        let value_size = append_array_empty(&mut buffers.aux_vec, &mut buffers.data_vec, 2)?;
+        return Ok(Some(value_size));
+    }
 
     let mut dim0 = 1u32;
     let mut cur_dim1 = 1u32;
@@ -493,6 +516,7 @@ fn read_and_append_one_row_2d<T: DataPageSlicer>(
     let mut total_elements = 1usize;
     let mut non_null_count: usize = if first_def == max_def_level { 1 } else { 0 };
     let mut has_nulls = first_def != max_def_level;
+    let mut has_leaf = max_def_level < 4 || first_def >= max_def_level - 1;
 
     def_scratch.clear();
     if has_nulls {
@@ -517,10 +541,16 @@ fn read_and_append_one_row_2d<T: DataPageSlicer>(
                 }
                 if def == max_def_level {
                     non_null_count += 1;
-                } else if !has_nulls {
-                    has_nulls = true;
-                    def_scratch.reserve(total_elements + 1)?;
-                    def_scratch.resize(total_elements, max_def_level)?;
+                    has_leaf = true;
+                } else {
+                    if max_def_level >= 4 && def >= max_def_level - 1 {
+                        has_leaf = true;
+                    }
+                    if !has_nulls {
+                        has_nulls = true;
+                        def_scratch.reserve(total_elements + 1)?;
+                        def_scratch.resize(total_elements, max_def_level)?;
+                    }
                 }
                 if has_nulls {
                     def_scratch.push(def)?;
@@ -528,6 +558,10 @@ fn read_and_append_one_row_2d<T: DataPageSlicer>(
                 total_elements += 1;
             }
         }
+    }
+    if !has_leaf {
+        let value_size = append_array_empty(&mut buffers.aux_vec, &mut buffers.data_vec, 2)?;
+        return Ok(Some(value_size));
     }
     max_dim1 = max_dim1.max(cur_dim1);
 
@@ -652,6 +686,11 @@ fn append_array<T: DataPageSlicer>(
     if def_levels.len() == 1 && def_levels[0] == 0 {
         append_array_null(aux_mem, data_mem)?;
         return Ok(0);
+    }
+    if max_def_level >= max_rep_level + 2
+        && def_levels.iter().all(|&d| d < max_def_level - 1)
+    {
+        return append_array_empty(aux_mem, data_mem, max_rep_level as usize);
     }
 
     let shape_size = align8b(4 * max_rep_level as usize);
@@ -1014,5 +1053,145 @@ mod tests {
         );
         drop(buffers);
         assert_eq!(tas.rss_mem_used(), 0, "decode error path leaked memory");
+    }
+
+    #[test]
+    fn decode_empty_arrays_1d_2d_3d_unfiltered_and_filtered() {
+        let tas = TestAllocatorState::new();
+
+        // 1D (max_rep=1, max_def=3): rows = [[1.5, 2.5], NULL, [], [NaN], []]
+        {
+            let rep = [0u32, 1, 0, 0, 0, 0];
+            let def = [3u32, 3, 0, 1, 2, 1];
+            let mut rep_buf = Vec::new();
+            let mut def_buf = Vec::new();
+            encode_u32(&mut rep_buf, rep.into_iter(), rep.len(), get_bit_width(1)).unwrap();
+            encode_u32(&mut def_buf, def.into_iter(), def.len(), get_bit_width(3)).unwrap();
+            let vals: Vec<u8> = [1.5f64, 2.5f64]
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect();
+
+            // Unfiltered
+            let mut levels = LevelsIterator::try_new(rep.len(), 1, 3, &rep_buf, &def_buf).unwrap();
+            let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+            let mut slicer = DataPageFixedSlicer::<8>::new(&vals, 2);
+            decode_array_rows_1d(&mut levels, 3, 0, 5, &mut slicer, &mut bufs).unwrap();
+            assert_eq!(bufs.aux_vec.len(), 5 * ARRAY_AUX_SIZE);
+            let aux_entry = |row: usize| -> (usize, usize) {
+                let base = row * ARRAY_AUX_SIZE;
+                let off = u64::from_le_bytes(bufs.aux_vec[base..base + 8].try_into().unwrap());
+                let len = u64::from_le_bytes(bufs.aux_vec[base + 8..base + 16].try_into().unwrap());
+                (off as usize, len as usize)
+            };
+            // Row 0: [1.5, 2.5]
+            let (off0, len0) = aux_entry(0);
+            assert_eq!(len0, 24);
+            assert_eq!(&bufs.data_vec[off0..off0 + 4], &2u32.to_le_bytes());
+            // Row 1: NULL
+            assert_eq!(aux_entry(1).1, 0);
+            // Row 2: [] (empty, shape=[0], 8 bytes)
+            let (off2, len2) = aux_entry(2);
+            assert_eq!(len2, 8);
+            assert_eq!(&bufs.data_vec[off2..off2 + 8], &[0u8; 8]);
+            // Row 3: [NaN] (1 null element, shape=[1] + NaN, 16 bytes)
+            let (off3, len3) = aux_entry(3);
+            assert_eq!(len3, 16);
+            assert_eq!(&bufs.data_vec[off3..off3 + 4], &1u32.to_le_bytes());
+            assert!(f64::from_le_bytes(bufs.data_vec[off3 + 8..off3 + 16].try_into().unwrap()).is_nan());
+            // Row 4: [] (empty, shape=[0], 8 bytes)
+            let (off4, len4) = aux_entry(4);
+            assert_eq!(len4, 8);
+            assert_eq!(&bufs.data_vec[off4..off4 + 8], &[0u8; 8]);
+
+            // Filtered: select rows [1, 2, 4] (NULL, [], [])
+            let mut levels = LevelsIterator::try_new(rep.len(), 1, 3, &rep_buf, &def_buf).unwrap();
+            let mut fbufs = ColumnChunkBuffers::new(tas.allocator());
+            let mut slicer = DataPageFixedSlicer::<8>::new(&vals, 2);
+            let filter = [1i64, 2, 4];
+            decode_array_filtered_loop::<_, false, 1>(
+                &mut levels,
+                1,
+                3,
+                0,
+                5,
+                0,
+                0,
+                5,
+                &filter,
+                &mut slicer,
+                &mut fbufs,
+            )
+            .unwrap();
+            assert_eq!(fbufs.aux_vec.len(), 3 * ARRAY_AUX_SIZE);
+            assert_eq!(u64::from_le_bytes(fbufs.aux_vec[8..16].try_into().unwrap()), 0);
+            assert_eq!(u64::from_le_bytes(fbufs.aux_vec[24..32].try_into().unwrap()), 8);
+            assert_eq!(u64::from_le_bytes(fbufs.aux_vec[40..48].try_into().unwrap()), 8);
+            assert_eq!(&fbufs.data_vec[..], &[0u8; 16]);
+        }
+
+        // 2D (max_rep=2, max_def=4): rows = [[[1.0, 2.0]], NULL, [], [[]], [[NaN]]]
+        {
+            let rep = [0u32, 2, 0, 0, 0, 0];
+            let def = [4u32, 4, 0, 1, 2, 3];
+            let mut rep_buf = Vec::new();
+            let mut def_buf = Vec::new();
+            encode_u32(&mut rep_buf, rep.into_iter(), rep.len(), get_bit_width(2)).unwrap();
+            encode_u32(&mut def_buf, def.into_iter(), def.len(), get_bit_width(4)).unwrap();
+            let vals: Vec<u8> = [1.0f64, 2.0f64]
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect();
+
+            let mut levels = LevelsIterator::try_new(rep.len(), 2, 4, &rep_buf, &def_buf).unwrap();
+            let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+            let mut slicer = DataPageFixedSlicer::<8>::new(&vals, 2);
+            decode_array_rows_2d(&mut levels, 4, 0, 5, &mut slicer, &mut bufs).unwrap();
+            assert_eq!(bufs.aux_vec.len(), 5 * ARRAY_AUX_SIZE);
+            let aux_len = |row: usize| -> u64 {
+                let base = row * ARRAY_AUX_SIZE;
+                u64::from_le_bytes(bufs.aux_vec[base + 8..base + 16].try_into().unwrap())
+            };
+            assert_eq!(aux_len(0), 24); // [[1.0, 2.0]]
+            assert_eq!(aux_len(1), 0); // NULL
+            assert_eq!(aux_len(2), 8); // [] (def=1)
+            assert_eq!(aux_len(3), 8); // [[]] (def=2, empty inner list)
+            assert_eq!(aux_len(4), 16); // [[NaN]] (def=3)
+        }
+
+        // 3D (max_rep=3, max_def=5): rows = [NULL, [], [[[3.0]]]]
+        {
+            let rep = [0u32, 0, 0];
+            let def = [0u32, 1, 5];
+            let mut rep_buf = Vec::new();
+            let mut def_buf = Vec::new();
+            encode_u32(&mut rep_buf, rep.into_iter(), rep.len(), get_bit_width(3)).unwrap();
+            encode_u32(&mut def_buf, def.into_iter(), def.len(), get_bit_width(5)).unwrap();
+            let vals = 3.0f64.to_le_bytes();
+
+            let mut levels = LevelsIterator::try_new(rep.len(), 3, 5, &rep_buf, &def_buf).unwrap();
+            let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+            let mut slicer = DataPageFixedSlicer::<8>::new(&vals, 1);
+            decode_array_rows_generic(&mut levels, 3, 5, 0, 3, &mut slicer, &mut bufs).unwrap();
+            assert_eq!(bufs.aux_vec.len(), 3 * ARRAY_AUX_SIZE);
+            let aux_entry = |row: usize| -> (usize, usize) {
+                let base = row * ARRAY_AUX_SIZE;
+                let off = u64::from_le_bytes(bufs.aux_vec[base..base + 8].try_into().unwrap());
+                let len = u64::from_le_bytes(bufs.aux_vec[base + 8..base + 16].try_into().unwrap());
+                (off as usize, len as usize)
+            };
+            assert_eq!(aux_entry(0).1, 0); // NULL
+            let (off1, len1) = aux_entry(1);
+            assert_eq!(len1, 16); // [] (3D shape = 12 bytes padded to 16)
+            assert_eq!(&bufs.data_vec[off1..off1 + 16], &[0u8; 16]);
+            let (off2, len2) = aux_entry(2);
+            assert_eq!(len2, 24); // [[[3.0]]] (16-byte shape + 8-byte f64)
+            assert_eq!(
+                f64::from_le_bytes(bufs.data_vec[off2 + 16..off2 + 24].try_into().unwrap()),
+                3.0
+            );
+        }
+
+        assert_eq!(tas.rss_mem_used(), 0);
     }
 }

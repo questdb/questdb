@@ -129,7 +129,10 @@ pub struct ParquetUpdater {
     result_unused_bytes: u64,
     target_qdb_meta: Option<QdbMeta>,
     target_col_id_to_pos: Option<RapidHashMap<i32, usize>>,
-    /// Column top of each column of the old file, keyed by parquet field_id: the top its QDB
+    /// The QuestDB column id of each column of the old file, resolved from QDB metadata with
+    /// fallback to legacy parquet `field_id`, in the order of the old file's schema.
+    old_column_ids: Vec<Option<i32>>,
+    /// Column top of each column of the old file, keyed by column id: the top its QDB
     /// metadata gives, or 0 when the chunk null counts contradict it, see column_top_evidence().
     old_column_tops: RapidHashMap<i32, usize>,
     /// The QuestDB type of each column of the old file, in the order of its schema, as its QDB
@@ -369,6 +372,18 @@ impl ParquetUpdater {
         };
         let options = write::WriteOptions { write_statistics, version, bloom_filter_fpp };
 
+        let old_column_ids: Vec<Option<i32>> = metadata
+            .schema_descr
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                let qdb_id = source_qdb_meta.schema.get(i).and_then(|c| c.id);
+                let resolved = resolve_column_id(qdb_id, field.get_field_info().id);
+                (resolved >= 0).then_some(resolved)
+            })
+            .collect();
+
         // Seed the per-column "still all-ASCII" tracker from the old qdb_meta.
         // Columns whose old ascii was already Some(false) or None get `false`
         // here: there is no path back to Some(true) once any old data has
@@ -377,16 +392,12 @@ impl ParquetUpdater {
         // starting at `true` to `false` on the first chunk whose bytes the
         // encoder found non-ASCII.
         let mut varchar_all_ascii: RapidHashMap<i32, bool> = RapidHashMap::default();
-        let schema_cols = metadata.schema_descr.columns();
         for (i, col) in source_qdb_meta.schema.iter().enumerate() {
             if col.column_type.tag() != ColumnTypeTag::Varchar {
                 continue;
             }
-            if let Some(field_id) = schema_cols
-                .get(i)
-                .and_then(|c| c.base_type.get_field_info().id)
-            {
-                varchar_all_ascii.insert(field_id, col.ascii == Some(true));
+            if let Some(col_id) = old_column_ids.get(i).copied().flatten() {
+                varchar_all_ascii.insert(col_id, col.ascii == Some(true));
             }
         }
 
@@ -422,8 +433,6 @@ impl ParquetUpdater {
             (pf, accumulated_unused_bytes)
         };
 
-        let old_fields = file_metadata.schema_descr.fields();
-
         // An O3 merge of QuestDB 9.3.3 or older kept the footer metadata of the file it updated
         // in place, so a top there can cover rows the merge gave values. A top that the chunk
         // null counts contradict ends, as the merge would have ended it natively.
@@ -431,10 +440,9 @@ impl ParquetUpdater {
         let old_column_tops: RapidHashMap<i32, usize> = source_qdb_meta
             .schema
             .iter()
-            .zip(old_fields.iter())
             .enumerate()
-            .filter_map(|(index, (col, field))| {
-                let id = field.get_field_info().id?;
+            .filter_map(|(index, col)| {
+                let id = old_column_ids.get(index).copied().flatten()?;
                 let top = match column_top_evidence(
                     &file_metadata,
                     index,
@@ -483,6 +491,7 @@ impl ParquetUpdater {
             result_unused_bytes: 0,
             target_qdb_meta: None,
             target_col_id_to_pos: None,
+            old_column_ids,
             old_column_tops,
             old_column_types,
             unverified_column_tops,
@@ -684,14 +693,12 @@ impl ParquetUpdater {
         }
         // An update keeps the schema: the columns of _pm, of the parquet file and of its row
         // groups share their positions.
-        let fields = self.parquet_file.schema().fields();
         let mut header_columns = Vec::new();
         for col in 0..reader.column_count() as usize {
             if reader.column_descriptor(col)?.flags().is_ascii() {
                 // still claimed ASCII by the footer and by the row groups this update wrote
-                let id = fields
-                    .get(col)
-                    .and_then(|f| f.get_field_info().id)
+                let id = self
+                    .active_column_id(col)
                     .filter(|id| self.varchar_all_ascii.get(id).copied().unwrap_or(false));
                 let Some(id) = id else {
                     return Ok(false);
@@ -723,6 +730,26 @@ impl ParquetUpdater {
             }
         }
         Ok(true)
+    }
+
+    fn old_column_id(&self, pos: usize) -> Option<i32> {
+        self.old_column_ids.get(pos).copied().flatten()
+    }
+
+    fn active_column_id(&self, pos: usize) -> Option<i32> {
+        if let Some(target) = &self.target_qdb_meta {
+            let qdb_id = target.schema.get(pos).and_then(|c| c.id);
+            let field_id = self
+                .parquet_file
+                .schema()
+                .fields()
+                .get(pos)
+                .and_then(|f| f.get_field_info().id);
+            let resolved = resolve_column_id(qdb_id, field_id);
+            (resolved >= 0).then_some(resolved)
+        } else {
+            self.old_column_id(pos)
+        }
     }
 
     /// Sets the row count below which the update keeps the old column tops: the caller
@@ -783,9 +810,9 @@ impl ParquetUpdater {
             ));
         }
         let row_groups = &row_groups[rg_lo..=rg_hi];
-        for (index, field) in self.file_metadata.schema_descr.fields().iter().enumerate() {
+        for index in 0..self.file_metadata.schema_descr.fields().len() {
             let (Some(column_id), Some(&column_type)) =
-                (field.get_field_info().id, self.old_column_types.get(index))
+                (self.old_column_id(index), self.old_column_types.get(index))
             else {
                 return Ok(false);
             };
@@ -1221,12 +1248,12 @@ impl ParquetUpdater {
             to_parquet_schema(partition, self.raw_array_encoding, -1, SeqTxn::UNSET)?;
         self.parquet_file.set_schema(schema);
 
-        // Build column_id → old schema index from the old file's parquet field_ids.
-        let old_fields = self.file_metadata.schema_descr.fields();
-        let old_col_id_to_idx: RapidHashMap<i32, usize> = old_fields
+        // Build column_id → old schema index from the old file's resolved column ids.
+        let old_col_id_to_idx: RapidHashMap<i32, usize> = self
+            .old_column_ids
             .iter()
             .enumerate()
-            .filter_map(|(i, f)| f.get_field_info().id.map(|id| (id, i)))
+            .filter_map(|(i, id)| id.map(|id| (id, i)))
             .collect();
 
         let old_qdb_meta = self
@@ -1298,12 +1325,12 @@ impl ParquetUpdater {
         // copy_row_group_with_null_columns(). The target schema is invariant
         // across all row group copies, so building this once avoids a HashMap
         // allocation per row group.
-        let target_fields = self.parquet_file.schema().fields();
         self.target_col_id_to_pos = Some(
-            target_fields
+            partition
+                .columns
                 .iter()
                 .enumerate()
-                .filter_map(|(i, f)| f.get_field_info().id.map(|id| (id, i)))
+                .map(|(i, col)| (col.id, i))
                 .collect(),
         );
 
@@ -1397,7 +1424,6 @@ impl ParquetUpdater {
         // Use the cached column_id → target schema position map built in
         // set_target_schema(). This avoids a HashMap allocation per row group.
         let target_fields = self.parquet_file.schema().fields();
-        let old_fields = self.file_metadata.schema_descr.fields();
         let target_col_id_to_pos = self.target_col_id_to_pos.as_ref().ok_or_else(|| {
             fmt_err!(
                 InvalidLayout,
@@ -1419,9 +1445,7 @@ impl ParquetUpdater {
         // NLL allows mutable access here because `old_rg` is no longer used.
         let existing_cols = self.file_metadata.row_groups[rg_idx].take_columns();
         for (old_pos, col_meta) in existing_cols.into_iter().enumerate() {
-            let id = old_fields
-                .get(old_pos)
-                .and_then(|f: &ParquetType| f.get_field_info().id);
+            let id = self.old_column_id(old_pos);
             if let Some(&target_pos) = id.and_then(|id| target_col_id_to_pos.get(&id)) {
                 let mut col_chunk = col_meta.into_thrift();
                 adjust_column_chunk_offsets(&mut col_chunk, offset_delta);
@@ -1455,11 +1479,10 @@ impl ParquetUpdater {
             })?;
 
             let col_offset = null_chunk_offset_base + null_bytes_buf.len() as u64;
-            let field_info = field.get_field_info();
             // the target schema declares these types Optional, see column_type_to_parquet_type()
             let is_ended_top = is_no_null_sentinel_type(col_type)
-                && field_info
-                    .id
+                && self
+                    .active_column_id(target_pos)
                     .is_some_and(|id| self.kept_column_top(id) == 0);
             let write_statistics = self.parquet_file.options().write_statistics;
             let (chunk_bytes, thrift_col) = if is_ended_top {
@@ -1583,11 +1606,11 @@ impl ParquetUpdater {
         let target_descriptors = self.parquet_file.schema().columns().to_vec();
         let target_col_count = target_fields.len();
         let target_col_id_to_pos = self.target_col_id_to_pos.as_ref().unwrap();
-        let old_fields = self.file_metadata.schema_descr.fields().to_vec();
-        let old_col_id_to_pos: RapidHashMap<i32, usize> = old_fields
+        let old_col_id_to_pos: RapidHashMap<i32, usize> = self
+            .old_column_ids
             .iter()
             .enumerate()
-            .filter_map(|(i, field)| field.get_field_info().id.map(|id| (id, i)))
+            .filter_map(|(i, id)| id.map(|id| (id, i)))
             .collect();
 
         let mut changed_target_positions = Vec::with_capacity(partition.columns.len());
@@ -1631,11 +1654,11 @@ impl ParquetUpdater {
         // Stream unchanged compressed page bytes (and their serialized bloom
         // filters) directly from source to destination. Only the fixed-size
         // transfer buffer above is retained, independent of table width.
-        for (target_pos, target_field) in target_fields.iter().enumerate() {
-            let target_id = target_field.get_field_info().id.ok_or_else(|| {
+        for target_pos in 0..target_fields.len() {
+            let target_id = self.active_column_id(target_pos).ok_or_else(|| {
                 fmt_err!(
                     InvalidLayout,
-                    "rewrite_row_group_columns: target column {} has no field id",
+                    "rewrite_row_group_columns: target column {} has no column id",
                     target_pos
                 )
             })?;
@@ -1850,8 +1873,10 @@ impl ParquetUpdater {
         let mut qdb_meta = if let Some(mut target) = self.target_qdb_meta.take() {
             let target_fields = self.parquet_file.schema().fields();
             for (i, col) in target.schema.iter_mut().enumerate() {
-                if let Some(field_id) = target_fields.get(i).and_then(|f| f.get_field_info().id) {
-                    col.column_top = self.kept_column_top(field_id);
+                let col_id =
+                    resolve_column_id(col.id, target_fields.get(i).and_then(|f| f.get_field_info().id));
+                if col_id >= 0 {
+                    col.column_top = self.kept_column_top(col_id);
                 }
             }
             target
@@ -1868,10 +1893,9 @@ impl ParquetUpdater {
                 })
                 .unwrap_or_else(|| QdbMeta::new(0));
 
-            let existing_fields = self.parquet_file.schema().fields();
             for (i, col) in meta.schema.iter_mut().enumerate() {
-                let field_id = existing_fields.get(i).and_then(|f| f.get_field_info().id);
-                col.column_top = field_id.map_or(0, |id| self.kept_column_top(id));
+                let col_id = self.old_column_id(i);
+                col.column_top = col_id.map_or(0, |id| self.kept_column_top(id));
             }
             meta
         };
@@ -1900,13 +1924,11 @@ impl ParquetUpdater {
             if col.column_type.tag() != ColumnTypeTag::Varchar {
                 continue;
             }
-            let field_id = schema_fields
-                .get(i)
-                .and_then(|f| f.get_field_info().id)
-                .unwrap_or(-1);
+            let col_id =
+                resolve_column_id(col.id, schema_fields.get(i).and_then(|f| f.get_field_info().id));
             col.ascii = Some(
                 self.varchar_all_ascii
-                    .get(&field_id)
+                    .get(&col_id)
                     .copied()
                     .unwrap_or(false),
             );
@@ -2137,8 +2159,8 @@ impl ParquetUpdater {
             || partition
                 .columns
                 .iter()
-                .zip(fields)
-                .all(|(col, field)| field.get_field_info().id.is_none_or(|id| id == col.id))
+                .enumerate()
+                .all(|(i, col)| self.active_column_id(i).is_none_or(|id| id == col.id))
         {
             return Ok(None);
         }
@@ -2157,18 +2179,19 @@ impl ParquetUpdater {
         }
         let columns = fields
             .iter()
-            .map(|field| {
-                let field_info = field.get_field_info();
-                field_info
-                    .id
+            .enumerate()
+            .map(|(i, field)| {
+                let col_id = self.active_column_id(i);
+                col_id
                     .and_then(|id| col_id_to_idx.get(&id))
-                    .map(|&i| partition.columns[i])
+                    .map(|&idx| partition.columns[idx])
                     .ok_or_else(|| {
+                        let field_info = field.get_field_info();
                         fmt_err!(
                             InvalidLayout,
                             "no column matches parquet field [name={}, id={:?}]",
                             field_info.name,
-                            field_info.id
+                            col_id
                         )
                     })
             })
@@ -10139,12 +10162,22 @@ mod tests {
         let meta_len = i32::from_le_bytes(bytes[len - 8..len - 4].try_into()?) as usize;
         let mut thrift =
             read_metadata_with_size(&mut Cursor::new(&bytes), len as u64)?.into_thrift();
-        let byte_field = thrift
+        let byte_idx = thrift
             .schema
-            .iter_mut()
-            .find(|element| element.name == "b")
+            .iter()
+            .skip(1)
+            .position(|element| element.name == "b")
             .expect("BYTE column");
-        byte_field.field_id = None;
+        thrift.schema[byte_idx + 1].field_id = None;
+        if let Some(kvs) = thrift.key_value_metadata.as_mut() {
+            if let Some(kv) = kvs.iter_mut().find(|kv| kv.key == QDB_META_KEY) {
+                if let Some(val) = kv.value.as_ref() {
+                    let mut qdb_meta = QdbMeta::deserialize(val)?;
+                    qdb_meta.schema[byte_idx].id = None;
+                    kv.value = Some(qdb_meta.serialize()?);
+                }
+            }
+        }
         let mut stripped = bytes[..len - 8 - meta_len].to_vec();
         parquet2::write::end_file(&mut stripped, &thrift)?;
         let src = NamedTempFile::new()?;
@@ -10638,28 +10671,30 @@ mod tests {
         use crate::parquet::qdb_metadata::{QdbMeta, QdbMetaCol};
         use std::collections::HashMap;
 
-        let meta_col = |tag: ColumnTypeTag, column_top: usize, ascii: Option<bool>| QdbMetaCol {
+        let meta_col = |id: Option<i32>, tag: ColumnTypeTag, column_top: usize, ascii: Option<bool>| QdbMetaCol {
             column_type: tag.into_type(),
             column_top,
             format: None,
             ascii,
-            id: None,
+            id,
         };
         let mut qdb_meta = QdbMeta::new(5);
         qdb_meta.unused_bytes = 1_234;
         qdb_meta
             .schema
-            .push(meta_col(ColumnTypeTag::Timestamp, 0, None));
+            .push(meta_col(Some(0), ColumnTypeTag::Timestamp, 0, None));
         qdb_meta
             .schema
-            .push(meta_col(ColumnTypeTag::Varchar, 2, Some(true)));
+            .push(meta_col(Some(3), ColumnTypeTag::Varchar, 2, Some(true)));
         qdb_meta
             .schema
-            .push(meta_col(ColumnTypeTag::Varchar, 0, Some(false)));
+            .push(meta_col(Some(5), ColumnTypeTag::Varchar, 0, Some(false)));
         qdb_meta
             .schema
-            .push(meta_col(ColumnTypeTag::Varchar, 4, None));
-        qdb_meta.schema.push(meta_col(ColumnTypeTag::Int, 6, None));
+            .push(meta_col(Some(7), ColumnTypeTag::Varchar, 4, None));
+        qdb_meta
+            .schema
+            .push(meta_col(Some(9), ColumnTypeTag::Int, 6, None));
         let (src, src_len) =
             write_qdb_meta_source(qdb_meta_source_schema()?, Some(qdb_meta.serialize()?))?;
 
@@ -10717,10 +10752,10 @@ mod tests {
         no_id_meta.unused_bytes = 77;
         no_id_meta
             .schema
-            .push(meta_col(ColumnTypeTag::Timestamp, 0, None));
+            .push(meta_col(None, ColumnTypeTag::Timestamp, 0, None));
         no_id_meta
             .schema
-            .push(meta_col(ColumnTypeTag::Varchar, 3, Some(true)));
+            .push(meta_col(None, ColumnTypeTag::Varchar, 3, Some(true)));
         let (src, src_len) = write_qdb_meta_source(no_id_schema, Some(no_id_meta.serialize()?))?;
         for (out, expected_unused_bytes) in [(None, 77u64), (Some(&rewrite_out), 0)] {
             let updater = open_topped_updater(&alloc, &src, src_len, out)?;
