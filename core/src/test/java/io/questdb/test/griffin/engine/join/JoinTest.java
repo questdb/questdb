@@ -16254,7 +16254,8 @@ public class JoinTest extends AbstractCairoTest {
     public void testLoneEmittedKeyOnPinnedRightJoinKeepsOrder() throws Exception {
         // The ON clause of FULL JOIN t4 reads t5, written after it, so the query fails. With t5 before t4, WHERE t2.k >
         // 0 AND t0.k > 0 drops the rows that the joins NULL-extend on either side: the RIGHT JOIN t2 runs as an INNER
-        // join, and FULL JOIN t4 as a LEFT JOIN.
+        // join, whose ON clause t2.x > t1.x then drops the rows that FULL JOIN t1 NULL-extends on either side, so it
+        // runs as an INNER join too, and FULL JOIN t4 as a LEFT JOIN, all as in the INNER and LEFT JOIN spelling.
         assertMemoryLeak(() -> {
             for (int i = 0; i <= 5; i++) {
                 execute("CREATE TABLE t" + i + " (k INT, x INT)");
@@ -16274,46 +16275,9 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlan("""
-                            SelectedRecord
-                                Nested Loop Left Join
-                                  filter: t5.x<t4.x
-                                    Hash Join Light
-                                      condition: t5.k=t3.k
-                                        Hash Join Light
-                                          condition: t3.k=t2.k
-                                            Filter filter: t1.x<t2.x
-                                                Hash Join Light
-                                                  condition: t2.k=t0.k
-                                                    Hash Left Outer Join Light
-                                                      condition: t1.k=t0.k
-                                                        Async JIT Filter workers: 1
-                                                          filter: 0<k
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: t0
-                                                        Hash
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: t1
-                                                    Hash
-                                                        Async JIT Filter workers: 1
-                                                          filter: 0<k
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: t2
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t3
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t5
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: t4
-                            """)
+                    .withPlanOf("SELECT t0.k k0, t1.k k1, t2.k k2, t3.k k3, t4.k k4, t5.k k5 FROM t0 JOIN t1 ON t1.k = t0.k"
+                            + " JOIN t2 ON t2.x > t1.x JOIN t3 ON t3.k = t2.k AND t3.k = t0.k JOIN t5 ON t5.k = t3.k"
+                            + " LEFT JOIN t4 ON t4.x > t5.x" + where)
                     // t2 1 and 2 match the t0 and t3 rows of their key, t5 of that key matches t4 (1, 9), and
                     // the unmatched t4 row (2, 1) fails t0.k > 0
                     .returns("""
@@ -18052,12 +18016,12 @@ public class JoinTest extends AbstractCairoTest {
 
     @Test
     public void testOuterJoinInnerDerivedKeyMergeKeysEarlierOuterJoinOnlyIfNullRejected() throws Exception {
-        // WHERE b.u > 2 drops the rows that LEFT JOIN b NULL-extends, so b keys on c's implied key
-        // a.w = b.k. Merged with b's own key b.k = d.y, it implies a.w = d.y. As a regular key of
-        // LEFT JOIN d, that equality would NULL-extend the a row (5, 2) that fails only a.w = d.y,
-        // which b's row (2, 2, 3) then matches and returns an extra row. SqlOptimiser promotes d.y = a.w
-        // only as an implied key of d (impliedKey: true), so d still decides NULL extension from a.x > d.v.
-        // With d.v > 0, WHERE drops d's NULL-extended rows, so d takes d.y = a.w as a regular key.
+        // WHERE b.u > 2 drops the rows that LEFT JOIN b NULL-extends, so it runs as the INNER join of its INNER JOIN
+        // spelling, whose key b.k = d.y and c's keys imply a.w = d.y. As a regular key of LEFT JOIN d, that equality
+        // would NULL-extend the a row (5, 2) that fails only a.w = d.y, which b's row (2, 2, 3) then matches and
+        // returns an extra row. The optimiser takes d.y = a.w only as an implied key of d (impliedKey: true), so d
+        // still decides NULL extension from a.x > d.v. With d.v > 0, WHERE drops d's NULL-extended rows too, and both
+        // joins run as INNER joins.
         assertMemoryLeak(() -> {
             createTablesForOuterJoinInnerDerivedKeyNullRejection();
             final String expected = """
@@ -18065,31 +18029,25 @@ public class JoinTest extends AbstractCairoTest {
                     4\t1\t1\t2\t0\t1\t3\t1
                     4\t1\t1\t2\t1\t1\t3\t1
                     """;
-            assertQuery("""
+            final String query = """
                     SELECT a.x ax, a.w aw, d.y dy, d.v dv, b.x bx, b.k bk, b.u bu, c.k ck
                     FROM a
                     LEFT JOIN d ON a.x > d.v
                     LEFT JOIN b ON b.k = d.y AND a.x > b.u
                     JOIN c ON a.w = c.k AND b.k = c.k
-                    WHERE b.u > 2
+                    WHERE %s
                     ORDER BY ax, aw, dy, dv, bx, bk, bu, ck
-                    """)
+                    """;
+            assertQuery(query.formatted("b.u > 2"))
                     .noLeakCheck()
-                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "condition: d.y=a.w", "impliedKey: true")
+                    .withPlanOf(query.formatted("b.u > 2").replace("LEFT JOIN b", "JOIN b"))
+                    .withPlanContaining("condition: d.y=a.w", "impliedKey: true")
                     .withPlanNotContaining("Nested Loop")
                     .returns(expected);
-            assertQuery("""
-                    SELECT a.x ax, a.w aw, d.y dy, d.v dv, b.x bx, b.k bk, b.u bu, c.k ck
-                    FROM a
-                    LEFT JOIN d ON a.x > d.v
-                    LEFT JOIN b ON b.k = d.y AND a.x > b.u
-                    JOIN c ON a.w = c.k AND b.k = c.k
-                    WHERE b.u > 2 AND d.v > 0
-                    ORDER BY ax, aw, dy, dv, bx, bk, bu, ck
-                    """)
+            assertQuery(query.formatted("b.u > 2 AND d.v > 0"))
                     .noLeakCheck()
-                    .withPlanContaining("condition: b.k=a.w", "condition: d.y=a.w")
-                    .withPlanNotContaining("Nested Loop", "impliedKey")
+                    .withPlanOf(query.formatted("b.u > 2 AND d.v > 0").replace("LEFT JOIN", "JOIN"))
+                    .withPlanNotContaining("Nested Loop", "impliedKey", "Outer Join")
                     .returns(expected);
         });
     }
@@ -18728,7 +18686,9 @@ public class JoinTest extends AbstractCairoTest {
         // the column-to-constant comparison a0.x >= 1 does: an IN list, BETWEEN, also with a column of a1 as a
         // bound, a comparison with another column of a2 or of a0, or with an expression of a1, and a function,
         // a cast or arithmetic of the column. DuckDB returns the expected rows, and so does the merge base,
-        // which keyed the RIGHT JOIN on a1.k = a0.k.
+        // which keyed the RIGHT JOIN on a1.k = a0.k. As every conjunct drops the rows that the RIGHT JOIN
+        // NULL-extends, a0.x > a2.x too, since NULL > x is false, the RIGHT JOIN runs as the INNER join of its
+        // INNER JOIN spelling.
         assertMemoryLeak(() -> {
             createTablesForOuterJoinMixedTypeKey();
             final String[][] cases = {
@@ -18808,14 +18768,10 @@ public class JoinTest extends AbstractCairoTest {
                     + " JOIN s2 a2 ON a2.k = a1.k AND a2.k = a0.k WHERE %s ORDER BY i0, i1, i2";
             for (String[] testCase : cases) {
                 try {
-                    final boolean isMultiTablePredicate = testCase[0].contains("a2.")
-                            || (testCase[0].contains("a1.") && !testCase[0].contains(" AND "));
                     assertQuery(query.formatted(testCase[0]))
                             .noLeakCheck()
-                            .withPlanContaining(
-                                    isMultiTablePredicate ? "Hash Right Outer Join Light" : "Hash Join Light",
-                                    "condition: a1.k=a0.k"
-                            )
+                            .withPlanOf(query.formatted(testCase[0]).replace("RIGHT JOIN", "JOIN"))
+                            .withPlanContaining("condition: a1.k=a0.k")
                             .returns("i0\ti1\ti2\n" + testCase[1]);
                 } catch (Throwable e) {
                     throw new AssertionError("WHERE " + testCase[0], e);
