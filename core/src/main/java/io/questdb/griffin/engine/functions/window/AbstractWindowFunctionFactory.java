@@ -195,6 +195,14 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         }
     }
 
+    // Guards ROWS frame ring buffers against overflowed widths (e.g. Long.MIN_VALUE cast to
+    // int 0, tracked as questdb#7522) that previously divided by zero on the first modulo.
+    static void checkRowsBufferSize(int bufferSize) {
+        if (bufferSize <= 0) {
+            throw new ArithmeticException("/ by zero");
+        }
+    }
+
     static void expandRingBuffer(MemoryARW memory, RingBufferDesc desc, int recordSize) {
         desc.capacity <<= 1;
         long oldAddress = memory.getPageAddress(0) + desc.startOffset;
@@ -230,6 +238,28 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         }
 
         desc.startOffset = newAddress - memory.getPageAddress(0);
+    }
+
+    static long nextRingIndex(long idx, long capacity) {
+        final long next = idx + 1;
+        return next == capacity ? 0 : next;
+    }
+
+    static int nextRingIndex(int idx, int capacity) {
+        final int next = idx + 1;
+        return next == capacity ? 0 : next;
+    }
+
+    static long prevRingIndex(long idx, long capacity) {
+        return idx == 0 ? capacity - 1 : idx - 1;
+    }
+
+    static long wrapRingIndex(long idx, long capacity) {
+        return idx >= capacity ? idx - capacity : idx;
+    }
+
+    static int wrapRingIndex(int idx, int capacity) {
+        return idx >= capacity ? idx - capacity : idx;
     }
 
     protected boolean supportNullsDesc() {

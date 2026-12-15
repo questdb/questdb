@@ -312,7 +312,7 @@ public class LeadDecimalFunctionFactory extends AbstractWindowFunctionFactory {
             boolean respectNulls = !ignoreNulls || !scratch.isNull();
             if (respectNulls) {
                 memory.putDecimal128(startOffset + firstIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
-                firstIdx++;
+                firstIdx = nextRingIndex(firstIdx, offset);
                 count++;
             }
             long addr = spi.getAddress(recordOffset, columnIndex);
@@ -320,7 +320,7 @@ public class LeadDecimalFunctionFactory extends AbstractWindowFunctionFactory {
             Unsafe.putLong(addr + Long.BYTES, leadValue.getLow());
 
             mapValue.putLong(0, startOffset);
-            mapValue.putLong(1, firstIdx % offset);
+            mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
 
@@ -614,7 +614,7 @@ public class LeadDecimalFunctionFactory extends AbstractWindowFunctionFactory {
             boolean respectNulls = !ignoreNulls || !scratch.isNull();
             if (respectNulls) {
                 memory.putDecimal256(startOffset + firstIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
-                firstIdx++;
+                firstIdx = nextRingIndex(firstIdx, offset);
                 count++;
             }
             long addr = spi.getAddress(recordOffset, columnIndex);
@@ -624,7 +624,7 @@ public class LeadDecimalFunctionFactory extends AbstractWindowFunctionFactory {
             Unsafe.putLong(addr + 3 * Long.BYTES, leadValue.getLl());
 
             mapValue.putLong(0, startOffset);
-            mapValue.putLong(1, firstIdx % offset);
+            mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
 

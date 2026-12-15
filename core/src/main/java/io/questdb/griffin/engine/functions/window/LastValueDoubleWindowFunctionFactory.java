@@ -734,21 +734,20 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
                     // remove element greater than maxDiff
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 // add new element
                 if (Numbers.isFinite(d)) {
@@ -760,19 +759,21 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                         firstIdx = memoryDesc.firstIdx;
                     }
                     // add element to buffer
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putDouble(slotOffset + Long.BYTES, d);
                     size++;
                 }
 
                 // only need to keep one element that greater than minDiff
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
                         size--;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -863,6 +864,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
+            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -893,12 +895,14 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                 if (Numbers.isFinite(d) && frameIncludesCurrentValue) {
                     this.lastValue = d;
                 } else if (frameLoBounded) {
-                    double last = memory.getDouble(startOffset + (loIdx + frameSize - 1) % bufferSize * Double.BYTES);
+                    long idx = wrapRingIndex(loIdx + frameSize - 1, bufferSize);
+                    double last = memory.getDouble(startOffset + idx * Double.BYTES);
                     if (Numbers.isFinite(last)) {
                         this.lastValue = last;
                     } else if (!Numbers.isFinite(this.lastValue)) {
                         for (int i = frameSize - 2; 0 <= i; i--) {
-                            double v = memory.getDouble(startOffset + (loIdx + i) % bufferSize * Double.BYTES);
+                            idx = prevRingIndex(idx, bufferSize);
+                            double v = memory.getDouble(startOffset + idx * Double.BYTES);
                             if (Numbers.isFinite(v)) {
                                 this.lastValue = v;
                                 break;
@@ -906,7 +910,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                         }
                     } // else keep lastValue
                 } else {
-                    double last = memory.getDouble(startOffset + loIdx % bufferSize * Double.BYTES);
+                    double last = memory.getDouble(startOffset + loIdx * Double.BYTES);
                     if (Numbers.isFinite(last)) {
                         this.lastValue = last;
                     } else {
@@ -917,11 +921,11 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
             double nextLastValue = this.lastValue;
             // set lastValue as invalid
-            if (frameLoBounded && memory.getDouble(startOffset + loIdx % bufferSize * Double.BYTES) == this.lastValue) {
+            if (frameLoBounded && memory.getDouble(startOffset + loIdx * Double.BYTES) == this.lastValue) {
                 nextLastValue = Double.NaN;
             }
             value.putDouble(0, nextLastValue);
-            value.putLong(1, (loIdx + 1) % bufferSize);
+            value.putLong(1, nextRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);//not necessary because it doesn't change
             memory.putDouble(startOffset + loIdx * Double.BYTES, d);
         }
@@ -1106,22 +1110,21 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            long newFirstIdx = firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             if (frameLoBounded) {
                 // remove element greater than maxDiff
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
             double d = arg.getDouble(record);
             // add new element
             if (Numbers.isFinite(d)) {
@@ -1145,19 +1148,21 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                 }
 
                 // add element to buffer
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDouble(slotOffset + Long.BYTES, d);
                 size++;
             }
 
             // only need to keep one element that greater than minDiff
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
                     size--;
+                    idx = nextRingIndex(idx, capacity);
                 } else {
                     break;
                 }
@@ -1219,17 +1224,20 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
+            checkRowsBufferSize(bufferSize);
             double d = arg.getDouble(record);
             this.lastValue = this.cacheValue;
             if (Numbers.isFinite(d) && frameIncludesCurrentValue) {
                 this.lastValue = d;
             } else if (frameLoBounded) {
-                double last = buffer.getDouble((long) (loIdx + frameSize - 1) % bufferSize * Double.BYTES);
+                long idx = wrapRingIndex((long) loIdx + frameSize - 1, bufferSize);
+                double last = buffer.getDouble(idx * Double.BYTES);
                 if (Numbers.isFinite(last)) {
                     this.lastValue = last;
                 } else if (!Numbers.isFinite(this.lastValue)) {
                     for (int i = frameSize - 2; 0 <= i; i--) {
-                        double v = buffer.getDouble((long) (loIdx + i) % bufferSize * Double.BYTES);
+                        idx = prevRingIndex(idx, bufferSize);
+                        double v = buffer.getDouble(idx * Double.BYTES);
                         if (Numbers.isFinite(v)) {
                             this.lastValue = v;
                             break;
@@ -1237,7 +1245,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } // else keep lastValue
             } else {
-                double last = buffer.getDouble((long) loIdx % bufferSize * Double.BYTES);
+                double last = buffer.getDouble((long) loIdx * Double.BYTES);
                 if (Numbers.isFinite(last)) {
                     this.lastValue = last;
                 } else {
@@ -1247,11 +1255,11 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
             this.cacheValue = this.lastValue;
             // set lastValue as invalid
-            if (frameLoBounded && buffer.getDouble((long) loIdx % bufferSize * Double.BYTES) == this.lastValue) {
+            if (frameLoBounded && buffer.getDouble((long) loIdx * Double.BYTES) == this.lastValue) {
                 this.cacheValue = Double.NaN;
             }
             buffer.putDouble((long) loIdx * Double.BYTES, d);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = nextRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -1898,30 +1906,30 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
                     // remove element greater than maxDiff
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 // only need to keep one element that greater than minDiff
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
                         size--;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -1947,8 +1955,9 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                     firstIdx = memoryDesc.firstIdx;
                 }
                 // add element to buffer
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDouble(slotOffset + Long.BYTES, d);
                 size++;
             }
 
@@ -2264,6 +2273,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
+            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - (0-based) index of oldest value
             // 1 - native array start offset (relative to memory address)
@@ -2290,9 +2300,9 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                 startOffset = value.getLong(1);
             }
 
-            lastValue = memory.getDouble(startOffset + loIdx % bufferSize * Double.BYTES);
-            value.putLong(0, (loIdx + 1) % bufferSize);
-            memory.putDouble(startOffset + loIdx % bufferSize * Double.BYTES, d);
+            lastValue = memory.getDouble(startOffset + loIdx * Double.BYTES);
+            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            memory.putDouble(startOffset + loIdx * Double.BYTES, d);
         }
 
         @Override
@@ -2506,30 +2516,30 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             double d = arg.getDouble(record);
-            long newFirstIdx = firstIdx;
             // remove element greater than maxDiff
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             // only need to keep one element that greater than minDiff
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
                     size--;
+                    idx = nextRingIndex(idx, capacity);
                 } else {
                     break;
                 }
@@ -2567,8 +2577,9 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
             }
 
             // add element to buffer
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putDouble(slotOffset + Long.BYTES, d);
             size++;
         }
 
@@ -2669,9 +2680,10 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
+            checkRowsBufferSize(bufferSize);
             lastValue = buffer.getDouble((long) loIdx * Double.BYTES);
             buffer.putDouble((long) loIdx * Double.BYTES, arg.getDouble(record));
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = nextRingIndex(loIdx, bufferSize);
         }
 
         @Override

@@ -811,8 +811,6 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                 size = mapValue.getLong(2);
                 capacity = mapValue.getLong(3);
                 firstIdx = mapValue.getLong(4);
-                long newFirstIdx = firstIdx;
-
                 if (frameLoBounded) {
                     dequeStartOffset = mapValue.getLong(5);
                     dequeCapacity = mapValue.getLong(6);
@@ -820,27 +818,30 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                     dequeEndIndex = mapValue.getLong(8);
 
                     // find new bottom border of range frame and remove unneeded elements
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             // if rangeHi < 0, some elements from the window can be not in the frame
                             if (frameSize > 0) {
                                 if (dequeStartIndex != dequeEndIndex &&
-                                        dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE) ==
+                                        dequeMemory.getLong(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE) ==
                                                 memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES)) {
-                                    dequeStartIndex++;
+                                    if (++dequeStartIndex == dequeCapacity) {
+                                        dequeStartIndex = 0;
+                                        dequeEndIndex -= dequeCapacity;
+                                    }
                                 }
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 // add new element if not null
                 if (l != Numbers.LONG_NULL) {
@@ -853,21 +854,22 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                     }
 
                     // add element to buffer
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, l);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putLong(slotOffset + Long.BYTES, l);
                     size++;
                 }
 
                 // find new top border of range frame and add new elements
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             long value = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             while (dequeStartIndex != dequeEndIndex &&
-                                    comparator.compare(value, dequeMemory.getLong(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * DEQUE_RECORD_SIZE))) {
+                                    comparator.compare(value, dequeMemory.getLong(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * DEQUE_RECORD_SIZE))) {
                                 dequeEndIndex--;
                             }
 
@@ -880,9 +882,10 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                                 dequeEndIndex = dequeStartIndex + memoryDesc.size;
                             }
 
-                            dequeMemory.putLong(dequeStartOffset + (dequeEndIndex % dequeCapacity) * DEQUE_RECORD_SIZE, value);
+                            dequeMemory.putLong(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * DEQUE_RECORD_SIZE, value);
                             dequeEndIndex++;
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -890,13 +893,12 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                     if (dequeStartIndex == dequeEndIndex) {
                         this.maxMin = Numbers.LONG_NULL;
                     } else {
-                        this.maxMin = dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE);
+                        this.maxMin = dequeMemory.getLong(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE);
                     }
                 } else {
                     long oldMax = mapValue.getLong(5);
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             long val = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -905,14 +907,14 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                             }
 
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
 
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                     this.maxMin = oldMax;
                 }
             }
@@ -1412,6 +1414,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
          */
         @Override
         public void computeNext(Record record) {
+            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - (0-based) index of oldest value {0, bufferSize}
             // 1 - native array start offset (relative to memory address)
@@ -1462,7 +1465,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                 loIdx = value.getLong(0);
                 startOffset = value.getLong(1);
                 //compute value using top frame element (that could be current or previous row)
-                long hiValue = frameIncludesCurrentValue ? l : memory.getLong(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Long.BYTES);
+                long hiValue = frameIncludesCurrentValue ? l : memory.getLong(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Long.BYTES);
                 if (frameLoBounded) {
                     dequeStartOffset = value.getLong(2);
                     dequeStartIndex = value.getLong(3);
@@ -1470,15 +1473,15 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
 
                     if (hiValue != Numbers.LONG_NULL) {
                         while (dequeStartIndex != dequeEndIndex &&
-                                comparator.compare(hiValue, dequeMemory.getLong(dequeStartOffset + ((dequeEndIndex - 1) % dequeBufferSize) * Long.BYTES))) {
+                                comparator.compare(hiValue, dequeMemory.getLong(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Long.BYTES))) {
                             dequeEndIndex--;
                         }
-                        dequeMemory.putLong(dequeStartOffset + (dequeEndIndex % dequeBufferSize) * Long.BYTES, hiValue);
+                        dequeMemory.putLong(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeBufferSize) * Long.BYTES, hiValue);
                         dequeEndIndex++;
-                        this.maxMin = dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Long.BYTES);
+                        this.maxMin = dequeMemory.getLong(dequeStartOffset + dequeStartIndex * Long.BYTES);
                     } else {
                         if (dequeStartIndex != dequeEndIndex) {
-                            this.maxMin = dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Long.BYTES);
+                            this.maxMin = dequeMemory.getLong(dequeStartOffset + dequeStartIndex * Long.BYTES);
                         } else {
                             this.maxMin = Numbers.LONG_NULL;
                         }
@@ -1497,13 +1500,16 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                 if (frameLoBounded) {
                     //remove the oldest element
                     long loValue = memory.getLong(startOffset + loIdx * Long.BYTES);
-                    if (loValue != Numbers.LONG_NULL && dequeStartIndex != dequeEndIndex && loValue == dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Long.BYTES)) {
-                        dequeStartIndex++;
+                    if (loValue != Numbers.LONG_NULL && dequeStartIndex != dequeEndIndex && loValue == dequeMemory.getLong(dequeStartOffset + dequeStartIndex * Long.BYTES)) {
+                        if (++dequeStartIndex == dequeBufferSize) {
+                            dequeStartIndex = 0;
+                            dequeEndIndex -= dequeBufferSize;
+                        }
                     }
                 }
             }
 
-            value.putLong(0, (loIdx + 1) % bufferSize);
+            value.putLong(0, nextRingIndex(loIdx, bufferSize));
             value.putLong(1, startOffset);
             if (frameLoBounded) {
                 value.putLong(2, dequeStartOffset);
@@ -1620,10 +1626,15 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
             final long loIdx = source.getLong(offset);
             offset += Long.BYTES;
             final long newStartOffset = memory.appendAddressFor(ringBytes) - memory.getPageAddress(0);
-            final long dequeStartIndex = source.getLong(offset);
+            long dequeStartIndex = source.getLong(offset);
             offset += Long.BYTES;
-            final long dequeEndIndex = source.getLong(offset);
+            long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
+                final long dequeSize = dequeEndIndex - dequeStartIndex;
+                dequeStartIndex %= dequeBufferSize;
+                dequeEndIndex = dequeStartIndex + dequeSize;
+            }
             for (int i = 0; i < bufferSize; i++) {
                 memory.putLong(newStartOffset + (long) i * Long.BYTES, source.getLong(offset));
                 offset += Long.BYTES;
@@ -1861,30 +1872,32 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
             long timestamp = record.getTimestamp(timestampIndex);
             long l = arg.getLong(record);
 
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
                 // find new bottom border of range frame and remove unneeded elements
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         // if rangeHi < 0, some elements from the window can be not in the frame
                         if (frameSize > 0) {
                             long val = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             if (val != Numbers.LONG_NULL && dequeStartIndex != dequeEndIndex && val ==
-                                    dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Long.BYTES)) {
-                                dequeStartIndex++;
+                                    dequeMemory.getLong(dequeStartOffset + dequeStartIndex * Long.BYTES)) {
+                                if (++dequeStartIndex == dequeCapacity) {
+                                    dequeStartIndex = 0;
+                                    dequeEndIndex -= dequeCapacity;
+                                }
                             }
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             // add new element if not null
             if (l != Numbers.LONG_NULL) {
@@ -1909,15 +1922,16 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                 }
 
                 // add element to buffer
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, l);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putLong(slotOffset + Long.BYTES, l);
                 size++;
             }
 
             // find new top border of range frame and add new elements
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
@@ -1925,7 +1939,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                         long value = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
 
                         while (dequeStartIndex != dequeEndIndex &&
-                                comparator.compare(value, dequeMemory.getLong(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * Long.BYTES))) {
+                                comparator.compare(value, dequeMemory.getLong(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * Long.BYTES))) {
                             dequeEndIndex--;
                         }
 
@@ -1950,9 +1964,10 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                             dequeCapacity <<= 1;
                         }
 
-                        dequeMemory.putLong(dequeStartOffset + (dequeEndIndex % dequeCapacity) * Long.BYTES, value);
+                        dequeMemory.putLong(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * Long.BYTES, value);
                         dequeEndIndex++;
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -1960,12 +1975,11 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                 if (dequeStartIndex == dequeEndIndex) {
                     this.maxMin = Numbers.LONG_NULL;
                 } else {
-                    this.maxMin = dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Long.BYTES);
+                    this.maxMin = dequeMemory.getLong(dequeStartOffset + dequeStartIndex * Long.BYTES);
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         long val = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -1973,13 +1987,13 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                             this.maxMin = val;
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
         }
 
@@ -2224,22 +2238,23 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
          */
         @Override
         public void computeNext(Record record) {
+            checkRowsBufferSize(bufferSize);
             long l = arg.getLong(record);
 
             //compute value using top frame element (that could be current or previous row)
             long hiValue = l;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getLong((long) ((loIdx + frameSize - 1) % bufferSize) * Long.BYTES);
+                hiValue = buffer.getLong((long) wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Long.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getLong((long) (loIdx % bufferSize) * Long.BYTES);
+                hiValue = buffer.getLong((long) loIdx * Long.BYTES);
             }
             if (hiValue != Numbers.LONG_NULL) {
                 if (frameLoBounded) {
                     while (dequeStartIndex != dequeEndIndex &&
-                            comparator.compare(hiValue, dequeMemory.getLong(((dequeEndIndex - 1) % dequeBufferSize) * Long.BYTES))) {
+                            comparator.compare(hiValue, dequeMemory.getLong(wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Long.BYTES))) {
                         dequeEndIndex--;
                     }
-                    dequeMemory.putLong(dequeEndIndex % dequeBufferSize * Long.BYTES, hiValue);
+                    dequeMemory.putLong(wrapRingIndex(dequeEndIndex, dequeBufferSize) * Long.BYTES, hiValue);
                     dequeEndIndex++;
                 } else {
                     if (maxMin == Numbers.LONG_NULL || comparator.compare(hiValue, maxMin)) {
@@ -2249,18 +2264,21 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
             }
 
             if (frameLoBounded) {
-                this.maxMin = dequeEndIndex == dequeStartIndex ? Numbers.LONG_NULL : dequeMemory.getLong(dequeStartIndex % dequeBufferSize * Long.BYTES);
+                this.maxMin = dequeEndIndex == dequeStartIndex ? Numbers.LONG_NULL : dequeMemory.getLong(dequeStartIndex * Long.BYTES);
                 //remove the oldest element with newest
                 long loValue = buffer.getLong((long) loIdx * Long.BYTES);
                 if (loValue != Numbers.LONG_NULL && dequeStartIndex != dequeEndIndex && loValue ==
-                        dequeMemory.getLong(dequeStartIndex % dequeBufferSize * Long.BYTES)) {
-                    dequeStartIndex++;
+                        dequeMemory.getLong(dequeStartIndex * Long.BYTES)) {
+                    if (++dequeStartIndex == dequeBufferSize) {
+                        dequeStartIndex = 0;
+                        dequeEndIndex -= dequeBufferSize;
+                    }
                 }
             }
 
             //overwrite oldest element
             buffer.putLong((long) loIdx * Long.BYTES, l);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = nextRingIndex(loIdx, bufferSize);
         }
 
         /**
