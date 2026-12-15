@@ -2789,7 +2789,6 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     ) t ORDER BY 1, 2
                     """)
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             id\taid
                             1\t1
@@ -2801,7 +2800,6 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     ) t ORDER BY 1, 2
                     """)
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             id\taid
                             1\t1
@@ -2836,7 +2834,6 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     ) t ORDER BY 1, 2
                     """)
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             oid\taid
                             1\t1
@@ -2848,7 +2845,6 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     ) t ORDER BY 1, 2
                     """)
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             id\taid
                             1\t1

@@ -504,16 +504,14 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                                                                         Row forward scan
                                                                                         Frame forward scan on: a
                                                                                     Hash
-                                                                                        %1$s
-                                                                                          keys: [k]%2$s
-                                                                                            PageFrame
-                                                                                                Row forward scan
-                                                                                                Frame forward scan on: t64
+                                                                                        SelectedRecord
+                                                                                            (Shared)
+                                                                                              source: o
                                                                             Hash
                                                                                 PageFrame
                                                                                     Row forward scan
                                                                                     Frame forward scan on: d
-                                    """.formatted(groupBy, enableParallelGroupBy ? "\n                                                      values: [count(*)]" : ""));
+                                    """.formatted(groupBy));
                 }
                 try (RecordCursorFactory factory = select(query)) {
                     for (boolean flag : new boolean[]{false, true, false, true}) {

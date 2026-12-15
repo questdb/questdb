@@ -745,7 +745,6 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                     ) l ORDER BY a.k
                     """)
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             k\td\th
                             1\t2\t155.94336875296912

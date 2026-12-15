@@ -36,6 +36,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
@@ -111,6 +112,11 @@ final class DecorrelationDomains implements Mutable {
         return false;
     }
 
+    private static boolean isSharedCursorSource(LogicalPlan plan) {
+        final AggregatePlan aggregate = LogicalPlans.sharedReadTarget(plan);
+        return aggregate != null && PlanToFactoryRules.mayServeSharedCursors(aggregate);
+    }
+
     /**
      * The first domain the step built and did not retire that reads the master input or prefix {@code source}, see
      * {@link #sourceKey}, and covers the outer columns {@link #domainOuterIds} holds, in any order; null when none does.
@@ -139,10 +145,11 @@ final class DecorrelationDomains implements Mutable {
      * decorrelated step or holds one, as an input with a nested LATERAL join does: a copy of such an input would copy
      * the domains and copies in it, which doubles the plan at each nesting level. An input whose evaluations may yield
      * other rows, see {@link LogicalPlans#isResultStable}, such as one that aggregates a random value, reads too: a
-     * copy would evaluate it again, and the domain would hold values the master's rows do not. A source read needs its
-     * source ordered before the step that holds the read; an input that is not copies. A source read keeps no timestamp
-     * order, so when a step of the prefix matches rows by designated timestamp, the first input and the input of each
-     * such step copy, see {@link #hasTemporalStep}; the other inputs, decorrelated steps among them, still read.
+     * copy would evaluate it again, and the domain would hold values the master's rows do not. So does a GROUP BY that
+     * serves the read a shared cursor: a copy would group the rows twice. A source read needs its source ordered before
+     * the step that holds the read; an input that is not copies. A source read keeps no timestamp order, so when a step
+     * of the prefix matches rows by designated timestamp, the first input and the input of each such step copy, see
+     * {@link #hasTemporalStep}; the other inputs, decorrelated steps among them, still read.
      */
     private LogicalPlan copyPrefix(JoinPlan prefix) throws SqlException {
         readInputs.clear();
@@ -155,6 +162,7 @@ final class DecorrelationDomains implements Mutable {
             if (input.getInput() != null && ordered.indexOf(input) < stepOrder
                     && input != first && !input.getJoinType().isTemporal()
                     && (isDecorrelated(input) || !input.getInput().walkTopDown(nestedLaterals)
+                    || isSharedCursorSource(input.getInput())
                     || !LogicalPlans.isResultStable(input.getInput(), context.isParallelGroupByEnabled(), null))) {
                 readInputs.add(input);
             }
