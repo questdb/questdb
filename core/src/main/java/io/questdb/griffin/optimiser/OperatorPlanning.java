@@ -1579,10 +1579,6 @@ final class OperatorPlanning implements Mutable {
                 || isTimestampRequired && PhysicalProperties.timestampSource(plan) == inputIndex;
     }
 
-    void setFullFatJoins(boolean isFullFatJoins) {
-        joinPlanning.setFullFatJoins(isFullFatJoins);
-    }
-
     /**
      * Lets the smaller input drive every light INNER hash join that no decision pinned since {@link #planOperators}
      * planned it, see {@link JoinOperatorPlanning#settleMasterSides()}.

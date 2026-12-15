@@ -40,6 +40,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
+import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
@@ -50,11 +51,13 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.RequirementFact;
+import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
+import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
@@ -72,7 +75,14 @@ final class TemporalJoinBinder implements Mutable {
     private final AggregateBinder aggregateBinder;
     private final SqlBinder binder;
     private final BindContext ctx;
+    /**
+     * The column that stands for each column of the HORIZON JOIN slave being bound in its keys where that is another
+     * one: the first column the slave's projections pass the same column on as, see {@link #mapRepeatedSlaveColumns},
+     * or the column of an earlier key the slave filters on the equality with, see {@link #bindHorizonKeys}.
+     */
+    private final IntIntHashMap horizonKeyColumns = new IntIntHashMap();
     private final ObjList<ExpressionNode> horizonSlavePredicates = new ObjList<>();
+    private final IntIntHashMap horizonSourceColumns = new IntIntHashMap();
     private final JoinBinder joinBinder;
     private final OrderBinder orderBinder;
     private final WindowBinder windowBinder;
@@ -104,7 +114,9 @@ final class TemporalJoinBinder implements Mutable {
      * Clears the binder for another binding of the statement, without ending the statement's use of its pool.
      */
     public void reset() {
+        horizonKeyColumns.clear();
         horizonSlavePredicates.clear();
+        horizonSourceColumns.clear();
         windowJoinConjuncts.rewind(0);
     }
 
@@ -236,6 +248,28 @@ final class TemporalJoinBinder implements Mutable {
         return position == -2 || child == -2 ? -2 : position == -1 ? child : position;
     }
 
+    /**
+     * The id of the column that the projections and filters of {@code plan} pass on as the column {@code columnId}.
+     */
+    private static int passedSourceColumnId(LogicalPlan plan, int columnId) {
+        while (true) {
+            switch (plan) {
+                case FilterPlan filter -> plan = filter.getChild();
+                case ProjectPlan project -> {
+                    final ColumnExpression column = LogicalPlans.passedColumn(project, columnId);
+                    if (column == null || !column.isDirectReference()) {
+                        return columnId;
+                    }
+                    columnId = column.getColumnId();
+                    plan = project.getChild();
+                }
+                default -> {
+                    return columnId;
+                }
+            }
+        }
+    }
+
     private static void rejectUnknownHorizonColumn(ExpressionNode node, OutputSchema output, CharSequence horizonAlias) throws SqlException {
         if (node == null) {
             return;
@@ -342,8 +376,10 @@ final class TemporalJoinBinder implements Mutable {
      * Binds the equality keys of the ON clause into the step, adds the conjuncts that read only the slave or no column
      * at all, which filter the slave, to {@code slavePredicates}, and returns the conjunction of {@code keyFilter}
      * and of the equalities of slave columns the step filters on instead of keying them, see
-     * {@link LogicalPlans#filteredKeyIndex}, bound over the slave. Rejects a conjunct that neither keys the step nor
-     * filters the slave.
+     * {@link LogicalPlans#filteredKeyIndex}, bound over the slave. A key on a slave column that another one stands for
+     * keys that one, see {@link #horizonKeyColumns}, so that the step reads each table column by one key, and checks
+     * the master for the others, see {@link JoinKey#getLookupKeyIndex}. Rejects a conjunct that neither keys the step
+     * nor filters the slave.
      */
     private BoundExpression bindHorizonKeys(ExpressionNode criteria, BoundExpression keyFilter, ObjList<ExpressionNode> slavePredicates,
                                             HorizonJoinSlave step, OutputSchema master, CharSequence masterAlias, OutputSchema slave,
@@ -367,10 +403,11 @@ final class TemporalJoinBinder implements Mutable {
             final int slaveIndex = FunctionBinder.findColumn(slaveNode, slave, slaveAlias);
             if (masterIndex >= 0 && slaveIndex >= 0) {
                 final int masterId = master.getColumnId(masterIndex);
-                final int slaveId = slave.getColumnId(slaveIndex);
+                final int slaveId = horizonKeyColumnId(slave.getColumnId(slaveIndex));
                 final int keyIndex = LogicalPlans.filteredKeyIndex(step.getKeys(), masterId, slaveId, slave);
                 if (keyIndex > -1) {
                     final JoinKey key = step.getKeys().getQuick(keyIndex);
+                    horizonKeyColumns.put(slaveId, key.getSlaveColumnId());
                     return JoinKeyRules.combineKeyEqualityFilter(ctx, keyFilter, slave, key.getSlaveColumnId(), key.getPosition(),
                             slaveId, slaveNode.position, criteria.position, executionContext);
                 }
@@ -498,6 +535,37 @@ final class TemporalJoinBinder implements Mutable {
             position = Math.min(position, firstUnresolvableReference(node.operandAt(i), scope, alias));
         }
         return position;
+    }
+
+    /**
+     * The column that a HORIZON JOIN key on the slave column keys, see {@link #horizonKeyColumns}.
+     */
+    private int horizonKeyColumnId(int slaveColumnId) {
+        final int keyColumnId = horizonKeyColumns.get(slaveColumnId);
+        return keyColumnId > -1 ? keyColumnId : slaveColumnId;
+    }
+
+    /**
+     * Starts {@link #horizonKeyColumns} for {@code slave}. The join reads the table under the projections of its slave,
+     * so a column they expose under two names is one column for the key sinks, which write a column one way.
+     */
+    private void mapRepeatedSlaveColumns(LogicalPlan slave) {
+        horizonKeyColumns.clear();
+        if (slave instanceof ScanPlan) {
+            return;
+        }
+        horizonSourceColumns.clear();
+        final OutputSchema output = slave.getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final int columnId = output.getColumnId(i);
+            final int sourceColumnId = passedSourceColumnId(slave, columnId);
+            final int index = horizonSourceColumns.keyIndex(sourceColumnId);
+            if (index < 0) {
+                horizonKeyColumns.put(columnId, horizonSourceColumns.valueAt(index));
+            } else {
+                horizonSourceColumns.putAt(index, sourceColumnId, columnId);
+            }
+        }
     }
 
     /**
@@ -872,6 +940,7 @@ final class TemporalJoinBinder implements Mutable {
             JoinBinder.validateTimeSeriesTimestamps(step.getPosition(), masterOutput.getColumnId(masterTimestampIndex), slave);
             output.addColumnsFrom(slaveOutput, slaveAlias);
             horizonSlavePredicates.clear();
+            mapRepeatedSlaveColumns(slave);
             final BoundExpression onKeyFilter = bindHorizonKeys(occurrence.getJoinCriteria(), null, horizonSlavePredicates, step,
                     masterOutput, masterAlias, slaveOutput, slaveAlias, executionContext);
             final BoundExpression keyFilter = JoinKeyRules.demoteUnkeyableHorizonKeys(ctx, step, onKeyFilter, masterOutput, slaveOutput, executionContext);
@@ -898,7 +967,7 @@ final class TemporalJoinBinder implements Mutable {
             for (int k = 0, m = shorthand.size(); k < m; k++) {
                 final ExpressionNode column = shorthand.getQuick(k);
                 step.addKey(masterOutput.getColumnId(ctx.bindColumnIndex(column, masterOutput, masterAlias)),
-                        slaveOutput.getColumnId(ctx.bindColumnIndex(column, slaveOutput, slaveAlias)), column.position);
+                        horizonKeyColumnId(slaveOutput.getColumnId(ctx.bindColumnIndex(column, slaveOutput, slaveAlias))), column.position);
             }
         }
         if (where != null) {
