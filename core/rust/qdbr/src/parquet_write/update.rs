@@ -142,7 +142,7 @@ pub struct ParquetUpdater {
     /// keeps such a top only over rows the caller passes as 0.
     unverified_column_tops: HashSet<i32>,
     /// The row at which with_kept_column_tops() found a value below an unverified top, keyed by
-    /// parquet field_id: the column keeps no top from that row on.
+    /// column id: the column keeps no top from that row on.
     lowered_column_tops: RapidHashMap<i32, usize>,
     /// Row count of the old file, the top of a column the old file lacks.
     old_row_count: usize,
@@ -162,7 +162,7 @@ pub struct ParquetUpdater {
     result_parquet_meta_size: i64,
     /// Apply-time `seqTxn` for the new `_pm` snapshot.
     seq_txn: SeqTxn,
-    // Per-VARCHAR-column "still all-ASCII" tracker, keyed by parquet field_id.
+    // Per-VARCHAR-column "still all-ASCII" tracker, keyed by column id.
     // Seeded at construction from the old qdb_meta's ascii flag:
     //   old.ascii == Some(true)  -> initial value `true`  (new writes verify it)
     //   old.ascii == Some(false) -> initial value `false` (any copied old row
@@ -1424,6 +1424,7 @@ impl ParquetUpdater {
         // Use the cached column_id → target schema position map built in
         // set_target_schema(). This avoids a HashMap allocation per row group.
         let target_fields = self.parquet_file.schema().fields();
+        let target_descriptors = self.parquet_file.schema().columns();
         let target_col_id_to_pos = self.target_col_id_to_pos.as_ref().ok_or_else(|| {
             fmt_err!(
                 InvalidLayout,
@@ -1446,18 +1447,45 @@ impl ParquetUpdater {
         let existing_cols = self.file_metadata.row_groups[rg_idx].take_columns();
         for (old_pos, col_meta) in existing_cols.into_iter().enumerate() {
             let id = self.old_column_id(old_pos);
-            if let Some(&target_pos) = id.and_then(|id| target_col_id_to_pos.get(&id)) {
-                let mut col_chunk = col_meta.into_thrift();
-                adjust_column_chunk_offsets(&mut col_chunk, offset_delta);
-                merged_cols[target_pos] = Some(col_chunk);
-                is_chunk_ascii[target_pos] = self
-                    .source_chunk_ascii
-                    .get(rg_idx)
-                    .and_then(|is_source_chunk_ascii| is_source_chunk_ascii.get(old_pos))
-                    .copied()
-                    .unwrap_or(false);
-                if let Some(bitset) = source_bloom_bitsets.get_mut(old_pos) {
-                    bloom_bitsets[target_pos] = bitset.take();
+            if let Some(col_id) = id {
+                if let Some(&target_pos) = target_col_id_to_pos.get(&col_id) {
+                    let source_descriptor = col_meta.descriptor();
+                    let target_descriptor = target_descriptors.get(target_pos).ok_or_else(|| {
+                        fmt_err!(
+                            InvalidLayout,
+                            "copy_row_group_with_null_columns: target position {} out of descriptor range {}",
+                            target_pos,
+                            target_descriptors.len()
+                        )
+                    })?;
+                    let source_primitive = &source_descriptor.descriptor.primitive_type;
+                    let target_primitive = &target_descriptor.descriptor.primitive_type;
+                    if source_primitive.physical_type != target_primitive.physical_type
+                        || source_primitive.logical_type != target_primitive.logical_type
+                        || source_primitive.converted_type != target_primitive.converted_type
+                        || source_descriptor.descriptor.max_def_level
+                            != target_descriptor.descriptor.max_def_level
+                        || source_descriptor.descriptor.max_rep_level
+                            != target_descriptor.descriptor.max_rep_level
+                    {
+                        return Err(fmt_err!(
+                            InvalidLayout,
+                            "copy_row_group_with_null_columns: column id {} has incompatible source and target parquet types",
+                            col_id
+                        ));
+                    }
+                    let mut col_chunk = col_meta.into_thrift();
+                    adjust_column_chunk_offsets(&mut col_chunk, offset_delta);
+                    merged_cols[target_pos] = Some(col_chunk);
+                    is_chunk_ascii[target_pos] = self
+                        .source_chunk_ascii
+                        .get(rg_idx)
+                        .and_then(|is_source_chunk_ascii| is_source_chunk_ascii.get(old_pos))
+                        .copied()
+                        .unwrap_or(false);
+                    if let Some(bitset) = source_bloom_bitsets.get_mut(old_pos) {
+                        bloom_bitsets[target_pos] = bitset.take();
+                    }
                 }
             }
             // else: dropped column — skip (dead bytes in raw copy)
@@ -1542,8 +1570,9 @@ impl ParquetUpdater {
 
     /// Rewrites only the columns supplied in `partition` and streams every
     /// other target-schema column chunk byte-for-byte from the source row
-    /// group. The supplied columns are matched by stable parquet field id, so
-    /// their order does not need to match the target schema.
+    /// group. The supplied columns are matched by stable column id (from
+    /// QdbMeta, with legacy parquet field_id fallback), so their order does
+    /// not need to match the target schema.
     ///
     /// This operation is rewrite-only and requires `set_target_schema()` first.
     /// Chunk statistics, encodings, compression, bloom filters, and page
@@ -2155,8 +2184,8 @@ impl ParquetUpdater {
     /// when the column sets match: e.g. a storage-compatible ALTER COLUMN TYPE
     /// round trip (VARCHAR -> STRING -> VARCHAR) leaves the parquet file
     /// untouched while the writer moves the column to the end. Columns are
-    /// therefore matched by parquet field id (== `Column::id`). A schema without
-    /// field ids keeps the positional match.
+    /// therefore matched by column id (== `Column::id`, from QdbMeta or legacy
+    /// parquet field_id). A schema without column ids keeps the positional match.
     fn align_columns_to_schema(&self, partition: &Partition) -> ParquetResult<Option<Partition>> {
         let fields = self.parquet_file.schema().fields();
         if partition.columns.len() != fields.len()
@@ -4774,9 +4803,9 @@ mod tests {
     /// differ from the file's column order (e.g. after a VARCHAR -> STRING ->
     /// VARCHAR round trip moves a column to the end of the writer metadata).
     /// `replace_row_group` and `insert_row_group` must match columns to the file
-    /// schema by parquet field id, not by position.
+    /// schema by column id, not by position.
     #[test]
-    fn update_aligns_permuted_columns_by_field_id() -> Result<(), Box<dyn Error>> {
+    fn update_aligns_permuted_columns_by_column_id() -> Result<(), Box<dyn Error>> {
         use crate::allocator::TestAllocatorState;
         use std::io::Read as _;
 
@@ -10157,8 +10186,9 @@ mod tests {
     }
 
     #[test]
-    fn row_group_rewrite_unchanged_rejects_column_without_field_id() -> Result<(), Box<dyn Error>> {
-        // a file whose BYTE column carries no field id: no top of the update describes it
+    fn row_group_rewrite_unchanged_rejects_column_without_column_id() -> Result<(), Box<dyn Error>>
+    {
+        // a file whose BYTE column carries no column id: no top of the update describes it
         let alloc = crate::allocator::TestAllocatorState::new();
         let (written, _) = write_topped_source([0; 5])?;
         let bytes = std::fs::read(written.path())?;
@@ -10172,7 +10202,6 @@ mod tests {
             .skip(1)
             .position(|element| element.name == "b")
             .expect("BYTE column");
-        thrift.schema[byte_idx + 1].field_id = None;
         if let Some(kvs) = thrift.key_value_metadata.as_mut() {
             if let Some(kv) = kvs.iter_mut().find(|kv| kv.key == QDB_META_KEY) {
                 if let Some(val) = kv.value.as_ref() {
@@ -11181,6 +11210,157 @@ mod tests {
             )
             .map_err(|e| format!("seed {seed}: {e}"))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn copy_row_group_with_null_columns_rejects_array_encoding_mismatch(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::{ParquetErrorReason, ParquetUpdater};
+        use qdb_core::col_type::encode_array_type;
+
+        let alloc = crate::allocator::TestAllocatorState::new();
+        let arr_type = encode_array_type(ColumnTypeTag::Double, 1)?;
+
+        // Build a 1-row partition with a 1D array [1.5] encoded as raw BYTE_ARRAY.
+        let ts: [i64; 1] = [1_000_000];
+        let mut arr_data = Vec::new();
+        arr_data.extend_from_slice(&1u32.to_le_bytes()); // shape[0] = 1
+        arr_data.extend_from_slice(&0u32.to_le_bytes()); // padding
+        arr_data.extend_from_slice(&1.5f64.to_le_bytes());
+        let mut aux_bytes = [0u8; 16];
+        aux_bytes[0..8].copy_from_slice(&0u64.to_le_bytes());
+        aux_bytes[8..16].copy_from_slice(&(arr_data.len() as u64).to_le_bytes());
+
+        let src_partition = Partition {
+            table: "t".to_string(),
+            columns: vec![
+                Column::from_raw_data(
+                    0,
+                    "ts",
+                    ColumnTypeTag::Timestamp.into_type().code(),
+                    0,
+                    1,
+                    ts.as_ptr() as *const u8,
+                    std::mem::size_of_val(&ts),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    true,
+                    false,
+                    0,
+                )?,
+                Column::from_raw_data(
+                    1,
+                    "arr",
+                    arr_type.code(),
+                    0,
+                    1,
+                    arr_data.as_ptr(),
+                    arr_data.len(),
+                    aux_bytes.as_ptr(),
+                    aux_bytes.len(),
+                    std::ptr::null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )?,
+            ],
+        };
+
+        let src = NamedTempFile::new()?;
+        ParquetWriter::new(src.reopen()?)
+            .with_raw_array_encoding(true)
+            .finish(src_partition)?;
+        let src_len = src.as_file().metadata()?.len();
+
+        // Open updater with raw_array_encoding = false and install a target schema
+        // with an added INT column (so arr's target schema is nested LIST, not raw BYTE_ARRAY).
+        let dst = NamedTempFile::new()?;
+        let mut updater = ParquetUpdater::new(
+            alloc.allocator(),
+            src.reopen()?,
+            src_len,
+            dst.reopen()?,
+            0,
+            None,
+            true,
+            false, // raw_array_encoding = false -> LIST target schema
+            CompressionOptions::Uncompressed,
+            None,
+            None,
+            0.01,
+            0.0,
+            None,
+            0,
+            0,
+            -1,
+            SeqTxn::UNSET,
+        )?;
+        let target_partition = Partition {
+            table: "t".to_string(),
+            columns: vec![
+                Column::from_raw_data(
+                    0,
+                    "ts",
+                    ColumnTypeTag::Timestamp.into_type().code(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    true,
+                    false,
+                    0,
+                )?,
+                Column::from_raw_data(
+                    1,
+                    "arr",
+                    arr_type.code(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )?,
+                Column::from_raw_data(
+                    2,
+                    "extra",
+                    ColumnTypeTag::Int.into_type().code(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )?,
+            ],
+        };
+        updater.set_target_schema(&target_partition)?;
+
+        let err = updater
+            .copy_row_group_with_null_columns(0, &[(2, ColumnTypeTag::Int.into_type())])
+            .expect_err("copying raw BYTE_ARRAY chunk under LIST target schema must fail");
+        assert!(
+            matches!(err.reason(), ParquetErrorReason::InvalidLayout),
+            "expected InvalidLayout, got: {err:?}"
+        );
         Ok(())
     }
 }

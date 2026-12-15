@@ -2485,6 +2485,12 @@ public class ArrayTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEmptyArrayRoundTripOverParquet() throws Exception {
+        testEmptyArrayRoundTripOverParquet(true);
+        testEmptyArrayRoundTripOverParquet(false);
+    }
+
+    @Test
     public void testEmptyArrayToJsonDouble() {
         try (DirectArray array = new DirectArray(configuration);
              DirectUtf8Sink sink = new DirectUtf8Sink(20)
@@ -5457,6 +5463,107 @@ public class ArrayTest extends AbstractCairoTest {
         }
     }
 
+    private void testEmptyArrayRoundTripOverParquet(boolean rawArrayEncoding) throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(rawArrayEncoding));
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tango_nd (ts TIMESTAMP, k INT, a1 DOUBLE[], a2 DOUBLE[][], a3 DOUBLE[][][]) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tango_nd VALUES
+                    ('1970-01-01T00:00:00.000000Z', 1, ARRAY[1.0, 2.0], ARRAY[[1.0, 2.0]], ARRAY[[[1.0]]]),
+                    ('1970-01-01T00:00:01.000000Z', 2, NULL, NULL, NULL),
+                    ('1970-01-01T00:00:02.000000Z', 3, ARRAY[], ARRAY[], ARRAY[]),
+                    ('1970-01-01T00:00:03.000000Z', 4, ARRAY[null], ARRAY[[null]], ARRAY[[[null]]]),
+                    ('1970-01-01T00:00:04.000000Z', 5, ARRAY[], ARRAY[[]], ARRAY[[], []]),
+                    ('1970-01-01T00:00:05.000000Z', 6, ARRAY[], ARRAY[[], []], ARRAY[[[1.0], [2.0], [3.0]], [[4.0], [5.0], [6.0]]][1:3, 1:4, 1:1]),
+                    ('1970-01-01T00:00:06.000000Z', 7, ARRAY[], ARRAY[[1.0, 2.0], [3.0, 4.0]][1:3, 1:1], ARRAY[]),
+                    ('1970-01-01T00:00:07.000000Z', 8, ARRAY[], ARRAY[[], [], []], ARRAY[]),
+                    ('1970-01-02T00:00:00.000000Z', 9, ARRAY[3.0], ARRAY[[3.0]], ARRAY[[[3.0]]])
+                    """);
+            execute("ALTER TABLE tango_nd CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+
+            final String expectedValues = """
+                    k\ta1\ta2\ta3
+                    1\t[1.0,2.0]\t[[1.0,2.0]]\t[[[1.0]]]
+                    2\tnull\tnull\tnull
+                    3\t[]\t[]\t[]
+                    4\t[null]\t[[null]]\t[[[null]]]
+                    5\t[]\t[]\t[]
+                    6\t[]\t[]\t[]
+                    7\t[]\t[]\t[]
+                    8\t[]\t[]\t[]
+                    9\t[3.0]\t[[3.0]]\t[[[3.0]]]
+                    """;
+            final String expectedShapes = """
+                    k\ta2_d1\ta2_d2\ta2_row1\ta3_d1\ta3_d2\ta3_d3
+                    1\t1\t2\t[1.0,2.0]\t1\t1\t1
+                    2\tnull\tnull\tnull\tnull\tnull\tnull
+                    3\t0\t0\tnull\t0\t0\t0
+                    4\t1\t1\t[null]\t1\t1\t1
+                    5\t1\t0\t[]\t2\t0\t0
+                    6\t2\t0\t[]\t2\t3\t0
+                    7\t2\t0\t[]\t0\t0\t0
+                    8\t3\t0\t[]\t0\t0\t0
+                    9\t1\t1\t[3.0]\t1\t1\t1
+                    """;
+
+            assertQuery("SELECT k, a1, a2, a3 FROM tango_nd")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedValues);
+            assertQuery("""
+                    SELECT k,
+                           dim_length(a2, 1) a2_d1,
+                           dim_length(a2, 2) a2_d2,
+                           a2[1] a2_row1,
+                           dim_length(a3, 1) a3_d1,
+                           dim_length(a3, 2) a3_d2,
+                           dim_length(a3, 3) a3_d3
+                    FROM tango_nd
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedShapes);
+
+            // Empty [2, 0] arrays remain equal to a native [2, 0] slice after Parquet conversion.
+            assertQuery("SELECT count() FROM tango_nd WHERE a2 = ARRAY[[1.0, 2.0], [3.0, 4.0]][1:3, 1:1]")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            count
+                            2
+                            """);
+
+            // Filtered scan selecting NULL and empty array rows.
+            assertQuery("SELECT k, a1, a2, dim_length(a2, 1) d1, dim_length(a2, 2) d2 FROM tango_nd WHERE k IN (2, 3, 5, 6)")
+                    .noLeakCheck()
+                    .returns("""
+                            k\ta1\ta2\td1\td2
+                            2\tnull\tnull\tnull\tnull
+                            3\t[]\t[]\t0\t0
+                            5\t[]\t[]\t1\t0
+                            6\t[]\t[]\t2\t0
+                            """);
+
+            // Shapes must survive a full Parquet -> Native round-trip as well.
+            execute("ALTER TABLE tango_nd CONVERT PARTITION TO NATIVE LIST '1970-01-01'");
+            assertQuery("""
+                    SELECT k,
+                           dim_length(a2, 1) a2_d1,
+                           dim_length(a2, 2) a2_d2,
+                           a2[1] a2_row1,
+                           dim_length(a3, 1) a3_d1,
+                           dim_length(a3, 2) a3_d2,
+                           dim_length(a3, 3) a3_d3
+                    FROM tango_nd
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedShapes);
+            execute("DROP TABLE tango_nd");
+        });
+    }
+
     private void testLengthOverParquetOneDimension(boolean rawArrayEncoding) throws Exception {
         // A 1D double array's length comes from the aux entry's data size rather than from its shape
         // header (see PageFrameMemoryRecord.getArrayDimLen0): the entry is Double.BYTES * (length + 1)
@@ -5491,37 +5598,6 @@ public class ArrayTest extends AbstractCairoTest {
                             2\t4.0
                             """);
 
-            // Also verify 1D, 2D, and 3D empty arrays round-trip cleanly alongside NULL and non-empty rows.
-            execute("CREATE TABLE tango_nd (ts TIMESTAMP, k INT, a1 DOUBLE[], a2 DOUBLE[][], a3 DOUBLE[][][]) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO tango_nd VALUES
-                    ('1970-01-01T00:00:00.000000Z', 1, ARRAY[1.0, 2.0], ARRAY[[1.0, 2.0]], ARRAY[[[1.0]]]),
-                    ('1970-01-01T00:00:01.000000Z', 2, NULL, NULL, NULL),
-                    ('1970-01-01T00:00:02.000000Z', 3, ARRAY[], ARRAY[], ARRAY[]),
-                    ('1970-01-01T00:00:03.000000Z', 4, ARRAY[null], ARRAY[[null]], ARRAY[[[null]]]),
-                    ('1970-01-02T00:00:00.000000Z', 5, ARRAY[3.0], ARRAY[[3.0]], ARRAY[[[3.0]]])
-                    """);
-            execute("ALTER TABLE tango_nd CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
-            assertQuery("SELECT k, a1, a2, a3 FROM tango_nd")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            k\ta1\ta2\ta3
-                            1\t[1.0,2.0]\t[[1.0,2.0]]\t[[[1.0]]]
-                            2\tnull\tnull\tnull
-                            3\t[]\t[]\t[]
-                            4\t[null]\t[[null]]\t[[[null]]]
-                            5\t[3.0]\t[[3.0]]\t[[[3.0]]]
-                            """);
-            // Filtered scan selecting NULL and empty array rows.
-            assertQuery("SELECT k, a1, a2, a3 FROM tango_nd WHERE k IN (2, 3)")
-                    .noLeakCheck()
-                    .returns("""
-                            k\ta1\ta2\ta3
-                            2\tnull\tnull\tnull
-                            3\t[]\t[]\t[]
-                            """);
-
             // The empty array pins the +1 in the size-to-length conversion: its data entry is the
             // bare shape-plus-padding, so it must read back as 0 rather than as 1.
             execute("CREATE TABLE tango_native (arr DOUBLE[])");
@@ -5536,7 +5612,6 @@ public class ArrayTest extends AbstractCairoTest {
                             null
                             """);
             execute("DROP TABLE tango_native");
-            execute("DROP TABLE tango_nd");
             execute("DROP TABLE tango");
         });
     }
