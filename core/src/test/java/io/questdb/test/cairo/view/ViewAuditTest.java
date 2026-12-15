@@ -114,6 +114,37 @@ public class ViewAuditTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAuditRecordsAllAsTheParameterValue() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL)");
+            execute("INSERT INTO t VALUES ('a'), ('b')");
+            drainWalQueue();
+            execute("""
+                    CREATE VIEW v AS (
+                      DECLARE OVERRIDABLE AUDITED @all := ALL, OVERRIDABLE AUDITED @list := ('a', 'b')
+                      SELECT s FROM t WHERE s IN @all AND s IN @list)""");
+            drainWalAndViewQueues();
+            markViewAudited("v");
+
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final ExecutionModel model = compiler.generateExecutionModel(
+                        "DECLARE @list := ALL SELECT s FROM v", sqlExecutionContext);
+                final ObjList<ViewAuditModel> audits = model.getQueryModel().getViewAudits();
+                assertEquals(1, audits.size());
+                final ViewAuditModel audit = audits.getQuick(0);
+                assertEquals(2, audit.getParamCount());
+                // The view's own ALL, and the caller's ALL in place of the view's list: the record
+                // holds the declared value, which IN reads as every value, and the optimiser's
+                // folding of the filter leaves it as it is.
+                TestUtils.assertEquals("@all", audit.getParamName(0));
+                assertEquals(ExpressionNode.ALL_VALUES, audit.getParamValue(0).type);
+                TestUtils.assertEquals("@list", audit.getParamName(1));
+                assertEquals(ExpressionNode.ALL_VALUES, audit.getParamValue(1).type);
+            }
+        });
+    }
+
+    @Test
     public void testAuditRecordsOnlyAuditedParametersInNameOrder() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (s SYMBOL)");

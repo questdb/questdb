@@ -822,6 +822,89 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
+    public void testOverridableAllFilterLendsItsColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // A filter whose list defaults to ALL tests nothing, and the optimiser folds it out of the plan of the
+            // view's own SELECT. A read that sets a list for the variable filters on the column, as the view does by
+            // default when it declares a list. So the view lends the column to every read either way, as it lends the
+            // column of any filter it writes.
+            final String allSql = "DECLARE OVERRIDABLE @b := ALL SELECT ts, k, a FROM x WHERE b IN @b";
+            final String listSql = "DECLARE OVERRIDABLE @b := (2, 4) SELECT ts, k, a FROM x WHERE b IN @b";
+            final String[] reads = {"SELECT * FROM v", "DECLARE @b := (2,) SELECT * FROM v", "DECLARE @b := ALL SELECT * FROM v"};
+            // The view lends b for the reads that set a list, which the reads that set nothing do not scan.
+            assertReads(false, allSql, "{x=[a, b, k, ts]}", reads);
+            assertReads(listSql, "{x=[a, b, k, ts]}", reads);
+            // so does IN ALL written into the SQL, which the SQL writes as a filter
+            assertReads(false, "SELECT ts, k, a FROM x WHERE b IN ALL", "{x=[a, b, k, ts]}", "SELECT * FROM v");
+            // and a filter of a sub-query of an expression, which a read sets the list of as well
+            final String subQuerySql = "SELECT ts, k FROM x WHERE a < (SELECT max(u.a) FROM x u WHERE u.b IN @b)";
+            assertReads("DECLARE OVERRIDABLE @b := (2, 4) " + subQuerySql, "{x=[a, b, k, ts]}", reads);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL " + subQuerySql, "{x=[a, b, k, ts]}", reads);
+            // Without the filter, the SELECT names no column of the sub-query, whose every column the plan then keeps,
+            // while the plan with the filter, which stays above the LIMIT, keeps b alone. The view lends the columns of
+            // both.
+            assertReads(
+                    "DECLARE OVERRIDABLE @b := ALL SELECT count() c FROM (SELECT * FROM x LIMIT 10) WHERE b IN @b",
+                    "{x=[*]}",
+                    "SELECT * FROM v", "DECLARE @b := (2,) SELECT * FROM v"
+            );
+            // A read that names n alone keeps the sub-query whole and scans b and k, which the view lends marked, to
+            // the reads that set no variable. b is a column of the filter as well, which the view lends to every read.
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT count() n, sum(a) s FROM (SELECT a, b, k FROM x) WHERE b IN @b",
+                    "{x=[?k, a, b]}",
+                    "SELECT * FROM v", "SELECT n FROM v", "DECLARE @b := (2,) SELECT * FROM v"
+            );
+            // The principal that records the view lends the column, so it has to be one it may read.
+            try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(new ColumnDenyingSecurityContext("x", "b"), bindVariableService, null, -1, null)) {
+                TestUtils.assertContains(denialOf("CREATE VIEW v AS (" + allSql + ")", context), "permission denied [table=x, column=b]");
+                Assert.assertNull(engine.getTableTokenIfExists("v"));
+            }
+        });
+    }
+
+    @Test
+    public void testOverridableAllJoinConditionLendsItsColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // The optimiser folds a join condition whose list defaults to ALL as it folds a filter, and a read that
+            // sets a list joins on the column, as the view does by default when it declares a list. So the view lends
+            // the column to every read either way.
+            final String[] reads = {"SELECT * FROM v", "DECLARE @d := (6,) SELECT * FROM v", "DECLARE @d := ALL SELECT * FROM v"};
+            final String[][] joins = {
+                    // the join and the columns its plan scans with a list for @d
+                    {"SELECT x.ts, x.a, y.c FROM x LEFT JOIN y ON x.k = y.k AND y.d IN @d", "{x=[a, k, ts], y=[c, d, k]}"},
+                    {"SELECT x.ts, x.a, y.c FROM x JOIN y ON x.k = y.k AND y.d IN @d", "{x=[a, k, ts], y=[c, d, k]}"},
+                    // ALL makes it the cross join a list makes a filter of
+                    {"SELECT x.ts, x.a, y.c FROM x JOIN y ON y.d IN @d", "{x=[a, ts], y=[c, d]}"},
+                    {
+                            "SELECT x.ts, x.a, sum(y.c) s FROM x WINDOW JOIN y ON x.k = y.k AND y.d IN @d RANGE BETWEEN 2 HOURS PRECEDING AND 2 HOURS FOLLOWING",
+                            "{x=[a, k, ts], y=[c, d, k, ts]}"
+                    }
+            };
+            for (String[] join : joins) {
+                assertReads("DECLARE OVERRIDABLE @d := (6, 8) " + join[0], join[1], reads);
+                assertReads(false, "DECLARE OVERRIDABLE @d := ALL " + join[0], join[1], reads);
+            }
+            // An ASOF join takes no condition but its keys, so a read that sets a list fails, as a view that declares
+            // one does. The view still lends the column, as it does the column of a filter that is false by default.
+            final String asOfSql = "DECLARE OVERRIDABLE @d := ALL SELECT x.ts, x.a, y.c FROM x ASOF JOIN y ON x.k = y.k AND y.d IN @d";
+            assertDependencies("SELECT x.ts, x.a, y.c FROM x ASOF JOIN y ON x.k = y.k", "{x=[a, k, ts], y=[c, k, ts]}");
+            assertReads(false, asOfSql, "{x=[a, k, ts], y=[c, d, k, ts]}", "SELECT * FROM v", "DECLARE @d := ALL SELECT * FROM v");
+            assertExceptionNoLeakCheck(
+                    "CREATE VIEW v AS (DECLARE OVERRIDABLE @d := (6, 8) SELECT x.ts, x.a, y.c FROM x ASOF JOIN y ON x.k = y.k AND y.d IN @d)",
+                    113,
+                    "unsupported ASOF join expression"
+            );
+            execute("CREATE VIEW v AS (" + asOfSql + ")");
+            // the position is that of the IN in the SQL of the view
+            assertExceptionNoLeakCheck("DECLARE @d := (6,) SELECT * FROM v", 92, "unsupported ASOF join expression");
+        });
+    }
+
+    @Test
     public void testOverridableVariableInOrderedAggregate() throws Exception {
         assertMemoryLeak(() -> {
             createTables();

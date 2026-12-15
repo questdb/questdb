@@ -1532,6 +1532,56 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInAll() throws Exception {
+        // ALL is the whole right operand of IN, and the IN goes out as a function of its left
+        // operand alone, in any letter case and with a comment in between
+        x("a in:all", "a in all");
+        x("a in:all", "a IN ALL");
+        x("a in:all", "a In /* every value */ aLL");
+        x("a in:all", "(a in all)");
+        x("a in:all f", "f(a in all)");
+        x("a b in:all f", "f(a, b in all)");
+        x("a in:all not", "a not in all");
+        x("a in:all not", "not a in all");
+        x("a in:all b 1 = and", "a in all and b = 1");
+        x("a in:all b in:all or", "a in all or b in all");
+        x("a 1 + in:all", "a + 1 in all");
+        // IN binds tighter than =, and ALL ends the operand of IN, so an operator after it takes
+        // the whole IN as its left operand
+        x("x 1 in:all =", "x = 1 in all");
+        x("a in:all 1 -", "a in all - 1");
+        x("a in:all int ::", "a in all::int");
+        x("a in:all 1 []", "a in all[1]");
+        x(" a in:all 1 2 case", "case when a in all then 1 else 2 end");
+        // a token that cannot continue the expression ends it, as after any complete operand,
+        // which leaves it to the caller, as the alias of a column, say
+        x("a in:all", "a in all 'b'");
+    }
+
+    @Test
+    public void testInAllInsideList() {
+        assertFail("a in (all)", 6, "ALL is only allowed directly after IN, as in x IN ALL");
+        assertFail("a not in (all)", 10, "ALL is only allowed directly after IN, as in x IN ALL");
+        assertFail("a in ('b', all)", 11, "ALL is only allowed directly after IN, as in x IN ALL");
+        // in brackets that are not the list of an IN, ALL is the operand it always was not
+        assertFail("(all)", 1, "missing operator");
+        assertFail("f(all)", 2, "missing operator");
+        assertFail("a[all]", 2, "missing operator");
+        assertFail("a within (all)", 10, "missing operator");
+    }
+
+    @Test
+    public void testInAllInvalid() {
+        // ALL stands for a list, not a value, so nothing can apply to it or follow it as an operand
+        assertFail("in all", 0, "too few arguments for 'in' [found=0,expected=1]");
+        assertFail("a in all all", 9, "missing operator");
+        assertFail("a in all (1)", 9, "not a function call");
+        assertFail("a in -all", 5, "unexpected operator");
+        assertFail("a in (1 + all)", 8, "unexpected operator");
+        assertFail("a between all and 1", 10, "missing operator");
+    }
+
+    @Test
     public void testInOperator() throws Exception {
         x("a 10 = b x y in and", "a = 10 and b in (x,y)");
     }

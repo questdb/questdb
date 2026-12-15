@@ -651,6 +651,51 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
+    // Compiles the SELECT of a view again, as optimiseViewQuery() compiles it to plan it, but with its x IN ALL
+    // predicates left in the filters, see SqlOptimiser.setInAllKept(), and adds the columns its plan scans to the
+    // dependencies of the view, as optimiseViewQuery() adds the columns of its own plan.
+    @Override
+    public void collectInAllFilterDependencies(
+            CharSequence viewSql,
+            SqlExecutionContext executionContext,
+            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+            SqlUtil.ViewCompileRecord compileRecord
+    ) throws SqlException {
+        clear();
+        try {
+            lexer.of(viewSql);
+            final ExecutionModel model = parser.parse(lexer, executionContext, this);
+            // the caller compiled the same SELECT before, and collected the objects and the wildcards it names
+            assert model.getModelType() == ExecutionModel.QUERY;
+            // a view altered since the caller's compile expanded it makes this another SELECT
+            compileRecord.checkViews(((IQueryModel) model).getReferencedViews());
+            SqlUtil.collectTableAndColumnReferences(engine, (IQueryModel) model, dependencies, viewWildcardSources);
+            final IQueryModel queryModel;
+            optimiser.setInAllKept(true);
+            optimiser.setOrderByKept(false);
+            optimiser.setPivotInValueSource(compileRecord);
+            // the PIVOT IN sub-queries run as the caller's compile ran them
+            compileRecord.restartPivotInReplay();
+            try {
+                // a throw closes the table functions optimise() opened
+                queryModel = optimiser.optimise((IQueryModel) model, executionContext, this, OrderByMnemonic.ORDER_BY_REQUIRED);
+            } finally {
+                optimiser.setInAllKept(false);
+                optimiser.setPivotInValueSource(null);
+            }
+            // Nothing generates the model, so nothing takes over the table functions optimise() opened. The walk
+            // below reads the expressions of the model, not its functions.
+            CairoException.rethrowCleanupFailure(optimiser.freeUnclaimedTableFactories(null));
+            // a table the caller's plan scans has to be the one this compile scans
+            SqlUtil.collectTableColumnReads(engine, queryModel, dependencies, viewWildcardSources, compileRecord, false);
+            // Nothing opens the plan of this compile, which would check that the principal may read the columns it
+            // scans in the tables the SELECT reads itself, and the view lends them to its readers.
+            viewWildcardSources.authorizeOwnReads(executionContext.getSecurityContext());
+        } finally {
+            viewWildcardSources.clear();
+        }
+    }
+
     /**
      * {@inheritDoc}
      * <p>
@@ -7995,8 +8040,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // the reads of the view the plan of the SELECT does not read come from other compiles of viewSql, see
     // collectOtherReadDependencies(): one for the reads that may leave a sub-query without columns or drop the
     // ORDER BY that gives a temporal join or a SAMPLE BY its timestamp, and one for the reads that keep an ORDER
-    // BY the plan of the SELECT drops, as a read that joins the view to something before it does. A read that
-    // filters on outputs of the view scans no more than the reads that name them, see
+    // BY the plan of the SELECT drops, as a read that joins the view to something before it does. The columns that
+    // the x IN ALL predicates the plan folds out of its filters name come from one more, see
+    // collectInAllFilterDependencies(), which a read that sets a list for the variable of such a predicate scans.
+    // A read that filters on outputs of the view scans no more than the reads that name them, see
     // SqlOptimiser.propagateTopDownColumns0(). optimise() changes the model in place, so the parsed references are
     // collected before it runs. The plan of the SELECT keeps the order a reader requires, which can differ from the
     // plan of the SELECT as a query of its own, see isViewPlanOrderedForReader. The compile of the latter that
@@ -8026,6 +8073,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
             isViewPlanOrderedForReader = optimiser.hasTopLevelOrderChangedPlan();
             final boolean isOrderByCleared = optimiser.isOrderByCleared();
+            final boolean isInAllFolded = optimiser.isInAllFolded();
             SqlUtil.collectTableColumnReads(engine, queryModel, dependencies, viewWildcardSources, viewCompileRecord, true);
             // The view lends its readers the columns its plan reads that no view it reads lends. The view statements
             // open no cursor of the plan, see verifyViews(), so this checks the principal's permission on what the plan
@@ -8033,9 +8081,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             // by default, which a read that overrides the variable does not.
             viewWildcardSources.authorizeOwnReads(executionContext.getSecurityContext());
             final boolean isReadPlannedOtherwise = viewWildcardSources.hasReadPlannedOtherwise();
-            if (isReadPlannedOtherwise || isOrderByCleared) {
+            if (isInAllFolded || isReadPlannedOtherwise || isOrderByCleared) {
                 // before generation, which then finds a table that changed meanwhile out of date
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    // The plan folds the x IN ALL predicates out of its filters, and a read that sets a list for the
+                    // variable a predicate takes ALL from filters on the columns the predicate names, which the view
+                    // lends unmarked. An unmarked column covers its marked name, whichever compile adds which.
+                    if (isInAllFolded) {
+                        compiler.collectInAllFilterDependencies(viewSql, executionContext, dependencies, viewCompileRecord);
+                    }
                     if (isReadPlannedOtherwise) {
                         compiler.collectOtherReadDependencies(viewSql, executionContext, dependencies, viewCompileRecord, false);
                     }

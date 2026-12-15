@@ -1623,6 +1623,31 @@ public class ExpressionParser {
                             }
                         } else if (SqlKeywords.isAllKeyword(tok)) {
                             ExpressionNode operator = opStack.peek();
+                            if (operator != null && operator.type == ExpressionNode.SET_OPERATION && SqlKeywords.isInKeyword(operator.token)) {
+                                // `x IN ALL` holds for every x. ALL is the whole right operand of
+                                // the IN on top of the stack, whose left operand is already out, so
+                                // the IN goes out now, as a function of that operand alone. Left on
+                                // the stack, it would wait for an operator of higher precedence to
+                                // complete a right operand, as in `x IN ALL - 1`, and then take the
+                                // whole `x - 1` as its operand.
+                                if (argStackDepth < 1) {
+                                    throw SqlException.$(operator.position, "too few arguments for 'in' [found=0,expected=1]");
+                                }
+                                opStack.pop();
+                                operator.type = ExpressionNode.FUNCTION;
+                                operator.token = SqlKeywords.IN_ALL_FUNC_NAME;
+                                operator.paramCount = 1;
+                                argStackDepth = onNode(listener, operator, argStackDepth, prevBranch);
+                                // a complete operand, as a function call is at its ')'
+                                thisBranch = BRANCH_RIGHT_PARENTHESIS;
+                                continue;
+                            }
+                            if (operator != null && operator.type == ExpressionNode.CONTROL && Chars.equals(operator.token, '(')
+                                    && opStack.size() > 1 && opStack.peek(1).type == ExpressionNode.SET_OPERATION
+                                    && SqlKeywords.isInKeyword(opStack.peek(1).token)) {
+                                // `x IN (ALL)` or `x IN ('a', ALL)`: ALL is the whole list, not a member of one
+                                throw SqlException.$(lastPos, "ALL is only allowed directly after IN, as in x IN ALL");
+                            }
                             if (operator == null || operator.type != ExpressionNode.OPERATION) {
                                 throw SqlException.$(lastPos, "missing operator");
                             }

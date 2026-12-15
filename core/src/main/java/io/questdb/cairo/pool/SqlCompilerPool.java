@@ -148,6 +148,16 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         }
 
         @Override
+        public void collectInAllFilterDependencies(
+                CharSequence viewSql,
+                SqlExecutionContext executionContext,
+                LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+                SqlUtil.ViewCompileRecord compileRecord
+        ) throws SqlException {
+            delegate.collectInAllFilterDependencies(viewSql, executionContext, dependencies, compileRecord);
+        }
+
+        @Override
         public void collectMatViewBareSelectNames(
                 MatViewDefinition viewDefinition,
                 SqlExecutionContext executionContext,
