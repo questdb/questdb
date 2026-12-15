@@ -150,13 +150,14 @@ public final class SqlOptimiser implements Mutable {
         final ColumnReads columnReads = new ColumnReads();
         final LogicalPlanCopier copier = new LogicalPlanCopier(context, planNodes, new IntIntHashMap());
         passes.add(new SampleByLowering(context, planNodes, characterStore, takenNames));
-        passes.add(new JoinOrdering(context, columnReads, filters, new JoinOrderSolver(context, planNodes, columnIds, tmpIndexes, tmpValues, tmpSlaveKeys, tmpKeys,
+        final JoinOrdering joinOrdering = new JoinOrdering(context, columnReads, filters, new JoinOrderSolver(context, planNodes, columnIds, tmpIndexes, tmpValues, tmpSlaveKeys, tmpKeys,
                 tmpOrder, tmpPending, temporaries.readyInputs, temporaries.joinChildren, temporaries.joinChildrenPool, temporaries.joinTypes,
-                temporaries.joinDependencies, temporaries.longs), tmpConjuncts));
+                temporaries.joinDependencies, temporaries.longs), tmpConjuncts);
+        passes.add(joinOrdering);
         final AggregateInputOrder aggregateInputOrder = new AggregateInputOrder();
         filterPushdown = new FilterPushdown(context, aggregateInputOrder, nullRowEvaluator, tmpExpressions, filters, tmpColumnMap,
                 tmpSlaveKeys, tmpValues, tmpPairs, tmpConjuncts);
-        outerJoinReduction = new WrittenOrderReduction(context, filterPushdown);
+        outerJoinReduction = new WrittenOrderReduction(context, joinOrdering, filterPushdown);
         final ProjectionMerge projectionMerge = new ProjectionMerge(context, tmpProjectionIds);
         passes.add(new LateralBodySimplification(filterPushdown, projectionMerge));
         passes.add(new Decorrelation(context, planNodes, copier, characterStore, tmpConjuncts, tmpIndexes, tmpValues,

@@ -224,7 +224,7 @@ final class JoinBinder implements Mutable {
             return false;
         }
         for (int i = 1, n = join.getInputs().indexOf(slave); i < n; i++) {
-            if (join.getInputs().getQuick(i).getJoinType().isMasterNulling()) {
+            if (join.getInputs().getQuick(i).isMasterTimestampDropped()) {
                 return true;
             }
         }
@@ -233,19 +233,27 @@ final class JoinBinder implements Mutable {
 
     /**
      * Whether a LEFT, RIGHT or FULL input of the join has a conjunct of its graph to filter the rows after it, which
-     * may reduce it, see {@link OuterJoinReduction}.
+     * may reduce it, see {@link OuterJoinReduction}, and no ASOF, LT or SPLICE input reads the designated timestamp of
+     * a master that a RIGHT or FULL input before it drops: the graph orders such a step ahead of that input, see
+     * {@link JoinGraphBuilder#prepare}, only while the input is RIGHT or FULL, so the reduction after join ordering
+     * reduces those joins.
      */
     private static boolean hasReducibleInput(JoinPlan join, JoinGraph graph) {
         if (graph.getResiduals().size() == 0) {
             return false;
         }
         final ObjList<JoinInput> inputs = join.getInputs();
+        boolean isOuter = false;
+        boolean isMasterNulled = false;
         for (int i = 1, n = inputs.size(); i < n; i++) {
-            if (inputs.getQuick(i).getJoinType().isOuter()) {
-                return true;
+            final JoinKind type = inputs.getQuick(i).getJoinType();
+            if (type.isTemporal() && isMasterNulled && !join.hasExplicitTimestamp()) {
+                return false;
             }
+            isOuter |= type.isOuter();
+            isMasterNulled |= type.isMasterNulling();
         }
-        return false;
+        return isOuter;
     }
 
     private static boolean hasTemporalJoin(ObjList<QueryModel> sources, int lo, int hi) {
@@ -508,7 +516,9 @@ final class JoinBinder implements Mutable {
      * Binds the join's conditions, see {@link #bindJoinGraph}, and leaves its order to the optimiser. When filters drop
      * every row that LEFT, RIGHT or FULL inputs NULL-extend on a side, see {@link OuterJoinReduction}, binds them again
      * as the join types of the spelling that states the reduced joins, so that the graph keys and filters the join as
-     * it does that spelling. A join whose graph holds no conjunct after an outer input binds once.
+     * it does that spelling. A RIGHT or FULL input that no longer NULL-extends its master rows still drops its master's
+     * designated timestamp, see {@link JoinInput#isMasterTimestampDropped}: which query has one follows from its text.
+     * A join that {@link #hasReducibleInput} rejects binds once.
      */
     private void bindJoinConditions(JoinPlan join, QueryModel source, ExpressionNode where, @Nullable WhereConjuncts conjuncts,
                                     int latestConjunctBase, int dependencyBase, int modelBase, SqlExecutionContext executionContext) throws SqlException {
@@ -522,7 +532,12 @@ final class JoinBinder implements Mutable {
                     if (outerJoinReduction.reduce(join, graph, reducedTypes, executionContext)) {
                         unbindJoinGraph(join, filteredTemporalBase);
                         for (int i = 0, n = inputs.size(); i < n; i++) {
-                            inputs.getQuick(i).setJoinType(reducedTypes.getQuick(typeBase + i));
+                            final JoinInput input = inputs.getQuick(i);
+                            final JoinKind reducedType = reducedTypes.getQuick(typeBase + i);
+                            if (input.getJoinType().isMasterNulling() && !reducedType.isMasterNulling()) {
+                                input.setMasterNullingReduced(true);
+                            }
+                            input.setJoinType(reducedType);
                         }
                         reducedTypes.setPos(typeBase);
                         graph = bindJoinGraph(join, source, where, conjuncts, latestConjunctBase, dependencyBase, modelBase, executionContext);
@@ -1472,7 +1487,7 @@ final class JoinBinder implements Mutable {
             return false;
         }
         for (int i = 1; i < step; i++) {
-            if (join.getInputs().getQuick(i).getJoinType().isMasterNulling()) {
+            if (join.getInputs().getQuick(i).isMasterTimestampDropped()) {
                 return !graph.isConstrainedBefore(step, i, orderedPendingInputs, orderedVisitedInputs);
             }
         }

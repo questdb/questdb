@@ -75,7 +75,7 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             final String query = query("a FULL JOIN b ON b.x > c.x JOIN c ON c.k = a.k", "a.x > 0 AND b.x > 0");
-            assertExceptionNoLeakCheck(query, query.indexOf("c.x"), "join condition references a table joined later [column=c.x]");
+            assertExceptionNoLeakCheck(query, query.indexOf("> c.x") + 2, "join condition references a table joined later [column=c.x]");
             assertSqlCursors(
                     query("a JOIN c ON c.k = a.k JOIN b ON b.x > c.x", "a.x > 0 AND b.x > 0"),
                     query("a JOIN b ON b.x > c.x JOIN c ON c.k = a.k", "a.x > 0 AND b.x > 0")

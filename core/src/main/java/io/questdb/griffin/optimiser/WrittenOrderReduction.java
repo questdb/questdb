@@ -33,29 +33,49 @@ import io.questdb.griffin.plan.logical.JoinGraph;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.std.ObjList;
 
 /**
  * Reduces the outer inputs of a bound join as {@link FilterPushdown#reduceOuterJoins} reduces the steps of an ordered
- * one, over copies of its inputs in written order, see {@link OuterJoinReduction}. Each conjunct of the join's graph
- * filters the rows after the input whose ON clause states it, a WHERE conjunct those after the last input, and the ON
- * clause of an outer input filters its rows once a filter after it reduces it to INNER.
+ * one, over copies of its inputs in written order, see {@link OuterJoinReduction}: each conjunct of the join's graph
+ * filters the step {@link JoinOrdering#residualTarget} places it on, in the order of the graph, and the ON clause of an
+ * outer step filters its rows once a filter after it reduces it to INNER. So the reduction evaluates the conjuncts over
+ * the NULL row in the order the reduction after join ordering does, see {@link NullRowEvaluator}, and no other.
+ * <p>
+ * A join whose graph holds a conjunct that may fail on a value of a column it reads reduces none: binding its joins as
+ * INNER places the conjunct on the input it reads, where it reads the rows that an unstable conjunct or a correlated
+ * filter drops before the written outer joins reach the conjunct, see {@link FilterPushdown#pushIntoInput}.
  */
 final class WrittenOrderReduction implements OuterJoinReduction {
     private final OptimiserContext context;
     private final FilterPushdown filterPushdown;
     private final JoinPlan join = JoinPlan.FACTORY.newInstance();
+    private final JoinOrdering joinOrdering;
     private final ObjList<JoinInput> steps = new ObjList<>();
 
-    WrittenOrderReduction(OptimiserContext context, FilterPushdown filterPushdown) {
+    WrittenOrderReduction(OptimiserContext context, JoinOrdering joinOrdering, FilterPushdown filterPushdown) {
         this.context = context;
+        this.joinOrdering = joinOrdering;
         this.filterPushdown = filterPushdown;
     }
 
     @Override
     public boolean reduce(JoinPlan bound, JoinGraph graph, ObjList<JoinKind> types, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<JoinInput> inputs = bound.getInputs();
+        final ObjList<BoundExpression> residuals = graph.getResiduals();
         final int last = inputs.size() - 1;
+        for (int r = 0, n = residuals.size(); r < n; r++) {
+            if (NullRowEvaluator.mayFailOnColumnValue(residuals.getQuick(r))) {
+                return false;
+            }
+        }
+        for (int i = 1; i <= last; i++) {
+            final BoundExpression onResidual = inputs.getQuick(i).getOnResidual();
+            if (onResidual != null && NullRowEvaluator.mayFailOnColumnValue(onResidual)) {
+                return false;
+            }
+        }
         try {
             for (int i = 0; i <= last; i++) {
                 final JoinInput input = inputs.getQuick(i);
@@ -74,16 +94,14 @@ final class WrittenOrderReduction implements OuterJoinReduction {
                 }
                 join.addInput(step);
             }
-            final ObjList<BoundExpression> residuals = graph.getResiduals();
+            final boolean hasBarriers = LogicalPlans.hasBarrierInput(join);
             for (int r = 0, n = residuals.size(); r < n; r++) {
-                int position = 0;
-                for (int o = 0, owners = graph.getResidualOwnerCount(r); o < owners && position < last; o++) {
-                    final int owner = graph.getResidualOwner(r, o);
-                    position = owner < 0 ? last : Math.max(position, owner);
+                final int target = joinOrdering.residualTarget(join, graph, r, hasBarriers);
+                if (target > 0) {
+                    final BoundExpression residual = residuals.getQuick(r);
+                    final JoinInput step = steps.getQuick(target);
+                    step.setPostJoinFilter(context.getRewriter().combineConjunction(step.getPostJoinFilter(), residual, residual.getPosition()));
                 }
-                final BoundExpression residual = residuals.getQuick(r);
-                final JoinInput step = steps.getQuick(position);
-                step.setPostJoinFilter(context.getRewriter().combineConjunction(residual, step.getPostJoinFilter(), residual.getPosition()));
             }
             context.of(executionContext, context.isTimestampRequired());
             filterPushdown.reduceOuterJoins(join, null);
