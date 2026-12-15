@@ -893,6 +893,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             }
             memoryTracker = null;
             super.close();
+            filterCursorClosed();
         }
 
         @Override
