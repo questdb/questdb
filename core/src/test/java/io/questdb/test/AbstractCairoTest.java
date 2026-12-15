@@ -69,6 +69,7 @@ import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.catalogue.DumpThreadStacksFunctionFactory;
@@ -1103,6 +1104,24 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     protected static TableWriter getWriter(TableToken tt) {
         return engine.getWriter(tt, "testing");
+    }
+
+    /**
+     * A session that checked the name before another session took it: its statements see no table, view or
+     * materialized view of the name, and run into what holds the name when they create it.
+     */
+    protected static SqlExecutionContextImpl newContextMissing(CharSequence tableName) {
+        return new SqlExecutionContextImpl(engine, 1) {
+            @Override
+            public int getTableStatus(Path path, CharSequence name) {
+                return Chars.equalsIgnoreCase(name, tableName) ? TableUtils.TABLE_DOES_NOT_EXIST : super.getTableStatus(path, name);
+            }
+
+            @Override
+            public TableToken getTableTokenIfExists(CharSequence name) {
+                return Chars.equalsIgnoreCase(name, tableName) ? null : super.getTableTokenIfExists(name);
+            }
+        }.with(sqlExecutionContext.getSecurityContext(), bindVariableService);
     }
 
     protected static QuestDBTestNode newNode(int nodeId) {
