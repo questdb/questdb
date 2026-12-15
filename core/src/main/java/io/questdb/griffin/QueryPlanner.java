@@ -159,6 +159,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             this.binder = newBinder(functionParser, scopes, expressionRewriter, functionInstantiator);
             this.optimiser = new SqlOptimiser(configuration, characterStore, functionParser.getFunctionFactoryCache(), planNodePools,
                     temporaries, planReadIds, expressionRewriter, binder.getCallBinder(), functionSources, planTables);
+            binder.setOuterJoinReduction(optimiser.getOuterJoinReduction());
         } catch (Throwable th) {
             close();
             throw th;

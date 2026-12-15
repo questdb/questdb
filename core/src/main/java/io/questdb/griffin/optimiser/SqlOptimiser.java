@@ -33,6 +33,7 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TableFunctionSources;
+import io.questdb.griffin.bind.OuterJoinReduction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -85,6 +86,7 @@ public final class SqlOptimiser implements Mutable {
     private final OptimiserContext context;
     private final FilterPushdown filterPushdown;
     private final NullRowEvaluator nullRowEvaluator;
+    private final WrittenOrderReduction outerJoinReduction;
     private final OperatorPlanning operatorPlanning;
     private final ObjList<OptimiserPass> passes = new ObjList<>(16);
     private final ColumnExpression tmpColumn = new ColumnExpression();
@@ -148,12 +150,14 @@ public final class SqlOptimiser implements Mutable {
         final ColumnReads columnReads = new ColumnReads();
         final LogicalPlanCopier copier = new LogicalPlanCopier(context, planNodes, new IntIntHashMap());
         passes.add(new SampleByLowering(context, planNodes, characterStore, takenNames));
-        passes.add(new JoinOrdering(context, columnReads, filters, new JoinOrderSolver(context, planNodes, columnIds, tmpIndexes, tmpValues, tmpSlaveKeys, tmpKeys,
+        final JoinOrdering joinOrdering = new JoinOrdering(context, columnReads, filters, new JoinOrderSolver(context, planNodes, columnIds, tmpIndexes, tmpValues, tmpSlaveKeys, tmpKeys,
                 tmpOrder, tmpPending, temporaries.readyInputs, temporaries.joinChildren, temporaries.joinChildrenPool, temporaries.joinTypes,
-                temporaries.joinDependencies, temporaries.longs), tmpConjuncts));
+                temporaries.joinDependencies, temporaries.longs), tmpConjuncts);
+        passes.add(joinOrdering);
         final AggregateInputOrder aggregateInputOrder = new AggregateInputOrder();
         filterPushdown = new FilterPushdown(context, aggregateInputOrder, nullRowEvaluator, tmpExpressions, filters, tmpColumnMap,
                 tmpSlaveKeys, tmpValues, tmpPairs, tmpConjuncts);
+        outerJoinReduction = new WrittenOrderReduction(context, joinOrdering, filterPushdown);
         final ProjectionMerge projectionMerge = new ProjectionMerge(context, tmpProjectionIds);
         passes.add(new LateralBodySimplification(filterPushdown, projectionMerge));
         passes.add(new Decorrelation(context, planNodes, copier, characterStore, tmpConjuncts, tmpIndexes, tmpValues,
@@ -194,6 +198,14 @@ public final class SqlOptimiser implements Mutable {
     @TestOnly
     public int getNullRowEvaluatorCapacity() {
         return nullRowEvaluator.getCapacity();
+    }
+
+    /**
+     * The decision binding asks for which outer inputs of a join the filters after them reduce, see
+     * {@link OuterJoinReduction}.
+     */
+    public OuterJoinReduction getOuterJoinReduction() {
+        return outerJoinReduction;
     }
 
     @TestOnly

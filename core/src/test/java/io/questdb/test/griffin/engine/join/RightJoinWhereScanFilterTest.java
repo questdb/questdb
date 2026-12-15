@@ -880,30 +880,16 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     @Test
     public void testIntervalScan() throws Exception {
         // r1, r2 and r3 match t2 rows 0 and 1 through t1; t2 rows 2 and 9 become NULL rows, which
-        // the post-join filter drops
+        // the post-join filter drops, so the RIGHT JOIN runs as its INNER JOIN spelling does, which
+        // narrows the scan of t0 to the interval
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT count(*) " + X_JOINS + " WHERE t0.ts IN '2024-01-05'")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlan("""
-                            Count
-                                Hash Join Light
-                                  condition: t2.k=t1.k
-                                    Cross Join
-                                        PageFrame
-                                            Row forward scan
-                                            Interval forward scan on: t0
-                                              intervals: [("2024-01-05T00:00:00.000000Z","2024-01-05T23:59:59.999999Z")]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t1
-                                    Hash
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t2
-                            """)
+                    .withPlanOf("SELECT count(*) " + X_JOINS.replace("RIGHT JOIN", "JOIN") + " WHERE t0.ts IN '2024-01-05'")
+                    .withPlanContaining("Interval forward scan on: t0\n")
                     .returns("count\n6\n");
         });
     }
@@ -1172,24 +1158,16 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             createNullKeyTable();
-            // t0.c > 0 and t2.k > 0 filter the scans of t0 and t2 alone, as every outer join is reduced: r1 and
-            // r2, each with t2 rows 1, 2 and 9
+            // t0.c > 0 and t2.k > 0 filter the scans of t0 and t2 alone, as every outer join is reduced and
+            // runs as its INNER JOIN spelling does: r1 and r2, each with t2 rows 1, 2 and 9
             assertQuery("SELECT count(*) FROM t0 CROSS JOIN t2 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k = t0.c"
                     + " WHERE t0.c > 0 AND t2.k > 0")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining(
-                            """
-                                        Hash Join Light
-                                          condition: t3.k=t0.c
-                                            Cross Join
-                                                Hash Join Light
-                                                  condition: t1.k=t0.k
-                                    """,
-                            "filter: 0<c\n",
-                            "filter: 0<k\n"
-                    )
+                    .withPlanOf("SELECT count(*) FROM t0 CROSS JOIN t2 JOIN t1 ON t1.k = t0.k JOIN t3 ON t3.k = t0.c"
+                            + " WHERE t0.c > 0 AND t2.k > 0")
+                    .withPlanContaining("filter: 0<c\n", "filter: 0<k\n")
                     .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n6\n");
             assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k = t0.c"
@@ -1215,8 +1193,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     @Test
     public void testNullingJoinBeforeLastFilteredWithLatestOn() throws Exception {
         // LATEST ON picks a -> (c 2) and b -> (c 1), and c = 1 keeps b, matched with t1 rows 0 and 1, which
-        // t2 rows 0 and 1 match; t3 row 1 matches both rows, and the copy of c = 1 drops the NULL row of t2
-        // row 2 after the RIGHT join of t2
+        // t2 rows 0 and 1 match; t3 row 1 matches both rows. c = 1 drops the rows that both RIGHT joins
+        // NULL-extend on the side of t0, so they run as INNER joins, and t3.k = t0.c carries it to t3
         assertMemoryLeak(() -> {
             createLatestOnTables();
             createNullKeyTable();
@@ -1225,19 +1203,11 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining(
-                            """
-                                        Hash Join Light
-                                          condition: t3.k=t0.c
-                                            Hash Join Light
-                                              condition: t2.k=t1.k
-                                                Cross Join
-                                                    Filter filter: c=1
-                                                        LatestByDeferredListValuesFiltered
-                                    """
-                    )
-                    .withPlanNotContaining("Filter filter: t0.c=1")
+                    .withPlanContaining("filter: k=1\n")
+                    .withPlanNotContaining("Filter filter: t0.c=1", "Outer Join")
                     .returns("count\n2\n");
+            assertFilteredAfterLatestOn("SELECT count(*) FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k RIGHT JOIN t3 ON t3.k = t0.c"
+                    + " WHERE t0.c = 1 LATEST ON ts PARTITION BY k");
         });
     }
 
@@ -1503,12 +1473,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("""
-                                    Filter filter: t0.k<t1.k
-                                        Cross Join
-                                            Async JIT Filter workers: 1
-                                              filter: 0<c
-                            """)
+                    .withPlanOf("SELECT count(*) FROM t0 JOIN t1 ON t1.k > t0.k JOIN t3 ON t3.k = t0.c WHERE t0.c > 0")
+                    .withPlanContaining("filter: 0<c\n")
                     .returns("count\n4\n");
             // the condition of the last join beside its key reads t0, which the RIGHT join of t1 NULL-extends:
             // t2 rows 0 and 1 match (r1, 0) and (r2, 1)
@@ -1563,15 +1529,17 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             // now() is stable within an execution: 2024-01-06T00:30 minus a day keeps r1, r2 and r3
             setCurrentMicros(1_704_501_000_000_000L);
             assertScanFilteredCount("SELECT count(*) " + Y_JOINS + " WHERE t0.ts > dateadd('d', -1, now())", 9, true);
-            // rnd_int() and systimestamp() change per call, so the scan never evaluates them, on
-            // either side of the comparison or as a bound of BETWEEN
+            // rnd_int() and systimestamp() change per call, so they get no copy, on either side of the comparison
+            // or as a bound of BETWEEN: a conjunct of the WHERE clause of the join drops the rows that the RIGHT
+            // JOIN NULL-extends, so the join runs as its INNER JOIN spelling does, which evaluates it once, and a
+            // filter over the join leaves the scan unfiltered
             assertQuery("SELECT count(*) " + Y_JOINS + " WHERE t0.c > rnd_int(0, 2, 0)")
                     .noLeakCheck()
                     .assertsPlanNotContaining("filter: c>rnd_int");
-            assertScanFiltered("SELECT count(*) " + Y_JOINS + " WHERE t0.c > rnd_int(0, 2, 0)", false);
-            assertScanFiltered("SELECT count(*) " + Y_JOINS + " WHERE t0.ts > systimestamp()", false);
-            assertScanFiltered("SELECT count(*) " + Y_JOINS + " WHERE rnd_int(0, 2, 0) < t0.c", false);
-            assertScanFiltered("SELECT count(*) " + Y_JOINS + " WHERE t0.c BETWEEN rnd_int(0, 1, 0) AND 2", false);
+            assertRunsOnceAsInnerJoin(" WHERE t0.c > rnd_int(0, 2, 0)", "rnd_int(");
+            assertRunsOnceAsInnerJoin(" WHERE t0.ts > systimestamp()", "systimestamp()");
+            assertRunsOnceAsInnerJoin(" WHERE rnd_int(0, 2, 0) < t0.c", "rnd_int(");
+            assertRunsOnceAsInnerJoin(" WHERE t0.c BETWEEN rnd_int(0, 1, 0) AND 2", "rnd_int(");
             assertScanFiltered("SELECT count(*) FROM (SELECT t0.c, t0.ts " + X_JOINS + ") WHERE c > rnd_int(0, 2, 0)", false);
             // an unstable conjunct gets no copy even when another conjunct rejects NULL
             assertScanFiltered("SELECT count(*) " + Y_JOINS + " WHERE t0.c = 1 AND t0.k < rnd_int(0, 2, 0)", true);
@@ -2234,13 +2202,13 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
 
     @Test
     public void testUnstableConjunctNotCopiedNextToNullRejecting() throws Exception {
-        // c = 1 rejects the NULL row and filters the t0 scan; rnd_int() changes per call, so its
-        // conjunct stays above the join only
+        // c = 1 rejects the NULL row, so the RIGHT JOIN runs as its INNER JOIN spelling does, which filters
+        // the t0 scan by both conjuncts; rnd_int() changes per call, so its conjunct gets no copy
         assertMemoryLeak(() -> {
             createTables();
+            assertRunsOnceAsInnerJoin(" WHERE t0.c = 1 AND t0.k < rnd_int(0, 2, 0)", "rnd_int(");
             final String belowJoins = plansBelowJoins("SELECT count(*) " + Y_JOINS + " WHERE t0.c = 1 AND t0.k < rnd_int(0, 2, 0)");
-            Assert.assertTrue(belowJoins, belowJoins.contains("filter: c=1\n"));
-            Assert.assertFalse(belowJoins, belowJoins.contains("rnd_int"));
+            Assert.assertTrue(belowJoins, belowJoins.contains("filter: (c=1 and k<rnd_int(0,2,0))\n"));
         });
     }
 
@@ -2469,20 +2437,26 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     }
 
     private void assertLatestOnFilteredAfterLatestBy(String sql, int expectedCount) throws Exception {
-        assertQuery(sql)
-                .noLeakCheck()
-                .noRandomAccess()
-                .expectSize()
-                .withPlanContaining(
-                        """
-                                        Cross Join
-                                            Filter filter: c=1
-                                                LatestByDeferredListValuesFiltered
-                                                    Frame backward scan on: t0
-                                """
-                )
-                .withPlanNotContaining("Filter filter: t0.c=1")
-                .returns("count\n" + expectedCount + "\n");
+        assertCount(sql, expectedCount);
+        assertFilteredAfterLatestOn(sql);
+    }
+
+    // c = 1 filters the rows that LATEST ON picks from t0, not the rows below it: the INNER JOIN spelling, which
+    // filters below LATEST ON, picks other rows, so the reduced join keeps the filter above it
+    private static void assertFilteredAfterLatestOn(String sql) throws SqlException {
+        sink.clear();
+        printSql("EXPLAIN " + sql);
+        final String[] lines = sink.toString().split("\n");
+        for (int i = 0; i + 2 < lines.length; i++) {
+            if (lines[i].trim().equals("Filter filter: c=1")) {
+                final int indent = indent(lines[i]);
+                Assert.assertEquals(sql, indent + 4, indent(lines[i + 1]));
+                Assert.assertEquals(sql, "LatestByDeferredListValuesFiltered", lines[i + 1].trim());
+                Assert.assertEquals(sql, "Frame backward scan on: t0", lines[i + 2].trim());
+                return;
+            }
+        }
+        Assert.fail(sql + '\n' + sink);
     }
 
     // The scan of a table before the RIGHT/FULL join carries a filter when a plan below the joins filters or
@@ -2503,6 +2477,17 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             }
             case CONDITIONAL -> Assert.assertTrue(sql + '\n' + belowJoins, hasConditional);
         }
+    }
+
+    // The query over Y_JOINS with the WHERE clause runs as its INNER JOIN spelling does, which evaluates the call once
+    private void assertRunsOnceAsInnerJoin(String where, String call) throws Exception {
+        final String sql = "SELECT count(*) " + Y_JOINS + where;
+        assertQuery(sql).noLeakCheck().assertsPlanOf("SELECT count(*) " + Y_JOINS.replace("RIGHT JOIN", "JOIN") + where);
+        sink.clear();
+        printSql("EXPLAIN " + sql);
+        final String plan = sink.toString();
+        final int first = plan.indexOf(call);
+        Assert.assertTrue(plan, first > -1 && first == plan.lastIndexOf(call));
     }
 
     private void assertScanFilteredCount(String sql, int expectedCount, boolean isScanFiltered) throws Exception {
