@@ -2832,6 +2832,102 @@ public class CompositePreallocationTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWriterCloseHandlesCompositeFrameCacheEvictFailure() throws Exception {
+        final AtomicBoolean failNextColumnClose = new AtomicBoolean();
+        final AtomicInteger injectedFailures = new AtomicInteger();
+        final ConcurrentHashMap.KeySetView<Long, Boolean> trackedColumnFds = ConcurrentHashMap.newKeySet();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                final boolean wasTracked = trackedColumnFds.remove(fd);
+                final boolean closed = super.close(fd);
+                if (wasTracked && failNextColumnClose.compareAndSet(true, false)) {
+                    injectedFailures.incrementAndGet();
+                    throw new RuntimeException("injected cached frame close failure");
+                }
+                return closed;
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                final long fd = super.openRW(name, opts);
+                if (fd > -1
+                        && Utf8s.containsAscii(name, "2026-01-01T10")
+                        && Utf8s.endsWithAscii(name, Files.SEPARATOR + "v.d")) {
+                    trackedColumnFds.add(fd);
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, "2");
+            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, "1M");
+            engine.resetFrameFactory();
+
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            final TableToken token = engine.verifyTableName("t");
+
+            // 1. Normal close: commit 1 creates the partition, commit 2 caches it, commit 3 preallocates slack.
+            execute("INSERT INTO t SELECT dateadd('u', x::INT, '2026-01-01T10:00:00'::TIMESTAMP), x FROM long_sequence(1_000)");
+            drainWalQueue();
+            execute("INSERT INTO t SELECT dateadd('u', x::INT, '2026-01-01T10:10:00'::TIMESTAMP), 1_000 + x FROM long_sequence(1_000)");
+            drainWalQueue();
+            execute("INSERT INTO t SELECT dateadd('u', x::INT, '2026-01-01T10:15:00'::TIMESTAMP), 2_000 + x FROM long_sequence(1_000)");
+            drainWalQueue();
+
+            try (TableWriter writer = engine.getWriter(token, "verify cache populated")) {
+                Assert.assertNotNull(writer.getCompositeFrameCache());
+                Assert.assertEquals(1, writer.getCompositeFrameCache().getReusableCount(writer.getTxn()));
+            }
+            Assert.assertTrue(
+                    "expected preallocated slack before normal close",
+                    columnFileLength(token, 0, "v.d") > Files.ceilPageSize(3_000L * Long.BYTES)
+            );
+            failNextColumnClose.set(true);
+            try {
+                engine.releaseAllWriters();
+            } finally {
+                failNextColumnClose.set(false);
+            }
+            Assert.assertEquals("expected failure during evictAll(true)", 1, injectedFailures.get());
+            assertPartitionHasNoExcessSlack(token, 0);
+
+            // 2. Non-truncate close via destroy(): skips trim and must still finish teardown.
+            execute("INSERT INTO t SELECT dateadd('u', x::INT, '2026-01-01T10:20:00'::TIMESTAMP), 3_000 + x FROM long_sequence(1_000)");
+            drainWalQueue();
+            execute("INSERT INTO t SELECT dateadd('u', x::INT, '2026-01-01T10:30:00'::TIMESTAMP), 4_000 + x FROM long_sequence(1_000)");
+            drainWalQueue();
+
+            final long preDestroyLen = columnFileLength(token, 0, "v.d");
+            Assert.assertTrue(
+                    "expected preallocated slack before destroy",
+                    preDestroyLen > Files.ceilPageSize(5_000L * Long.BYTES)
+            );
+            try (TableWriter writer = engine.getWriter(token, "destroy with cached frame")) {
+                Assert.assertNotNull(writer.getCompositeFrameCache());
+                Assert.assertEquals(1, writer.getCompositeFrameCache().getReusableCount(writer.getTxn()));
+                failNextColumnClose.set(true);
+                try {
+                    writer.destroy();
+                } finally {
+                    failNextColumnClose.set(false);
+                }
+            }
+            Assert.assertEquals("expected failure during Misc.free(compositeFrameCache)", 2, injectedFailures.get());
+            Assert.assertEquals("destroy() must not trim preallocated slack", preDestroyLen, columnFileLength(token, 0, "v.d"));
+
+            execute("INSERT INTO t SELECT dateadd('u', x::INT, '2026-01-01T10:40:00'::TIMESTAMP), 5_000 + x FROM long_sequence(1_000)");
+            drainWalQueue();
+
+            assertQuery("SELECT count() c, min(v) mn, max(v) mx FROM t")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("c\tmn\tmx\n6000\t1\t6000\n");
+        });
+    }
+
     private void assertPartitionHasNoExcessSlack(TableToken token, int partitionIndex) {
         final FilesFacade ff = configuration.getFilesFacade();
         try (TableReader reader = engine.getReader(token); Path path = new Path()) {

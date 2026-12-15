@@ -11001,17 +11001,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         Misc.freeObjList(indexers);
         denseIndexers.clear();
         if (compositeFrameCache != null) {
-            try {
-                if (fullyConstructed && truncate && !distressed && !o3InError && !engine.isDurabilityFailed()) {
+            // Best-effort close cleanup must never unwind past Misc.free(...) and releaseLock(...) below.
+            if (fullyConstructed && truncate && !distressed && !o3InError && !engine.isDurabilityFailed()) {
+                try {
                     compositeFrameCache.evictAll(true);
+                } catch (Throwable th) {
+                    LOG.error().$("preallocation trim close cleanup failed [table=").$(tableToken)
+                            .$(", err=").$(th)
+                            .I$();
                 }
+            }
+            try {
+                Misc.free(compositeFrameCache);
             } catch (Throwable th) {
-                // Best-effort close cleanup must never unwind past Misc.free(...) and releaseLock(...) below.
-                LOG.error().$("preallocation trim close cleanup failed [table=").$(tableToken)
+                LOG.error().$("composite frame cache close failed [table=").$(tableToken)
                         .$(", err=").$(th)
                         .I$();
-            } finally {
-                Misc.free(compositeFrameCache);
             }
         }
         Misc.free(txWriter);
