@@ -775,28 +775,36 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The join whose master rows a LIMIT reads a growing suffix of: the join under the LIMIT and its projections, when
-     * the LIMIT may be negative and the join may emit no row for a master row, but emits the rows of each master row
-     * together, in master order. The last {@code n} rows of such a join are the last {@code n} rows it emits for any
-     * suffix of master rows it emits at least {@code n} rows for. Null otherwise.
+     * The join whose master rows a LIMIT may read a growing suffix of: the join under the LIMIT, its projections and a
+     * sort that keeps the order the join delivers, when the LIMIT may keep the last rows of the join, see {@link LogicalPlans#mayKeepLastRows}, and the join emits
+     * the rows of each master row together, in master order. The last {@code n} rows of such a join are the last
+     * {@code n} rows it emits for any suffix of master rows it emits at least {@code n} rows for. Null otherwise.
      */
     public static JoinPlan masterSuffixJoin(LimitPlan limit) {
-        return limit.getHi() == null && LogicalPlans.mayBeNegativeLimit(limit.getLo())
-                && LogicalPlans.skipProjects(limit.getChild()) instanceof JoinPlan join
-                && !LogicalPlans.isMasterRowPreserved(join) && LogicalPlans.isMasterRowGrouped(join) ? join : null;
+        LogicalPlan limited = LogicalPlans.skipProjects(limit.getChild());
+        if (limited instanceof SortPlan sort && sort.getAlgorithm() != null && sort.getAlgorithm().isInputOrder()) {
+            limited = LogicalPlans.skipProjects(sort.getChild());
+        }
+        return LogicalPlans.mayKeepLastRows(limit) && limited instanceof JoinPlan join && LogicalPlans.isMasterRowGrouped(join) ? join : null;
     }
 
     /**
-     * The master scan of {@link #masterSuffixJoin} the LIMIT reaches, whose parallel filter, when the scan has one,
-     * returns as many of its last rows as the LIMIT asks for; null otherwise.
+     * The master scan of {@link #masterSuffixJoin}, under any projections, which yield the same values each time the
+     * join reads a row, and the filter fused into it; null when the master reads no table scan directly.
      */
     public static ScanPlan masterSuffixScan(LimitPlan limit) {
         final JoinPlan join = masterSuffixJoin(limit);
         if (join == null) {
             return null;
         }
-        final ScanPlan scan = LogicalPlans.scanThroughFilter(LogicalPlans.skipProjects(join.getOrderedInputs().getQuick(0).getInput()));
-        return scan != null && scan.getLimitLo() == limit.getLo() ? scan : null;
+        LogicalPlan master = join.getOrderedInputs().getQuick(0).getInput();
+        while (master instanceof ProjectPlan project) {
+            if (!LogicalPlans.isStableWithinExecution(project.getExpressions())) {
+                return null;
+            }
+            master = project.getChild();
+        }
+        return master instanceof FilterPlan filter ? fusedScan(filter) : master instanceof ScanPlan scan ? scan : null;
     }
 
     /**

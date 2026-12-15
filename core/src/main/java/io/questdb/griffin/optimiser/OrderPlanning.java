@@ -359,15 +359,6 @@ final class OrderPlanning implements OptimiserPass {
     }
 
     /**
-     * True when a parallel filter cannot hold the last rows a constant negative LIMIT selects, which the LIMIT then
-     * applies over all rows of the filter instead.
-     */
-    private boolean isPastFilterCapacity(LimitPlan limit) {
-        return limit.getLo() instanceof ConstantExpression lo && LogicalPlans.mayBeNegativeLimit(lo)
-                && LogicalPlans.limitValue(lo) < -configuration.getSqlMaxNegativeLimit();
-    }
-
-    /**
      * Drops the sorts whose order a consumer re-sorts or discards, and the sorts of a single row that keep its
      * designated timestamp; a window's own ORDER BY and a markout sort stay.
      */
@@ -599,9 +590,9 @@ final class OrderPlanning implements OptimiserPass {
 
     /**
      * A plain LIMIT reaches the master of a join that emits at least one row for each master row, in master order:
-     * the first or last {@code n} joined rows come from the first or last {@code n} master rows. A LIMIT that may be
-     * negative reaches the master of the join under it that may emit no row for a master row, see
-     * {@link PlanToFactoryRules#masterSuffixJoin}. A constant LIMIT reaches the last input of a CROSS join without a
+     * the first or last {@code n} joined rows come from the first or last {@code n} master rows. A LIMIT that may keep
+     * the last rows reaches the master scan of the join under it that may emit no row for a master row, see
+     * {@link PlanToFactoryRules#masterSuffixScan}. A constant LIMIT reaches the last input of a CROSS join without a
      * filter as well: the first or last {@code n} joined rows join the first or last {@code n} of its rows. The inputs
      * before a step that reads its master again are read again, as is the slave of a step that reads its slave again.
      */
@@ -623,7 +614,8 @@ final class OrderPlanning implements OptimiserPass {
             masterRequirement.order(requirement).rowOrderRequired(requirement.isRowOrderRequired());
         } else {
             final boolean isMasterLimited = !isOrdered && limit != null
-                    && (LogicalPlans.isMasterRowPreserved(join) || PlanToFactoryRules.masterSuffixJoin(limit) == join);
+                    && (LogicalPlans.isMasterRowPreserved(join)
+                    || PlanToFactoryRules.masterSuffixJoin(limit) == join && PlanToFactoryRules.masterSuffixScan(limit) != null);
             masterRequirement.limit(isMasterLimited ? limit : null)
                     .rowOrderRequired(LogicalPlans.consumesInputTimestamp(join, 0) || requirement.isRowOrderRequired());
         }
@@ -728,9 +720,9 @@ final class OrderPlanning implements OptimiserPass {
                     input.order(requirement);
                 }
                 if (filter.getChild() instanceof ScanPlan) {
-                    inputLimit = limit != null && !isPastFilterCapacity(limit) ? limit : null;
+                    inputLimit = limit != null && !isPastFilterCapacity(limit, configuration) ? limit : null;
                 } else if (requirement.getOrder().isEmpty() && limit != null && limit.getHi() == null
-                        && !isPastFilterCapacity(limit) && !LogicalPlans.mayBeNegativeLimit(limit.getLo())) {
+                        && !isPastFilterCapacity(limit, configuration) && !LogicalPlans.mayBeNegativeLimit(limit.getLo())) {
                     filter.setLimitCount(limit.getLo());
                 }
             }
@@ -843,6 +835,15 @@ final class OrderPlanning implements OptimiserPass {
         for (int i = 0, n = windowJoin.getSteps().size(); i < n; i++) {
             requireNothing(windowJoin.getSteps().getQuick(i).getSlave(), requirement);
         }
+    }
+
+    /**
+     * True when a parallel filter cannot hold the last rows a constant negative LIMIT selects, which the LIMIT then
+     * applies over all rows of the filter instead.
+     */
+    static boolean isPastFilterCapacity(LimitPlan limit, CairoConfiguration configuration) {
+        return limit.getLo() instanceof ConstantExpression lo && LogicalPlans.mayBeNegativeLimit(lo)
+                && LogicalPlans.limitValue(lo) < -configuration.getSqlMaxNegativeLimit();
     }
 
     /**

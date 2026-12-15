@@ -55,6 +55,7 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.jit.CompiledCountOnlyFilter;
 import io.questdb.jit.CompiledFilter;
@@ -497,22 +498,36 @@ final class FilterFactoryGenerator implements Mutable {
 
     /**
      * The LIMIT count a parallel filter over the scan with output {@code input} stops at; over the master scan of a
-     * MASTER_SUFFIX LIMIT, the count that LIMIT sets, recorded on the frame.
+     * MASTER_SUFFIX LIMIT, the count that LIMIT sets.
      */
     Function instantiateLimit(GenerationFrame frame, BoundExpression limitCount, OutputSchema input, SqlExecutionContext executionContext)
             throws SqlException {
-        final Function limit = functionInstantiator.instantiate(limitCount, input, executionContext);
-        if (frame.masterSuffixScan == null || frame.masterSuffixScan.getOutput() != input) {
-            return limit;
-        }
-        frame.masterSuffixScan = null;
+        return frame.masterSuffixLimit != null && frame.masterSuffixScan.getOutput() == input
+                ? instantiateMasterSuffixLimit(frame, executionContext)
+                : functionInstantiator.instantiate(limitCount, input, executionContext);
+    }
+
+    /**
+     * The count of the last rows of the master scan the MASTER_SUFFIX LIMIT of the frame sets, which controls those
+     * rows through the {@link MasterSuffixRows} it records on the frame. The frame holds the LIMIT no longer, so that
+     * another factory of the same scan, such as one of a source read, reads every row of it.
+     */
+    MasterSuffixLimitFunction instantiateMasterSuffixLimit(GenerationFrame frame, SqlExecutionContext executionContext) throws SqlException {
+        final LimitPlan limit = frame.masterSuffixLimit;
+        final OutputSchema input = frame.masterSuffixScan.getOutput();
+        frame.masterSuffixLimit = null;
+        Function lo = null;
+        Function hi = null;
         try {
+            lo = functionInstantiator.instantiate(limit.getLo(), input, executionContext);
+            hi = limit.getHi() == null ? null : functionInstantiator.instantiate(limit.getHi(), input, executionContext);
             final MasterSuffixRows rows = new MasterSuffixRows(configuration.getSqlMaxNegativeLimit());
-            final Function wrapped = new MasterSuffixLimitFunction(limit, rows);
+            final MasterSuffixLimitFunction count = new MasterSuffixLimitFunction(lo, hi, limit.getPosition(), rows);
             frame.masterSuffixRows = rows;
-            return wrapped;
+            return count;
         } catch (Throwable th) {
-            Misc.free(limit, th);
+            Misc.free(lo, th);
+            Misc.free(hi, th);
             throw th;
         }
     }

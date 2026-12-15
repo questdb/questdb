@@ -1536,7 +1536,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .assertsPlanContaining("Async Filter workers: 4");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, caseSql, 5_000L, expectedSum5k);
 
-                    // 8. RIGHT JOIN with pruned SCAN_FILTER_COPY_DIRECT alongside touch()
+                    // 8. RIGHT JOIN that runs as an INNER JOIN, whose filter of t takes the WHERE alongside touch()
                     final String rightJoinPrunedSql = "SELECT count(), sum(a.id) FROM (SELECT * FROM t WHERE touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "') a RIGHT JOIN b ON a.id = b.id WHERE a.s ~ 'a'";
                     assertQuery(rightJoinPrunedSql)
                             .withEngine(engine)
@@ -1544,7 +1544,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
-                            .withPlanContaining("Async Filter workers: 4", "Filter filter: a.s ~ a")
+                            .withPlanContaining("Async Filter workers: 4", "and s ~ a)")
                             .returns("count\tsum\n5000\t12502500\n");
 
                     // 9. RIGHT JOIN with conditional scan filter over a bind variable (generateConditionalFilterOverFactory)

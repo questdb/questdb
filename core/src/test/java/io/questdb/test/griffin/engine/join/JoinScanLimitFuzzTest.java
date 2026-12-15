@@ -29,7 +29,6 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.griffin.SqlException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
-import io.questdb.std.Chars;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -45,22 +44,29 @@ import java.util.regex.Pattern;
 
 /**
  * Compares a LIMIT over joins with the rows of the same query without the LIMIT. The queries join two to
- * four tables with INNER, LEFT, CROSS, ASOF and LT joins, and always filter the first table, whose filter a
- * LIMIT over the joins reaches as advice; they may also filter a joined table, or two tables at once, which
- * filters after the joins. LIMIT n returns the first n rows of the query, LIMIT -n the last n rows, and
- * LIMIT lo, hi the rows from lo to hi, in the order of the query. A filter of the first table that stopped at
- * the LIMIT returned too few rows wherever a join or a filter after it dropped rows, see JoinScanLimitTest.
+ * four tables with INNER, LEFT, CROSS, ASOF and LT joins, and a sixth of them also unnest an array of the
+ * first table. Most of them filter the first table, whose filter a LIMIT over the joins may stop early; they
+ * may also filter a joined table, or two tables at once, which filters after the joins. A filter of the first table that stopped at the LIMIT returned too few rows
+ * wherever a join or a filter after it dropped rows, see JoinScanLimitTest.
+ * <p>
+ * Without an ORDER BY the LIMIT may return any rows of the query, in any order, as long as it returns the
+ * right number of them, because the planner picks the join order and the side each join hashes for each query
+ * on its own. Half of the queries order their rows by the timestamp of the first table, which is unique, either way: there
+ * the LIMIT must return the rows of the right master rows too, and may only pick among the rows one master row
+ * joins.
+ * <p>
  * The tables hold NULL keys, rows that match nothing, and up to eight rows each, so the queries return fewer
  * rows than a LIMIT asks for as well as more. A quarter of the LIMITs take their bounds from bind variables.
- * The test skips a query that fails without the LIMIT for a known reason, see isKnownFailure(), and fails on
- * any other error. RightFullJoinPrefixFuzzTest covers the RIGHT and FULL joins.
+ * RightFullJoinPrefixFuzzTest covers the RIGHT and FULL joins.
  */
 public class JoinScanLimitFuzzTest extends AbstractCairoTest {
     // queries that the coverage test draws from a fixed seed
     private static final int CORPUS_SIZE = 1_000;
     private static final Pattern LIMIT_FIRST_ROWS = Pattern.compile(" LIMIT \\d+$");
     private static final Pattern LIMIT_LAST_ROWS = Pattern.compile(" LIMIT -\\d+$");
+    private static final Pattern LIMIT_LAST_ROWS_RANGE = Pattern.compile(" LIMIT -\\d+, -\\d+$");
     private static final Pattern LIMIT_RANGE = Pattern.compile(" LIMIT \\d+, \\d+$");
+    private static final int FIRST_TABLE_TIMESTAMP_COLUMN = 4;
     private static final Log LOG = LogFactory.getLog(JoinScanLimitFuzzTest.class);
     // -Dquestdb.fuzz.queries=N runs N queries per test
     private static final int QUERY_COUNT = Integer.getInteger(FuzzConfig.QUERIES_PROP, 300);
@@ -81,8 +87,8 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
     @Test
     public void testQueriesCoverJoinAndLimitShapes() {
         // The shapes that the LIMIT advice depends on: INNER joins, which drop rows, LEFT and time-series
-        // joins, filters after the joins, levels whose filter of the first table takes the LIMIT, and the
-        // three LIMIT forms.
+        // joins, UNNEST, first tables without a filter, filters after the joins, levels whose filter of the
+        // first table takes the LIMIT, and the four LIMIT forms.
         final Rnd rnd = new Rnd(42, 4242);
         int innerCount = 0;
         int leftCount = 0;
@@ -92,6 +98,9 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
         int firstRowsCount = 0;
         int lastRowsCount = 0;
         int rangeCount = 0;
+        int lastRowsRangeCount = 0;
+        int unnestCount = 0;
+        int unfilteredCount = 0;
         for (int i = 0; i < CORPUS_SIZE; i++) {
             final Query query = generateQuery(rnd);
             final String limit = generateLimit(rnd);
@@ -99,6 +108,8 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
             leftCount += query.hasLeftJoin ? 1 : 0;
             timeSeriesCount += query.hasTimeSeriesJoin ? 1 : 0;
             filterAfterJoinCount += query.hasFilterAfterJoin ? 1 : 0;
+            unnestCount += query.hasUnnest ? 1 : 0;
+            unfilteredCount += query.hasFirstTableFilter ? 0 : 1;
             scanLimitCount += !query.hasInnerJoin && !query.hasFilterAfterJoin ? 1 : 0;
             if (LIMIT_FIRST_ROWS.matcher(limit).find()) {
                 firstRowsCount++;
@@ -106,13 +117,16 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
                 lastRowsCount++;
             } else if (LIMIT_RANGE.matcher(limit).find()) {
                 rangeCount++;
+            } else if (LIMIT_LAST_ROWS_RANGE.matcher(limit).find()) {
+                lastRowsRangeCount++;
             }
         }
         final String counts = "inner=" + innerCount + ", left=" + leftCount + ", timeSeries=" + timeSeriesCount
                 + ", filterAfterJoin=" + filterAfterJoinCount + ", scanLimit=" + scanLimitCount
                 + ", firstRows=" + firstRowsCount + ", lastRows=" + lastRowsCount + ", range=" + rangeCount
+                + ", lastRowsRange=" + lastRowsRangeCount + ", unnest=" + unnestCount + ", unfiltered=" + unfilteredCount
                 + " of " + CORPUS_SIZE;
-        Assert.assertEquals(counts, CORPUS_SIZE, firstRowsCount + lastRowsCount + rangeCount);
+        Assert.assertEquals(counts, CORPUS_SIZE, firstRowsCount + lastRowsCount + rangeCount + lastRowsRangeCount);
         Assert.assertTrue(counts, innerCount * 4 >= CORPUS_SIZE);
         Assert.assertTrue(counts, leftCount * 4 >= CORPUS_SIZE);
         Assert.assertTrue(counts, timeSeriesCount * 4 >= CORPUS_SIZE);
@@ -121,6 +135,9 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
         Assert.assertTrue(counts, firstRowsCount * 5 >= CORPUS_SIZE);
         Assert.assertTrue(counts, lastRowsCount * 5 >= CORPUS_SIZE);
         Assert.assertTrue(counts, rangeCount * 5 >= CORPUS_SIZE);
+        Assert.assertTrue(counts, lastRowsRangeCount * 5 >= CORPUS_SIZE);
+        Assert.assertTrue(counts, unnestCount * 10 >= CORPUS_SIZE);
+        Assert.assertTrue(counts, unfilteredCount * 10 >= CORPUS_SIZE);
     }
 
     // Appends an ON condition of the table at index joined over a table joined before it: mostly an equality
@@ -167,11 +184,17 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
         return " LIMIT $1, $2";
     }
 
-    // Returns LIMIT n, LIMIT -n or LIMIT lo, hi, with n from 1 to 6 and 0 <= lo < hi <= 6.
+    // Returns LIMIT n, LIMIT -n, LIMIT lo, hi or LIMIT -hi, -lo, with n from 1 to 6 and 0 <= lo < hi <= 6. The
+    // two negative bounds may swap places.
     private static String generateLimit(Rnd rnd) {
-        return switch (rnd.nextInt(3)) {
+        return switch (rnd.nextInt(4)) {
             case 0 -> " LIMIT " + (1 + rnd.nextInt(6));
             case 1 -> " LIMIT -" + (1 + rnd.nextInt(6));
+            case 2 -> {
+                final int lo = 1 + rnd.nextInt(5);
+                final int hi = lo + 1 + rnd.nextInt(6 - lo);
+                yield rnd.nextInt(4) > 0 ? " LIMIT -" + hi + ", -" + lo : " LIMIT -" + lo + ", -" + hi;
+            }
             default -> {
                 final int lo = rnd.nextInt(6);
                 yield " LIMIT " + lo + ", " + (lo + 1 + rnd.nextInt(6 - lo));
@@ -222,8 +245,17 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
                 hasTimeSeriesJoin = true;
             }
         }
+        final boolean hasUnnest = rnd.nextInt(6) == 0;
+        if (hasUnnest) {
+            sql.append(" CROSS JOIN UNNEST(a").append(tables[0]).append(") u(e)");
+        }
+        final boolean hasFirstTableFilter = rnd.nextInt(5) > 0;
         sql.append(" WHERE ");
-        appendTablePredicate(rnd, sql, tables[0]);
+        if (hasFirstTableFilter) {
+            appendTablePredicate(rnd, sql, tables[0]);
+        } else {
+            sql.append("true");
+        }
         boolean hasFilterAfterJoin = false;
         final int r = rnd.nextInt(6);
         if (r < 2) {
@@ -238,13 +270,7 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
             // a conjunct on two tables filters after the joins, and one on a single table after its join
             hasFilterAfterJoin = left != right || isOuterJoined[left];
         }
-        return new Query(sql.toString(), hasInnerJoin, hasLeftJoin, hasTimeSeriesJoin, hasFilterAfterJoin);
-    }
-
-    // #7700: a LEFT join whose ON clause reads a table that a CROSS join, or an INNER join that runs as one,
-    // joined before it may fail with "Invalid column", with or without a LIMIT.
-    private static boolean isKnownFailure(String sql, SqlException e) {
-        return Chars.startsWith(e.getFlyweightMessage(), "Invalid column: ") && sql.contains(" LEFT JOIN ");
+        return new Query(sql.toString(), tables[0], hasInnerJoin, hasLeftJoin, hasTimeSeriesJoin, hasFilterAfterJoin, hasUnnest, hasFirstTableFilter);
     }
 
     // the rows that a LIMIT of generateLimit() keeps of the rows of the query, in their order
@@ -258,7 +284,17 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
         }
         final int lo = Integer.parseInt(bounds.substring(0, comma));
         final int hi = Integer.parseInt(bounds.substring(comma + 2));
-        return rows.subList(Math.min(lo, size), Math.min(hi, size));
+        return lo < 0
+                ? rows.subList(Math.max(0, size + Math.min(lo, hi)), Math.max(0, size + Math.max(lo, hi)))
+                : rows.subList(Math.min(lo, size), Math.min(hi, size));
+    }
+
+    private static List<String> masterTimestamps(List<String> rows) {
+        final List<String> timestamps = new ArrayList<>();
+        for (String row : rows) {
+            timestamps.add(row.split("\t", -1)[FIRST_TABLE_TIMESTAMP_COLUMN]);
+        }
+        return timestamps;
     }
 
     private static List<String> rowList(StringSink sink) {
@@ -275,13 +311,14 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
             final StringSink limitRows = new StringSink();
             final int callerJitMode = sqlExecutionContext.getJitMode();
             final boolean callerParallel = sqlExecutionContext.isParallelFilterEnabled();
-            int checkedCount = 0;
             try {
                 for (int i = 0; i < QUERY_COUNT; i++) {
-                    final String sql = generateQuery(rnd).sql;
+                    final Query query = generateQuery(rnd);
+                    final boolean isOrdered = rnd.nextBoolean();
+                    final String sql = isOrdered ? query.sql + " ORDER BY t" + query.firstTable + (rnd.nextBoolean() ? ".ts" : ".ts DESC") : query.sql;
                     final String limit = generateLimit(rnd);
                     final boolean isJit = rnd.nextBoolean();
-                    // the parallel filter is the only filter that takes the LIMIT, so most queries use it
+                    // a parallel filter stops at the LIMIT itself, so most queries use it
                     final boolean isParallel = rnd.nextInt(4) > 0;
                     final boolean isBound = rnd.nextInt(4) == 0;
                     sqlExecutionContext.setJitMode(isJit ? SqlJitMode.JIT_MODE_ENABLED : SqlJitMode.JIT_MODE_DISABLED);
@@ -290,10 +327,7 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
                     try {
                         rows.clear();
                         printSql(sql, rows);
-                    } catch (SqlException e) {
-                        if (isKnownFailure(sql, e)) {
-                            continue;
-                        }
+                    } catch (Throwable e) {
                         throw new AssertionError("query failed [" + message + ", error=" + e + ']', e);
                     }
                     try {
@@ -302,20 +336,22 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
                     } catch (Throwable e) {
                         throw new AssertionError("query with LIMIT failed, although the query runs [" + message + ", error=" + e + ']', e);
                     }
-                    Assert.assertEquals(
-                            message,
-                            String.join("\n", limitedRows(limit, rowList(rows))),
-                            String.join("\n", rowList(limitRows))
-                    );
-                    checkedCount++;
+                    final List<String> queryRows = rowList(rows);
+                    final List<String> expectedRows = limitedRows(limit, queryRows);
+                    final List<String> actualRows = rowList(limitRows);
+                    final String rowsMessage = message + ", rows=" + actualRows + ", query rows=" + queryRows;
+                    Assert.assertEquals(rowsMessage, expectedRows.size(), actualRows.size());
+                    if (isOrdered) {
+                        Assert.assertEquals(rowsMessage, masterTimestamps(expectedRows), masterTimestamps(actualRows));
+                    }
+                    for (String row : actualRows) {
+                        Assert.assertTrue(rowsMessage + ", extra row=" + row, queryRows.remove(row));
+                    }
                 }
             } finally {
                 sqlExecutionContext.setJitMode(callerJitMode);
                 sqlExecutionContext.setParallelFilterEnabled(callerParallel);
             }
-            // almost every query runs; a change that made them fail with an error that the loop skips would
-            // check few LIMIT queries and pass
-            Assert.assertTrue("only " + checkedCount + " of " + QUERY_COUNT + " queries were checked", checkedCount * 10 >= QUERY_COUNT * 9);
         });
     }
 
@@ -323,18 +359,19 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
         for (int t = 0; t < TABLE_COUNT; t++) {
             // the SYMBOL column is indexed in the even tables
             execute("CREATE TABLE t" + t + " (c" + t + " INT, k INT, v" + t + " DOUBLE, s" + t + " SYMBOL" + (t % 2 == 0 ? " INDEX" : "")
-                    + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            // NULL join keys, keys that match nothing, and rows over two days
+                    + ", ts TIMESTAMP, a" + t + " DOUBLE[]) TIMESTAMP(ts) PARTITION BY DAY");
+            // NULL join keys, keys that match nothing, rows over two days, and NULL, empty and longer arrays
             execute("INSERT INTO t" + t + " SELECT CASE WHEN (x + " + t + ") % 4 = 0 THEN NULL ELSE (x * " + (t + 2) + ") % 5 END, x % 3,"
                     + " CASE WHEN (x + " + t + ") % 5 = 0 THEN NULL ELSE ((x * " + (t + 1) + ") % 4) * 1.5 END,"
                     + " CASE WHEN (x + " + t + ") % 4 = 1 THEN NULL WHEN (x * " + (t + 1) + ") % 3 = 0 THEN 'a' WHEN (x * " + (t + 1) + ") % 3 = 1 THEN 'b' ELSE 'c' END,"
-                    + " timestamp_sequence('2024-01-01T20:00:00.000000Z'::TIMESTAMP + " + (t * 1_000_000) + ", 3_600_000_000)"
+                    + " timestamp_sequence('2024-01-01T20:00:00.000000Z'::TIMESTAMP + " + (t * 1_000_000) + ", 3_600_000_000),"
+                    + " CASE x % 4 WHEN 0 THEN NULL WHEN 1 THEN ARRAY[x * 1.0, 2.0] WHEN 2 THEN ARRAY[]::DOUBLE[] ELSE ARRAY[x * 1.0] END"
                     + " FROM long_sequence(" + (3 + (t * 2) % 6) + ")");
         }
     }
 
     // a query of generateQuery() and its shape
-    private record Query(String sql, boolean hasInnerJoin, boolean hasLeftJoin, boolean hasTimeSeriesJoin,
-                         boolean hasFilterAfterJoin) {
+    private record Query(String sql, int firstTable, boolean hasInnerJoin, boolean hasLeftJoin, boolean hasTimeSeriesJoin,
+                         boolean hasFilterAfterJoin, boolean hasUnnest, boolean hasFirstTableFilter) {
     }
 }

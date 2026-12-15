@@ -21,66 +21,63 @@
  *  limitations under the License.
  *
  ******************************************************************************/
-
 package io.questdb.griffin.engine.table;
 
 import io.questdb.std.DirectLongList;
 
 /**
- * The master rows of a join that a negative LIMIT over the join reads through the join's parallel master filter. The
- * LIMIT has the filter's cursor return older master rows under the open join until the join emits as many rows as it
- * selects, then return only the master rows those rows join.
+ * The master rows of a join that a negative LIMIT over the join reads through the cursor over the last rows of the
+ * master scan. The LIMIT has that cursor return older master rows under the open join until the join emits as many rows
+ * as it selects, then return only the master rows those rows join.
  */
 public final class MasterSuffixRows {
     private final long maxRowCount;
-    private AsyncFilteredNegativeLimitRecordCursor lastRows;
+    private LastRowsCursor lastRows;
 
     public MasterSuffixRows(long maxRowCount) {
         this.maxRowCount = maxRowCount;
     }
 
     /**
-     * The master row the filter's cursor returned last.
+     * The master row the cursor returned last.
      */
     public long getRowId() {
         return lastRows.getRowId();
     }
 
     /**
-     * True when the filter's cursor returns the last {@code -lo} master rows in this execution and the join read them,
-     * so the LIMIT can read older ones and keep up to {@code -lo} of them. A join that read none, over an empty slave,
-     * emits no rows whichever rows its master holds.
+     * True when the master cursor returns the last master rows in this execution, the join read them, and the master
+     * may hold older ones, so the LIMIT can read those and keep up to {@code lastRowCount} of them. A join that read no
+     * master row, over an empty slave, emits no rows whichever rows its master holds.
      */
-    public boolean isReadingLastRows(long lo) {
-        return isWithinFilter(lo) && lastRows != null && lastRows.isOpen() && lastRows.isRead();
+    public boolean hasOlderRows(long lastRowCount) {
+        return isWithinCapacity(lastRowCount) && lastRows != null && lastRows.isOpen() && lastRows.isRead() && lastRows.hasOlderRows();
     }
 
     /**
-     * Has the filter's cursor return, from its next toTop(), master rows before the ones it returned. Returns false,
-     * changing nothing, when no older master row may pass the filter.
+     * Has the master cursor return, from its next toTop(), master rows before the ones it returned. Returns false,
+     * changing nothing, when there are none.
      */
     public boolean readOlderRows() {
         return lastRows.readOlderRows();
     }
 
     /**
-     * Has the filter's cursor return, from its next toTop(), the listed master rows, which the list holds newest first.
+     * Has the master cursor return, from its next toTop(), the listed master rows, which the list holds newest first.
      */
     public void readRows(DirectLongList rowIds) {
         lastRows.readRows(rowIds);
     }
 
     /**
-     * True when the LIMIT count is negative and within the most rows the filter holds.
+     * True when the LIMIT keeps the last {@code lastRowCount} rows, which is negative when it keeps none, and can hold
+     * as many master rows.
      */
-    boolean isWithinFilter(long count) {
-        return count < 0 && count >= -maxRowCount;
+    boolean isWithinCapacity(long lastRowCount) {
+        return lastRowCount > -1 && lastRowCount <= maxRowCount;
     }
 
-    /**
-     * The filter's cursor for a negative count.
-     */
-    void of(AsyncFilteredNegativeLimitRecordCursor lastRows) {
+    void of(LastRowsCursor lastRows) {
         this.lastRows = lastRows;
     }
 }

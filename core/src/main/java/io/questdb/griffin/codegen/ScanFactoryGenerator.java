@@ -65,7 +65,9 @@ import io.questdb.griffin.engine.table.FilterOnExcludedValuesRecordCursorFactory
 import io.questdb.griffin.engine.table.FilterOnSubQueryRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilterOnValuesRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.LastRowsRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestBySubQueryRecordCursorFactory;
+import io.questdb.griffin.engine.table.MasterSuffixLimitFunction;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRowCursorFactory;
 import io.questdb.griffin.engine.table.PostingIndexDistinctRecordCursorFactory;
@@ -287,6 +289,22 @@ final class ScanFactoryGenerator {
     }
 
     /**
+     * The row count the parallel filter over the scan stops after, {@code limit} as the scan records it; none for a scan
+     * a MASTER_SUFFIX LIMIT reads, see {@link ScanPlan#isMasterSuffixRead}, whose factory that LIMIT does not control: a
+     * source read builds the scan again, and reads every row of it.
+     */
+    private static @Nullable BoundExpression filterLimit(GenerationFrame frame, ScanPlan scan, @Nullable BoundExpression limit) {
+        return scan.isMasterSuffixRead() && !isMasterSuffix(frame, scan) ? null : limit;
+    }
+
+    /**
+     * Whether the MASTER_SUFFIX LIMIT the frame holds controls the factory the generator builds for the scan.
+     */
+    private static boolean isMasterSuffix(GenerationFrame frame, ScanPlan scan) {
+        return frame.masterSuffixLimit != null && frame.masterSuffixScan == scan;
+    }
+
+    /**
      * Filters the base, the scan the generator placed at {@code placementLo}, see {@link GenerationFrame#placeScan}.
      */
     private RecordCursorFactory filterScan(GenerationFrame frame, RecordCursorFactory base, ScanPlan scan, BoundExpression residual,
@@ -304,7 +322,7 @@ final class ScanFactoryGenerator {
             return base;
         }
         return filterGenerator.generate(frame, residual, scan.getOutput(), base, filter, placementLo, executionContext,
-                scan.getResidualAlgorithm(), scan.isResidualJitEligible(), scan.getFilterLimit(), scan.isResidualPreTouched());
+                scan.getResidualAlgorithm(), scan.isResidualJitEligible(), filterLimit(frame, scan, scan.getFilterLimit()), scan.isResidualPreTouched());
     }
 
     /**
@@ -388,11 +406,26 @@ final class ScanFactoryGenerator {
             }
             return filterGenerator.generateCovering(frame, residual, scan.getOutput(), (CoveringIndexRecordCursorFactory) factory, filter,
                     executionContext, scan.getResidualAlgorithm() != null && scan.getResidualAlgorithm().isParallel(),
-                    scan.getCoveredFilterLimit(), scan.isResidualPreTouched());
+                    filterLimit(frame, scan, scan.getCoveredFilterLimit()), scan.isResidualPreTouched());
         } catch (Throwable th) {
             frame.releaseResources(mark, th);
             throw th;
         }
+    }
+
+    /**
+     * Reads the last rows of the scan that the MASTER_SUFFIX LIMIT of the frame asks for. Consumes the scan, including
+     * on failure.
+     */
+    private RecordCursorFactory generateLastRows(GenerationFrame frame, RecordCursorFactory scan, SqlExecutionContext executionContext) throws SqlException {
+        final MasterSuffixLimitFunction count;
+        try {
+            count = filterGenerator.instantiateMasterSuffixLimit(frame, executionContext);
+        } catch (Throwable th) {
+            Misc.free(scan, th);
+            throw th;
+        }
+        return new LastRowsRecordCursorFactory(configuration, scan, count);
     }
 
     private RecordCursorFactory generateLatestByScan(GenerationFrame frame, ScanPlan scan, SqlExecutionContext executionContext,
@@ -444,9 +477,12 @@ final class ScanFactoryGenerator {
             Misc.free(frames, th);
             throw th;
         }
-        final RecordCursorFactory factory = generateScan(frames, metadata, order, PlanToFactoryRules.isPageFrameAdviceFollowed(scan),
+        RecordCursorFactory factory = generateScan(frames, metadata, order, PlanToFactoryRules.isPageFrameAdviceFollowed(scan),
                 indexes, shifts, scan.isRandomAccess(),
                 PhysicalProperties.supportsPageFrameTimeFrameCursor(scan, scan.isRandomAccess()) == PhysicalProperties.Capability.YES);
+        if (scan.isLastRowsRead() && isMasterSuffix(frame, scan)) {
+            factory = generateLastRows(frame, factory, executionContext);
+        }
         if (residual == null) {
             return factory;
         }
@@ -565,7 +601,7 @@ final class ScanFactoryGenerator {
         frame.own(filter);
         ObjList<Function> workerFilters = null;
         Function limit = null;
-        final BoundExpression limitCount = isCovering ? scan.getCoveredFilterLimit() : scan.getFilterLimit();
+        final BoundExpression limitCount = filterLimit(frame, scan, isCovering ? scan.getCoveredFilterLimit() : scan.getFilterLimit());
         final boolean isParallel = scan.getResidualAlgorithm() != null && scan.getResidualAlgorithm().isParallel() && stolenFilter == null;
         try {
             if (isParallel) {

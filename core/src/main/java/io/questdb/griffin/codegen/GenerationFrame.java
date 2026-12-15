@@ -46,6 +46,7 @@ import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.engine.window.WindowMapSpec;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -166,12 +167,17 @@ final class GenerationFrame implements Closeable, Mutable {
      */
     private final ObjList<LogicalPlan> sharedPlans = new ObjList<>();
     /**
-     * The rows of the parallel filter of {@link #masterSuffixScan}, which the LIMIT over the join controls; null until
-     * the generator builds that filter, and when the scan has none.
+     * The MASTER_SUFFIX LIMIT the join is generated for until the generator builds the last rows read of the join's
+     * master scan, see {@link #masterSuffixScan}; null otherwise.
+     */
+    LimitPlan masterSuffixLimit;
+    /**
+     * The rows of {@link #masterSuffixScan}, which the LIMIT over the join controls; null until the generator builds the
+     * scan.
      */
     MasterSuffixRows masterSuffixRows;
     /**
-     * The master scan of the join a MASTER_SUFFIX LIMIT is generated over, matched by its output schema.
+     * The master scan of the join under {@link #masterSuffixLimit}.
      */
     ScanPlan masterSuffixScan;
     private int peakColumnRefCounts;
@@ -209,6 +215,7 @@ final class GenerationFrame implements Closeable, Mutable {
         functions.clear();
         symbolAsString.clear();
         joinKeys.clear();
+        masterSuffixLimit = null;
         masterSuffixRows = null;
         masterSuffixScan = null;
         expressions.clear();

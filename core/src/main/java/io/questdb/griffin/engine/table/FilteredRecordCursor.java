@@ -109,6 +109,12 @@ class FilteredRecordCursor implements RecordCursor {
     }
 
     @Override
+    public long remainingMasterRowCount() {
+        // the filter may drop some of the rows the base has left for its master row
+        return base.remainingMasterRowCount() == 0 ? 0 : -1;
+    }
+
+    @Override
     public void setParquetDecodeHint(ParquetDecodeHint hint) {
         base.setParquetDecodeHint(hint);
     }

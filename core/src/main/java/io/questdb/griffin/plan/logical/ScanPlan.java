@@ -34,6 +34,8 @@ import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
 
+import org.jetbrains.annotations.Nullable;
+
 import java.util.Objects;
 
 /**
@@ -76,6 +78,7 @@ public final class ScanPlan extends LeafPlan {
     private IndexRead indexRead = IndexRead.NONE;
     private IntervalScan intervalScan = IntervalScan.NONE;
     private boolean isExpiringRead;
+    private boolean isMasterSuffixRead;
     private boolean isRandomAccess = true;
     private boolean isResidualJitEligible;
     private boolean isRewound;
@@ -154,6 +157,7 @@ public final class ScanPlan extends LeafPlan {
         indexRead = IndexRead.NONE;
         intervalScan = IntervalScan.NONE;
         staticIntervals.clear();
+        isMasterSuffixRead = false;
         isTimestampDropped = false;
         joinIntervalStep = null;
         keyPattern = null;
@@ -234,9 +238,13 @@ public final class ScanPlan extends LeafPlan {
 
     /**
      * The row count a filter over the scan may stop after: the plain LIMIT count of its consumers when the scan
-     * delivers the order they request, otherwise null.
+     * delivers the order they request, otherwise null; for a scan read as {@link #isMasterSuffixRead} says, the lower
+     * bound of the LIMIT that controls the count.
      */
     public BoundExpression getFilterLimit() {
+        if (isMasterSuffixRead) {
+            return limitLo;
+        }
         if (limitHi != null) {
             return null;
         }
@@ -561,6 +569,25 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
+     * Whether the generator has the scan return its last rows ahead of the filter over the residual, if any, and read
+     * its page frames last one first: the scan is read as {@link #isMasterSuffixRead} says and no parallel filter over
+     * it returns the last rows that pass the filter.
+     */
+    public boolean isLastRowsRead() {
+        return isMasterSuffixRead && (residualAlgorithm == null || !residualAlgorithm.isParallel());
+    }
+
+    /**
+     * Whether a {@link LimitPlan.Application#MASTER_SUFFIX} LIMIT over the join whose master the scan is reads the last
+     * rows of the scan that its bounds, {@link #getLimitLo} and {@link #getLimitHi}, ask for, and older ones while the
+     * join emits too few, which operator planning records.
+     */
+    public boolean isMasterSuffixRead() {
+        checkAccessPath("ScanPlan.isMasterSuffixRead");
+        return isMasterSuffixRead;
+    }
+
+    /**
      * Whether the consumers request the order of the native designated timestamp alone, in either direction.
      */
     public boolean isNativeTimestampOrderRequested() {
@@ -695,6 +722,16 @@ public final class ScanPlan extends LeafPlan {
      */
     public void markSequencedUpdate() {
         isSequencedUpdate = true;
+    }
+
+    /**
+     * Has the LIMIT over the join whose master the scan is read the scan as {@link #isMasterSuffixRead} says, or, when
+     * {@code limit} is null, read every row of it.
+     */
+    public void readMasterSuffix(@Nullable LimitPlan limit) {
+        isMasterSuffixRead = limit != null;
+        limitLo = limit != null ? limit.getLo() : null;
+        limitHi = limit != null ? limit.getHi() : null;
     }
 
     public ScanPlan of(TableToken tableToken, long metadataVersion, int position) {
@@ -865,6 +902,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.fact("indexOrder", indexOrder);
         visitor.fact("indexRead", indexRead);
         visitor.fact("intervalScan", intervalScan);
+        visitor.fact("isMasterSuffixRead", isMasterSuffixRead);
         visitor.fact("isRandomAccess", isRandomAccess);
         visitor.fact("isResidualJitEligible", isResidualJitEligible);
         visitor.fact("isRewound", isRewound);

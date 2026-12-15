@@ -787,14 +787,21 @@ public final class LogicalPlans {
 
     /**
      * True when every step of the join emits the rows each row of its master joins next to each other, in its master's
-     * order, and they depend on that row alone: inner, cross, left outer, ASOF and LT joins.
+     * order, and they depend on that row alone, however often the join reads it: inner, cross, left outer, ASOF and LT
+     * joins, and an UNNEST, with stable expressions. A step with keys other than an ASOF or LT join reads its slave once,
+     * any other reads it again, so it must yield the same rows each time.
      */
     public static boolean isMasterRowGrouped(JoinPlan join) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         for (int i = 1, n = ordered.size(); i < n; i++) {
-            final JoinKind joinType = ordered.getQuick(i).getJoinType();
-            if (joinType != JoinKind.INNER && joinType != JoinKind.CROSS && joinType != JoinKind.LEFT_OUTER
-                    && joinType != JoinKind.ASOF && joinType != JoinKind.LT) {
+            final JoinInput step = ordered.getQuick(i);
+            final boolean isGrouped = switch (step.getJoinType()) {
+                case INNER, CROSS, LEFT_OUTER -> step.isKeyed() || isResultStable(step.getInput(), false, null);
+                case ASOF, LT -> isResultStable(step.getInput(), false, null);
+                case UNNEST -> isStableWithinExecution(step.getUnnest().getExpressions());
+                case RIGHT_OUTER, FULL_OUTER, SPLICE, OUTER_CROSS -> false;
+            };
+            if (!isGrouped || !isStable(step.getKeyFilter()) || !isStable(step.getOnResidual()) || !isStable(step.getPostJoinFilter())) {
                 return false;
             }
         }
@@ -802,15 +809,20 @@ public final class LogicalPlans {
     }
 
     /**
-     * True when every step of the join emits at least one row for each row of its master, in its master's order: left
-     * outer, ASOF and LT joins without a post-join filter.
+     * True when n rows of the join's master join at least n rows, unless the join emits no row whichever rows its master
+     * holds: every step emits at least one row for each row of its master, in its master's order. Those steps are left
+     * outer, ASOF and LT joins, and a cross join, whose slave yields the same rows each time, without a post-join filter.
      */
     public static boolean isMasterRowPreserved(JoinPlan join) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         for (int i = 1, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
-            final JoinKind joinType = step.getJoinType();
-            if (joinType != JoinKind.LEFT_OUTER && joinType != JoinKind.ASOF && joinType != JoinKind.LT || step.getPostJoinFilter() != null) {
+            final boolean isPreserved = switch (step.getJoinType()) {
+                case LEFT_OUTER, ASOF, LT -> true;
+                case CROSS -> isResultStable(step.getInput(), false, null);
+                default -> false;
+            };
+            if (!isPreserved || step.getPostJoinFilter() != null) {
                 return false;
             }
         }
@@ -955,6 +967,15 @@ public final class LogicalPlans {
      */
     public static boolean isStableWithinExecution(BoundExpression expression) {
         return (expression.getFunctionFlags() & BoundExpression.STABLE_WITHIN_EXECUTION) != 0;
+    }
+
+    public static boolean isStableWithinExecution(ObjList<BoundExpression> expressions) {
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            if (!isStableWithinExecution(expressions.getQuick(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -1178,6 +1199,15 @@ public final class LogicalPlans {
         }
         final long limit = limitValue(constant);
         return limit != Numbers.LONG_NULL && limit < 0;
+    }
+
+    /**
+     * Whether the LIMIT may keep the last rows of its input, see
+     * {@link io.questdb.griffin.engine.LimitBounds.Values#getLastRowCount}: its lower bound may be negative, which
+     * execution rejects under a positive upper bound.
+     */
+    public static boolean mayKeepLastRows(LimitPlan limit) {
+        return mayBeNegativeLimit(limit.getLo()) && !(limit.getHi() instanceof ConstantExpression hi && limitValue(hi) > 0);
     }
 
     /**

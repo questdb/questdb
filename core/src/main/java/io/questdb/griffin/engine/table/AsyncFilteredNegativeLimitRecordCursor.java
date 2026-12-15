@@ -26,7 +26,6 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -43,7 +42,6 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Misc;
-import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rows;
@@ -68,11 +66,11 @@ import org.jetbrains.annotations.TestOnly;
  * and returns to the rows it keeps through {@link #readRows(DirectLongList)}. The frame sequence reads the frames last
  * to first in scan order, so a frame with a higher index holds older rows.
  */
-class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRecordCursorFactory.RecordFreer, RecordCursor {
+class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRecordCursorFactory.RecordFreer, LastRowsCursor {
     private static final Log LOG = LogFactory.getLog(AsyncFilteredNegativeLimitRecordCursor.class);
     // Each read of older rows covers this many times the rows read before it, so the join over the
     // master rows rewinds a logarithmic number of times.
-    private static final long ROW_COUNT_GROWTH = 64;
+    private static final long ROW_COUNT_GROWTH = 4;
     private final AdaptiveDispatchLimit dispatchLimit;
     // Used for random access: we may have to deserialize Parquet page frame.
     private final PageFrameMemoryPool frameMemoryPool;
@@ -181,6 +179,11 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     }
 
     @Override
+    public long getRowId() {
+        return rowId;
+    }
+
+    @Override
     public SymbolTable getSymbolTable(int columnIndex) {
         return frameSequence.getSymbolTableSource().getSymbolTable(columnIndex);
     }
@@ -203,6 +206,21 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     }
 
     @Override
+    public boolean hasOlderRows() {
+        return hasOlderRows;
+    }
+
+    @Override
+    public boolean isOpen() {
+        return isOpen;
+    }
+
+    @Override
+    public boolean isRead() {
+        return frameIndex != -1;
+    }
+
+    @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         return frameSequence.getSymbolTableSource().newSymbolTable(columnIndex);
     }
@@ -210,6 +228,84 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     @Override
     public long preComputedStateSize() {
         return frameIndex;
+    }
+
+    /**
+     * Sets the rows the cursor returns from its next {@link #toTop()} to the rows that pass the filter before the ones
+     * it returned: while the buffer holds them, {@link #ROW_COUNT_GROWTH} times as many of the last rows, which the
+     * filter reads again, and then a range of older frames with {@link #ROW_COUNT_GROWTH} - 1 times as many rows as the
+     * frames read before it, which the frame sequence reads forward. Returns false, changing nothing, when no older row
+     * may pass the filter.
+     */
+    @Override
+    public boolean readOlderRows() {
+        assert isRead() : "the LIMIT reads older rows after the join read the last ones";
+        if (!hasOlderRows) {
+            return false;
+        }
+        if (olderFrameCount == 0) {
+            if (rowLo < rowHi) {
+                unreadFrameIndex = Rows.toPartitionIndex(rows.get(rowLo));
+                unreadRowLimit = Rows.toLocalRowID(rows.get(rowLo));
+            }
+            final long capacity = rows.getCapacity();
+            if (rowLimit < capacity) {
+                readLastRows(Math.min(rowLimit * ROW_COUNT_GROWTH, capacity));
+                rowHi = rowLo;
+                while (rowHi < capacity && isUnread(rows.get(rowHi))) {
+                    rowHi++;
+                }
+                return true;
+            }
+            rowLo = capacity;
+            rowHi = capacity;
+        }
+        int lastFrameIndex = unreadFrameIndex;
+        long lastFrameRowLimit = unreadRowLimit;
+        if (unreadRowCount(lastFrameIndex, lastFrameRowLimit) == 0) {
+            if (lastFrameIndex == frameLimit) {
+                hasOlderRows = false;
+                return false;
+            }
+            lastFrameIndex++;
+            lastFrameRowLimit = untouchedRowLimit(lastFrameIndex);
+        }
+        long rangeRowCount = unreadRowCount(lastFrameIndex, lastFrameRowLimit);
+        long readRowCount = frameRowCount(lastFrameIndex) - rangeRowCount;
+        for (int i = 0; i < lastFrameIndex; i++) {
+            readRowCount += frameRowCount(i);
+        }
+        final long targetRowCount = (ROW_COUNT_GROWTH - 1) * Math.max(readRowCount, 1);
+        int firstFrameIndex = lastFrameIndex;
+        while (rangeRowCount < targetRowCount && firstFrameIndex < frameLimit) {
+            rangeRowCount += frameRowCount(++firstFrameIndex);
+        }
+        olderFirstFrameIndex = firstFrameIndex;
+        olderFrameCount = firstFrameIndex - lastFrameIndex + 1;
+        olderLastFrameRowLimit = lastFrameRowLimit;
+        hasOlderRows = firstFrameIndex < frameLimit;
+        if (hasOlderRows) {
+            unreadFrameIndex = firstFrameIndex + 1;
+            unreadRowLimit = untouchedRowLimit(unreadFrameIndex);
+        }
+        return true;
+    }
+
+    @Override
+    public void readRows(DirectLongList rowIds) {
+        final long capacity = rows.getCapacity();
+        final long rowIdCount = rowIds.size();
+        assert rowIdCount <= capacity;
+        collectOlderFrame(false);
+        olderFrameCount = 0;
+        olderFramesLeft = 0;
+        hasOlderRows = false;
+        for (long i = 0; i < rowIdCount; i++) {
+            rows.set(capacity - 1 - i, rowIds.get(i));
+        }
+        rowLo = capacity - rowIdCount;
+        rowHi = capacity;
+        rowIndex = rowLo;
     }
 
     @Override
@@ -350,7 +446,8 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
                 }
             } while (frameIndex < frameLimit);
         } catch (Throwable e) {
-            throw filterError(e);
+            LOG.error().$("negative limit filter error [ex=").$(e).I$();
+            throw e;
         }
 
         if (!allFramesActive) {
@@ -359,19 +456,6 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         cancelTasks();
         rowLo = rowIndex;
         rowHi = rows.getCapacity();
-    }
-
-    private RuntimeException filterError(Throwable e) {
-        LOG.error().$("negative limit filter error [ex=").$(e).I$();
-        if (e instanceof CairoException ce) {
-            return ce.isInterruption() ? buildInterruptionException() : ce;
-        }
-        // Preserve typed user-facing errors (ImplicitCastException / NumericException)
-        // raised via task.buildError() so the caller can recognise them.
-        if (e instanceof ImplicitCastException || e instanceof NumericException) {
-            return (RuntimeException) e;
-        }
-        return CairoException.nonCritical().put(e.getMessage());
     }
 
     private long frameRowCount(int frame) {
@@ -434,7 +518,8 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
                 }
             }
         } catch (Throwable e) {
-            throw filterError(e);
+            LOG.error().$("negative limit filter error [ex=").$(e).I$();
+            throw e;
         }
         if (isStopped) {
             throw buildInterruptionException();
@@ -493,24 +578,6 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         return nextDispatchLimit(AdaptiveDispatchLimit.UNKNOWN_TASK_COUNT);
     }
 
-    /**
-     * The row {@link #hasNext()} returned last.
-     */
-    long getRowId() {
-        return rowId;
-    }
-
-    /**
-     * True while the cursor serves an execution of the filter, which reads its last rows.
-     */
-    boolean isOpen() {
-        return isOpen;
-    }
-
-    boolean isRead() {
-        return frameIndex != -1;
-    }
-
     void of(PageFrameSequence<?> frameSequence, long rowLimit, DirectLongList negativeLimitRows) {
         this.isOpen = true;
         this.frameSequence = frameSequence;
@@ -530,85 +597,5 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         if (recordB != null) {
             recordB.of(frameSequence.getSymbolTableSource());
         }
-    }
-
-    /**
-     * Sets the rows the cursor returns from its next {@link #toTop()} to the rows that pass the filter before the ones
-     * it returned: while the buffer holds them, {@link #ROW_COUNT_GROWTH} times as many of the last rows, which the
-     * filter reads again, and then a range of older frames with {@link #ROW_COUNT_GROWTH} - 1 times as many rows as the
-     * frames read before it, which the frame sequence reads forward. Returns false, changing nothing, when no older row
-     * may pass the filter.
-     */
-    boolean readOlderRows() {
-        assert isRead() : "the LIMIT reads older rows after the join read the last ones";
-        if (!hasOlderRows) {
-            return false;
-        }
-        if (olderFrameCount == 0) {
-            if (rowLo < rowHi) {
-                unreadFrameIndex = Rows.toPartitionIndex(rows.get(rowLo));
-                unreadRowLimit = Rows.toLocalRowID(rows.get(rowLo));
-            }
-            final long capacity = rows.getCapacity();
-            if (rowLimit < capacity) {
-                readLastRows(Math.min(rowLimit * ROW_COUNT_GROWTH, capacity));
-                rowHi = rowLo;
-                while (rowHi < capacity && isUnread(rows.get(rowHi))) {
-                    rowHi++;
-                }
-                return true;
-            }
-            rowLo = capacity;
-            rowHi = capacity;
-        }
-        int lastFrameIndex = unreadFrameIndex;
-        long lastFrameRowLimit = unreadRowLimit;
-        if (unreadRowCount(lastFrameIndex, lastFrameRowLimit) == 0) {
-            if (lastFrameIndex == frameLimit) {
-                hasOlderRows = false;
-                return false;
-            }
-            lastFrameIndex++;
-            lastFrameRowLimit = untouchedRowLimit(lastFrameIndex);
-        }
-        long rangeRowCount = unreadRowCount(lastFrameIndex, lastFrameRowLimit);
-        long readRowCount = frameRowCount(lastFrameIndex) - rangeRowCount;
-        for (int i = 0; i < lastFrameIndex; i++) {
-            readRowCount += frameRowCount(i);
-        }
-        final long targetRowCount = (ROW_COUNT_GROWTH - 1) * Math.max(readRowCount, 1);
-        int firstFrameIndex = lastFrameIndex;
-        while (rangeRowCount < targetRowCount && firstFrameIndex < frameLimit) {
-            rangeRowCount += frameRowCount(++firstFrameIndex);
-        }
-        olderFirstFrameIndex = firstFrameIndex;
-        olderFrameCount = firstFrameIndex - lastFrameIndex + 1;
-        olderLastFrameRowLimit = lastFrameRowLimit;
-        hasOlderRows = firstFrameIndex < frameLimit;
-        if (hasOlderRows) {
-            unreadFrameIndex = firstFrameIndex + 1;
-            unreadRowLimit = untouchedRowLimit(unreadFrameIndex);
-        }
-        return true;
-    }
-
-    /**
-     * Sets the rows the cursor returns from its next {@link #toTop()} to the listed rows, which the list holds newest
-     * first, and stops reading older rows.
-     */
-    void readRows(DirectLongList rowIds) {
-        final long capacity = rows.getCapacity();
-        final long rowIdCount = rowIds.size();
-        assert rowIdCount <= capacity;
-        collectOlderFrame(false);
-        olderFrameCount = 0;
-        olderFramesLeft = 0;
-        hasOlderRows = false;
-        for (long i = 0; i < rowIdCount; i++) {
-            rows.set(capacity - 1 - i, rowIds.get(i));
-        }
-        rowLo = capacity - rowIdCount;
-        rowHi = capacity;
-        rowIndex = rowLo;
     }
 }
