@@ -584,6 +584,10 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         );
     }
 
+    public static RuntimeException deltaSwitchRetry() {
+        return DeltaSwitchRetry.INSTANCE;
+    }
+
     public static boolean isDeltaSwitchRetry(Throwable th) {
         return th == DeltaSwitchRetry.INSTANCE;
     }
@@ -591,6 +595,20 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     @Override
     public void awaitDeltaSwitchIfNeeded() {
         switchToDeltaIfNeeded();
+    }
+
+    @Override
+    public boolean isCommitContended(CairoEngine engine) {
+        return deltaWriter != null && deltaWriter.isCommitContended(engine);
+    }
+
+    @Override
+    public boolean tryCommitWithRoleFence(CairoEngine engine, boolean withLag) {
+        if (deltaWriter != null) {
+            return deltaWriter.tryCommitWithRoleFence(engine, withLag);
+        }
+        commitWithRoleFence(engine, withLag);
+        return true;
     }
 
     @Override

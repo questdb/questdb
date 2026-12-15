@@ -132,6 +132,24 @@ public interface TableWriterAPI extends Closeable {
     }
 
     /**
+     * Returns true when committing this writer would currently block on exclusive table writer
+     * contention (for example, a Delta table with an active DDL/index build).
+     */
+    default boolean isCommitContended(CairoEngine engine) {
+        return false;
+    }
+
+    /**
+     * Attempts to commit ingress data while excluding a role change without blocking on
+     * exclusive table writer contention. Returns {@code true} if committed, or {@code false}
+     * if the writer is currently contended and buffered rows were kept intact for retry.
+     */
+    default boolean tryCommitWithRoleFence(CairoEngine engine, boolean withLag) {
+        commitWithRoleFence(engine, withLag);
+        return true;
+    }
+
+    /**
      * Returns this writer's optional synchronous columnar append capability.
      * Batches share the existing transaction and never commit implicitly.
      * Reacquire before each batch: a held WAL writer can switch to Delta at a batch boundary.

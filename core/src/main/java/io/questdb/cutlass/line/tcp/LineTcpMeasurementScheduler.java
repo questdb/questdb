@@ -371,6 +371,14 @@ public class LineTcpMeasurementScheduler implements Closeable {
                         return true;
                     }
                 }
+                // Apply TCP backpressure once buffered Delta rows reach maxUncommittedRows while
+                // the exclusive TableWriter is held (e.g. during a long ADD INDEX build), keeping
+                // the network I/O worker free and preventing unbounded buffer growth or row loss.
+                if (tud.getWriter().getUncommittedRowCount() >= tud.getMetaMaxUncommittedRows()
+                        && tud.getWriter().isCommitContended(engine)) {
+                    ctx.setTableBusy();
+                    return true;
+                }
             }
             try {
                 walAppenders.getQuick(netIoJob.getWorkerId()).appendToWal(securityContext, parser, tud);
@@ -678,7 +686,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
         synchronized (deferredClosingLock) {
             for (int i = deferredClosingWalTuds.size() - 1; i >= 0; i--) {
                 final TableUpdateDetails tud = deferredClosingWalTuds.getQuick(i);
-                if (!isDeltaTableSwitchPendingOrSuspended(tud.getTableToken())) {
+                if (!isDeltaTableSwitchPendingOrSuspended(tud.getTableToken()) && !isCommitContended(tud)) {
                     deferredClosingWalTuds.remove(i);
                     if (ready == null) {
                         ready = new ObjList<>();
@@ -691,20 +699,41 @@ public class LineTcpMeasurementScheduler implements Closeable {
         if (ready == null) {
             return false;
         }
+        boolean closedAny = false;
         for (int i = 0, n = ready.size(); i < n; i++) {
             final TableUpdateDetails tud = ready.getQuick(i);
+            boolean reDeferred = false;
             try {
-                tud.close();
+                if (tud.getWriter() != null && !tud.isWriterInError() && tud.getWriter().hasPendingDataToCommit()) {
+                    if (!tud.tryCommit(false)) {
+                        // Writer became contended between check and commit; re-defer instead of blocking or dropping.
+                        if (deferClosingWalTableUpdateDetails(tud)) {
+                            reDeferred = true;
+                            continue;
+                        }
+                        tud.releaseWriter(false);
+                    }
+                }
+                closedAny = true;
             } catch (Throwable th) {
                 LOG.error().$("could not close deferred WAL table writer [table=").$(tud.getTableToken())
                         .$(", ex=").$(th).I$();
+            } finally {
+                if (!reDeferred) {
+                    Misc.free(tud);
+                }
             }
         }
-        return true;
+        return closedAny;
     }
 
     boolean hasDeferredClosingWalTuds() {
         return deferredClosingCount > 0;
+    }
+
+    boolean isCommitContended(TableUpdateDetails tud) {
+        final TableWriterAPI writer = tud.getWriter();
+        return writer != null && writer.isCommitContended(engine);
     }
 
     boolean isDeltaTableSwitchPending(TableToken tableToken) {
@@ -739,8 +768,9 @@ public class LineTcpMeasurementScheduler implements Closeable {
         for (int i = 0, n = toClose.size(); i < n; i++) {
             final TableUpdateDetails tud = toClose.getQuick(i);
             try {
-                if (tud.getWriter() != null && !tud.isWriterInError() && isDeltaTableSwitchPendingOrSuspended(tud.getTableToken())) {
-                    // During shutdown, the apply job may already be halted; release without waiting.
+                if (tud.getWriter() != null && !tud.isWriterInError()
+                        && (isDeltaTableSwitchPendingOrSuspended(tud.getTableToken()) || isCommitContended(tud))) {
+                    // During shutdown, the apply job or DDL owner may already be halted; release without waiting.
                     tud.releaseWriter(false);
                 }
                 tud.close();

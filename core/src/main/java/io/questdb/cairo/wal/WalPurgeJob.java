@@ -596,18 +596,16 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
         // In any mode, a table that holds a save point pin keeps the WAL from its save point: on a start outside
         // adaptive that is a refused conversion to non-WAL, which keeps its save point for the next start.
         // Configured lifecycle grade: even a replica must retain WAL for an anchor still on disk.
-        if (!tableToken.isDelta()) {
-            final int commitMode = configuration.getCommitMode();
-            final int purgeFloorMode = engine.getResolvedCommitMode();
-            final SeqTxnTracker tracker = purgeFloorMode == CommitMode.ADAPTIVE
-                    ? engine.getTableSequencerAPI().getTxnTracker(tableToken)
-                    : engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken);
-            if (tracker != null && (purgeFloorMode == CommitMode.ADAPTIVE || tracker.getPinnedEpochTxn() > -1)) {
-                safeToPurgeTxn = Math.min(safeToPurgeTxn, Math.min(tracker.getDurableEpochSeqTxn(), readAnchorFloorSeqTxn()));
-            } else if (commitMode == CommitMode.ADAPTIVE && !tableToken.isView()) {
-                // Views are skipped, as recovery skips them.
-                safeToPurgeTxn = Math.min(safeToPurgeTxn, readAnchorFloorSeqTxn());
-            }
+        final int commitMode = configuration.getCommitMode();
+        final int purgeFloorMode = engine.getResolvedCommitMode();
+        final SeqTxnTracker tracker = purgeFloorMode == CommitMode.ADAPTIVE
+                ? engine.getTableSequencerAPI().getTxnTracker(tableToken)
+                : engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken);
+        if (tracker != null && (purgeFloorMode == CommitMode.ADAPTIVE || tracker.getPinnedEpochTxn() > -1)) {
+            safeToPurgeTxn = Math.min(safeToPurgeTxn, Math.min(tracker.getDurableEpochSeqTxn(), readAnchorFloorSeqTxn()));
+        } else if (commitMode == CommitMode.ADAPTIVE && !tableToken.isView()) {
+            // Views are skipped, as recovery skips them.
+            safeToPurgeTxn = Math.min(safeToPurgeTxn, readAnchorFloorSeqTxn());
         }
 
         // Live views publish lv_consumed_seqTxn through this purge floor
@@ -762,7 +760,6 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                 || idleSavePointRequests >= IDLE_SAVE_POINT_REQUESTS_PER_PASS
                 || idleSweepIndex < idleSavePointStart
                 || tableToken.isView()
-                || tableToken.isDelta()
                 || engine.getResolvedCommitMode() != CommitMode.ADAPTIVE
                 || engine.isWalApplySuspended(tableToken)) {
             return;

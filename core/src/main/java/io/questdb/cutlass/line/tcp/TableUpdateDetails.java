@@ -237,13 +237,25 @@ public class TableUpdateDetails implements Closeable {
     }
 
     public void commit(boolean withLag) throws CommitFailedException {
+        commit(withLag, true);
+    }
+
+    boolean tryCommit(boolean withLag) throws CommitFailedException {
+        return commit(withLag, false);
+    }
+
+    private boolean commit(boolean withLag, boolean waitOnContention) throws CommitFailedException {
         if (writerAPI.getUncommittedRowCount() > 0) {
             if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();
             }
             try {
                 authorizeCommit();
-                writerAPI.commitWithRoleFence(engine, withLag);
+                if (waitOnContention) {
+                    writerAPI.commitWithRoleFence(engine, withLag);
+                } else if (!writerAPI.tryCommitWithRoleFence(engine, withLag)) {
+                    return false;
+                }
             } catch (CairoException ex) {
                 // A role refusal remains a protocol-level read-only error; ACL failures retain commit handling.
                 if (ex.isReadOnlyAccessRefusal()) {
@@ -261,6 +273,7 @@ public class TableUpdateDetails implements Closeable {
         if (isWal() && tableToken != engine.getTableTokenIfExists(tableToken.getTableName())) {
             setWriterInError();
         }
+        return true;
     }
 
     /**
@@ -476,7 +489,16 @@ public class TableUpdateDetails implements Closeable {
             LOG.debug().$("time-based commit ").$(withLag ? "with lag " : "")
                     .$("[rows=").$(writerAPI.getUncommittedRowCount())
                     .$(", table=").$(tableToken).I$();
-            commit(withLag);
+            if (isWal()) {
+                if (!tryCommit(withLag)) {
+                    // Destination writer is contended (e.g. Delta ADD INDEX); keep buffered rows intact
+                    // and retry shortly without stalling the network I/O worker.
+                    nextCommitTime = wallClockMillis + Math.min(commitInterval, 50L);
+                    return nextCommitTime;
+                }
+            } else {
+                commit(withLag);
+            }
             // Do not commit row by row if the commit takes longer than commitInterval.
             // Exclude time to commit from the commit interval.
             nextCommitTime += commitInterval + millisecondClock.getTicks() - start;
@@ -498,7 +520,15 @@ public class TableUpdateDetails implements Closeable {
         LOG.debug().$("max-uncommitted-rows commit with lag [rows=").$(writerAPI.getUncommittedRowCount())
                 .$(", table=").$(tableToken).I$();
         try {
-            commit(true);
+            if (isWal()) {
+                if (!tryCommit(true)) {
+                    // Writer is busy (e.g. Delta ADD INDEX); defer commit without rolling back rows.
+                    nextCommitTime = millisecondClock.getTicks() + Math.min(commitInterval, 50L);
+                    return;
+                }
+            } else {
+                commit(true);
+            }
         } catch (CommitFailedException ex) {
             throw ex;
         } catch (Throwable th) {

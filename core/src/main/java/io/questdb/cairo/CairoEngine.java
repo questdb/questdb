@@ -2326,7 +2326,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public void dropTableOrViewOrMatView(@Transient Path path, TableToken tableToken) {
-        verifyTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
         if (tableToken.isWal()) {
             if (tableSequencerAPI.dropTableWithNotification(tableToken)) {
                 durableAckRegistry.onTableDropped(tableToken);
@@ -2471,6 +2471,10 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public int getBusyWriterCount() {
         return writerPool.getBusyCount();
+    }
+
+    public boolean isWriterBusy(TableToken tableToken) {
+        return writerPool.isBusy(tableToken);
     }
 
     public @NotNull CheckpointListener getCheckpointListener() {
@@ -5279,9 +5283,8 @@ public class CairoEngine implements Closeable, WriterSource {
                             TableUtils.fsyncDirDurable(configuration.getFilesFacade(), path.of(configuration.getDbRoot()).$());
                         }
 
-                        if (struct.isWalEnabled() && !struct.isView() && struct.getWriteMode() != TableWriteMode.DELTA_RUNS) {
+                        if (struct.isWalEnabled() && !struct.isView()) {
                             // A replica keeps no save point: it would go stale behind WAL its purge does not keep.
-                            // Delta tables sync Runs, _event, and _txn synchronously under ADAPTIVE and do not use WAL save points.
                             if (configuration.getCommitMode() == CommitMode.ADAPTIVE && localDurabilityPolicy.isLocalDurabilityEnabled()) {
                                 try {
                                     final int timestampIndex = struct.getTimestampIndex();

@@ -60,17 +60,18 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             // before the change saved in the name store. This is why we lock the name here for dropping.
             dropped = reverseMapItem != null && tableNameToTableTokenMap.replace(token.getTableName(), token, LOCKED_DROP_TOKEN);
             if (dropped) {
-                if (token.isWal()) {
-                    nameStore.logDropTable(token);
-                    dirNameToTableTokenMap.put(token.getDirName(), ReverseTableMapItem.ofDropped(token));
+                final TableToken liveToken = reverseMapItem.getToken();
+                if (liveToken.isWal()) {
+                    nameStore.logDropTable(liveToken);
+                    dirNameToTableTokenMap.put(liveToken.getDirName(), ReverseTableMapItem.ofDropped(liveToken));
                 } else {
-                    dirNameToTableTokenMap.remove(token.getDirName(), reverseMapItem);
+                    dirNameToTableTokenMap.remove(liveToken.getDirName(), reverseMapItem);
                 }
                 // evict while this method holds the name: once it releases the name below, a new
                 // table can take the same directory name
-                engine.getTableDiskSizeCache().evict(token);
+                engine.getTableDiskSizeCache().evict(liveToken);
                 // remove the token from the map and release the name.
-                boolean removed = tableNameToTableTokenMap.remove(token.getTableName(), LOCKED_DROP_TOKEN);
+                boolean removed = tableNameToTableTokenMap.remove(liveToken.getTableName(), LOCKED_DROP_TOKEN);
                 assert removed;
             }
         }

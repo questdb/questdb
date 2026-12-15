@@ -116,7 +116,9 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final Utf8String tableNameUtf8 = tableUpdateDetailsUtf8.keys().get(n);
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
             if (millis - tud.getLastMeasurementMillis() >= idleTimeout) {
-                if (tud.isWal() && tud.getWriter() != null && !tud.isWriterInError() && scheduler.isDeltaTableSwitchPendingOrSuspended(tud.getTableToken())) {
+                if (tud.isWal() && tud.getWriter() != null && !tud.isWriterInError()
+                        && (scheduler.isDeltaTableSwitchPendingOrSuspended(tud.getTableToken())
+                        || (tud.getWriter().hasPendingDataToCommit() && scheduler.isCommitContended(tud)))) {
                     continue;
                 }
                 tableUpdateDetailsUtf8.remove(tableNameUtf8);
@@ -142,9 +144,10 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             if (tud.isWal()
                     && tud.getWriter() != null
                     && !tud.isWriterInError()
-                    && scheduler.isDeltaTableSwitchPendingOrSuspended(tud.getTableToken())) {
+                    && (scheduler.isDeltaTableSwitchPendingOrSuspended(tud.getTableToken())
+                    || (tud.getWriter().hasPendingDataToCommit() && scheduler.isCommitContended(tud)))) {
                 if (tud.getWriter().hasPendingDataToCommit() && scheduler.deferClosingWalTableUpdateDetails(tud)) {
-                    // Defer commit + close until the Delta switch completes (or resumes) so we neither
+                    // Defer commit + close until the Delta switch or exclusive DDL completes so we neither
                     // block the IODispatcher thread nor silently discard uncommitted rows.
                     tableUpdateDetailsUtf8.remove(tableNameUtf8);
                     continue;

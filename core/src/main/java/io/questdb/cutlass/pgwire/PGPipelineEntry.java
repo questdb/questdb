@@ -447,10 +447,30 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             return;
         }
         fireSyncCommitObserver();
+        // Single-table COMMIT (the common case): let the writer manage its own role-switch fence so
+        // writers that wait for exclusive publication (DeltaTableWriter) or conversion handoff
+        // (WalWriter) always release the fence before waiting.
+        if (pendingWriters.size() == 1) {
+            try {
+                for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
+                    final TableWriterAPI writer = pendingWriter.value;
+                    if (writer != null) {
+                        writer.commitWithRoleFence(engine, false);
+                        pendingWriters.put(pendingWriter.key, null);
+                        Misc.free(writer);
+                    }
+                }
+                pendingWriters.clear();
+                return;
+            } catch (Throwable th) {
+                rollback(pendingWriters);
+                throw kaput().put(th);
+            }
+        }
         // Hold one role-switch read lock across the whole multi-table COMMIT so a demotion cannot
         // land between two writers in the same transaction and leave it half-applied. Any writer
-        // awaiting a WAL -> DELTA conversion handoff waits outside the lock so demotion is never
-        // blocked by a parked handoff.
+        // awaiting a WAL -> DELTA conversion handoff or contended Delta writer waits outside the
+        // lock so demotion is never blocked by a parked handoff.
         final var roleLock = engine.getRoleSwitchReadLock();
         while (true) {
             // Cheap early-out: if the node is already read-only before we attempt to acquire the lock,

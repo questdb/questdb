@@ -121,15 +121,35 @@ public class RecoveryCoordinator {
                     // Before anything below reads _meta, finish the _todo_ repair of a metadata swap that a
                     // crash interrupted. TableWriter performs it on open, which comes after this pass.
                     repairInterruptedMetaSwap(token, src, dst);
-                    // Delta tables do not use WAL adaptive save points. If a crash landed after _meta swapped
-                    // to DELTA_RUNS (before the switch removed the pre-switch WAL manifest), retire the
-                    // leftover save point instead of restoring pre-switch WAL _meta/_txn over the Delta table.
+                    // If a crash landed after _meta swapped to DELTA_RUNS while a pre-switch WAL save
+                    // point was still on disk, strip ONLY the pre-switch WAL manifests so recovery never
+                    // rewinds _meta/_txn back to WAL mode. Valid post-switch DELTA_RUNS save points remain
+                    // intact so adaptive recovery replays Delta operations (e.g. ADD/DROP INDEX) cleanly.
                     if (token.isDelta() || isDeltaTableMeta(token, src)) {
                         tablePath(dir, token);
-                        removeAdaptiveEpochArtifacts(ff, dir, dir.size());
-                        unpinEpoch(engine, token);
-                        LOG.info().$("table is in Delta mode, removed leftover adaptive save point [table=").$(token).I$();
-                        continue;
+                        final int rootLen = dir.size();
+                        boolean removedWalManifest = false;
+                        boolean hasDeltaManifest = false;
+                        for (int gen = 0; gen < DurableEpochManifest.GENERATION_COUNT; gen++) {
+                            dir.trimTo(rootLen).concat(DurableEpochManifest.FILE_NAME).put('.').put(gen);
+                            if (ff.exists(dir.$())) {
+                                if (DurableEpochManifest.isDeltaMeta(ff, dir, rootLen, gen)) {
+                                    hasDeltaManifest = true;
+                                } else {
+                                    if (ff.removeQuiet(dir.$())) {
+                                        removedWalManifest = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (removedWalManifest) {
+                            DurableEpochManifest.fsyncDirectory(configuration, dir, rootLen);
+                            LOG.info().$("table is in Delta mode, removed leftover pre-switch WAL adaptive save point [table=").$(token).I$();
+                        }
+                        if (!hasDeltaManifest) {
+                            unpinEpoch(engine, token);
+                            continue;
+                        }
                     }
                     // A table converting to non-WAL keeps its save point: the conversion replays its WAL
                     // from it first.

@@ -357,6 +357,7 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
             // As after a restart: no queued notification, no open sequencer and an uninitialised tracker. The table
             // looks fully applied; the scan in drainWalQueue() finds the switch through the log header's pack boundary.
             dropWalTxnNotifications();
+            engine.getTxnScoreboardPool().remove(token);
             Assert.assertTrue(engine.getTableSequencerAPI().releaseAll());
             engine.getTableSequencerAPI().updateWriterTxns(token, SeqTxnTracker.UNINITIALIZED_TXN, SeqTxnTracker.UNINITIALIZED_TXN);
             drainWalQueue();
@@ -394,12 +395,14 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
             // Txn 1 in ADAPTIVE initializes unsyncedFrom = 2 on the V2 header.
             execute("INSERT INTO x VALUES ('a', '2020-01-01')");
             drainWalQueue();
+            engine.getTxnScoreboardPool().remove(token);
             Assert.assertTrue(engine.getTableSequencerAPI().releaseAll());
 
             // Flip to NOSYNC (negates unsyncedFrom to -2) and append SWITCH at txn 2 without moving unsyncedFrom.
             node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
             long switchTxn = engine.getTableSequencerAPI().beginDeltaTableSwitch(token, TestUtils.getSequencerMetadataVersion(engine, token));
             Assert.assertEquals(2, switchTxn);
+            engine.getTxnScoreboardPool().remove(token);
             Assert.assertTrue(engine.getTableSequencerAPI().releaseAll());
 
             // Flip back to ADAPTIVE: reopen scans from |unsyncedFrom| = 2 <= maxTxn = 2 and checks SWITCH's CRC.
@@ -486,6 +489,7 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
             engine.releaseAllWriters();
             Assert.assertTrue(engine.reloadTableNames());
             Assert.assertFalse(engine.verifyTableName("x").isDelta());
+            engine.getTxnScoreboardPool().remove(token);
             Assert.assertTrue(engine.getTableSequencerAPI().releaseAll());
             engine.getTableSequencerAPI().resumeTable(token, -1);
             drainWalQueue();
@@ -532,6 +536,7 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
                 Assert.assertTrue("the SWITCH part must survive",
                         configuration.getFilesFacade().exists(path.trimTo(rootLen).concat("2").$()));
             }
+            engine.getTxnScoreboardPool().remove(token);
             Assert.assertTrue(engine.getTableSequencerAPI().releaseAll());
             Assert.assertEquals(seqTxn, engine.getTableSequencerAPI().getPendingDeltaTableSwitch(token));
             try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(token, seqTxn - 1)) {

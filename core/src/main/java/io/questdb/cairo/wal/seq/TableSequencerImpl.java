@@ -1089,6 +1089,10 @@ public class TableSequencerImpl implements TableSequencer {
         if (tableToken.isDelta()) {
             return 0;
         }
+        if (seqTxnTracker.isSuspended()) {
+            throw CairoException.nonCritical().put("cannot convert a suspended table to Delta, resume WAL first [table=")
+                    .put(tableToken.getTableName()).put(", error=").put(seqTxnTracker.getErrorMessage()).put(']');
+        }
         checkHardSuspended();
         if (metadata.getMetadataVersion() != validatedMetadataVersion || resolveLastNonStructuralTxn(validatedSeqTxn) > validatedSeqTxn) {
             return TableSequencerAPI.DELTA_SWITCH_SCHEMA_PENDING;

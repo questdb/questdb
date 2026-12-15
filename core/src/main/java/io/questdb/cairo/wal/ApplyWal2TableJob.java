@@ -1474,7 +1474,8 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     Misc.free(writer);
                 }
                 if (isDelta) {
-                    engine.finishDeltaTableSwitch(updatedToken);
+                    final TableToken currentToken = engine.getUpdatedTableToken(updatedToken);
+                    engine.finishDeltaTableSwitch(currentToken != null ? currentToken : updatedToken);
                 }
                 if (engine.getTableSequencerAPI().updateWriterTxns(tableToken, writerTxn, dirtyWriterTxn)) {
                     if (isLastApplyStoppedByDeltaPressure) {

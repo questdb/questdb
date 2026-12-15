@@ -321,20 +321,28 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
 
     private void awaitSchemaChangesApplied(TableToken tableToken, long deadline) {
         final MillisecondClock clock = engine.getConfiguration().getMillisecondClock();
+        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
+        if (tracker.isDropped()) {
+            throw CairoException.tableDoesNotExist(tableToken.getTableName());
+        }
+        if (tracker.isSuspended()) {
+            throw CairoException.nonCritical().put("cannot convert a suspended table to Delta, resume WAL first [table=")
+                    .put(tableToken.getTableName()).put(", error=").put(tracker.getErrorMessage()).put(']');
+        }
         if (deadline - clock.getTicks() <= 0) {
             throw CairoException.nonCritical().put("table has unapplied schema changes, retry Delta conversion after they are applied [table=")
                     .put(tableToken.getTableName()).put(']');
         }
-        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
         final long acceptedVersion = tracker.getStructureVersion();
         final long acceptedNonStructuralTxn = engine.getTableSequencerAPI().getLastNonStructuralTxn(tableToken);
         final long targetTxn;
         try (TableReader reader = engine.getReader(tableToken)) {
-            targetTxn = reader.getMetadataVersion() < acceptedVersion
+            targetTxn = reader.getTxFile().getColumnStructureVersion() < acceptedVersion
                     ? engine.getTableSequencerAPI().lastTxn(tableToken)
                     : acceptedNonStructuralTxn;
         }
-        while (tracker.getWriterTxn() < targetTxn) {
+        boolean waited = false;
+        while (tracker.getWriterTxn() < targetTxn || !waited) {
             if (tracker.isDropped()) {
                 throw CairoException.tableDoesNotExist(tableToken.getTableName());
             }
@@ -350,6 +358,7 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
             if (!WalTxnFiberWait.park(engine, tracker, targetTxn, remainingMs)) {
                 Os.sleep(1);
             }
+            waited = true;
         }
     }
 

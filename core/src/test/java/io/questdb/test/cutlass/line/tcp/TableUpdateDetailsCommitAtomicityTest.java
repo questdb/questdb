@@ -278,7 +278,8 @@ public class TableUpdateDetailsCommitAtomicityTest extends AbstractCairoTest {
                 TableWriterAPI.class.getClassLoader(),
                 new Class[]{TableWriterAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "commitWithRoleFence" -> InvocationHandler.invokeDefault(proxy, method, args);
+                    case "commitWithRoleFence", "tryCommitWithRoleFence", "isCommitContended" ->
+                            InvocationHandler.invokeDefault(proxy, method, args);
                     case "getUncommittedRowCount" -> uncommittedRowCount;
                     case "getMetadata" -> (TableRecordMetadata) Proxy.newProxyInstance(
                             TableRecordMetadata.class.getClassLoader(),

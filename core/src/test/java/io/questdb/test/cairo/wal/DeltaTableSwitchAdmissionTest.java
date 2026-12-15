@@ -266,6 +266,31 @@ public class DeltaTableSwitchAdmissionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSetTypeDeltaRefusedOnSuspendedTableWithoutRecordingSwitch() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken token = createWalTable();
+            execute("INSERT INTO " + token.getTableName() + " VALUES ('before', 100)");
+            drainWalQueue();
+            execute("ALTER TABLE " + token.getTableName() + " SUSPEND WAL");
+            TableSequencerAPI api = engine.getTableSequencerAPI();
+            Assert.assertTrue(api.isSuspended(token));
+            long txnBefore = api.lastTxn(token);
+
+            CairoException error = Assert.assertThrows(
+                    CairoException.class,
+                    () -> api.beginDeltaTableSwitch(token, TestUtils.getSequencerMetadataVersion(engine, token), txnBefore)
+            );
+            TestUtils.assertContains(error.getFlyweightMessage(), "cannot convert a suspended table to Delta, resume WAL first");
+            Assert.assertEquals("no SWITCH record must be appended for a suspended table", txnBefore, api.lastTxn(token));
+            Assert.assertEquals(-1, api.getPendingDeltaTableSwitch(token));
+
+            // Writes must remain accepted while suspended (default cairo.wal.apply.suspended.write.denied=false).
+            execute("INSERT INTO " + token.getTableName() + " VALUES ('still_accepted', 200)");
+            Assert.assertEquals(txnBefore + 1, api.lastTxn(token));
+        });
+    }
+
+    @Test
     public void testSetTypeBypassWalRefusedWhileDeltaSwitchPending() throws Exception {
         assertMemoryLeak(() -> {
             TableToken token = createWalTable();

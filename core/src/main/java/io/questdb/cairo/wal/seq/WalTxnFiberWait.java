@@ -77,7 +77,7 @@ public final class WalTxnFiberWait {
         if (switchTxn <= 0) {
             return token;
         }
-        if (!waitOnDeltaSwitch) {
+        if (!waitOnDeltaSwitch || SuspensionScope.hasAnyRoleSwitchLock()) {
             final SeqTxnTracker tracker = sequencerAPI.getTxnTracker(token);
             if (tracker.isDropped()) {
                 throw CairoException.tableDoesNotExist(token.getTableName());
@@ -86,7 +86,12 @@ public final class WalTxnFiberWait {
                 throw CairoException.tableModeTransition().put("Delta table switch is suspended [table=").put(token)
                         .put(", error=").put(tracker.getErrorMessage()).put(']');
             }
-            throw EntryUnavailableException.instance("Delta table switch in progress");
+            if (!waitOnDeltaSwitch) {
+                throw EntryUnavailableException.instance("Delta table switch in progress");
+            }
+            // Never wait for a pending switch while holding a role-switch read lock (e.g. prepared TRUNCATE
+            // in PGPipelineEntry.executeFenced): waiting under the fence blocks demotion and stalls workers.
+            throw CairoException.tableModeTransition().put("Delta table switch is pending [table=").put(token).put(']');
         }
         final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
         while ((switchTxn = sequencerAPI.getPendingDeltaTableSwitch(token)) > 0) {
