@@ -36,6 +36,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
@@ -111,6 +112,11 @@ final class DecorrelationDomains implements Mutable {
         return false;
     }
 
+    private static boolean isSharedCursorSource(LogicalPlan plan) {
+        final AggregatePlan aggregate = LogicalPlans.sharedReadTarget(plan);
+        return aggregate != null && PlanToFactoryRules.mayServeSharedCursors(aggregate);
+    }
+
     /**
      * The first domain the step built and did not retire that reads the master input or prefix {@code source}, see
      * {@link #sourceKey}, and covers the outer columns {@link #domainOuterIds} holds, in any order; null when none does.
@@ -139,10 +145,11 @@ final class DecorrelationDomains implements Mutable {
      * decorrelated step or holds one, as an input with a nested LATERAL join does: a copy of such an input would copy
      * the domains and copies in it, which doubles the plan at each nesting level. An input whose evaluations may yield
      * other rows, see {@link LogicalPlans#isResultStable}, such as one that aggregates a random value, reads too: a
-     * copy would evaluate it again, and the domain would hold values the master's rows do not. A source read needs its
-     * source ordered before the step that holds the read; an input that is not copies. A source read keeps no timestamp
-     * order, so when a step of the prefix matches rows by designated timestamp, the first input and the input of each
-     * such step copy, see {@link #hasTemporalStep}; the other inputs, decorrelated steps among them, still read.
+     * copy would evaluate it again, and the domain would hold values the master's rows do not. So does a GROUP BY that
+     * serves the read a shared cursor: a copy would group the rows twice. A source read needs its source ordered before
+     * the step that holds the read; an input that is not copies. A source read keeps no timestamp order, so when a step
+     * of the prefix matches rows by designated timestamp, the first input and the input of each such step copy, see
+     * {@link #hasTemporalStep}; the other inputs, decorrelated steps among them, still read.
      */
     private LogicalPlan copyPrefix(JoinPlan prefix) throws SqlException {
         readInputs.clear();
@@ -155,6 +162,7 @@ final class DecorrelationDomains implements Mutable {
             if (input.getInput() != null && ordered.indexOf(input) < stepOrder
                     && input != first && !input.getJoinType().isTemporal()
                     && (isDecorrelated(input) || !input.getInput().walkTopDown(nestedLaterals)
+                    || isSharedCursorSource(input.getInput())
                     || !LogicalPlans.isResultStable(input.getInput(), context.isParallelGroupByEnabled(), null))) {
                 readInputs.add(input);
             }
@@ -342,6 +350,21 @@ final class DecorrelationDomains implements Mutable {
     }
 
     /**
+     * Makes the next domain also cover each outer column the mapping between {@code lo} and {@code hi} maps to a
+     * column of {@code joined}, which {@link #keyMapped} keys the domain on. Returns the number of the outer columns
+     * the domain covers for their values.
+     */
+    int coverMapped(OutputSchema joined, int lo, int hi) {
+        final int keyBase = domainOuterIds.size();
+        for (int i = lo; i < hi; i++) {
+            if (joined.getColumnIndexById(mapping.columnIdAt(i)) > -1) {
+                coverOuter(mapping.outerIdAt(i));
+            }
+        }
+        return keyBase;
+    }
+
+    /**
      * Makes the next domain cover each outer column of the mapping above {@code base}, in mapping order.
      */
     void coverMapping(int base) {
@@ -466,6 +489,24 @@ final class DecorrelationDomains implements Mutable {
                     domainOutput.getColumnName(domainOutput.getColumnIndexById(domainId)), position);
         }
         return join;
+    }
+
+    /**
+     * Keys the domain step on the columns of {@code joined} that the mapping between {@code lo} and {@code hi} holds
+     * for the outer columns {@link #coverMapped} added from {@code keyBase} on: a row pairs with the outer rows that
+     * share its values, not with every row of the domain. Those columns keep satisfying their outer columns, and the
+     * domain covers the others.
+     */
+    void keyMapped(JoinInput step, OutputSchema joined, int keyBase, int lo, int hi) {
+        final OutputSchema domainOutput = step.getInput().getOutput();
+        for (int i = domainOuterIds.size() - 1; i >= keyBase; i--) {
+            final int outerId = domainOuterIds.getQuick(i);
+            final int columnId = mapping.mappedColumn(outerId, lo, hi);
+            final int domainId = mapping.mappedColumn(outerId, hi, mapping.mark());
+            step.addKey(columnId, domainId, ctx.joinedName(joined, columnId), domainOutput.getColumnName(domainOutput.getColumnIndexById(domainId)), step.getPosition());
+            mapping.removeAt(mapping.mappedIndex(domainId, hi, mapping.mark()));
+        }
+        domainOuterIds.setPos(keyBase);
     }
 
     /**

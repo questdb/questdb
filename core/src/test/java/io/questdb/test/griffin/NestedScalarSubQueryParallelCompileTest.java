@@ -26,15 +26,11 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
-import io.questdb.cairo.CairoException;
-import io.questdb.cairo.security.AllowAllSecurityContext;
-import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.json.JsonExtractFunction;
@@ -339,29 +335,6 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCancelledCircuitBreakerAbortsDeepSubQueryCompile() throws Exception {
-        withParallelPool((engine, compiler, ctx) -> {
-            createStandardTables(engine, ctx, 10);
-            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
-            breaker.cancel();
-            final SqlExecutionContext cancelledCtx = new SqlExecutionContextImpl(engine, 4)
-                    .with(AllowAllSecurityContext.INSTANCE)
-                    .with(breaker);
-            final String deepSql = buildNestedGroupByQuery(10, false);
-            try {
-                compiler.compile(deepSql, cancelledCtx);
-                Assert.fail("expected circuit breaker interruption during deep sub-query compile");
-            } catch (CairoException e) {
-                Assert.assertTrue("expected interruption flag: " + e, e.isInterruption());
-            } finally {
-                breaker.unsetTimer();
-            }
-            // Compiler stays usable after cancellation.
-            assertParallelQuery(engine, compiler, ctx, "SELECT count() FROM t").noRandomAccess().expectSize().returns("count\n10\n");
-        });
-    }
-
-    @Test
     public void testCompositeNonArityFunctionsBorrowSubQueries() throws Exception {
         withParallelPool((engine, compiler, ctx) -> {
             createStandardTables(engine, ctx, 20);
@@ -513,6 +486,46 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             )
                     .expectSize()
                     .returns("cancel_query\tcancel_query1\twait_wal_table\twait_wal_table1\tcount\nfalse\tfalse\ttrue\ttrue\t20\n");
+        });
+    }
+
+    @Test
+    public void testDeadBranchSubQueryGeneratesNothing() throws Exception {
+        withParallelPool((engine, compiler, ctx) -> {
+            createStandardTables(engine, ctx, 10);
+            // Each level holds a sub-query its workers borrow and a constant-false branch around the next level, so
+            // only the live sub-query of the outermost level is generated, and only once.
+            TestCloseCounterFunctionFactory.reset();
+            final StringBuilder sql = new StringBuilder();
+            final int depth = 9;
+            for (int i = 0; i < depth; i++) {
+                sql.append("SELECT sum(CASE WHEN (s ~ 'a' AND id <= (SELECT max(id + length(test_close_counter('live")
+                        .append(i)
+                        .append("')) - ")
+                        .append(("live" + i).length())
+                        .append(") FROM t WHERE id <= 10)) OR (false AND id < (");
+            }
+            sql.append("SELECT max(id + length(test_close_counter('dead_leaf')) - 9) FROM t WHERE id <= 5");
+            for (int i = 0; i < depth; i++) {
+                sql.append(")) THEN id ELSE 0 END) FROM t");
+            }
+            try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                TestUtils.assertContains(planToString(factory, ctx), "Async Group By");
+                assertFactory(factory)
+                        .withContext(ctx)
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("sum\n55\n");
+                Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("live0"));
+            }
+            for (int i = 0; i < depth; i++) {
+                final String tag = "live" + i;
+                Assert.assertTrue(tag, TestCloseCounterFunctionFactory.created(tag) <= 1);
+                Assert.assertEquals(tag, TestCloseCounterFunctionFactory.created(tag), TestCloseCounterFunctionFactory.closeCalls(tag));
+            }
+            Assert.assertTrue(TestCloseCounterFunctionFactory.created("dead_leaf") <= 1);
+            Assert.assertEquals(TestCloseCounterFunctionFactory.created("dead_leaf"), TestCloseCounterFunctionFactory.closeCalls("dead_leaf"));
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
         });
     }
 

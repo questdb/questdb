@@ -182,10 +182,21 @@ final class CorrelationKeys implements Mutable {
         return true;
     }
 
-    private void collectEquality(ColumnExpression column, OuterColumnExpression outer, OutputSchema input, JoinPlan source, int base) {
+    /**
+     * True when the column can carry the outer column it equals, going by their types: a join can key the two, and they
+     * have one type, unless only join keys read the column for the outer one. So it is for the equalities that key a
+     * domain, {@code isDomainKey}, as the domain column carries the outer one, and for an outer column that no other
+     * expression of the body reads.
+     */
+    private boolean canCarryType(ColumnExpression column, OuterColumnExpression outer, boolean isDomainKey) {
+        return column.getDataType() == outer.getDataType()
+                || (isDomainKey || ctx.isReadOnce(outer.getColumnId())) && LogicalPlans.isJoinKeyTypeCompatible(outer.getDataType(), column.getDataType());
+    }
+
+    private void collectEquality(ColumnExpression column, OuterColumnExpression outer, OutputSchema input, JoinPlan source, int base, boolean isDomainKey) {
         final int outerId = outer.getColumnId();
         if (ctx.isMasterOuter(outerId) && pairIndex(droppedEqualities, outerId) < 0 && mapping.mappedColumn(outerId, base) < 0
-                && input.getColumnIndexById(column.getColumnId()) > -1 && column.getDataType() == outer.getDataType()
+                && input.getColumnIndexById(column.getColumnId()) > -1 && canCarryType(column, outer, isDomainKey)
                 && canCarry(source, column.getColumnId(), outerId)) {
             droppedEqualities.add(outerId);
             droppedEqualities.add(column.getColumnId());
@@ -212,12 +223,12 @@ final class CorrelationKeys implements Mutable {
 
     /**
      * Moves a remapped equality between a column of the input and a column of an input joined before it into the
-     * input's keys; returns whether it moved.
+     * input's keys when a join can key the two; returns whether it moved.
      */
     private boolean extractKey(JoinPlan join, JoinInput input, BoundExpression condition) {
         if (!(condition instanceof FunctionExpression call) || !call.isEquality()
                 || !(call.argumentAt(0) instanceof ColumnExpression left) || !(call.argumentAt(1) instanceof ColumnExpression right)
-                || left.isCast() || right.isCast()) {
+                || left.isCast() || right.isCast() || !LogicalPlans.isJoinKeyTypeCompatible(left.getDataType(), right.getDataType())) {
             return false;
         }
         final OutputSchema slaveOutput = input.getSourceOutput();
@@ -257,8 +268,7 @@ final class CorrelationKeys implements Mutable {
     private BoundExpression keyEquality(JoinInput step, int index, OutputSchema output) throws SqlException {
         final JoinKey key = step.getKeys().getQuick(index);
         final int position = key.getPosition();
-        return context.bindCall("=", position, ctx.column(output, key.getSlaveColumnId(), position),
-                ctx.column(output, key.getMasterColumnId(), position), output);
+        return context.bindEquality(key.getSlaveColumnId(), key.getMasterColumnId(), output, position);
     }
 
     static boolean hasOuterCondition(JoinInput input) {
@@ -273,9 +283,9 @@ final class CorrelationKeys implements Mutable {
 
     /**
      * Records the equalities of the predicate between an outer column and a column of its input that can carry
-     * it; {@code source} is the block's source join, or null.
+     * it, or that keys the domain covering it, {@code isDomainKey}; {@code source} is the block's source join, or null.
      */
-    void collectEqualities(BoundExpression predicate, OutputSchema input, JoinPlan source, int base) {
+    void collectEqualities(BoundExpression predicate, OutputSchema input, JoinPlan source, int base, boolean isDomainKey) {
         if (predicate == null) {
             return;
         }
@@ -286,9 +296,9 @@ final class CorrelationKeys implements Mutable {
                 final BoundExpression left = call.argumentAt(0);
                 final BoundExpression right = call.argumentAt(1);
                 if (left instanceof ColumnExpression column && right instanceof OuterColumnExpression outer) {
-                    collectEquality(column, outer, input, source, base);
+                    collectEquality(column, outer, input, source, base, isDomainKey);
                 } else if (right instanceof ColumnExpression column && left instanceof OuterColumnExpression outer) {
-                    collectEquality(column, outer, input, source, base);
+                    collectEquality(column, outer, input, source, base, isDomainKey);
                 }
             }
         }

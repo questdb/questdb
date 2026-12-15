@@ -40,6 +40,7 @@ import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -47,6 +48,7 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
@@ -104,6 +106,11 @@ import java.io.Closeable;
 import java.util.Arrays;
 import java.util.Collection;
 
+/**
+ * Runs LATERAL bodies that read a sub-query of the outer query through a shared cursor. A body that equates a column with
+ * an outer column reads that column instead and joins no outer values, so the bodies that must read the shared cursor
+ * correlate on BETWEEN, which selects the same rows.
+ */
 @RunWith(Parameterized.class)
 public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     private static final String CAST_SYMBOL_AGGREGATES = """
@@ -121,7 +128,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 GROUP BY grp
             ) o
             LEFT JOIN LATERAL (
-                SELECT fl.qty, o.f, o.fnn, o.la, o.lnn, o.m, o.fs, o.ms FROM fills fl WHERE fl.order_id = o.grp
+                SELECT fl.qty, o.f, o.fnn, o.la, o.lnn, o.m, o.fs, o.ms FROM fills fl WHERE fl.order_id BETWEEN o.grp AND o.grp
             ) l
             ORDER BY o.grp, l.qty
             """;
@@ -182,7 +189,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testAsyncGroupByUnsharedThroughConstantTrueFilterOverLateral() throws Exception {
+    public void testAsyncGroupBySharedThroughConstantTrueFilterOverLateral() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (k INT, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -208,8 +215,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     ORDER BY o.k
                     """)
                     .noLeakCheck()
-                    .withPlanContaining(enableParallelGroupBy ? "Async Group By" : "GroupBy vectorized: false")
-                    .withPlanNotContaining("(Shared)")
+                    .withPlanContaining(enableParallelGroupBy ? "Async Group By" : "GroupBy vectorized: false", "(Shared)")
                     .returns("""
                             k\ts\tcnt
                             1\t11.0\t1
@@ -425,6 +431,51 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFalseGateLeavesOtherJoinInputUnread() throws Exception {
+        // While $1 is false the gated input is known to be empty when the join opens, so an INNER or CROSS join, or a
+        // LEFT join of the gated input, reads no row of the other input.
+        assertMemoryLeak(() -> {
+            createGateTables();
+            final String gated = "(SELECT id, k FROM a WHERE $1) x";
+            final String other = "(SELECT k, v FROM u WHERE test_latched_counter()) y";
+            for (String join : new String[]{
+                    gated + " JOIN " + other + " ON y.k = x.k",
+                    other + " JOIN " + gated + " ON y.k = x.k",
+                    gated + " JOIN " + other + " ON y.k = x.k AND y.v > x.id",
+                    gated + " CROSS JOIN " + other,
+                    other + " CROSS JOIN " + gated,
+                    gated + " LEFT JOIN " + other + " ON y.k = x.k",
+                    gated + " LEFT JOIN " + other + " ON y.k = x.k AND y.v > x.id",
+                    gated + " LEFT JOIN " + other + " ON y.k > x.k",
+                    "(SELECT x.id, x.k FROM " + gated + " JOIN d ON d.k = x.k) x JOIN " + other + " ON y.k = x.k",
+            }) {
+                final String sql = "SELECT x.id, y.v FROM " + join;
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    bindVariableService.clear();
+                    bindVariableService.setBoolean(0, false);
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        compiler.setFullFatJoins(isFullFat);
+                        try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                            for (boolean gate : new boolean[]{false, true, false}) {
+                                bindVariableService.setBoolean(0, gate);
+                                TestLatchedCounterFunctionFactory.reset(null);
+                                int rowCount = 0;
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    while (cursor.hasNext()) {
+                                        rowCount++;
+                                    }
+                                }
+                                Assert.assertEquals(sql, gate, rowCount > 0);
+                                Assert.assertEquals(sql, gate, TestLatchedCounterFunctionFactory.getCount() > 0);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testJoinGateBindVariableOverSharedGroupBy() throws Exception {
         // A bind variable in an INNER join ON clause gates the GROUP BY of the joined table when a RIGHT join
         // follows it. The LATERAL, written after the RIGHT join, reads the same GROUP BY through a shared cursor
@@ -458,16 +509,16 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                       keys: [did]
                                         SelectedRecord
                                             Hash Left Outer Join Light
-                                              condition: l.__qdb_outer_ref__0_k=o.k
+                                              condition: l.__qdb_outer_ref__0_k1=o.k
                                                 Hash Right Outer Join Light
                                                   condition: d.k=a.k
-                                                    Hash Join Light
-                                                      condition: o.k=a.k
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: a
-                                                        Hash
-                                                            Filter filter: $0::boolean
+                                                    Filter filter: $0::boolean
+                                                        Hash Join Light
+                                                          condition: o.k=a.k
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: a
+                                                            Hash
                                                                 %1$s
                                                                   keys: [k]
                                                                   values: [count(*)]
@@ -479,25 +530,33 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                                             Row forward scan
                                                             Frame forward scan on: d
                                                 Hash
-                                                    GroupBy vectorized: false
-                                                      keys: [__qdb_outer_ref__0_k]
-                                                      values: [max(v)]
-                                                        SelectedRecord
-                                                            Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k>=u.k
+                                                    SelectedRecord
+                                                        GroupBy vectorized: false
+                                                          keys: [__qdb_outer_ref__0_k1]
+                                                          values: [max(v)]
+                                                            Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k1>=k
                                                                 Cross Join
                                                                     PageFrame
                                                                         Row forward scan
                                                                         Frame forward scan on: u
                                                                     GroupBy vectorized: false
-                                                                      keys: [__qdb_outer_ref__0_k]
-                                                                        SelectedRecord
-                                                                            (Shared)
-                                                                                %1$s
-                                                                                  keys: [k]
-                                                                                  values: [count(*)]
+                                                                      keys: [__qdb_outer_ref__0_k1]
+                                                                        Hash Right Outer Join Light
+                                                                          condition: d.k=a.k
+                                                                            Filter filter: $0::boolean
+                                                                                Hash Join Light
+                                                                                  condition: o.k=a.k
                                                                                     PageFrame
                                                                                         Row forward scan
-                                                                                        Frame forward scan on: t64
+                                                                                        Frame forward scan on: a
+                                                                                    Hash
+                                                                                        SelectedRecord
+                                                                                            (Shared)
+                                                                                              source: o
+                                                                            Hash
+                                                                                PageFrame
+                                                                                    Row forward scan
+                                                                                    Frame forward scan on: d
                                     """.formatted(groupBy));
                 }
                 try (RecordCursorFactory factory = select(query)) {
@@ -528,11 +587,9 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     @Test
     public void testJoinGateConstantFalseOverNestedSharedGroupBy() throws Exception {
         // The GROUP BY that the outer LATERAL reads holds a LATERAL of its own, which shares the GROUP BY g. A
-        // constant false ON conjunct frees both, and the outer LATERAL builds its own copy of the outer GROUP BY.
-        // That copy builds g again, and the inner LATERAL shares the new g rather than building a third copy.
+        // constant false ON conjunct empties the join and drops both LATERALs with the GROUP BYs they share.
         assertMemoryLeak(() -> {
             createGateTables();
-            final String groupBy = enableParallelGroupBy ? "GroupBy vectorized: true workers: 1" : "GroupBy vectorized: false";
             assertQuery("""
                     SELECT a.id, l.mv, d.id did
                     FROM a
@@ -553,64 +610,12 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                 SelectedRecord
                                     Hash Right Outer Join Light
                                       condition: d.k=a.k
-                                        Hash Left Outer Join Light
-                                          condition: l.__qdb_outer_ref__1_k=o.k
-                                            Hash Join Light
-                                              condition: o.k=a.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: a
-                                                Hash
-                                                    Empty table
-                                            Hash
-                                                GroupBy vectorized: false
-                                                  keys: [__qdb_outer_ref__1_k]
-                                                  values: [max(v)]
-                                                    SelectedRecord
-                                                        Filter filter: __qdb_outer_ref__1.__qdb_outer_ref__1_k>=u.k
-                                                            Cross Join
-                                                                PageFrame
-                                                                    Row forward scan
-                                                                    Frame forward scan on: u
-                                                                GroupBy vectorized: false
-                                                                  keys: [__qdb_outer_ref__1_k]
-                                                                    SelectedRecord
-                                                                        GroupBy vectorized: false
-                                                                          keys: [k]
-                                                                          values: [count(*)]
-                                                                            SelectedRecord
-                                                                                Hash Left Outer Join Light
-                                                                                  condition: l2.__qdb_outer_ref__0_k=g.k
-                                                                                    %1$s
-                                                                                      keys: [k]
-                                                                                      values: [count(*)]
-                                                                                        PageFrame
-                                                                                            Row forward scan
-                                                                                            Frame forward scan on: t
-                                                                                    Hash
-                                                                                        GroupBy vectorized: false
-                                                                                          keys: [__qdb_outer_ref__0_k]
-                                                                                            SelectedRecord
-                                                                                                Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k>=u.k
-                                                                                                    Cross Join
-                                                                                                        PageFrame
-                                                                                                            Row forward scan
-                                                                                                            Frame forward scan on: u
-                                                                                                        GroupBy vectorized: false
-                                                                                                          keys: [__qdb_outer_ref__0_k]
-                                                                                                            SelectedRecord
-                                                                                                                (Shared)
-                                                                                                                    %1$s
-                                                                                                                      keys: [k]
-                                                                                                                      values: [count(*)]
-                                                                                                                        PageFrame
-                                                                                                                            Row forward scan
-                                                                                                                            Frame forward scan on: t
+                                        Empty table
                                         Hash
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: d
-                            """.formatted(groupBy))
+                            """)
                     .returns("""
                             id\tmv\tdid
                             null\tnull\t1
@@ -622,12 +627,10 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
 
     @Test
     public void testJoinGateConstantFalseOverSharedGroupBy() throws Exception {
-        // A constant false ON conjunct of an INNER join empties the joined table when a RIGHT join follows it: the
-        // code generator frees the GROUP BY of the table. The LATERAL read that GROUP BY through a shared cursor,
-        // and read the freed factory; EXPLAIN failed too. The LATERAL now builds its own copy of the GROUP BY.
+        // A constant false ON conjunct of an INNER join empties the join, and the LATERAL that reads its rows with
+        // it, when a RIGHT join follows: the plan holds neither the GROUP BY nor the LATERAL that shared it.
         assertMemoryLeak(() -> {
             createGateTables();
-            final String groupBy = enableParallelGroupBy ? "GroupBy vectorized: true workers: 1" : "GroupBy vectorized: false";
             for (String conjunct : new String[]{"1 = 0", "false"}) {
                 final String query = """
                         SELECT a.id, o.n, l.mv, d.id did
@@ -645,39 +648,12 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                     SelectedRecord
                                         Hash Right Outer Join Light
                                           condition: d.k=a.k
-                                            Hash Left Outer Join Light
-                                              condition: l.__qdb_outer_ref__0_k=o.k
-                                                Hash Join Light
-                                                  condition: o.k=a.k
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: a
-                                                    Hash
-                                                        Empty table
-                                                Hash
-                                                    GroupBy vectorized: false
-                                                      keys: [__qdb_outer_ref__0_k]
-                                                      values: [max(v)]
-                                                        SelectedRecord
-                                                            Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k>=u.k
-                                                                Cross Join
-                                                                    PageFrame
-                                                                        Row forward scan
-                                                                        Frame forward scan on: u
-                                                                    GroupBy vectorized: false
-                                                                      keys: [__qdb_outer_ref__0_k]
-                                                                        SelectedRecord
-                                                                            %s
-                                                                              keys: [k]
-                                                                              values: [count(*)]
-                                                                                PageFrame
-                                                                                    Row forward scan
-                                                                                    Frame forward scan on: t
+                                            Empty table
                                             Hash
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: d
-                                """.formatted(groupBy))
+                                """)
                         .returns("""
                                 id\tn\tmv\tdid
                                 null\tnull\tnull\t1
@@ -727,45 +703,39 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                 Hash Right Outer Join Light
                                   condition: d.k=a.k
                                     Hash Left Outer Join Light
-                                      condition: l.__qdb_outer_ref__0_k=o.k
-                                        Hash Join Light
-                                          condition: o.k=a.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
-                                                Filter filter: $0::boolean
+                                      condition: l.__qdb_outer_ref__0_k1=o.k
+                                        Filter filter: $0::boolean
+                                            Hash Join Light
+                                              condition: o.k=a.k
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                                Hash
                                                     %1$s
-                                                      keys: [k]
-                                                      values: [count(*)]
+                                                      keys: [k]%2$s
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: t
                                         Hash
-                                            GroupBy vectorized: false
-                                              keys: [__qdb_outer_ref__0_k]
-                                              values: [max(v)]
-                                                SelectedRecord
-                                                    Filter filter: (__qdb_outer_ref__0.__qdb_outer_ref__0_k>=u.k and test_latched_counter())
+                                            SelectedRecord
+                                                GroupBy vectorized: false
+                                                  keys: [__qdb_outer_ref__0_k1]
+                                                  values: [max(v)]
+                                                    Filter filter: (__qdb_outer_ref__0.__qdb_outer_ref__0_k1>=k and test_latched_counter())
                                                         Cross Join
                                                             PageFrame
                                                                 Row forward scan
                                                                 Frame forward scan on: u
                                                             GroupBy vectorized: false
-                                                              keys: [__qdb_outer_ref__0_k]
+                                                              keys: [__qdb_outer_ref__0_k1]
                                                                 SelectedRecord
                                                                     (Shared)
-                                                                        %1$s
-                                                                          keys: [k]
-                                                                          values: [count(*)]
-                                                                            PageFrame
-                                                                                Row forward scan
-                                                                                Frame forward scan on: t
+                                                                      source: o
                                     Hash
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: d
-                            """.formatted(groupBy));
+                            """.formatted(groupBy, enableParallelGroupBy ? "\n                          values: [count(*)]" : ""));
             try (RecordCursorFactory factory = select(query)) {
                 for (boolean flag : new boolean[]{false, true, false}) {
                     bindVariableService.setBoolean(0, flag);
@@ -801,12 +771,18 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """;
             bindVariableService.clear();
             bindVariableService.setBoolean(0, false);
-            // the gate holds the GROUP BY, whose filter holds the scalar sub-query
+            // the gate holds the INNER join with the GROUP BY, whose filter holds the scalar sub-query
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlanContaining(enableParallelGroupBy
                             ? """
                             Filter filter: $0::boolean
+                                                Hash Join Light
+                                                  condition: o.k=a.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                    Hash
                                                         Async Group By workers: 1
                                                           keys: [k]
                                                           values: [count(*)]
@@ -814,13 +790,19 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             """
                             : """
                             Filter filter: $0::boolean
+                                                Hash Join Light
+                                                  condition: o.k=a.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                    Hash
                                                         GroupBy vectorized: false
                                                           keys: [k]
                                                           values: [count(*)]
                                                             Async Filter workers: 1
                                                               filter: v [thread-safe] < cursor\s
                             """);
-            // a, u and d open, t does not
+            // u and d open, a and t do not
             assertGateOpensNothingWhileFalse(
                     query,
                     """
@@ -835,7 +817,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             null\tnull\tnull\t2
                             null\tnull\tnull\t3
                             """,
-                    3,
+                    2,
                     5
             );
         });
@@ -919,14 +901,14 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                         Hash Right Outer Join Light
                                           condition: d.k=a.k
                                             Hash Left Outer Join Light
-                                              condition: l.__qdb_outer_ref__0_k=o.k
-                                                Hash Join Light
-                                                  condition: o.k=a.k
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: a
-                                                    Hash
-                                                        Filter filter: now()<2000-01-01T00:00:00.000000Z
+                                              condition: l.__qdb_outer_ref__0_k1=o.k
+                                                Filter filter: now()<2000-01-01T00:00:00.000000Z
+                                                    Hash Join Light
+                                                      condition: o.k=a.k
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: a
+                                                        Hash
                                                             %1$s
                                                               keys: [k]
                                                               values: [count(*)]
@@ -934,25 +916,20 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                                                     Row forward scan
                                                                     Frame forward scan on: t
                                                 Hash
-                                                    GroupBy vectorized: false
-                                                      keys: [__qdb_outer_ref__0_k]
-                                                      values: [max(v)]
-                                                        SelectedRecord
-                                                            Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k>=u.k
+                                                    SelectedRecord
+                                                        GroupBy vectorized: false
+                                                          keys: [__qdb_outer_ref__0_k1]
+                                                          values: [max(v)]
+                                                            Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k1>=k
                                                                 Cross Join
                                                                     PageFrame
                                                                         Row forward scan
                                                                         Frame forward scan on: u
                                                                     GroupBy vectorized: false
-                                                                      keys: [__qdb_outer_ref__0_k]
+                                                                      keys: [__qdb_outer_ref__0_k1]
                                                                         SelectedRecord
                                                                             (Shared)
-                                                                                %1$s
-                                                                                  keys: [k]
-                                                                                  values: [count(*)]
-                                                                                    PageFrame
-                                                                                        Row forward scan
-                                                                                        Frame forward scan on: t
+                                                                              source: o
                                             Hash
                                                 PageFrame
                                                     Row forward scan
@@ -1221,10 +1198,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     @Test
     public void testLateralUnionBranchConstantFalse() throws Exception {
         // The branches of a LATERAL UNION share the DISTINCT keys of the outer table, which the first branch
-        // builds. A constant false filter of the first branch frees its joins with the DISTINCT, and the second
-        // branch read the freed DISTINCT through a shared cursor. In parallel, the DISTINCT is a vectorized
-        // GROUP BY, and the query failed with a NullPointerException, on master too. The second branch now builds
-        // its own copy of the DISTINCT.
+        // builds. A constant false filter empties the table of the first branch, which then reads none of the
+        // keys, and the second branch still reads all of them through its shared cursor.
         assertMemoryLeak(() -> {
             createGateTables();
             execute("CREATE TABLE y (k INT, v INT)");
@@ -1262,28 +1237,32 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                         Hash
                                             Union All
                                                 SelectedRecord
-                                                    Empty table
+                                                    Cross Join
+                                                        Empty table
+                                                        %1$s
+                                                          keys: [%2$s]%3$s
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: a
                                                 SelectedRecord
-                                                    Filter filter: __qdb_outer_ref__1.__qdb_outer_ref__1_k>=y.k
+                                                    Filter filter: __qdb_outer_ref__0_1.__qdb_outer_ref__0_k>=k
                                                         Cross Join
                                                             PageFrame
                                                                 Row forward scan
                                                                 Frame forward scan on: y
                                                             SelectedRecord
-                            """ + (enableParallelGroupBy ? """
-                                                                GroupBy vectorized: true workers: 1
-                                                                  keys: [k]
-                                                                  values: [count(*)]
-                                                                    PageFrame
-                                                                        Row forward scan
-                                                                        Frame forward scan on: a
-                            """ : """
-                                                                GroupBy vectorized: false
-                                                                  keys: [__qdb_outer_ref__0_k]
-                                                                    PageFrame
-                                                                        Row forward scan
-                                                                        Frame forward scan on: a
-                            """))
+                                                                (Shared)
+                                                                    %1$s
+                                                                      keys: [%2$s]%4$s
+                                                                        PageFrame
+                                                                            Row forward scan
+                                                                            Frame forward scan on: a
+                            """.formatted(
+                            enableParallelGroupBy ? "GroupBy vectorized: true workers: 1" : "GroupBy vectorized: false",
+                            enableParallelGroupBy ? "k" : "__qdb_outer_ref__0_k",
+                            enableParallelGroupBy ? "\n                              values: [count(*)]" : "",
+                            enableParallelGroupBy ? "\n                                          values: [count(*)]" : ""
+                    ))
                     .expectSize()
                     .returns(expected);
             // a constant false INNER join condition in the first branch
@@ -1305,11 +1284,10 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
 
     @Test
     public void testLeftJoinConstantFalseOverSharedGroupBy() throws Exception {
-        // A constant false ON conjunct of a LEFT join frees the joined GROUP BY, which the LATERAL read through a
-        // shared cursor. The LATERAL now builds its own copy of the GROUP BY.
+        // A constant false ON conjunct of a LEFT join drops the joined GROUP BY. The LATERAL reads the rows that the
+        // LEFT join returns, whose o.k is NULL, from a copy of that join, which holds no GROUP BY either.
         assertMemoryLeak(() -> {
             createGateTables();
-            final String groupBy = enableParallelGroupBy ? "GroupBy vectorized: true workers: 1" : "GroupBy vectorized: false";
             assertQuery("""
                     SELECT a.id, o.n, l.mv
                     FROM a
@@ -1323,7 +1301,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                               keys: [id]
                                 SelectedRecord
                                     Hash Left Outer Join Light
-                                      condition: l.__qdb_outer_ref__0_k=o.k
+                                      condition: l.__qdb_outer_ref__0_k1=o.k
                                         Hash Left Outer Join Light
                                           condition: o.k=a.k
                                           filter: false
@@ -1333,25 +1311,26 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                             Hash
                                                 Empty table
                                         Hash
-                                            GroupBy vectorized: false
-                                              keys: [__qdb_outer_ref__0_k]
-                                              values: [max(v)]
-                                                SelectedRecord
-                                                    Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k>=u.k
+                                            SelectedRecord
+                                                GroupBy vectorized: false
+                                                  keys: [__qdb_outer_ref__0_k1]
+                                                  values: [max(v)]
+                                                    Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k1>=k
                                                         Cross Join
                                                             PageFrame
                                                                 Row forward scan
                                                                 Frame forward scan on: u
                                                             GroupBy vectorized: false
-                                                              keys: [__qdb_outer_ref__0_k]
-                                                                SelectedRecord
-                                                                    %s
-                                                                      keys: [k]
-                                                                      values: [count(*)]
-                                                                        PageFrame
-                                                                            Row forward scan
-                                                                            Frame forward scan on: t
-                            """.formatted(groupBy))
+                                                              keys: [__qdb_outer_ref__0_k1]
+                                                                Hash Left Outer Join Light
+                                                                  condition: o.k=a.k
+                                                                  filter: false
+                                                                    PageFrame
+                                                                        Row forward scan
+                                                                        Frame forward scan on: a
+                                                                    Hash
+                                                                        Empty table
+                            """)
                     .returns("""
                             id\tn\tmv
                             1\tnull\tnull
@@ -1422,7 +1401,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     FROM (SELECT max(k) k, count(*) n, string_agg(v::string, ',') s FROM t) o
                     LEFT JOIN LATERAL (
                         SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1
-                        FROM u WHERE u.k = o.k AND u.v > o.k ORDER BY u.v DESC LIMIT 1
+                        FROM u WHERE u.k BETWEEN o.k AND o.k AND u.v > o.k ORDER BY u.v DESC LIMIT 1
                     ) l ON true
                     """;
             assertQuery(leftSql)
@@ -1439,7 +1418,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     FROM (SELECT max(k) k, count(*) n, string_agg(v::string, ',') s FROM t) o
                     CROSS JOIN LATERAL (
                         SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1
-                        FROM u WHERE u.k = o.k AND u.v > o.k ORDER BY u.v DESC LIMIT 1
+                        FROM u WHERE u.k BETWEEN o.k AND o.k AND u.v > o.k ORDER BY u.v DESC LIMIT 1
                     ) l
                     """)
                     .noLeakCheck()
@@ -1524,7 +1503,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     FROM (SELECT count_distinct(s) c FROM ts1) o
                     LEFT JOIN LATERAL (
                         SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1
-                        FROM u WHERE u.k = o.c AND u.v > o.c ORDER BY u.v DESC LIMIT 1
+                        FROM u WHERE u.k BETWEEN o.c AND o.c AND u.v > o.c ORDER BY u.v DESC LIMIT 1
                     ) l ON true
                     """)
                     .noLeakCheck()
@@ -1540,7 +1519,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     FROM (SELECT count_distinct(s) c FROM ts2) o
                     LEFT JOIN LATERAL (
                         SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1
-                        FROM u WHERE u.k = o.c AND u.v > o.c ORDER BY u.v DESC LIMIT 1
+                        FROM u WHERE u.k BETWEEN o.c AND o.c AND u.v > o.c ORDER BY u.v DESC LIMIT 1
                     ) l ON true
                     """)
                     .noLeakCheck()
@@ -1556,7 +1535,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     FROM (SELECT count_distinct(s) c FROM ts3) o
                     LEFT JOIN LATERAL (
                         SELECT DISTINCT u.v, row_number() OVER (ORDER BY u.v DESC) r1
-                        FROM u WHERE u.k = o.c AND u.v > o.c ORDER BY u.v DESC LIMIT 1
+                        FROM u WHERE u.k BETWEEN o.c AND o.c AND u.v > o.c ORDER BY u.v DESC LIMIT 1
                     ) l ON true
                     """)
                     .noLeakCheck()
@@ -1816,11 +1795,10 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
 
     @Test
     public void testRightJoinConstantFalseBeforeLateral() throws Exception {
-        // A constant false ON conjunct of a RIGHT join frees the joins before it, which hold the GROUP BY that a
-        // LATERAL written after the RIGHT join read through a shared cursor. The LATERAL now builds its own copy.
+        // A constant false ON conjunct of a RIGHT join drops the joins before it, which hold a GROUP BY. A LATERAL
+        // written after the RIGHT join reads the rows of that join, whose o.k is NULL, from a copy of it.
         assertMemoryLeak(() -> {
             createGateTables();
-            final String groupBy = enableParallelGroupBy ? "GroupBy vectorized: true workers: 1" : "GroupBy vectorized: false";
             assertQuery("""
                     SELECT a.id, d.id did, l.mv
                     FROM a
@@ -1835,7 +1813,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                               keys: [did]
                                 SelectedRecord
                                     Hash Left Outer Join Light
-                                      condition: l.__qdb_outer_ref__0_k=o.k
+                                      condition: l.__qdb_outer_ref__0_k1=o.k
                                         Hash Right Outer Join Light
                                           condition: d.k=a.k
                                           filter: false
@@ -1845,25 +1823,26 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: d
                                         Hash
-                                            GroupBy vectorized: false
-                                              keys: [__qdb_outer_ref__0_k]
-                                              values: [max(v)]
-                                                SelectedRecord
-                                                    Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k>=u.k
+                                            SelectedRecord
+                                                GroupBy vectorized: false
+                                                  keys: [__qdb_outer_ref__0_k1]
+                                                  values: [max(v)]
+                                                    Filter filter: __qdb_outer_ref__0.__qdb_outer_ref__0_k1>=k
                                                         Cross Join
                                                             PageFrame
                                                                 Row forward scan
                                                                 Frame forward scan on: u
                                                             GroupBy vectorized: false
-                                                              keys: [__qdb_outer_ref__0_k]
-                                                                SelectedRecord
-                                                                    %s
-                                                                      keys: [k]
-                                                                      values: [count(*)]
+                                                              keys: [__qdb_outer_ref__0_k1]
+                                                                Hash Right Outer Join Light
+                                                                  condition: d.k=a.k
+                                                                  filter: false
+                                                                    Empty table
+                                                                    Hash
                                                                         PageFrame
                                                                             Row forward scan
-                                                                            Frame forward scan on: t
-                            """.formatted(groupBy))
+                                                                            Frame forward scan on: d
+                            """)
                     .returns("""
                             id\tdid\tmv
                             null\t1\tnull
@@ -3786,7 +3765,18 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             final ArrayColumnTypes aggTypes = new ArrayColumnTypes();
             try (ArrayAggDoubleGroupByFunction aggPrimary = new ArrayAggDoubleGroupByFunction(arrayAggPrimaryArg, configuration);
                  ArrayAggDoubleGroupByFunction aggShared = new ArrayAggDoubleGroupByFunction(arrayAggSharedArg, configuration);
-                 GroupByAllocator allocator = new FastGroupByAllocator(64, Numbers.SIZE_1MB);
+                 GroupByAllocator allocator = new FastGroupByAllocator(64, Numbers.SIZE_1MB) {
+                     private long buffer;
+
+                     // Reuses the first buffer for each value, as an allocator may after clear().
+                     @Override
+                     public long malloc(long size) {
+                         if (buffer == 0) {
+                             buffer = super.malloc(size);
+                         }
+                         return buffer;
+                     }
+                 };
                  SimpleMapValue mapValue = new SimpleMapValue(5)) {
                 aggPrimary.initValueTypes(aggTypes);
                 aggPrimary.initValueIndex(0);
@@ -3799,12 +3789,11 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 final ArrayView firstView = aggShared.getArray(mapValue);
                 Assert.assertEquals(1.0, firstView.getDouble(0), 0.0);
 
-                // Reset allocator without calling aggPrimary.clear() so the allocator hands back
-                // the same buffer address for a new value.
-                allocator.clear();
+                // A new value at the address of the cached one, without aggPrimary.clear(), reads stale.
                 sampleVal[0] = 99.0;
                 aggPrimary.computeFirst(mapValue, null, 0);
                 Assert.assertEquals(firstPtr, mapValue.getLong(0));
+                Assert.assertEquals(1.0, aggShared.getArray(mapValue).getDouble(0), 0.0);
 
                 aggShared.cursorClosedShared();
                 Assert.assertEquals(0, arrayAggArgClosed[0]);
@@ -3919,7 +3908,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (
                         SELECT f.qty, o.p90_l AS op90_l, o.p90_d AS op90_d, o.med_l AS omed_l, o.med_d AS omed_d
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """)
@@ -3946,7 +3935,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     JOIN LATERAL (
                         SELECT o.p90_l + 1.0 AS op90_l, o.p90_d + 1.0 AS op90_d, f.qty
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                         ORDER BY 3
                     ) l
                     ORDER BY o.grp, l.qty
@@ -4010,7 +3999,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (
                         SELECT f.qty, o.pl AS opl, o.pd AS opd, o.plp AS oplp, o.pdp AS opdp
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """;
@@ -4064,7 +4053,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             assertQuery("""
                     SELECT o.grp, l.qty, l.op
                     FROM (SELECT grp, approx_percentile(v_long, 0.9) AS p FROM orders WHERE grp = 999 GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.p AS op FROM fills f WHERE f.order_id = o.grp) l
+                    LEFT JOIN LATERAL (SELECT f.qty, o.p AS op FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                     ORDER BY o.grp
                     """)
                     .noLeakCheck()
@@ -4104,7 +4093,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (
                         SELECT f.qty, o.fs AS ofs, o.s AS os
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """;
@@ -4216,7 +4205,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                nullif(o.fs, o.ms) AS same_fs,
                                o.fs = o.ls AS same_ms
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """)
@@ -4288,7 +4277,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (
                         SELECT f.qty, o.fs AS ofs, o.ms AS oms
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """)
@@ -4313,7 +4302,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (
                         SELECT f.qty, o.fc AS fc, o.mc AS mc
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """)
@@ -4344,7 +4333,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                o.fl::STRING = o.ml::STRING AS eq_fm,
                                o.ml::STRING = o.fl::STRING AS eq_mf
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """)
@@ -4381,7 +4370,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (
                         SELECT f.qty, o.pdl AS opdl, o.pdd AS opdd, o.pcd AS opcd
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """;
@@ -4436,7 +4425,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                o.aplp AS oaplp,
                                o.apdp AS oapdp
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """;
@@ -4506,7 +4495,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """
                             SELECT o.grp, o.val, l.qty, l.oval
                             FROM (SELECT grp, percentile_disc(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                             ORDER BY o.grp, l.qty
                             """,
                     """
@@ -4521,7 +4510,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """
                             SELECT o.grp, o.val, l.qty, l.oval
                             FROM (SELECT grp, percentile_disc(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                             ORDER BY o.grp, l.qty
                             """,
                     """
@@ -4536,7 +4525,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """
                             SELECT o.grp, o.val, l.qty, l.oval
                             FROM (SELECT grp, percentile_cont(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                             ORDER BY o.grp, l.qty
                             """,
                     """
@@ -4551,7 +4540,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """
                             SELECT o.grp, o.val, l.qty, l.oval
                             FROM (SELECT grp, percentile_disc(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                             ORDER BY o.grp, l.qty
                             """,
                     """
@@ -4566,7 +4555,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """
                             SELECT o.grp, o.val, l.qty, l.oval
                             FROM (SELECT grp, percentile_cont(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                             ORDER BY o.grp, l.qty
                             """,
                     """
@@ -4581,7 +4570,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """
                             SELECT o.grp, o.val, l.qty, l.oval
                             FROM (SELECT grp, approx_percentile(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                             ORDER BY o.grp, l.qty
                             """,
                     """
@@ -4596,7 +4585,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """
                             SELECT o.grp, o.val, l.qty, l.oval
                             FROM (SELECT grp, approx_percentile(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                             ORDER BY o.grp, l.qty
                             """,
                     """
@@ -4611,7 +4600,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """
                             SELECT o.grp, o.val, l.qty, l.oval
                             FROM (SELECT grp, approx_percentile(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END, 4) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                             ORDER BY o.grp, l.qty
                             """,
                     """
@@ -4626,7 +4615,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     """
                             SELECT o.grp, o.val, l.qty, l.oval
                             FROM (SELECT grp, approx_percentile(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END, 4) AS val FROM orders GROUP BY grp) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                             ORDER BY o.grp, l.qty
                             """,
                     """
@@ -4645,7 +4634,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                 FROM orders
                                 GROUP BY grp
                             ) o
-                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                             ORDER BY o.grp, l.qty
                             """,
                     """
@@ -4738,7 +4727,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (
                         SELECT f.qty, o.sp1 AS osp1, o.sp4 AS osp4, o.arr AS oarr
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """;
@@ -4782,13 +4771,13 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             final String staticSql = """
                     SELECT o.grp, l.qty, l.ofs, l.oms
                     FROM (SELECT grp, first(sym) AS fs, mode(sym) AS ms FROM orders GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.fs AS ofs, o.ms AS oms FROM fills f WHERE f.order_id = o.grp) l
+                    LEFT JOIN LATERAL (SELECT f.qty, o.fs AS ofs, o.ms AS oms FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                     ORDER BY o.grp, l.qty
                     """;
             final String dynamicSql = """
                     SELECT o.grp, l.qty, l.ofs, l.oms
                     FROM (SELECT grp, first(label::SYMBOL) AS fs, mode(label::SYMBOL) AS ms FROM orders GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.fs AS ofs, o.ms AS oms FROM fills f WHERE f.order_id = o.grp) l
+                    LEFT JOIN LATERAL (SELECT f.qty, o.fs AS ofs, o.ms AS oms FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp) l
                     ORDER BY o.grp, l.qty
                     """;
             assertQuery(staticSql).noLeakCheck().assertsPlanContaining("(Shared)");
@@ -4846,8 +4835,8 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     final SymbolTable modeView1 = modeShared.getOwnSymbolTable();
                     Assert.assertTrue(firstShared.isSymbolTableStatic());
                     Assert.assertTrue(modeShared.isSymbolTableStatic());
-                    Assert.assertSame(firstPrimary.getStaticSymbolTable(), firstShared.getStaticSymbolTable());
-                    Assert.assertSame(modePrimary.getStaticSymbolTable(), modeShared.getStaticSymbolTable());
+                    Assert.assertSame(((NullIncludingSymbolTable) firstPrimary.getStaticSymbolTable()).getDelegate(), ((NullIncludingSymbolTable) firstShared.getStaticSymbolTable()).getDelegate());
+                    Assert.assertSame(((NullIncludingSymbolTable) modePrimary.getStaticSymbolTable()).getDelegate(), ((NullIncludingSymbolTable) modeShared.getStaticSymbolTable()).getDelegate());
                     Assert.assertTrue(SymbolMapReaderImpl.isViewOfSameReader(firstView1, firstPrimary.getStaticSymbolTable()));
                     Assert.assertTrue(SymbolMapReaderImpl.isViewOfSameReader(modeView1, modePrimary.getStaticSymbolTable()));
 
@@ -4918,7 +4907,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (
                         SELECT f.qty, o.fs AS ofs, o.ls AS ols, o.fnn AS ofnn, o.lnn AS olnn, o.ms AS oms
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """)
@@ -4980,7 +4969,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     JOIN LATERAL (
                         SELECT concat(o.fs, '_f') AS ofs, concat(o.ms, '_m') AS oms, f.qty
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                         ORDER BY 3
                     ) l
                     ORDER BY o.grp, l.qty
@@ -4999,7 +4988,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     JOIN LATERAL (
                         SELECT concat(o.fs, '_f') AS ofs, concat(o.ms, '_m') AS oms, f.qty
                         FROM fills f
-                        WHERE f.order_id = o.grp
+                        WHERE f.order_id BETWEEN o.grp AND o.grp
                         ORDER BY 1, 3
                     ) l
                     ORDER BY o.grp, l.qty
@@ -5037,11 +5026,11 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                o.ms AS oms,
                                o.fs::STRING = o.ls::STRING AS inner_eq_fl,
                                o.ms::STRING = o.fs::STRING AS inner_eq_mf
-                        FROM fills f WHERE f.order_id = o.grp
+                        FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l1
                     LEFT JOIN LATERAL (
                         SELECT f.qty, o.ls AS ols, o.fs AS ofs2
-                        FROM fills f WHERE f.order_id = o.grp
+                        FROM fills f WHERE f.order_id BETWEEN o.grp AND o.grp
                     ) l2
                     ORDER BY o.grp, l1.qty, l2.ols
                     """)
@@ -5081,7 +5070,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (
                         SELECT f.qty, o.fs AS ofs, o.ms AS oms
                         FROM fills f
-                        WHERE f.order_id = o.grp AND (o.fs = 'AAPL' OR o.ms = 'AAPL')
+                        WHERE f.order_id BETWEEN o.grp AND o.grp AND (o.fs = 'AAPL' OR o.ms = 'AAPL')
                     ) l
                     ORDER BY o.grp, l.qty
                     """)
@@ -6103,7 +6092,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                         GROUP BY grp
                     ) o
                     LEFT JOIN LATERAL (
-                        SELECT fl.qty, o.f, o.m FROM fills fl WHERE fl.order_id = o.grp
+                        SELECT fl.qty, o.f, o.m FROM fills fl WHERE fl.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """)
@@ -6147,7 +6136,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     LEFT JOIN LATERAL (
                         SELECT fl.qty, o.lnn = o.m AS same, nullif(o.f, o.m) AS nm, nullif(o.f, o.fs) AS nf
                         FROM fills fl
-                        WHERE fl.order_id = o.grp
+                        WHERE fl.order_id BETWEEN o.grp AND o.grp
                     ) l
                     ORDER BY o.grp, l.qty
                     """)
@@ -6608,7 +6597,7 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                     .assertsPlanContaining("""
                             Filter filter: $0::boolean
                                         Hash Left Outer Join Light
-                                          condition: l.__qdb_outer_ref__0_k=o.k
+                                          condition: l.__qdb_outer_ref__0_k1=o.k
                                             Hash Join Light
                                               condition: o.k=a.k
                                                 Async Filter workers: 1

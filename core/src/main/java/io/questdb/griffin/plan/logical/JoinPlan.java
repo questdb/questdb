@@ -45,6 +45,18 @@ public final class JoinPlan extends LogicalPlan {
     private int planOccurrenceCount;
 
     /**
+     * Records the conjunct, stated by the ON clause of the input at {@code origin} or, for -1, by WHERE, see
+     * {@link #getFilterConjuncts}, unless it reads an outer column.
+     */
+    public void addFilterConjunct(BoundExpression conjunct, int origin) {
+        checkRewritable("JoinPlan.addFilterConjunct");
+        if (!LogicalPlans.hasOuterColumn(conjunct)) {
+            filterConjuncts.add(conjunct);
+            filterConjunctOrigins.add(origin);
+        }
+    }
+
+    /**
      * Appends an input, last in occurrence and execution order alike.
      */
     public void addInput(JoinInput input) {
@@ -92,7 +104,8 @@ public final class JoinPlan extends LogicalPlan {
     }
 
     /**
-     * The WHERE and ON conjuncts bound into this join's ON residuals and filters, in binding order.
+     * The WHERE and ON conjuncts bound into this join's ON residuals and filters that read no outer column, in binding
+     * order.
      */
     public ObjList<BoundExpression> getFilterConjuncts() {
         return filterConjuncts;

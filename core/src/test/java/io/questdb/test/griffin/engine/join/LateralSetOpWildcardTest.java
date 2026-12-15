@@ -727,32 +727,15 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                                     SelectedRecord
                                         Hash Join Light
                                           condition: u.uid=t.tval
-                                            Hash Join Light
-                                              condition: __qdb_outer_ref__0_ok=t.tk
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t
-                                                Hash
-                                                    GroupBy vectorized: true workers: 1
-                                                      keys: [ok]
-                                                      values: [count(*)]
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: o
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
                                             Hash
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: u
                                     SelectedRecord
                                         Cross Join
-                                            SelectedRecord
-                                                (Shared)
-                                                    GroupBy vectorized: true workers: 1
-                                                      keys: [ok]
-                                                      values: [count(*)]
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: o
                                             SelectedRecord
                                                 Hash Join Light
                                                   condition: u2.uid=t2.tval
@@ -763,6 +746,12 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: u2
+                                            GroupBy vectorized: true workers: 1
+                                              keys: [ok]
+                                              values: [count(*)]
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: o
                     """);
 
             // Single-table bare * elides the normalization wrapper completely (entity == true)
@@ -785,7 +774,7 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                                 Union All
                                     SelectedRecord
                                         Hash Join Light
-                                          condition: __qdb_outer_ref__0_ok=t.tk
+                                          condition: __qdb_outer_ref__0_ok=tk
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: t
@@ -798,6 +787,9 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                                                         Frame forward scan on: o
                                     SelectedRecord
                                         Cross Join
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
                                             SelectedRecord
                                                 (Shared)
                                                     GroupBy vectorized: true workers: 1
@@ -806,9 +798,6 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: o
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
                     """);
         });
     }

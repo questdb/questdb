@@ -186,8 +186,7 @@ final class OuterJoinCarriers implements Mutable {
             } else {
                 final int position = input.getPosition();
                 final OutputSchema output = join.getOutput();
-                final BoundExpression equality = context.bindCall("=", position, ctx.column(output, carrierId, position),
-                        ctx.column(output, columnId, position), output);
+                final BoundExpression equality = context.bindEquality(carrierId, columnId, output, position);
                 final BoundExpression filter = input.getPostJoinFilter();
                 input.setPostJoinFilter(filter == null ? equality : context.getRewriter().combineConjunction(filter, equality, position));
             }

@@ -536,6 +536,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     ORDER BY o.id, l.ak, l.av, l.bk, l.bv
                     """)
                     .noLeakCheck()
+                    .expectSize()
                     .returns("""
                             id\tak\tav\tbk\tbv
                             null\tnull\tnull\t1\t100
@@ -2094,6 +2095,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.rv
                     """)
                     .noLeakCheck()
+                    .expectSize()
                     .returns("""
                             id\ts\tlv\trv
                             1\tA\tnull\t201
@@ -2624,15 +2626,13 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
     @Test
     public void testLevel3Round3TranslatingModelAndDottedAliasTypeResolution() throws Exception {
         assertMemoryLeak(() -> {
-            // Regression for Round-3 Bugs 1a & 1b:
-            // (1a) Earlier non-LITERAL expression (`k + 1 AS expr_col`) emits `"k"` into
-            //      translatingModel, causing `x AS k` to rename to `k1` and displace `k1` -> `k11`.
-            // (1b) Earlier single-quoted dotted aliases (`'x.y'`, `'z.y'`) get dot-stripped by
-            //      createColumnAlias() to `y'`, `y'1`, displacing `"y'1"` -> `y'11`.
+            // s.k1 is t_tr.k1, whatever names the columns before it take: x takes the name k of
+            // the column the first expression reads, and k1 could be a name made unique from k.
+            // The same goes for the quoted dotted aliases before "y'1".
             execute("CREATE TABLE o_tr (k VARCHAR)");
             execute("INSERT INTO o_tr VALUES ('a'), ('b')");
             execute("CREATE TABLE t_tr (k INT, x STRING, k1 VARCHAR)");
-            execute("INSERT INTO t_tr VALUES (1, 'a', 'z1'), (2, 'b', 'z2')");
+            execute("INSERT INTO t_tr VALUES (1, 'a', 'z1'), (2, 'b', 'z2'), (3, 'z3', 'a')");
             execute("CREATE TABLE r_tr (id VARCHAR)");
             execute("INSERT INTO r_tr VALUES ('a'), ('c')");
 
@@ -2642,7 +2642,6 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     a\ta\ta
                     b\t\ta
                     b\t\tc
-                    b\tb\t
                     """;
 
             assertQuery("""
@@ -2664,7 +2663,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .returns(expected);
 
             execute("CREATE TABLE t_dot (a INT, b STRING, c VARCHAR)");
-            execute("INSERT INTO t_dot VALUES (1, 'a', 'z1'), (2, 'b', 'z2')");
+            execute("INSERT INTO t_dot VALUES (1, 'a', 'z1'), (2, 'b', 'z2'), (3, 'z3', 'a')");
 
             assertQuery("""
                     SELECT o.k, l.ak1, l.rid
@@ -4669,6 +4668,9 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * The length of the printed plan without its indentation, which follows the depth of the chain.
+     */
     private static int chainedFullJoinPlanLength(int joinCount) throws SqlException {
         final StringSink sql = new StringSink();
         sql.put("SELECT count() FROM orders o CROSS JOIN LATERAL (SELECT s0.v FROM (SELECT k, v FROM trades WHERE order_id = o.id) s0 ");
@@ -4680,7 +4682,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                 RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
         ) {
-            return new LogicalPlanPrinter().print(compiler.getPlanForTesting()).length();
+            return new LogicalPlanPrinter().print(compiler.getPlanForTesting()).toString().replaceAll("(?m)^ +", "").length();
         }
     }
 }

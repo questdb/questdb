@@ -699,6 +699,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (!executionContext.isValidationOnly()) {
             CharSequence tok = SqlUtil.fetchNext(lexer);
             if (tok != null && !isSemicolon(tok)) {
+                Misc.free(compiledQuery.getRecordCursorFactory());
+                Misc.free(compiledQuery.getOperation());
+                compiledQuery.closeAllButSelect();
+                compiledQuery.clear();
                 throw SqlException.unexpectedToken(lexer.lastTokenPosition(), tok);
             }
         }

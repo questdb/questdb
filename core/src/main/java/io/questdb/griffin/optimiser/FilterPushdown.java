@@ -69,6 +69,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.datetime.microtime.Micros;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -274,6 +275,20 @@ final class FilterPushdown implements OptimiserPass {
      */
     LogicalPlan pushIntoInlinedRead(FilterPlan filter) throws SqlException {
         return pushDownScopedFilter(filter);
+    }
+
+    /**
+     * Reduces the steps of the join whose NULL-extended rows {@code filter}, the predicate of a filter over the join, or
+     * a later step of the join drops, see {@link #reduceSteps}, and moves no filter.
+     */
+    void reduceOuterJoins(JoinPlan join, @Nullable BoundExpression filter) throws SqlException {
+        final int firstReducible = firstReducibleStep(join);
+        if (firstReducible > -1) {
+            if (filter != null) {
+                reduceSteps(join, filter, join.getOrderedInputs().size() - 1, firstReducible);
+            }
+            reduceFilteredSteps(join, firstReducible);
+        }
     }
 
     private static boolean canPushThroughProjection(BoundExpression expression, ProjectPlan project) {

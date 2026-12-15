@@ -178,11 +178,6 @@ public class NegatingFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isCursorArgumentExecutedPerWorker() {
-        return delegate.isCursorArgumentExecutedPerWorker();
-    }
-
-    @Override
     public boolean isNonDeterministic() {
         return delegate.isNonDeterministic();
     }
