@@ -47,6 +47,7 @@ import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -916,6 +917,7 @@ final class AccessPathPlanning implements Mutable {
             case JoinPlan join -> walkJoin(join, isTimestampRequired);
             case WindowJoinPlan windowJoin -> walkWindowJoin(windowJoin, isTimestampRequired);
             case HorizonJoinPlan horizon -> walkHorizon(horizon, isTimestampRequired);
+            case GuardedReadPlan read -> walkGuardedRead(read, isTimestampRequired);
             case SampleByPlan sample ->
                     walk(PlanToFactoryRules.sampleByBase(sample), operatorPlanning.requiresInputTimestamp(sample, 0, isTimestampRequired));
             default -> {
@@ -941,6 +943,19 @@ final class AccessPathPlanning implements Mutable {
             return;
         }
         planScanSubqueries(aggregate.getChild(), PlanToFactoryRules.postingDistinctScan(aggregate));
+    }
+
+    private void walkGuardedRead(GuardedReadPlan read, boolean isTimestampRequired) throws SqlException {
+        final boolean wasCapturing = isCapturing;
+        // An execution reads either input, so the intervals of neither bound the rows of the other.
+        isCapturing = false;
+        try {
+            for (int i = 0, n = read.inputCount(); i < n; i++) {
+                walk(read.inputAt(i), operatorPlanning.requiresInputTimestamp(read, i, isTimestampRequired));
+            }
+        } finally {
+            isCapturing = wasCapturing;
+        }
     }
 
     /**

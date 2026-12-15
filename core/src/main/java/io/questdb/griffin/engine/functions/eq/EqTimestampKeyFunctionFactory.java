@@ -33,8 +33,11 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 /**
  * Compares two timestamps the way a join key compares them. The planner compares a TIMESTAMP and a
@@ -44,6 +47,11 @@ import io.questdb.std.ObjList;
  */
 public class EqTimestampKeyFunctionFactory implements FunctionFactory {
     public static final String NAME = "__timestamp_key_eq";
+
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.equality(args, argValues, ColumnType.UNDEFINED);
+    }
 
     @Override
     public String getSignature() {

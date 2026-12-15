@@ -41,6 +41,7 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanNodePools;
@@ -157,6 +158,13 @@ final class OptimiserContext implements Mutable {
         return bindCall("=", position, column, ColumnType.isNoNullSentinelFixedType(type)
                 ? planNodes.constants.next().ofNullOfType(type, position)
                 : planNodes.constants.next().ofNull(position).markLiteral(), output);
+    }
+
+    /**
+     * The {@link NullValue} of the predicate, which reads no column, see {@link CallBinder#evaluatePredicate}.
+     */
+    int evaluatePredicate(BoundExpression predicate) {
+        return callBinder.evaluatePredicate(predicate, executionContext);
     }
 
     /**
@@ -320,6 +328,15 @@ final class OptimiserContext implements Mutable {
      */
     long rowFloor(LogicalPlan plan, @Nullable ScanPlan scan) {
         return scan != null ? Math.min(getTableAccessInfo(scan).getRowCount(), PhysicalProperties.rowBoundLimit(plan)) : 0;
+    }
+
+    /**
+     * An upper bound of the rows the scan returns before physical planning decides how it reads its table, -1 when
+     * unknown: the row count of the table, see {@link PhysicalProperties#rowBoundScan}.
+     */
+    long tableRowBound(ScanPlan scan) {
+        final TableAccessInfo table = getTableAccessInfo(scan);
+        return scan.getTableToken().isLiveView() || table.hasDelta() ? -1 : table.getRowCount();
     }
 
     ColumnExpression column(int columnId, int type, int position) {

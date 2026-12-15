@@ -41,6 +41,7 @@ import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinSlave;
 import io.questdb.griffin.plan.logical.JoinDependency;
@@ -120,6 +121,7 @@ public final class PlanVerifier {
     public static final String FILTER_ALGORITHM = "filter algorithm contradicts the filter the generator builds";
     public static final String FUNCTION_OVERLOAD = "function call has no overload";
     public static final String FUNCTION_SYMBOL_TABLE = "window or aggregate column records a static symbol table other than its call's";
+    public static final String GUARDED_READ_SHAPE = "guarded read does not read the columns of its open input through its filtered input";
     public static final String HORIZON_ALGORITHM = "horizon join algorithm contradicts its consumer or inputs";
     public static final String HORIZON_CONSUMER = "horizon join consumer contradicts whether an aggregate reads it directly";
     public static final String HORIZON_JOIN_SHAPE = "horizon join output does not start with the master columns";
@@ -1160,6 +1162,7 @@ public final class PlanVerifier {
                     noColumnReads(filter.getLimitCount());
                 }
             }
+            case GuardedReadPlan read -> guardedRead(read);
             case ProjectPlan project -> project(project);
             case GroupingPlan grouping -> grouping(grouping);
             case DistinctPlan distinct -> {
@@ -1182,6 +1185,27 @@ public final class PlanVerifier {
         }
         site = null;
         reads(plan);
+    }
+
+    private void guardedRead(GuardedReadPlan read) {
+        final OutputSchema output = read.getOutput();
+        final OutputSchema filtered = read.getFiltered().getOutput();
+        final OutputSchema open = read.getOpen().getOutput();
+        final int count = output.getColumnCount();
+        if (filtered.getColumnCount() != count || open.getColumnCount() != count) {
+            fail(GUARDED_READ_SHAPE);
+        }
+        for (int i = 0; i < count; i++) {
+            if (open.getColumnId(i) != output.getColumnId(i) || open.getColumnType(i) != output.getColumnType(i)
+                    || filtered.getColumnType(i) != output.getColumnType(i)) {
+                fail(GUARDED_READ_SHAPE, output.getColumnId(i));
+            }
+        }
+        site = "guarded read guard";
+        if (read.getGuard().getDataType() != ColumnType.BOOLEAN) {
+            fail(PREDICATE_TYPE);
+        }
+        noColumnReads(read.getGuard());
     }
 
     private void predicate(OutputSchema scope, BoundExpression predicate) {

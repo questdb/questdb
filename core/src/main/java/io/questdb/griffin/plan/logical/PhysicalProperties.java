@@ -213,8 +213,8 @@ public final class PhysicalProperties {
         return switch (plan) {
             case FunctionSourcePlan source -> source.isEmpty();
             case JoinPlan join -> isJoinKnownEmpty(join);
-            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FilterPlan _, LimitPlan _, ProjectPlan _,
-                 SortPlan _, SourceReadPlan _, WindowPlan _ -> {
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FilterPlan _, GuardedReadPlan _, LimitPlan _,
+                 ProjectPlan _, SortPlan _, SourceReadPlan _, WindowPlan _ -> {
                 final LogicalPlan input = boundingInput(plan);
                 yield input != null && isKnownEmpty(input);
             }
@@ -306,7 +306,7 @@ public final class PhysicalProperties {
             case ProjectPlan project ->
                     PlanToFactoryRules.projectionFactory(project) == PlanToFactoryRules.ProjectionFactory.VIRTUAL
                             || PlanToFactoryRules.projectionFactory(project) == PlanToFactoryRules.ProjectionFactory.SELECTION;
-            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  HorizonJoinPlan _, JoinPlan _, LatestByPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _,
                  SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> false;
         };
@@ -486,8 +486,8 @@ public final class PhysicalProperties {
             case JoinPlan join ->
                     masterOrder(join, join.getOrderedInputs().size()) == Capability.YES ? join.getOrderedInputs().getQuick(0).getInput() : null;
             case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
-            case AggregatePlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, SampleByPlan _, ScanPlan _,
-                 SourceReadPlan _ -> null;
+            case AggregatePlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _, SampleByPlan _,
+                 ScanPlan _, SourceReadPlan _ -> null;
         };
     }
 
@@ -508,7 +508,7 @@ public final class PhysicalProperties {
                     join.getOrderedInputs().size() == 1 ? join.getOrderedInputs().getQuick(0).getInput() : null;
             case FilterPlan _, LimitPlan _, ProjectPlan _, SortPlan _ ->
                     isRandomAccessPassedThrough(plan) ? plan.inputAt(0) : null;
-            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  HorizonJoinPlan _, SampleByPlan _, ScanPlan _, SourceReadPlan _, WindowJoinPlan _,
                  WindowPlan _ -> null;
         };
@@ -835,7 +835,7 @@ public final class PhysicalProperties {
                 final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
                 yield scan != null ? scanTableToken(scan) : null;
             }
-            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  HorizonJoinPlan _, SampleByPlan _, SetOperationPlan _, SourceReadPlan _, WindowPlan _ -> null;
         };
     }
@@ -980,6 +980,7 @@ public final class PhysicalProperties {
     private static LogicalPlan boundingInput(LogicalPlan plan) {
         return switch (plan) {
             case FilterPlan filter -> filter.getChild();
+            case GuardedReadPlan read -> read.getOpen();
             case ProjectPlan project -> project.getChild();
             case AggregatePlan aggregate ->
                     aggregate.getGroupingExpressions().size() > 0 && !aggregate.hasGroupingSets() ? aggregate.getChild() : null;
@@ -1152,6 +1153,18 @@ public final class PhysicalProperties {
      */
     private static int forwarded(int timestampIndex, boolean isSource) {
         return !isSource ? timestampIndex : timestampIndex == -1 ? -1 : 0;
+    }
+
+    /**
+     * The factory that reads the filtered or the open factory of an execution, which have what both have.
+     */
+    private static int guardedRead(GuardedReadPlan read) {
+        final int filtered = derive(read.getFiltered(), null);
+        final int open = derive(read.getOpen(), null);
+        final ScanDirection direction = direction(open);
+        return computed(and(capability(filtered, RANDOM_ACCESS), capability(open, RANDOM_ACCESS)),
+                direction(filtered) == direction ? direction
+                        : direction == ScanDirection.UNKNOWN || direction(filtered) == ScanDirection.UNKNOWN ? ScanDirection.UNKNOWN : ScanDirection.OTHER);
     }
 
     /**
@@ -1496,6 +1509,10 @@ public final class PhysicalProperties {
                     }
                     columnIndex = input.getOutput().getColumnIndexById(sort.getOutput().getColumnId(columnIndex));
                 }
+                case GuardedReadPlan read -> {
+                    final ScanDirection order = provedOrder(read.getOpen(), columnIndex, proof);
+                    return provedOrder(read.getFiltered(), columnIndex, proof) == order ? order : ScanDirection.OTHER;
+                }
                 case SetOperationPlan operation when operation.getOperation() == SetOperationKind.UNION_ALL -> {
                     return operation.isMerged() && columnIndex == operation.getOutput().getColumnIndexById(operation.getRequestedOrderColumnId())
                             ? ScanDirection.of(operation.getRequestedOrderDirection()) : ScanDirection.OTHER;
@@ -1581,6 +1598,7 @@ public final class PhysicalProperties {
                     : properties(Capability.of(source.isRandomAccess()), Capability.of(source.isPageFrameSupported()), Capability.NO,
                     Capability.NO, source.getScanDirection());
             case FilterPlan filter -> filter(filter);
+            case GuardedReadPlan read -> guardedRead(read);
             case ProjectPlan project -> project(project, sortedLimit);
             case SortPlan sort -> sortedLimit == null ? sort(sort) : sortedLimit(sort, sortedLimit);
             case LimitPlan limit -> LogicalPlans.hasSortUnderStableProjects(limit.getChild())
@@ -1631,7 +1649,7 @@ public final class PhysicalProperties {
             }
             case JoinPlan join -> join.getOrderedInputs().size() == 1
                     ? supportsSharedCursors(join.getOrderedInputs().getQuick(0).getInput(), null) : Capability.NO;
-            case DistinctPlan _, FillPlan _, FunctionSourcePlan _, HorizonJoinPlan _, LatestByPlan _,
+            case DistinctPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _, HorizonJoinPlan _, LatestByPlan _,
                  SampleByPlan _, ScanPlan _, SetOperationPlan _, WindowJoinPlan _, WindowPlan _ -> Capability.NO;
         };
     }
@@ -1887,8 +1905,8 @@ public final class PhysicalProperties {
                 case null -> Capability.UNKNOWN;
             };
             case FunctionSourcePlan _, ScanPlan _ -> Capability.NO;
-            case AggregatePlan _, DistinctPlan _, FillPlan _, FilterPlan _, HorizonJoinPlan _, JoinPlan _,
-                 LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, SetOperationPlan _, SortPlan _,
+            case AggregatePlan _, DistinctPlan _, FillPlan _, FilterPlan _, GuardedReadPlan _, HorizonJoinPlan _,
+                 JoinPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, SetOperationPlan _, SortPlan _,
                  WindowJoinPlan _, WindowPlan _ -> {
                 if (read == StreamRead.RANDOM_ACCESS) {
                     final LogicalPlan input = randomAccessInput(plan);
@@ -1987,8 +2005,8 @@ public final class PhysicalProperties {
             case LimitPlan limit -> LogicalPlans.hasSortUnderStableProjects(limit.getChild())
                     ? supportsLongTopK(limit.getChild(), limit, columnIndex) : Capability.NO;
             case WindowJoinPlan windowJoin -> windowJoinLongTopK(windowJoin, columnIndex);
-            case DistinctPlan _, FillPlan _, FunctionSourcePlan _, HorizonJoinPlan _, JoinPlan _, LatestByPlan _,
-                 SampleByPlan _, ScanPlan _, SetOperationPlan _, WindowPlan _ -> Capability.NO;
+            case DistinctPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _, HorizonJoinPlan _, JoinPlan _,
+                 LatestByPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, WindowPlan _ -> Capability.NO;
         };
     }
 
@@ -2030,7 +2048,7 @@ public final class PhysicalProperties {
                 case REGENERATED -> supportsTimeFrameCursor(read.getSource().getInput(), null, isConcurrent);
                 case null -> Capability.UNKNOWN;
             };
-            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  HorizonJoinPlan _, LatestByPlan _, SampleByPlan _, SetOperationPlan _, WindowPlan _ -> Capability.NO;
         };
     }
@@ -2099,6 +2117,12 @@ public final class PhysicalProperties {
                     yield forwarded(timestamp(filter.getChild(), null, false), isSource);
                 }
                 yield forwarded(scanTimestampIndex(scan), isSource);
+            }
+            case GuardedReadPlan read -> {
+                final int openIndex = timestamp(read.getOpen(), null, false);
+                final int filteredIndex = timestamp(read.getFiltered(), null, false);
+                yield forwarded(openIndex == filteredIndex ? openIndex
+                        : openIndex == UNKNOWN_TIMESTAMP || filteredIndex == UNKNOWN_TIMESTAMP ? UNKNOWN_TIMESTAMP : -1, isSource);
             }
             case LatestByPlan latest -> {
                 final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);

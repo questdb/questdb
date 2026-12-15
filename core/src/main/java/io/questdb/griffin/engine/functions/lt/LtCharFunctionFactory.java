@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.lt;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.PlanSink;
@@ -32,11 +33,26 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.ComparisonFunction;
 import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class LtCharFunctionFactory implements OrderingFunctionFactory {
+
+    @Override
+    public short getComparedType() {
+        return ColumnType.CHAR;
+    }
+
+    /**
+     * False when either argument is NULL: {@code >=} over two CHARs holds NULL equal to no value, NULL included.
+     */
+    @Override
+    public int getNegatedNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return getNullArgumentValue(args, argValues);
+    }
 
     @Override
     public String getSignature() {

@@ -51,7 +51,7 @@ public final class NullValue {
     /**
      * Evaluating the value may fail, as the conversion of an argument to the type a parameter or a comparison reads it
      * as fails: a CHAR read as a number parses the digit it spells and fails for any other character, the character
-     * zero it holds in place of NULL included.
+     * zero it holds in place of NULL included, and text read as another type fails when it spells no value of it.
      * A call that reads such a value may fail too, whatever its factory declares over the values of its arguments.
      */
     public static final int MAY_FAIL = 5;
@@ -241,6 +241,22 @@ public final class NullValue {
     }
 
     /**
+     * The value of a cast of {@code argumentType} to {@code type} over an argument of the value, where {@code result}
+     * is the value its factory declares: the cast of a CHAR, of a value to a DECIMAL that does not hold every value of
+     * its type and of a DECIMAL to an integer fails for a value the type does not hold, where any other cast returns
+     * NULL.
+     */
+    public static int ofCast(int result, int value, int argumentType, int type) {
+        final boolean isFallible = switch (ColumnType.tagOf(argumentType)) {
+            case ColumnType.NULL -> false;
+            case ColumnType.CHAR -> !ColumnType.isSymbolOrStringOrVarchar(type) && !ColumnType.isChar(type);
+            default -> value != NULL && (ColumnType.isDecimal(type) && !isEveryIntegerHeld(argumentType, type)
+                    || ColumnType.isDecimal(argumentType) && !ColumnType.isSymbolOrStringOrVarchar(type));
+        };
+        return isFallible ? MAY_FAIL : result;
+    }
+
+    /**
      * The value of a column of the type on a row that holds NULL in it, as a NULL-extended row reads it: false for a
      * BOOLEAN and zero for BYTE and SHORT, which have no NULL, the character zero for a CHAR, whose value is unknown,
      * see {@link #of}, and the NULL of every other type.
@@ -282,13 +298,13 @@ public final class NullValue {
      * SHORT parameter, of a type without a NULL, reads NULL as zero, while a function may treat a NULL it reads as
      * BOOLEAN apart from false, and a NULL read as CHAR is the character zero, see {@link #of}, so their values are
      * unknown. A value that is not NULL stays so only through a conversion that keeps every value, such as an INT read
-     * as a LONG or a STRING read as a VARCHAR; text parsed as another type, for one, may read as NULL. A CHAR read as a
-     * number may fail, see {@link #MAY_FAIL}.
+     * as a LONG or a STRING read as a VARCHAR. A CHAR read as a number and text that is not NULL read as another type
+     * may fail, see {@link #MAY_FAIL}.
      */
     private static int asParameter(int value, int argumentType, int parameterType) {
         final short argumentTag = ColumnType.tagOf(argumentType);
         final short parameterTag = ColumnType.tagOf(parameterType);
-        if (isCharReadAsNumber(argumentTag, parameterTag)) {
+        if (isCharReadAsNumber(argumentTag, parameterTag) || value != NULL && isTextParsed(argumentTag, parameterTag)) {
             return MAY_FAIL;
         }
         if (value == NULL) {
@@ -312,12 +328,32 @@ public final class NullValue {
         };
     }
 
+    private static boolean isEveryIntegerHeld(int integerType, int decimalType) {
+        final int digits = switch (ColumnType.tagOf(integerType)) {
+            case ColumnType.BYTE -> 3;
+            case ColumnType.SHORT -> 5;
+            case ColumnType.INT -> 10;
+            case ColumnType.LONG -> 19;
+            default -> Integer.MAX_VALUE;
+        };
+        return ColumnType.getDecimalPrecision(decimalType) - ColumnType.getDecimalScale(decimalType) >= digits;
+    }
+
     private static boolean isSameType(int argumentType, short parameterTag) {
         return switch (parameterTag) {
             case ColumnType.DECIMAL -> ColumnType.isDecimal(argumentType);
             case ColumnType.GEOHASH -> ColumnType.isGeoHash(argumentType);
             case ColumnType.INTERVAL -> ColumnType.isInterval(argumentType);
             default -> ColumnType.tagOf(argumentType) == parameterTag;
+        };
+    }
+
+    private static boolean isTextParsed(short from, short to) {
+        return ColumnType.isSymbolOrStringOrVarchar(from) && switch (to) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE,
+                 ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.IPv4, ColumnType.UUID, ColumnType.LONG256,
+                 ColumnType.GEOHASH, ColumnType.DECIMAL -> true;
+            default -> false;
         };
     }
 
@@ -349,11 +385,12 @@ public final class NullValue {
     /**
      * The value of a constant read as {@code type}: its own value as its own type, the NULL of the type for the NULL
      * literal, see {@link #asParameter}, a CHAR read as a number the digit it spells, see {@link #ofDigit}, and
-     * otherwise the value of the implicit conversion to the type, see {@link #ofConversion}, which is unknown when the
-     * conversion fails; text that is not NULL may parse to NULL, so a constant of another type does not keep its own
-     * value. The type is that of a parameter when {@code isParameter} holds and that of a comparison otherwise, and
-     * the two read two kinds of constant apart: a parameter reads a CHAR it reads as no number, and a constant through
-     * a conversion this class does not model, as {@link #asParameter} says, where a comparison reads them as unknown.
+     * otherwise the value of the implicit conversion to the type, see {@link #ofConversion}; text that is not NULL may
+     * parse to NULL, so a constant of another type does not keep its own value. The type is that of a parameter when
+     * {@code isParameter} holds and that of a comparison otherwise. A conversion that fails fails the call that reads
+     * the parameter, while a comparison may read the text as a value equal to none. The two also read two kinds of
+     * constant apart: a parameter reads a CHAR it reads as no number, and a constant through a conversion this class
+     * does not model, as {@link #asParameter} says, where a comparison reads them as unknown.
      */
     private static int ofConstant(ConstantExpression constant, int type, boolean isParameter) {
         final int value = of(constant);
@@ -370,7 +407,7 @@ public final class NullValue {
         try {
             converted = ofConversion(constant, constantTag, tag);
         } catch (ImplicitCastException e) {
-            return UNKNOWN;
+            return isParameter ? MAY_FAIL : UNKNOWN;
         }
         if (converted != UNMODELLED) {
             return converted;
@@ -495,15 +532,22 @@ public final class NullValue {
     /**
      * The value of an argument a comparison reads as {@code type}, by parsing text for one: a constant reads as
      * {@link #ofConstant} says, and every other argument keeps its value, as every argument does for
-     * {@link ColumnType#UNDEFINED}.
+     * {@link ColumnType#UNDEFINED}. A comparison of two CHARs tells the character zero, which a CHAR holds in place
+     * of NULL, apart from every other character as it tells NULL apart from every other value.
      */
     private static int readAs(BoundExpression argument, int value, int type) {
         if (type == ColumnType.UNDEFINED) {
             return value;
         }
+        if (ColumnType.isChar(type) && ColumnType.isChar(argument.getDataType())
+                && (argument instanceof ColumnExpression || argument instanceof ConstantExpression constant && constant.getCharValue() == 0)) {
+            return NULL;
+        }
         if (argument instanceof ConstantExpression constant) {
             return ofConstant(constant, type, false);
         }
-        return isCharReadAsNumber(ColumnType.tagOf(argument.getDataType()), ColumnType.tagOf(type)) ? MAY_FAIL : value;
+        final short argumentTag = ColumnType.tagOf(argument.getDataType());
+        final short tag = ColumnType.tagOf(type);
+        return isCharReadAsNumber(argumentTag, tag) || value != NULL && isTextParsed(argumentTag, tag) ? MAY_FAIL : value;
     }
 }

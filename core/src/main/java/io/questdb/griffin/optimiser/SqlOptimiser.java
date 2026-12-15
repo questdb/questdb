@@ -84,6 +84,7 @@ public final class SqlOptimiser implements Mutable {
     private final IntHashSet columnIds;
     private final OptimiserContext context;
     private final FilterPushdown filterPushdown;
+    private final NullRowEvaluator nullRowEvaluator;
     private final OperatorPlanning operatorPlanning;
     private final ObjList<OptimiserPass> passes = new ObjList<>(16);
     private final ColumnExpression tmpColumn = new ColumnExpression();
@@ -138,6 +139,7 @@ public final class SqlOptimiser implements Mutable {
         final IntIntHashMap substitution = temporaries.idMap;
         final UniqueColumnNames takenNames = temporaries.uniqueNames;
         context = new OptimiserContext(rewriter, callBinder, functionSources, planNodes, planTables);
+        nullRowEvaluator = new NullRowEvaluator(context);
         final ObjectPool<ConstantExpression> constants = planNodes.constants;
         final ObjectPool<FilterPlan> filters = planNodes.filters;
         final ObjectPool<LimitPlan> limits = planNodes.limits;
@@ -155,9 +157,10 @@ public final class SqlOptimiser implements Mutable {
         final ProjectionMerge projectionMerge = new ProjectionMerge(context, tmpProjectionIds);
         passes.add(new SumNormalisation(context, characterStore, takenNames, tmpKeys, columnIds, substitution, tmpSlaveKeys, tmpIndexes, tmpValues));
         passes.add(new AggregateRewrite(context, projectionMerge, tmpProjection, tmpColumn, tmpKeys));
-        filterPushdown = new FilterPushdown(context, aggregateInputOrder, tmpExpressions, filters, tmpColumnMap,
+        filterPushdown = new FilterPushdown(context, aggregateInputOrder, nullRowEvaluator, tmpExpressions, filters, tmpColumnMap,
                 tmpSlaveKeys, tmpValues, tmpPairs, tmpConjuncts);
         passes.add(filterPushdown);
+        passes.add(new NullExtendedFilterCopy(context, filterPushdown, nullRowEvaluator, filters));
         // Inlining copies a source after placement moved its filters into it.
         passes.add(new SourceReadInlining(context, planNodes, copier, columnReads, filterPushdown));
         // Nesting comes before pruning, which fills the read sets of the join steps that nesting builds.
@@ -171,6 +174,7 @@ public final class SqlOptimiser implements Mutable {
         // The endpoint LIMIT reads the input that the merge leaves, a table read through at most a filter.
         passes.add(new TimestampEndpointLimit(constants, limits, sorts));
         passes.add(new NegativeLimitReversal(constants, sorts, tmpIndexes, tmpPlans));
+        passes.add(new GuardedReadSplit(context, planNodes, copier));
         passes.add(new OrderPlanning(configuration, functionFactoryCache, columnIds));
         operatorPlanning = new OperatorPlanning(configuration, context, planNodes);
         accessPathPlanning = new AccessPathPlanning(configuration, context, operatorPlanning, tmpConjuncts, tmpExpressions, tmpKeys, tmpValues);
@@ -178,17 +182,17 @@ public final class SqlOptimiser implements Mutable {
 
     /**
      * Ends the statement: forgets its facts, see {@link #reset()}, and trims the room the passes keep to what the
-     * recent statements needed, see {@link FilterPushdown#endStatement()}. The compiler calls it when it clears.
+     * recent statements needed, see {@link NullRowEvaluator#clear()}. The compiler calls it when it clears.
      */
     @Override
     public void clear() {
         reset();
-        filterPushdown.endStatement();
+        nullRowEvaluator.clear();
     }
 
     @TestOnly
     public int getNullRowEvaluatorCapacity() {
-        return filterPushdown.getNullRowEvaluatorCapacity();
+        return nullRowEvaluator.getCapacity();
     }
 
     @TestOnly

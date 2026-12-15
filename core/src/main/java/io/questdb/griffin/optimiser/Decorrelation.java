@@ -37,6 +37,7 @@ import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinSlave;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -540,7 +541,7 @@ final class Decorrelation implements OptimiserPass {
             case UnaryPlan block -> {
                 return decorrelateBlock(block, false, base);
             }
-            case ScanPlan _, FunctionSourcePlan _, ReadPlan _ ->
+            case ScanPlan _, FunctionSourcePlan _, GuardedReadPlan _, ReadPlan _ ->
                     throw SqlException.$(source.getPosition(), SOURCE_CORRELATION);
         }
     }

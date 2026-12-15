@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.functions.lt;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
 import io.questdb.std.Chars;
 
 /**
@@ -34,7 +35,7 @@ import io.questdb.std.Chars;
  * sub-query that selects one text column, with the ordering and null semantics of the
  * {@code string > string} operator.
  */
-public class GtStrCursorFunctionFactory extends AbstractStrCursorFunctionFactory {
+public class GtStrCursorFunctionFactory extends AbstractStrCursorFunctionFactory implements OrderingFunctionFactory {
 
     public GtStrCursorFunctionFactory() {
         super(new GtDoubleCursorFunctionFactory());

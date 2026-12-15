@@ -26,6 +26,7 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -316,7 +317,7 @@ final class OrderRequirement implements Mutable {
      */
     void passTo(LogicalPlan plan) {
         isRandomAccessRequired &= plan instanceof ProjectPlan project && isInputRecordRead(project)
-                || plan instanceof FilterPlan || plan instanceof LimitPlan || plan instanceof SortPlan
+                || plan instanceof FilterPlan || plan instanceof GuardedReadPlan || plan instanceof LimitPlan || plan instanceof SortPlan
                 || plan instanceof LatestByPlan latest && PlanToFactoryRules.latestByScan(latest) != null
                 || plan instanceof ScanPlan
                 || plan instanceof SetOperationPlan operation && !operation.getOperation().isUnion();

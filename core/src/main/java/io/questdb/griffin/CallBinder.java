@@ -28,6 +28,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.ObjList;
@@ -86,6 +87,13 @@ public interface CallBinder {
      * The bound constant that holds the value of the constant {@code function}.
      */
     ConstantExpression constant(Function function, int position);
+
+    /**
+     * The {@link NullValue} of a predicate that reads no column: {@link NullValue#MAY_FAIL} when its function cannot be
+     * built, or it is constant throughout and evaluating it fails, true or false for any other constant, and unknown
+     * for a value an execution decides.
+     */
+    int evaluatePredicate(BoundExpression predicate, SqlExecutionContext executionContext);
 
     /**
      * The stack of the arguments of the calls being bound, see

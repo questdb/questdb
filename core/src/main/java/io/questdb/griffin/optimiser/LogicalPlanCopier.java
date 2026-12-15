@@ -34,6 +34,7 @@ import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinSlave;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -327,6 +328,8 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
             case JoinPlan join -> cloneJoin(join);
             case WindowJoinPlan windowJoin -> cloneWindowJoin(windowJoin);
             case HorizonJoinPlan horizon -> cloneHorizonJoin(horizon);
+            case GuardedReadPlan read ->
+                    planNodes.guardedReads.next().of(read.getFiltered(), read.getOpen(), read.getGuard(), read.getPosition());
             case SetOperationPlan operation -> {
                 final SetOperationPlan operationClone = planNodes.setOperations.next().of(operation.getLeft(), operation.getRight(),
                         operation.getOperation(), operation.getPosition(), operation.getRightPosition(), operation.isSymbolRestorationRequired());
@@ -612,8 +615,8 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
                     remapOutput(step.getScope(), columnIds);
                 }
             }
-            case AggregatePlan _, DistinctPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _, HorizonJoinPlan _,
-                 LatestByPlan _, LimitPlan _, SampleByPlan _, SortPlan _ -> {
+            case AggregatePlan _, DistinctPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _, GuardedReadPlan _,
+                 HorizonJoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, SortPlan _ -> {
             }
         }
         remapOutput(plan.getOutput(), columnIds);

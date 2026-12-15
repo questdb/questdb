@@ -57,6 +57,7 @@ public final class PlanNodePools implements Mutable {
     public final ObjectPool<FunctionSourcePlan> functionSources;
     public final ObjectPool<FunctionExpression> functions;
     public final ObjectPool<IntList> groupingSets;
+    public final ObjectPool<GuardedReadPlan> guardedReads;
     public final ObjectPool<HashJoinAggregation> hashJoinAggregations;
     public final ObjectPool<HorizonJoinPlan> horizonJoinPlans;
     public final ObjectPool<HorizonJoinSlave> horizonJoinSlaves;
@@ -120,6 +121,7 @@ public final class PlanNodePools implements Mutable {
         this.functionSources = new ObjectPool<>(FunctionSourcePlan.FACTORY, 4, planCapacity);
         this.functions = new ObjectPool<>(FunctionExpression.FACTORY, 16, expressionCapacity);
         this.groupingSets = new ObjectPool<>(IntList::new, 8, planCapacity);
+        this.guardedReads = new ObjectPool<>(GuardedReadPlan.FACTORY, 2, planCapacity);
         this.hashJoinAggregations = new ObjectPool<>(HashJoinAggregation.FACTORY, 2, planCapacity);
         this.horizonJoinPlans = new ObjectPool<>(HorizonJoinPlan.FACTORY, 2, planCapacity);
         this.horizonJoinSlaves = new ObjectPool<>(HorizonJoinSlave.FACTORY, 2, planCapacity);
@@ -215,6 +217,7 @@ public final class PlanNodePools implements Mutable {
         releasePool(filters, isEndOfStatement);
         releasePool(functionSources, isEndOfStatement);
         releasePool(groupingSets, isEndOfStatement);
+        releasePool(guardedReads, isEndOfStatement);
         releasePool(hashJoinAggregations, isEndOfStatement);
         releasePool(horizonJoinPlans, isEndOfStatement);
         releasePool(horizonJoinSlaves, isEndOfStatement);
@@ -281,6 +284,7 @@ public final class PlanNodePools implements Mutable {
         addFactPool(fills, FillPlan.FACTORY);
         addFactPool(filters, FilterPlan.FACTORY);
         addFactPool(functionSources, FunctionSourcePlan.FACTORY);
+        addFactPool(guardedReads, GuardedReadPlan.FACTORY);
         addFactPool(horizonJoinPlans, HorizonJoinPlan.FACTORY);
         addFactPool(horizonJoinSlaves, HorizonJoinSlave.FACTORY);
         addFactPool(joinInputs, JoinInput.FACTORY);

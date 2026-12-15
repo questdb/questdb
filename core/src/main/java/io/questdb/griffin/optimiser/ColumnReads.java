@@ -35,6 +35,7 @@ import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
@@ -219,6 +220,7 @@ final class ColumnReads implements Mutable {
             }
             case ProjectPlan project -> readOutputClosure(project);
             case FilterPlan filter -> filter.visitReads(planReads);
+            case GuardedReadPlan read -> readOutputs(read, 0);
             case SortPlan sort -> sort.visitReads(planReads);
             case LatestByPlan latest -> {
                 final LogicalPlan input = latest.getChild();

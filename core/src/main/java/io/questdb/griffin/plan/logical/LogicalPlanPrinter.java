@@ -365,6 +365,12 @@ public final class LogicalPlanPrinter {
                 column(latest.getTimestampColumnId());
                 sink.put('\n');
             }
+            case GuardedReadPlan read -> {
+                sink.put("GuardedRead\n");
+                attribute(depth, "guard");
+                expression(read.getGuard());
+                sink.put('\n');
+            }
             case SetOperationPlan operation -> {
                 setOperationName(operation.getOperation());
                 sink.put('\n');
