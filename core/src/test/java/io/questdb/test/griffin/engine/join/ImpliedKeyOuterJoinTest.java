@@ -6653,8 +6653,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .fullFatJoins(isFullFat)
-                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "tail-window: true")
-                                .withPlanNotContaining("limit:", "Nested Loop")
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "limit: 2", "Frame backward scan")
+                                .withPlanNotContaining("Nested Loop")
                                 .returns("""
                                         k\tv\tbv
                                         3\t10\t1
@@ -6667,8 +6667,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .fullFatJoins(isFullFat)
-                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "tail-window: true")
-                                .withPlanNotContaining("fan-out limit:", "limit:", "Nested Loop")
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "limit: 2", "Frame backward scan")
+                                .withPlanNotContaining("fan-out limit:", "Nested Loop")
                                 .returns("""
                                         k\te
                                         3\t10.0
@@ -6680,8 +6680,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .fullFatJoins(isFullFat)
-                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "tail-window: true")
-                                .withPlanNotContaining("fan-out limit:", "limit:", "Nested Loop")
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "limit: 2", "Frame backward scan")
+                                .withPlanNotContaining("fan-out limit:", "Nested Loop")
                                 .returns("""
                                         k\te
                                         3\t10.0
@@ -6706,8 +6706,8 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                                 .noRandomAccess()
                                 .expectSize()
                                 .fullFatJoins(isFullFat)
-                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "tail-window: true")
-                                .withPlanNotContaining("limit:", "Nested Loop")
+                                .withPlanContaining("Hash Left Outer Join" + modeSuffix, "impliedKey: true", "limit: 2", "Frame backward scan")
+                                .withPlanNotContaining("Nested Loop")
                                 .returns("""
                                         k\tv\tbv
                                         null\t0\tnull
@@ -6764,8 +6764,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .sizeMayVary()
-                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "tail-window: true")
-                    .withPlanNotContaining("limit: 2")
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "limit: 2", "Frame backward scan")
                     .returns("""
                             x\tw\tk
                             3\tnull\tnull
@@ -6791,7 +6790,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .sizeMayVary()
-                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "tail-window: true")
+                    .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "limit: 2", "Frame backward scan")
                     .withPlanNotContaining("fan-out limit:")
                     .returns("""
                             x\tw\tv\tk

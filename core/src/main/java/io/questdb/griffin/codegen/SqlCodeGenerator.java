@@ -564,28 +564,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
-     * Builds a MASTER_SUFFIX LIMIT over the join, whose master scan's parallel filter wraps its LIMIT count in the count
-     * the LIMIT sets. A master scan without a parallel filter reads all master rows, and the LIMIT runs the join once.
-     */
-    private RecordCursorFactory generateMasterSuffixLimit(GenerationFrame frame, LimitPlan limit, SqlExecutionContext executionContext)
-            throws SqlException {
-        final ScanPlan outerScan = frame.masterSuffixScan;
-        final MasterSuffixRows outerSuffixRows = frame.masterSuffixRows;
-        frame.masterSuffixScan = PlanToFactoryRules.masterSuffixScan(limit);
-        frame.masterSuffixRows = null;
-        final RecordCursorFactory base;
-        final MasterSuffixRows masterSuffixRows;
-        try {
-            base = generate(frame, limit.getChild(), executionContext);
-            masterSuffixRows = frame.masterSuffixRows;
-        } finally {
-            frame.masterSuffixScan = outerScan;
-            frame.masterSuffixRows = outerSuffixRows;
-        }
-        return new LimitRecordCursorFactory(base, instantiateLimit(limit, base, executionContext), masterSuffixRows);
-    }
-
-    /**
      * Builds the factory of a decorrelation domain other consumers read, which the frame records for its reads, or
      * takes the one a read built before the generator reached the domain.
      */
@@ -647,7 +625,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         input instanceof ProjectPlan project ? project : null, true, executionContext);
             }
             case LimitPlan limit when limit.getApplication() == LimitPlan.Application.MASTER_SUFFIX -> {
-                return generateMasterSuffixLimit(frame, limit, executionContext);
+                return generateMasterSuffixLimit(frame, limit, input, executionContext);
             }
             case LimitPlan limit when input instanceof DistinctPlan distinct ->
                     base = copyRows(distinct, verifiedOperator(distinct, aggregateGenerator.generateDistinct(frame, distinct, limit, executionContext)));
@@ -716,6 +694,32 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             factory = generateOperator(frame, plan, executionContext);
         }
         return copyRows(plan, factory);
+    }
+
+    /**
+     * Builds a MASTER_SUFFIX LIMIT over {@code limited}, its child or the sort under the child's projections, which reads
+     * the join. The master scan of the join returns the last rows the LIMIT asks for, see
+     * {@link FilterFactoryGenerator#instantiateMasterSuffixLimit}.
+     */
+    RecordCursorFactory generateMasterSuffixLimit(GenerationFrame frame, LimitPlan limit, LogicalPlan limited, SqlExecutionContext executionContext)
+            throws SqlException {
+        final LimitPlan outerLimit = frame.masterSuffixLimit;
+        final ScanPlan outerScan = frame.masterSuffixScan;
+        final MasterSuffixRows outerSuffixRows = frame.masterSuffixRows;
+        frame.masterSuffixLimit = limit;
+        frame.masterSuffixScan = PlanToFactoryRules.masterSuffixScan(limit);
+        frame.masterSuffixRows = null;
+        final RecordCursorFactory base;
+        final MasterSuffixRows masterSuffixRows;
+        try {
+            base = generate(frame, limited, executionContext);
+            masterSuffixRows = frame.masterSuffixRows;
+        } finally {
+            frame.masterSuffixLimit = outerLimit;
+            frame.masterSuffixScan = outerScan;
+            frame.masterSuffixRows = outerSuffixRows;
+        }
+        return new LimitRecordCursorFactory(base, instantiateLimit(limit, base, executionContext), masterSuffixRows);
     }
 
     /**

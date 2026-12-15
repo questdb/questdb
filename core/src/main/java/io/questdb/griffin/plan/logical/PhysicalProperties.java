@@ -1669,8 +1669,11 @@ public final class PhysicalProperties {
         final boolean isLiveView = scan.getTableToken().isLiveView();
         final int properties = switch (accessPath) {
             case EMPTY, UPDATE_STUB -> EMPTY;
-            case PAGE_FRAMES -> residual == null || isLiveView ? pageFrames(scan)
-                    : filtered(scan.getResidualAlgorithm(), pageFrames(scan), scan.getFilterLimit() != null);
+            case PAGE_FRAMES -> {
+                final int frames = scan.isLastRowsRead() ? with(pageFrames(scan), PAGE_FRAMES, Capability.NO) : pageFrames(scan);
+                yield residual == null || isLiveView ? frames
+                        : filtered(scan.getResidualAlgorithm(), frames, scan.getFilterLimit() != null);
+            }
             case SORTED_SYMBOL_INDEX ->
                     properties(Capability.YES, Capability.NO, Capability.NO, Capability.YES, ScanDirection.FORWARD);
             case SYMBOL_INDEX -> symbolIndex(scan);
@@ -1723,7 +1726,7 @@ public final class PhysicalProperties {
         if (scan.getAccessPath() == null) {
             return Capability.UNKNOWN;
         }
-        if (scan.getAccessPath() != ScanPlan.AccessPath.PAGE_FRAMES) {
+        if (scan.getAccessPath() != ScanPlan.AccessPath.PAGE_FRAMES || scan.isLastRowsRead()) {
             return Capability.NO;
         }
         final Capability timeFrame = supportsPageFrameTimeFrameCursor(scan, scan.isRandomAccess());

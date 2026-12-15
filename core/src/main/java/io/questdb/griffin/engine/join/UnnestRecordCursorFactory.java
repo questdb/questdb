@@ -158,7 +158,7 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    private static @Nullable Throwable clearSourcesBestEffort(@Nullable Throwable failure, ObjList<UnnestSource> sources) {
+    static @Nullable Throwable clearSourcesBestEffort(@Nullable Throwable failure, ObjList<UnnestSource> sources) {
         for (int i = 0, n = sources.size(); i < n; i++) {
             try {
                 sources.getQuick(i).clear();
@@ -171,6 +171,17 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
             }
         }
         return failure;
+    }
+
+    /**
+     * The rows UNNEST returns for the base row: one for each element of the longest array of the sources.
+     */
+    static int countSources(ObjList<UnnestSource> sources, Record baseRecord) {
+        int maxArrayLen = 0;
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            maxArrayLen = Math.max(maxArrayLen, sources.getQuick(i).count(baseRecord));
+        }
+        return maxArrayLen;
     }
 
     private static class UnnestRecordCursor implements NoRandomAccessRecordCursor {
@@ -196,8 +207,14 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
-            while (hasNext()) {
-                counter.inc();
+            if (!isMasterPending) {
+                counter.add(maxArrayLen - arrayIndex);
+                isMasterPending = true;
+            }
+            final Record baseRecord = baseCursor.getRecord();
+            while (baseCursor.hasNext()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                counter.add(countSources(sources, baseRecord));
             }
         }
 
@@ -235,27 +252,13 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public boolean hasNext() {
-            while (true) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                if (isMasterPending) {
-                    if (!baseCursor.hasNext()) {
-                        return false;
-                    }
-                    initSources();
-                    isMasterPending = false;
-                    arrayIndex = 0;
-                    if (maxArrayLen == 0) {
-                        isMasterPending = true;
-                        continue;
-                    }
-                }
-                if (arrayIndex < maxArrayLen) {
-                    record.setArrayIndex(arrayIndex);
-                    arrayIndex++;
-                    return true;
-                }
-                isMasterPending = true;
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            if ((isMasterPending || arrayIndex == maxArrayLen) && !nextMasterRow()) {
+                return false;
             }
+            record.setArrayIndex(arrayIndex);
+            arrayIndex++;
+            return true;
         }
 
         @Override
@@ -272,8 +275,24 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
+        public long remainingMasterRowCount() {
+            // the arrays of the master rows left tell the rows they join, which reading those rows alone finds
+            return baseCursor.remainingMasterRowCount() == 0 ? maxArrayLen - arrayIndex : -1;
+        }
+
+        @Override
         public long size() {
             return -1;
+        }
+
+        @Override
+        public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
+            while (rowCount.get() > 0 && (!isMasterPending || nextMasterRow())) {
+                final long skippedRowCount = Math.min(rowCount.get(), maxArrayLen - arrayIndex);
+                rowCount.dec(skippedRowCount);
+                arrayIndex += (int) skippedRowCount;
+                isMasterPending = arrayIndex == maxArrayLen;
+            }
         }
 
         @Override
@@ -284,15 +303,25 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
             maxArrayLen = 0;
         }
 
-        private void initSources() {
-            Record baseRecord = baseCursor.getRecord();
+        /**
+         * Moves on to the first element of the next master row whose arrays hold one.
+         */
+        private boolean nextMasterRow() {
+            isMasterPending = true;
+            arrayIndex = 0;
             maxArrayLen = 0;
-            for (int i = 0, n = sources.size(); i < n; i++) {
-                int len = sources.getQuick(i).init(baseRecord);
-                if (len > maxArrayLen) {
-                    maxArrayLen = len;
+            final Record baseRecord = baseCursor.getRecord();
+            while (baseCursor.hasNext()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                for (int i = 0, n = sources.size(); i < n; i++) {
+                    maxArrayLen = Math.max(maxArrayLen, sources.getQuick(i).init(baseRecord));
+                }
+                if (maxArrayLen > 0) {
+                    isMasterPending = false;
+                    return true;
                 }
             }
+            return false;
         }
 
         void of(

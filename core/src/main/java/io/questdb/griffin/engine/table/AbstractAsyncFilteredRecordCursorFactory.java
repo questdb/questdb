@@ -77,8 +77,10 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
     private DirectLongList negativeLimitRows;
 
     /**
-     * Takes the base, the filter resources, which pass to the atom {@code atomFactory} builds, and the LIMIT function,
-     * and frees all of them when it throws. {@code planType}: the type the plan shows.
+     * Takes the base, the filter resources, which pass to the atom {@code atomFactory} builds, the LIMIT function and
+     * the fan-out, and frees all of them when it throws. With a fan-out, the LIMIT function returns the negative count
+     * of the last rows the query reads above the filter, or NULL, every row, and the filter returns, of its last rows,
+     * the ones that return those rows above it. {@code planType}: the type the plan shows.
      */
     protected AbstractAsyncFilteredRecordCursorFactory(
             @NotNull CairoEngine engine,
@@ -93,6 +95,7 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
             int limitLoPos,
             int workerCount,
             boolean enablePreTouch,
+            @Nullable AsyncFilterFanOut fanOut,
             @NotNull String planType
     ) {
         super(base.getMetadata());
@@ -100,16 +103,24 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
         AsyncFilteredRecordCursor cursor = null;
         AsyncFilteredNegativeLimitRecordCursor negativeLimitCursor = null;
         PageFrameSequence<T> frameSequence = null;
+        boolean isFanOutTaken = false;
         final int maxNegativeLimit;
         try {
-            cursor = new AsyncFilteredRecordCursor(configuration, filterResources.getFilter(), base.getScanDirection());
-            negativeLimitCursor = new AsyncFilteredNegativeLimitRecordCursor(configuration, base.getScanDirection());
+            // Frames without column data, as a covering index emits, are all listed before the first one is read.
+            final int rampStartRowCount = base.producesMaterializedPageFrames() ? configuration.getSqlPageFrameRampStartRows() : 0;
+            cursor = new AsyncFilteredRecordCursor(configuration, base.getScanDirection(), workerCount, rampStartRowCount);
+            negativeLimitCursor = new AsyncFilteredNegativeLimitRecordCursor(configuration, base.getScanDirection(), workerCount);
             final int columnCount = base.getMetadata().getColumnCount();
             final IntList columnTypes = new IntList(columnCount);
             for (int i = 0; i < columnCount; i++) {
                 columnTypes.add(base.getMetadata().getColumnType(i));
             }
+            if (fanOut != null) {
+                fanOut.setDescendingOrder(base.getScanDirection() == SCAN_DIRECTION_BACKWARD);
+            }
             final T atom = atomFactory.newAtom(configuration, filterResources, columnTypes, enablePreTouch);
+            atom.setFanOut(fanOut);
+            isFanOutTaken = true;
             frameSequence = new PageFrameSequence<>(
                     engine,
                     configuration,
@@ -124,6 +135,9 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
         } catch (Throwable th) {
             Misc.free(filterResources, th);
             freeExecutionStateBestEffort(th, frameSequence, cursor, negativeLimitCursor);
+            if (!isFanOutTaken) {
+                Misc.free(fanOut, th);
+            }
             Misc.free(limitLoFunction, th);
             Misc.free(base, th);
             throw th;
@@ -179,6 +193,10 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
         // Consult the breaker at open, so a scan over an empty table still observes cancellation.
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         resolveLimit(executionContext);
+        final AsyncFilterFanOut fanOut = frameSequence.getAtom().getFanOut();
+        if (fanOut != null) {
+            fanOut.setRowLimit(limitOrder != scanOrder ? limitRowCount : 0);
+        }
         if (limitRowCount < 0) {
             cursor.of(execute(executionContext, null, limitOrder), Long.MAX_VALUE);
             if (lastRowsCursor == null) {
@@ -196,16 +214,37 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
             if (negativeLimitRows == null) {
                 negativeLimitRows = new DirectLongList(maxNegativeLimit, MemoryTag.NATIVE_OFFLOAD);
             }
-            negativeLimitCursor.of(execute(executionContext, null, limitOrder), limitRowCount, negativeLimitRows);
+            negativeLimitCursor.of(execute(executionContext, null, limitOrder), limitRowCount, negativeLimitRows, fanOut);
             return negativeLimitCursor;
         }
         cursor.of(execute(executionContext, null, limitOrder), limitRowCount);
         return cursor;
     }
 
+    /**
+     * The page frame tasks the cursor of the first rows may keep in flight when it fetches its next frame.
+     */
+    @TestOnly
+    public int getDispatchLimit() {
+        return cursor.getDispatchLimit();
+    }
+
     @Override
     public @NotNull Function getFilter() {
         return frameSequence.getAtom().getFilter(-1);
+    }
+
+    @TestOnly
+    public PageFrameSequence<T> getFrameSequence() {
+        return frameSequence;
+    }
+
+    /**
+     * The page frame tasks the cursor of the last rows may keep in flight when it fetches its next frame.
+     */
+    @TestOnly
+    public int getNegativeLimitDispatchLimit() {
+        return negativeLimitCursor.getDispatchLimit();
     }
 
     @Override
@@ -259,7 +298,7 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
         } catch (Exception ignore) {
         }
         if (limitRowCount != Long.MAX_VALUE) {
-            sink.attr("limit").val(limitRowCount);
+            sink.attr(frameSequence.getAtom().getFanOut() != null ? "fan-out limit" : "limit").val(limitRowCount);
         }
         sink.attr("filter").val(frameSequence.getAtom());
         sink.child(base, limitOrder);

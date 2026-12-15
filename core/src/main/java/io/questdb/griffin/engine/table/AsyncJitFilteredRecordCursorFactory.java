@@ -51,10 +51,11 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRecordCursorFactory<AsyncJitFilteredRecordCursorFactory.AsyncJitFilterAtom> {
-    private static final PageFrameReducer REDUCER = AsyncJitFilteredRecordCursorFactory::filter;
+    private static final PageFrameReducer REDUCER = AsyncJitFilteredRecordCursorFactory::reduce;
 
     /**
-     * Takes the base, the filter resources and the LIMIT function, and frees all of them when it throws.
+     * Takes the base, the filter resources, the LIMIT function and the fan-out, see
+     * {@link AbstractAsyncFilteredRecordCursorFactory}, and frees all of them when it throws.
      */
     public AsyncJitFilteredRecordCursorFactory(
             @NotNull CairoEngine engine,
@@ -66,7 +67,8 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
             @Nullable Function limitLoFunction,
             int limitLoPos,
             int workerCount,
-            boolean enablePreTouch
+            boolean enablePreTouch,
+            @Nullable AsyncFilterFanOut fanOut
     ) {
         super(
                 engine,
@@ -81,6 +83,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                 limitLoPos,
                 workerCount,
                 enablePreTouch,
+                fanOut,
                 "Async JIT Filter"
         );
         assert !(base instanceof FilteredRecordCursorFactory);
@@ -225,6 +228,18 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                 columnTypes,
                 enablePreTouch
         );
+    }
+
+    private static void reduce(
+            int workerId,
+            @NotNull PageFrameMemoryRecord record,
+            @NotNull PageFrameReduceTask task,
+            @NotNull SqlExecutionCircuitBreaker circuitBreaker,
+            @Nullable PageFrameSequence<?> stealingFrameSequence
+    ) {
+        filter(workerId, record, task, circuitBreaker, stealingFrameSequence);
+        final boolean owner = stealingFrameSequence != null && stealingFrameSequence == task.getFrameSequence();
+        task.getFrameSequence(AsyncJitFilterAtom.class).getAtom().countFanOut(workerId, owner, record, task, circuitBreaker);
     }
 
     public static class AsyncJitFilterAtom extends AsyncFilterAtom {
