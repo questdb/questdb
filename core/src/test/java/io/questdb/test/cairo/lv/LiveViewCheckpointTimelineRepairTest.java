@@ -26,6 +26,7 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.lv.LiveViewCheckpointCaptureLedger;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts;
@@ -36,6 +37,8 @@ import io.questdb.cairo.lv.LiveViewCheckpointPurgeState;
 import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
 import io.questdb.cairo.lv.LiveViewCheckpointOutputKeyDomain;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairMarker;
+import io.questdb.cairo.lv.LiveViewCheckpointRepairPlan;
+import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairSession;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairState;
 import io.questdb.cairo.lv.LiveViewCheckpointRoot;
@@ -63,6 +66,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
@@ -73,6 +77,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -439,6 +444,56 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
     private static final int ENTRY_ROOT_OFFSET = 3;
     private static final int ENTRY_ROOT_SEGMENT = 2;
     private static final int ENTRY_SIZE = 6;
+    // The frontier-root cases run on the default checkpoint cadence, which seals no root of its own over their few
+    // rows: the roots a case reads are the seed's, the ones its repairs publish and those of their closing seals.
+    private static final long FRONTIER_ROOT_CHECKPOINT_ROWS = 1_000_000;
+    // What takes T's day from the base in the frontier-root cases, the view keeping the rows it emitted there.
+    private static final String FRONTIER_ROOT_DROP = "ALTER TABLE base DROP PARTITION LIST '2026-01-02'";
+    // The late row of the frontier-root cases: a (x = 128) between T and the frontier the commit above T leaves.
+    private static final String FRONTIER_ROOT_LATE_ROW = "('2026-01-02T09:10:00.000000Z', 'a', 128.0)";
+    // The anchored sum of the frontier-root cases recomputed over the base: the anchor resets the sum at each UTC
+    // midnight, which partitioning by the day replicates.
+    private static final String FRONTIER_ROOT_ORACLE_SUM = "sum(x) OVER (PARTITION BY sym, timestamp_floor('d', ts) ORDER BY ts) AS s";
+    // The commit wholly above T of the frontier-root cases, unsorted within itself: a at 09:30 (x = 16) and 10:00
+    // (x = 32), and b at 09:20 (x = 64).
+    private static final String FRONTIER_ROOT_ROWS_ABOVE = "('2026-01-02T09:30:00.000000Z', 'a', 16.0), "
+            + "('2026-01-02T10:00:00.000000Z', 'a', 32.0), ('2026-01-02T09:20:00.000000Z', 'b', 64.0)";
+    // The view's rows once the head miss of FRONTIER_ROOT_ROWS_ABOVE rewrote [T, +inf) from a base that lost T's day:
+    // the rows at T went with it (questdb/questdb#8206), and each sum above T starts over.
+    private static final String FRONTIER_ROOT_ROWS_AFTER_THE_HEAD_MISS = """
+            ts\tsym\tx\ts
+            2026-01-01T09:00:00.000000Z\ta\t1.0\t1.0
+            2026-01-02T08:00:00.000000Z\tb\t2.0\t2.0
+            2026-01-02T09:20:00.000000Z\tb\t64.0\t64.0
+            2026-01-02T09:30:00.000000Z\ta\t16.0\t16.0
+            2026-01-02T10:00:00.000000Z\ta\t32.0\t48.0
+            """;
+    // The view's rows once FRONTIER_ROOT_LATE_ROW resumed from the root at T: above T, the recompute over the base.
+    private static final String FRONTIER_ROOT_ROWS_AFTER_THE_LATE_ROW = """
+            ts\tsym\tx\ts
+            2026-01-01T09:00:00.000000Z\ta\t1.0\t1.0
+            2026-01-02T08:00:00.000000Z\tb\t2.0\t2.0
+            2026-01-02T09:10:00.000000Z\ta\t128.0\t128.0
+            2026-01-02T09:20:00.000000Z\tb\t64.0\t64.0
+            2026-01-02T09:30:00.000000Z\ta\t16.0\t144.0
+            2026-01-02T10:00:00.000000Z\ta\t32.0\t176.0
+            """;
+    // The view's rows over the seed and the tie at T.
+    private static final String FRONTIER_ROOT_ROWS_FROZEN = """
+            ts\tsym\tx\ts
+            2026-01-01T09:00:00.000000Z\ta\t1.0\t1.0
+            2026-01-02T08:00:00.000000Z\tb\t2.0\t2.0
+            2026-01-02T09:00:00.000000Z\ta\t4.0\t4.0
+            2026-01-02T09:00:00.000000Z\tb\t8.0\t10.0
+            """;
+    // The base rows of the frontier-root cases ahead of the view's CREATE, which the seed seals one root over, at T.
+    private static final String FRONTIER_ROOT_SEED_ROWS = "('2026-01-01T09:00:00.000000Z', 'a', 1.0), "
+            + "('2026-01-02T08:00:00.000000Z', 'b', 2.0), ('2026-01-02T09:00:00.000000Z', 'a', 4.0)";
+    // The tie at T the frontier-root cases commit after the seed: b (x = 8), which no root records.
+    private static final String FRONTIER_ROOT_TIE = "('2026-01-02T09:00:00.000000Z', 'b', 8.0)";
+    // T: the newest durable row of the frontier-root cases, where the seed seals the view's one root.
+    private static final String FRONTIER_ROOT_TS = "2026-01-02T09:00:00.000000Z";
+    private static final String FRONTIER_ROOT_WINDOW = " WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '00:00')";
     // The history every case builds: one commit (and so one logical root) per 10 seconds.
     private static final int HISTORY_COMMITS = 12;
     // The wide ROWS repair a parked session holds Q for: one root per commit, each commit a new
@@ -1682,6 +1737,499 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                     .timestamp("ts")
                     .returns("ts\tsym\ts\n" +
                             "2026-01-01T00:02:10.000000Z\ta\t191.0\n");
+        });
+    }
+
+    @Test
+    public void testAHeadMissAboveTheFrontierReVersionsTheFrontierRootTheBaseLostRowsUnder() throws Exception {
+        // An anchored view whose one root sits at its newest durable row T, with a tie at T the
+        // runtime folded after the seal. DROP PARTITION takes T's day from the base and the view keeps
+        // its rows. A commit wholly above T, unsorted within itself, takes the head-miss rebuild: the
+        // anchor search rejects the root at T, whose group the tie grew, and R is T, the newest durable
+        // row, below the correction C. The replacement rewrites [T, +inf) from a base without T's rows,
+        // so the view loses them (questdb/questdb#8206). Its splice re-versioned only the roots at or
+        // above C and kept the root at T counting 3 rows, over the 2 the view still holds at or below
+        // T. The late row below the new frontier then resumed from that root, failed its row-count
+        // proof and retired the timeline, and a restart refused the rebuild over the rows the base
+        // lost. Re-versioned from R, the root counts 2, holds no key, and anchors the resume.
+        assertTheFrontierRootTheBaseLostAnchorsTheLateRow("TIMESTAMP", "", "", null, FRONTIER_ROOT_DROP, false, false);
+    }
+
+    @Test
+    public void testAHeadMissAboveTheFrontierReVersionsTheFrontierRootAfterADetachedPartition() throws Exception {
+        // DETACH PARTITION takes T's day instead. It refuses the base's newest partition, so a row the
+        // view's filter rejects gives T's day one above it, leaving the view's frontier at T.
+        assertTheFrontierRootTheBaseLostAnchorsTheLateRow(
+                "TIMESTAMP",
+                "",
+                " WHERE x < 1000",
+                "('2026-01-03T00:00:00.000000Z', 'c', 1000.0)",
+                "ALTER TABLE base DETACH PARTITION LIST '2026-01-02'",
+                false,
+                false
+        );
+    }
+
+    @Test
+    public void testAHeadMissAboveTheFrontierReVersionsTheFrontierRootInMemory() throws Exception {
+        assertTheFrontierRootTheBaseLostAnchorsTheLateRow("TIMESTAMP", "IN MEMORY 60s ", "", null, FRONTIER_ROOT_DROP, false, false);
+    }
+
+    @Test
+    public void testAHeadMissAboveTheFrontierReVersionsTheFrontierRootOverANanosecondBase() throws Exception {
+        assertTheFrontierRootTheBaseLostAnchorsTheLateRow("TIMESTAMP_NS", "", "", null, FRONTIER_ROOT_DROP, false, false);
+    }
+
+    @Test
+    public void testAHeadMissAboveTheFrontierFreezesTheFrontierRootOnTheTurnThatReadsPastIt() throws Exception {
+        // The head miss replays one row a turn. The first row it reads lies above T, so the turn that
+        // reads it freezes the root before it parks, and the repair publishes what the single-turn one
+        // publishes.
+        assertTheFrontierRootTheBaseLostAnchorsTheLateRow("TIMESTAMP", "", "", null, FRONTIER_ROOT_DROP, false, true);
+    }
+
+    @Test
+    public void testAFrontierRootAHeadMissReVersionedAnchorsTheLateRowAfterARestart() throws Exception {
+        // A restart between the head miss and the late row restores from the frontier's root. The late
+        // row's repair then finds the root at T on disk alone, and resumes from it.
+        assertTheFrontierRootTheBaseLostAnchorsTheLateRow("TIMESTAMP", "", "", null, FRONTIER_ROOT_DROP, true, false);
+    }
+
+    @Test
+    public void testTheBoundaryBoundOfOneSplicesTheFrontierRootAlone() throws Exception {
+        // The root at T is the one boundary the head miss re-versions, inside a bound of one.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 1);
+        assertTheFrontierRootTheBaseLostAnchorsTheLateRow("TIMESTAMP", "", "", null, FRONTIER_ROOT_DROP, false, false);
+    }
+
+    @Test
+    public void testTheBoundaryBoundOfZeroTruncatesTheFrontierRootAHeadMissCollects() throws Exception {
+        // A bound of zero declines every splice, the one over the root at T included: the head miss
+        // truncates at R, which drops that root along with every root above it, and the closing seal
+        // opens a fresh history at the frontier. The late row then finds no root below it and takes the
+        // head miss too, which the bound declines as well.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 0);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
+        try {
+            assertMemoryLeak(() -> {
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    final LiveViewInstance instance = seedFrontierRoot(job, "TIMESTAMP", "", anchoredFrontierRootView(""), FRONTIER_ROOT_TIE);
+                    removeTheFrontierRootDay(job, instance, FRONTIER_ROOT_DROP);
+                    final long versionedBefore = instance.getCheckpointRepairRootsVersioned();
+                    commitFrontierRootRows(job, FRONTIER_ROOT_ROWS_ABOVE);
+                    Assert.assertEquals("a declined splice re-versions no root", versionedBefore, instance.getCheckpointRepairRootsVersioned());
+                    assertCheckpointLadder(instance, false, "2026-01-02T10:00:00.000000Z -> 5\n");
+                    assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_HEAD_MISS, false);
+                    commitFrontierRootRows(job, FRONTIER_ROOT_LATE_ROW);
+                    Assert.assertEquals(versionedBefore, instance.getCheckpointRepairRootsVersioned());
+                    assertCheckpointLadder(instance, false, "2026-01-02T10:00:00.000000Z -> 6\n");
+                }
+                assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_LATE_ROW, false);
+                restartLiveViewsAndRecover();
+                assertRestoredFromTimeline("lv");
+                assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_LATE_ROW, false);
+            });
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "[view=lv, boundaries=1, max=0, outputLowTs=2026-01-02T09:00:00.000000Z]");
+            events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, "[view=lv, boundaries=1, max=0, outputLowTs=2026-01-02T09:10:00.000000Z]");
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
+        } finally {
+            events.stop();
+        }
+    }
+
+    @Test
+    public void testAHeadMissAboveTheFrontierReVersionsTheFrontierRootWithPerSegmentRepairOff() throws Exception {
+        // Per-segment repair off, and the commit above T reaching the next day: the knobs and the shape
+        // of the fuzz run that met the stale root. The root at the frontier the head miss leaves sits in
+        // the next day.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_PER_SEGMENT_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
+        try {
+            assertMemoryLeak(() -> {
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    final LiveViewInstance instance = seedFrontierRoot(job, "TIMESTAMP", "", anchoredFrontierRootView(""), FRONTIER_ROOT_TIE);
+                    removeTheFrontierRootDay(job, instance, FRONTIER_ROOT_DROP);
+                    final LongList before = snapshotTimeline(instance);
+                    final long versionedBefore = instance.getCheckpointRepairRootsVersioned();
+                    final LongList spliced = new LongList();
+                    final StringSink captured = new StringSink();
+                    probeTheSpliceAtItsClosingSeal(job, instance, spliced, captured);
+                    commitFrontierRootRows(
+                            job,
+                            "('2026-01-02T09:30:00.000000Z', 'a', 16.0), ('2026-01-03T09:00:00.000000Z', 'a', 32.0), "
+                                    + "('2026-01-02T09:20:00.000000Z', 'b', 64.0)"
+                    );
+                    Assert.assertEquals("the head miss re-versions the frontier root", versionedBefore + 1, instance.getCheckpointRepairRootsVersioned());
+                    assertTheFrontierRootSplice(before, spliced, captured, 2, 0);
+                    assertCheckpointLadder(instance, false, """
+                            2026-01-02T09:00:00.000000Z -> 2
+                            2026-01-03T09:00:00.000000Z -> 5
+                            """);
+                    Assert.assertEquals("[0,1]", checkpointTimelineIds(instance).toString());
+                    assertFrontierRootRows("""
+                            ts\tsym\tx\ts
+                            2026-01-01T09:00:00.000000Z\ta\t1.0\t1.0
+                            2026-01-02T08:00:00.000000Z\tb\t2.0\t2.0
+                            2026-01-02T09:20:00.000000Z\tb\t64.0\t64.0
+                            2026-01-02T09:30:00.000000Z\ta\t16.0\t16.0
+                            2026-01-03T09:00:00.000000Z\ta\t32.0\t32.0
+                            """, false);
+                    commitTheLateRowOverTheFrontierRoot(job, FRONTIER_ROOT_LATE_ROW, """
+                            2026-01-02T09:00:00.000000Z -> 2
+                            2026-01-03T09:00:00.000000Z -> 6
+                            """, false);
+                }
+                final String rows = """
+                        ts\tsym\tx\ts
+                        2026-01-01T09:00:00.000000Z\ta\t1.0\t1.0
+                        2026-01-02T08:00:00.000000Z\tb\t2.0\t2.0
+                        2026-01-02T09:10:00.000000Z\ta\t128.0\t128.0
+                        2026-01-02T09:20:00.000000Z\tb\t64.0\t64.0
+                        2026-01-02T09:30:00.000000Z\ta\t16.0\t144.0
+                        2026-01-03T09:00:00.000000Z\ta\t32.0\t32.0
+                        """;
+                assertFrontierRootRows(rows, false);
+                assertFrontierRootRowsAboveTMatchTheBase("");
+                restartLiveViewsAndRecover();
+                assertRestoredFromTimeline("lv");
+                assertFrontierRootRows(rows, false);
+            });
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
+        } finally {
+            events.stop();
+        }
+    }
+
+    @Test
+    public void testAHeadMissAboveTheFrontierReVersionsTheFrontierRootItsTieGrew() throws Exception {
+        // No removal: the root at T only lacks the tie. The head miss re-emits the rows at T, so it
+        // re-versions the root counting the tie, and the closing seal, whose batch reaches back to T,
+        // replaces it with the frontier's own root.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
+        try {
+            assertMemoryLeak(() -> {
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    final LiveViewInstance instance = seedFrontierRoot(job, "TIMESTAMP", "", anchoredFrontierRootView(""), FRONTIER_ROOT_TIE);
+                    final LongList before = snapshotTimeline(instance);
+                    final long versionedBefore = instance.getCheckpointRepairRootsVersioned();
+                    final LongList spliced = new LongList();
+                    final StringSink captured = new StringSink();
+                    probeTheSpliceAtItsClosingSeal(job, instance, spliced, captured);
+                    commitFrontierRootRows(job, FRONTIER_ROOT_ROWS_ABOVE);
+                    Assert.assertEquals("the head miss re-versions the frontier root", versionedBefore + 1, instance.getCheckpointRepairRootsVersioned());
+                    // At T the replay holds a and b, which the root images complete.
+                    assertTheFrontierRootSplice(before, spliced, captured, 4, 2);
+                    assertCheckpointLadder(instance, false, "2026-01-02T10:00:00.000000Z -> 7\n");
+                    Assert.assertEquals("[1]", checkpointTimelineIds(instance).toString());
+                }
+                final String rows = """
+                        ts\tsym\tx\ts
+                        2026-01-01T09:00:00.000000Z\ta\t1.0\t1.0
+                        2026-01-02T08:00:00.000000Z\tb\t2.0\t2.0
+                        2026-01-02T09:00:00.000000Z\ta\t4.0\t4.0
+                        2026-01-02T09:00:00.000000Z\tb\t8.0\t10.0
+                        2026-01-02T09:20:00.000000Z\tb\t64.0\t74.0
+                        2026-01-02T09:30:00.000000Z\ta\t16.0\t20.0
+                        2026-01-02T10:00:00.000000Z\ta\t32.0\t52.0
+                        """;
+                assertFrontierRootRows(rows, false);
+                assertSqlCursors(
+                        "SELECT ts, sym, x, " + FRONTIER_ROOT_ORACLE_SUM + " FROM base ORDER BY ts, sym",
+                        "SELECT ts, sym, x, s FROM lv ORDER BY ts, sym"
+                );
+                restartLiveViewsAndRecover();
+                assertRestoredFromTimeline("lv");
+                assertFrontierRootRows(rows, false);
+            });
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
+        } finally {
+            events.stop();
+        }
+    }
+
+    @Test
+    public void testAFilteredHeadMissAboveTheFrontierReVersionsTheFrontierRootItsTieGrew() throws Exception {
+        // The filter rejects every row of the commit above T, so the head miss re-emits the rows at T
+        // alone and its closing seal only re-stamps the head on the root at T: that root stays the
+        // newest. Kept as the cadence sealed it, it counted 3 rows of the 4 the view holds at or below
+        // T, and a restart that restored from it failed its row count and rebuilt from the base.
+        assertTheFilteredFrontierRootCountsItsTie(false);
+    }
+
+    @Test
+    public void testAFilteredHeadMissAboveTheFrontierFreezesTheFrontierRootAtTheEndOfItsReplay() throws Exception {
+        // The same head miss one row a turn. No row the replay folds lies above T, so no turn that
+        // parks has frozen the root: the end of the replay freezes it.
+        assertTheFilteredFrontierRootCountsItsTie(true);
+    }
+
+    @Test
+    public void testAHeadMissAboveTheFrontierKeepsTheRootBelowTheFrontierRoot() throws Exception {
+        // A root below R, at 2026-01-01T09:00, and the cadence's root at T above it. The anchor search
+        // rejects the root at T and anchors on the one below, but a resume from there reads the row
+        // of c at 12:00 as well, so the head miss from T's day is the cheaper repair. The splice
+        // re-versions the root at T and leaves the one below R as the seed sealed it.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
+        try {
+            assertMemoryLeak(() -> {
+                execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO base VALUES ('2026-01-01T09:00:00.000000Z', 'a', 1.0)");
+                drainWalQueue();
+                execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + anchoredFrontierRootView(""));
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveSeedToCompletion(job, "lv");
+                    final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                    Assert.assertNotNull(instance);
+                    assertCheckpointLadder(instance, false, "2026-01-01T09:00:00.000000Z -> 1\n");
+                    // Past the duration cadence, so this commit seals a root at its newest row, T.
+                    setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
+                    commitFrontierRootRows(
+                            job,
+                            "('2026-01-01T12:00:00.000000Z', 'c', 1.0), ('2026-01-02T08:00:00.000000Z', 'b', 2.0), "
+                                    + "('2026-01-02T09:00:00.000000Z', 'a', 4.0)"
+                    );
+                    commitFrontierRootRows(job, FRONTIER_ROOT_TIE);
+                    execute(FRONTIER_ROOT_DROP);
+                    drainWalQueue();
+                    driveRefreshToQuiescence(job);
+                    assertCheckpointLadder(instance, false, """
+                            2026-01-01T09:00:00.000000Z -> 1
+                            2026-01-02T09:00:00.000000Z -> 4
+                            """);
+                    final LongList before = snapshotTimeline(instance);
+                    final long versionedBefore = instance.getCheckpointRepairRootsVersioned();
+                    final LongList spliced = new LongList();
+                    probeTheSpliceAtItsClosingSeal(job, instance, spliced, new StringSink());
+                    commitFrontierRootRows(job, FRONTIER_ROOT_ROWS_ABOVE);
+                    Assert.assertEquals("the head miss re-versions the frontier root alone", versionedBefore + 1, instance.getCheckpointRepairRootsVersioned());
+                    Assert.assertEquals(2 * ENTRY_SIZE, spliced.size());
+                    assertSameRoot(before, spliced, 0);
+                    assertNewRoot(before, spliced, 1);
+                    Assert.assertEquals(
+                            "the frontier root counts the rows the view keeps below T: a, c and b",
+                            3,
+                            spliced.getQuick(ENTRY_SIZE + ENTRY_EFFECTIVE_POSITION)
+                    );
+                    assertCheckpointLadder(instance, false, """
+                            2026-01-01T09:00:00.000000Z -> 1
+                            2026-01-02T09:00:00.000000Z -> 3
+                            2026-01-02T10:00:00.000000Z -> 6
+                            """);
+                    commitTheLateRowOverTheFrontierRoot(job, FRONTIER_ROOT_LATE_ROW, """
+                            2026-01-01T09:00:00.000000Z -> 1
+                            2026-01-02T09:00:00.000000Z -> 3
+                            2026-01-02T10:00:00.000000Z -> 7
+                            """, false);
+                }
+                final String rows = """
+                        ts\tsym\tx\ts
+                        2026-01-01T09:00:00.000000Z\ta\t1.0\t1.0
+                        2026-01-01T12:00:00.000000Z\tc\t1.0\t1.0
+                        2026-01-02T08:00:00.000000Z\tb\t2.0\t2.0
+                        2026-01-02T09:10:00.000000Z\ta\t128.0\t128.0
+                        2026-01-02T09:20:00.000000Z\tb\t64.0\t64.0
+                        2026-01-02T09:30:00.000000Z\ta\t16.0\t144.0
+                        2026-01-02T10:00:00.000000Z\ta\t32.0\t176.0
+                        """;
+                assertFrontierRootRows(rows, false);
+                assertFrontierRootRowsAboveTMatchTheBase("");
+                restartLiveViewsAndRecover();
+                assertRestoredFromTimeline("lv");
+                assertFrontierRootRows(rows, false);
+            });
+            // The late row's resume anchored on the root at T, checkpoint 1, not the one below it.
+            events.assertLoggedRE(LiveViewEvent.O3_RESUME_REPLAY_COMPLETED, "\\[view=lv, advanceTo=\\d+, anchorCheckpointId=1, anchorMaxTs="
+                    + ts(FRONTIER_ROOT_TS) + ",");
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
+        } finally {
+            events.stop();
+        }
+    }
+
+    @Test
+    public void testARangeHeadMissAboveTheFrontierReVersionsTheFrontierRoot() throws Exception {
+        // The bounded RANGE arm: the grown tie withholds the frontier, so the head miss localizes
+        // behind an end-of-frame bound from R - W, and the splice re-versions the root at T with an
+        // empty ring, the base holding no row in [R - W, T].
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
+        final String rangeSum = "sum(x) OVER (PARTITION BY sym ORDER BY ts RANGE BETWEEN '1' HOUR PRECEDING AND CURRENT ROW) AS s";
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
+        try {
+            assertMemoryLeak(() -> {
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    final LiveViewInstance instance = seedFrontierRoot(job, "TIMESTAMP", "", "SELECT ts, sym, x, " + rangeSum + " FROM base", FRONTIER_ROOT_TIE);
+                    removeTheFrontierRootDay(job, instance, FRONTIER_ROOT_DROP);
+                    final LongList before = snapshotTimeline(instance);
+                    final long versionedBefore = instance.getCheckpointRepairRootsVersioned();
+                    final LongList spliced = new LongList();
+                    final StringSink captured = new StringSink();
+                    probeTheSpliceAtItsClosingSeal(job, instance, spliced, captured);
+                    commitFrontierRootRows(job, FRONTIER_ROOT_ROWS_ABOVE);
+                    Assert.assertEquals("the head miss re-versions the frontier root", versionedBefore + 1, instance.getCheckpointRepairRootsVersioned());
+                    Assert.assertEquals("windowCaptures=0 windowIncremental=0 windowKeys=0 functionCaptures=1 functionKeys=0", captured.toString());
+                    Assert.assertEquals(ENTRY_SIZE, spliced.size());
+                    assertNewRoot(before, spliced, 0);
+                    Assert.assertEquals(2, spliced.getQuick(ENTRY_EFFECTIVE_POSITION));
+                    assertCheckpointLadder(instance, false, """
+                            2026-01-02T09:00:00.000000Z -> 2
+                            2026-01-02T10:00:00.000000Z -> 5
+                            """);
+                    assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_HEAD_MISS, false);
+                    commitTheLateRowOverTheFrontierRoot(job, FRONTIER_ROOT_LATE_ROW, """
+                            2026-01-02T09:00:00.000000Z -> 2
+                            2026-01-02T10:00:00.000000Z -> 6
+                            """, false);
+                }
+                assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_LATE_ROW, false);
+                assertSqlCursors(
+                        "SELECT * FROM (SELECT ts, sym, x, " + rangeSum + " FROM base) WHERE ts > '" + FRONTIER_ROOT_TS + "' ORDER BY ts, sym",
+                        "SELECT ts, sym, x, s FROM lv WHERE ts > '" + FRONTIER_ROOT_TS + "' ORDER BY ts, sym"
+                );
+                restartLiveViewsAndRecover();
+                assertRestoredFromTimeline("lv");
+                assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_LATE_ROW, false);
+            });
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
+        } finally {
+            events.stop();
+        }
+    }
+
+    @Test
+    public void testAZeroRowHeadMissAboveTheFrontierReVersionsTheFrontierRootItsFrontierTruncateDrops() throws Exception {
+        // The filter rejects every row of the commit above T, and the base lost T's day: the head miss
+        // emits no row and its replacement leaves the view's newest row at 08:00, below R. The splice
+        // re-versions the root at T, which sits above that frontier, so the frontier truncate drops it
+        // and the seal puts the frontier's own root on the state derived there.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
+        try {
+            assertMemoryLeak(() -> {
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    final LiveViewInstance instance = seedFrontierRoot(job, "TIMESTAMP", "", anchoredFrontierRootView(" WHERE x < 50"), FRONTIER_ROOT_TIE);
+                    removeTheFrontierRootDay(job, instance, FRONTIER_ROOT_DROP);
+                    final long versionedBefore = instance.getCheckpointRepairRootsVersioned();
+                    final long truncatesBefore = job.getStatsForTest().get(LiveViewRefreshStats.HEAD_MISS_SPLICE_FRONTIER_TRUNCATE_COUNT);
+                    commitFrontierRootRows(
+                            job,
+                            "('2026-01-02T09:30:00.000000Z', 'a', 160.0), ('2026-01-02T10:00:00.000000Z', 'a', 320.0), "
+                                    + "('2026-01-02T09:20:00.000000Z', 'b', 640.0)"
+                    );
+                    Assert.assertEquals("the head miss re-versions the frontier root", versionedBefore + 1, instance.getCheckpointRepairRootsVersioned());
+                    Assert.assertEquals(truncatesBefore + 1, job.getStatsForTest().get(LiveViewRefreshStats.HEAD_MISS_SPLICE_FRONTIER_TRUNCATE_COUNT));
+                    assertCheckpointLadder(instance, false, "2026-01-02T08:00:00.000000Z -> 2\n");
+                    Assert.assertEquals(ts("2026-01-02T08:00:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                }
+                final String rows = """
+                        ts\tsym\tx\ts
+                        2026-01-01T09:00:00.000000Z\ta\t1.0\t1.0
+                        2026-01-02T08:00:00.000000Z\tb\t2.0\t2.0
+                        """;
+                assertFrontierRootRows(rows, false);
+                restartLiveViewsAndRecover();
+                assertRestoredFromTimeline("lv");
+                assertFrontierRootRows(rows, false);
+            });
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
+        } finally {
+            events.stop();
+        }
+    }
+
+    @Test
+    public void testTheKeyBudgetKeepsTheFrontierRootTheReplayReadTheKeysOf() throws Exception {
+        // Anchored rank and lag image every key at every boundary they chain over, and the head miss
+        // prices that against the rows its replay reads. At T the replay holds a and b: 2 keys for each
+        // function, 4 in all, against the 6 rows of T's day, so the splice keeps the frontier root.
+        assertTheKeyBudgetPricesTheFrontierRoot(FRONTIER_ROOT_TIE, "2026-01-02T10:00:00.000000Z -> 7\n", null);
+    }
+
+    @Test
+    public void testTheKeyBudgetDeclinesTheFrontierRootTheReplayHoldsMoreKeysThanRowsAt() throws Exception {
+        // Eight ties at T, on b to i: at T the replay holds 9 keys, 18 for the two functions, against
+        // the 13 rows of T's day. The price refuses the frontier root, the only boundary, so the head
+        // miss truncates at R, which retires the timeline, and the closing seal opens a fresh one.
+        final StringSink ties = new StringSink();
+        for (char sym = 'b'; sym <= 'i'; sym++) {
+            ties.put(ties.length() > 0 ? ", " : "").put("('").put(FRONTIER_ROOT_TS).put("', '").put(sym).put("', 8.0)");
+        }
+        assertTheKeyBudgetPricesTheFrontierRoot(
+                ties.toString(),
+                "2026-01-02T10:00:00.000000Z -> 14\n",
+                "live view O3 head miss declined the checkpoint splice, truncating instead [view=lv, boundaries=1, frozenRoots=0, "
+                        + "boundaryKeys=18, imagedKeys=0, keyBudget=13, replayScanRows=13, outputLowTs=2026-01-02T09:00:00.000000Z]"
+        );
+    }
+
+    @Test
+    public void testACaptureFaultAtTheFrontierRootRestoresTheRuntimeAndRepeatsTheHeadMiss() throws Exception {
+        // The splice of a head miss above T stages a data segment for the root at T, where a splice
+        // over the roots at or above C staged none. A capture that cannot open it fails the turn ahead
+        // of the replacement commit, as every capture fault does: the turn is charged, the mid-drain
+        // recovery restores the runtime from the timeline, and the commit stays unconsumed. The next
+        // turn repeats the head miss, which re-versions the root.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
+        final CaptureStagingFault ff = new CaptureStagingFault();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        assertMemoryLeak(ff, () -> {
+            events.start();
+            try {
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    final LiveViewInstance instance = seedFrontierRoot(job, "TIMESTAMP", "", anchoredFrontierRootView(""), FRONTIER_ROOT_TIE);
+                    removeTheFrontierRootDay(job, instance, FRONTIER_ROOT_DROP);
+                    final long processedBefore = instance.getLastProcessedSeqTxn();
+                    final long versionedBefore = instance.getCheckpointRepairRootsVersioned();
+                    ff.arm(1);
+                    try {
+                        setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                        execute("INSERT INTO base VALUES " + FRONTIER_ROOT_ROWS_ABOVE);
+                        drainWalQueue();
+                        for (int pass = 0; pass < REFRESH_QUIESCENCE_PASSES && ff.getFaultCount() == 0; pass++) {
+                            setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                            drainWalQueue();
+                            job.run();
+                        }
+                    } finally {
+                        ff.disarm();
+                    }
+                    Assert.assertEquals("the capture staging the frontier root meets the fault", 1, ff.getFaultCount());
+                    Assert.assertEquals("the faulting turn is charged", 1, instance.getRefreshFaultCount());
+                    Assert.assertFalse(instance.isInvalid());
+                    Assert.assertEquals("the faulting turn must not consume the commit", processedBefore, instance.getLastProcessedSeqTxn());
+                    Assert.assertEquals(versionedBefore, instance.getCheckpointRepairRootsVersioned());
+                    assertCheckpointLadder(instance, false, FRONTIER_ROOT_TS + " -> 3\n");
+                    assertFrontierRootRows(FRONTIER_ROOT_ROWS_FROZEN, false);
+
+                    driveRefreshToQuiescence(job);
+                    Assert.assertEquals("the repeated head miss re-versions the frontier root", versionedBefore + 1, instance.getCheckpointRepairRootsVersioned());
+                    assertCheckpointLadder(instance, false, """
+                            2026-01-02T09:00:00.000000Z -> 2
+                            2026-01-02T10:00:00.000000Z -> 5
+                            """);
+                    assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_HEAD_MISS, false);
+                    commitTheLateRowOverTheFrontierRoot(job, FRONTIER_ROOT_LATE_ROW, """
+                            2026-01-02T09:00:00.000000Z -> 2
+                            2026-01-02T10:00:00.000000Z -> 6
+                            """, false);
+                    Assert.assertEquals("one charged turn", 1, instance.getRefreshFaultCount());
+                }
+                assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_LATE_ROW, false);
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
+                events.assertLoggedRE(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LogLevel.ERROR, "\\[view=lv, retryCount=0, elapsedUs=0, " + CAPTURE_FAULT_ERROR_RE);
+                events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
+            } finally {
+                events.stop();
+            }
         });
     }
 
@@ -3576,6 +4124,29 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         );
     }
 
+    // Asserts the splice of a frontier-root case's head miss, read at its closing seal: the root at T
+    // alone, in a new version that counts position rows, whose capture imaged the window complete over
+    // windowKeys keys.
+    private static void assertTheFrontierRootSplice(
+            LongList before,
+            LongList spliced,
+            CharSequence captured,
+            long position,
+            long windowKeys
+    ) {
+        Assert.assertEquals("the splice holds the root at T alone", ENTRY_SIZE, spliced.size());
+        assertNewRoot(before, spliced, 0);
+        Assert.assertEquals(
+                "the frontier root counts the rows the view holds at or below T",
+                position,
+                spliced.getQuick(ENTRY_EFFECTIVE_POSITION)
+        );
+        TestUtils.assertEquals(
+                "windowCaptures=1 windowIncremental=0 windowKeys=" + windowKeys + " functionCaptures=0 functionKeys=0",
+                captured
+        );
+    }
+
     private static void assertRuntimeState(byte[][] expected, byte[][] actual) {
         Assert.assertEquals(expected.length, actual.length);
         for (int i = 0; i < expected.length; i++) {
@@ -3758,6 +4329,17 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                 function.onCheckpointPersisted(function.getCheckpointLogicalStateBytes(), LiveViewCheckpointContracts.REPAIR_BASELINE_GENERATION);
             }
         }
+    }
+
+    // The SELECT of a frontier-root case's anchored view, its filter where, or nothing.
+    private static String anchoredFrontierRootView(String where) {
+        return "SELECT ts, sym, x, sum(x) OVER w AS s FROM base" + where + FRONTIER_ROOT_WINDOW;
+    }
+
+    // A frontier-root case's expected text, whose timestamps carry three more digits over a nanosecond
+    // base.
+    private static String frontierRootText(String text, boolean isNanos) {
+        return isNanos ? text.replace(".000000Z", ".000000000Z") : text;
     }
 
     // A 2026-01-01 microsecond literal at the given second-of-day offset. The whole
@@ -4276,6 +4858,25 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         });
     }
 
+    // Asserts the rows of a frontier-root case's view, ordered by timestamp and key.
+    private void assertFrontierRootRows(String expected, boolean isNanos) throws Exception {
+        assertQuery("SELECT ts, sym, x, s FROM lv ORDER BY ts, sym")
+                .noLeakCheck()
+                .expectSize()
+                .timestamp("ts")
+                .returns(frontierRootText(expected, isNanos));
+    }
+
+    // Compares a frontier-root case's view rows above T with the anchored sum recomputed over the base
+    // rows the filter where keeps, which no longer hold T's day.
+    private void assertFrontierRootRowsAboveTMatchTheBase(String where) throws Exception {
+        assertSqlCursors(
+                "SELECT * FROM (SELECT ts, sym, x, " + FRONTIER_ROOT_ORACLE_SUM + " FROM base" + where + ") "
+                        + "WHERE ts > '" + FRONTIER_ROOT_TS + "' ORDER BY ts, sym",
+                "SELECT ts, sym, x, s FROM lv WHERE ts > '" + FRONTIER_ROOT_TS + "' ORDER BY ts, sym"
+        );
+    }
+
     /**
      * The output {@link #testRowsSpliceLocalizesFromTheDiscoveredBounds} pins for the
      * ROWS view once the correction at 25s is repaired, whichever way the repair got there.
@@ -4381,6 +4982,206 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         });
     }
 
+    /**
+     * The filtered frontier-root case of
+     * {@link #testAFilteredHeadMissAboveTheFrontierReVersionsTheFrontierRootItsTieGrew}, its head miss
+     * replaying one row a turn when {@code isReplayedRowByRow}. The view keeps rows of x below 100.
+     */
+    private void assertTheFilteredFrontierRootCountsItsTie(boolean isReplayedRowByRow) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
+        try {
+            assertMemoryLeak(() -> {
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    final LiveViewInstance instance = seedFrontierRoot(job, "TIMESTAMP", "", anchoredFrontierRootView(" WHERE x < 100"), FRONTIER_ROOT_TIE);
+                    final LongList before = snapshotTimeline(instance);
+                    final long versionedBefore = instance.getCheckpointRepairRootsVersioned();
+                    final LongList spliced = new LongList();
+                    final StringSink captured = new StringSink();
+                    probeTheSpliceAtItsClosingSeal(job, instance, spliced, captured);
+                    final String filteredRows = "('2026-01-02T09:30:00.000000Z', 'a', 160.0), "
+                            + "('2026-01-02T10:00:00.000000Z', 'a', 320.0), ('2026-01-02T09:20:00.000000Z', 'b', 640.0)";
+                    if (isReplayedRowByRow) {
+                        commitAboveTheFrontierRootRowByRow(job, instance, filteredRows, 0);
+                    } else {
+                        commitFrontierRootRows(job, filteredRows);
+                    }
+                    Assert.assertEquals("the head miss re-versions the frontier root", versionedBefore + 1, instance.getCheckpointRepairRootsVersioned());
+                    // At T the replay holds a and b, which the root images complete, and counts the tie.
+                    assertTheFrontierRootSplice(before, spliced, captured, 4, 2);
+                    // The frontier is the root's own timestamp, where the closing seal re-stamps the head.
+                    assertCheckpointLadder(instance, false, FRONTIER_ROOT_TS + " -> 4\n");
+                    Assert.assertEquals("[0]", checkpointTimelineIds(instance).toString());
+                    assertFrontierRootRows(FRONTIER_ROOT_ROWS_FROZEN, false);
+                    // In order above T: no seal is due, so the root at T stays the newest.
+                    commitFrontierRootRows(job, "('2026-01-02T09:10:00.000000Z', 'b', 16.0)");
+                    assertCheckpointLadder(instance, false, FRONTIER_ROOT_TS + " -> 4\n");
+                }
+                // The restart restores from the root at T, and replays the row above it.
+                restartLiveViewsAndRecover();
+                assertRestoredFromTimeline("lv");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    commitTheLateRowOverTheFrontierRoot(job, "('2026-01-02T09:05:00.000000Z', 'a', 1.0)", """
+                            2026-01-02T09:00:00.000000Z -> 4
+                            2026-01-02T09:10:00.000000Z -> 6
+                            """, false);
+                }
+                assertFrontierRootRows("""
+                        ts\tsym\tx\ts
+                        2026-01-01T09:00:00.000000Z\ta\t1.0\t1.0
+                        2026-01-02T08:00:00.000000Z\tb\t2.0\t2.0
+                        2026-01-02T09:00:00.000000Z\ta\t4.0\t4.0
+                        2026-01-02T09:00:00.000000Z\tb\t8.0\t10.0
+                        2026-01-02T09:05:00.000000Z\ta\t1.0\t5.0
+                        2026-01-02T09:10:00.000000Z\tb\t16.0\t26.0
+                        """, false);
+                assertSqlCursors(
+                        "SELECT ts, sym, x, " + FRONTIER_ROOT_ORACLE_SUM + " FROM base WHERE x < 100 ORDER BY ts, sym",
+                        "SELECT ts, sym, x, s FROM lv ORDER BY ts, sym"
+                );
+            });
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
+        } finally {
+            events.stop();
+        }
+    }
+
+    /**
+     * The frontier-root case of
+     * {@link #testAHeadMissAboveTheFrontierReVersionsTheFrontierRootTheBaseLostRowsUnder}, with
+     * {@code timestampType} for the base's designated timestamp, {@code viewOptions} between the view's
+     * FLUSH EVERY and START FROM, {@code where} for its filter, which keeps every row but
+     * {@code spacerRow}, and {@code removal} taking T's day from the base. A {@code spacerRow}, when not
+     * null, commits above T ahead of the removal. With {@code isRestartedBeforeTheLateRow} the late row
+     * comes after a restart, and with {@code isReplayedRowByRow} the head miss replays one row a turn.
+     */
+    private void assertTheFrontierRootTheBaseLostAnchorsTheLateRow(
+            String timestampType,
+            String viewOptions,
+            String where,
+            @Nullable String spacerRow,
+            String removal,
+            boolean isRestartedBeforeTheLateRow,
+            boolean isReplayedRowByRow
+    ) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
+        final boolean isNanos = "TIMESTAMP_NS".equals(timestampType);
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
+        try {
+            assertMemoryLeak(() -> {
+                LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1);
+                try {
+                    final LiveViewInstance instance = seedFrontierRoot(job, timestampType, viewOptions, anchoredFrontierRootView(where), FRONTIER_ROOT_TIE);
+                    if (spacerRow != null) {
+                        commitFrontierRootRows(job, spacerRow);
+                    }
+                    removeTheFrontierRootDay(job, instance, removal);
+                    final LongList before = snapshotTimeline(instance);
+                    final long versionedBefore = instance.getCheckpointRepairRootsVersioned();
+                    final LongList spliced = new LongList();
+                    final StringSink captured = new StringSink();
+                    probeTheSpliceAtItsClosingSeal(job, instance, spliced, captured);
+                    if (isReplayedRowByRow) {
+                        // 09:20, the first row the replay reads, lies above T, so the turn that reads it
+                        // freezes the root ahead of the row.
+                        commitAboveTheFrontierRootRowByRow(job, instance, FRONTIER_ROOT_ROWS_ABOVE, 1);
+                    } else {
+                        commitFrontierRootRows(job, FRONTIER_ROOT_ROWS_ABOVE);
+                    }
+                    Assert.assertEquals("the head miss re-versions the frontier root", versionedBefore + 1, instance.getCheckpointRepairRootsVersioned());
+                    // The base lost every row of T's day the replay would warm the root from: it
+                    // holds no key, and counts the 2 rows the view keeps below T.
+                    assertTheFrontierRootSplice(before, spliced, captured, 2, 0);
+                    assertCheckpointLadder(instance, isNanos, frontierRootText("""
+                            2026-01-02T09:00:00.000000Z -> 2
+                            2026-01-02T10:00:00.000000Z -> 5
+                            """, isNanos));
+                    Assert.assertEquals("[0,1]", checkpointTimelineIds(instance).toString());
+                    assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_HEAD_MISS, isNanos);
+                    if (isRestartedBeforeTheLateRow) {
+                        job = Misc.free(job);
+                        restartLiveViewsAndRecover();
+                        assertRestoredFromTimeline("lv");
+                        job = new LiveViewRefreshJob(0, engine, 1);
+                    }
+                    commitTheLateRowOverTheFrontierRoot(job, FRONTIER_ROOT_LATE_ROW, """
+                            2026-01-02T09:00:00.000000Z -> 2
+                            2026-01-02T10:00:00.000000Z -> 6
+                            """, isNanos);
+                } finally {
+                    Misc.free(job);
+                }
+                assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_LATE_ROW, isNanos);
+                assertFrontierRootRowsAboveTMatchTheBase(where);
+                restartLiveViewsAndRecover();
+                assertRestoredFromTimeline("lv");
+                assertFrontierRootRows(FRONTIER_ROOT_ROWS_AFTER_THE_LATE_ROW, isNanos);
+            });
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
+        } finally {
+            events.stop();
+        }
+    }
+
+    /**
+     * The tie-only frontier-root case over anchored rank and lag, which every chained boundary images
+     * whole, priced against the rows the head miss reads under a key budget of 1: {@code tieRows} at
+     * T, then {@link #FRONTIER_ROOT_ROWS_ABOVE}. A null {@code declineLog} expects the splice to keep
+     * the frontier root; otherwise the price refuses it, logging {@code declineLog}. Either way the
+     * closing seal, whose batch reaches back to T, leaves the view the one root of {@code ladder}.
+     */
+    private void assertTheKeyBudgetPricesTheFrontierRoot(String tieRows, String ladder, @Nullable String declineLog) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 1);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, FRONTIER_ROOT_CHECKPOINT_ROWS);
+        final boolean isKept = declineLog == null;
+        final String oracle = "SELECT ts, sym, x, rank() OVER (PARTITION BY sym, timestamp_floor('d', ts) ORDER BY ts) AS r, "
+                + "lag(x) OVER (PARTITION BY sym, timestamp_floor('d', ts) ORDER BY ts) AS l FROM base ORDER BY ts, sym";
+        final String view = "SELECT ts, sym, x, r, l FROM lv ORDER BY ts, sym";
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
+        try {
+            assertMemoryLeak(() -> {
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    final LiveViewInstance instance = seedFrontierRoot(
+                            job,
+                            "TIMESTAMP",
+                            "",
+                            "SELECT ts, sym, x, rank() OVER w AS r, lag(x) OVER w AS l FROM base" + FRONTIER_ROOT_WINDOW,
+                            tieRows
+                    );
+                    final LiveViewRefreshStats stats = job.getStatsForTest();
+                    final long declinesBefore = stats.get(LiveViewRefreshStats.HEAD_MISS_SPLICE_KEY_BUDGET_DECLINE_COUNT);
+                    final long versionedBefore = instance.getCheckpointRepairRootsVersioned();
+                    commitFrontierRootRows(job, FRONTIER_ROOT_ROWS_ABOVE);
+                    Assert.assertEquals(
+                            "a kept splice re-versions the frontier root",
+                            versionedBefore + (isKept ? 1 : 0),
+                            instance.getCheckpointRepairRootsVersioned()
+                    );
+                    Assert.assertEquals(
+                            "a refused one declines once",
+                            declinesBefore + (isKept ? 0 : 1),
+                            stats.get(LiveViewRefreshStats.HEAD_MISS_SPLICE_KEY_BUDGET_DECLINE_COUNT)
+                    );
+                    assertCheckpointLadder(instance, false, ladder);
+                }
+                assertNoRefreshFaults("lv");
+                assertSqlCursors(oracle, view);
+                restartLiveViewsAndRecover();
+                assertRestoredFromTimeline("lv");
+                assertSqlCursors(oracle, view);
+            });
+            if (!isKept) {
+                events.assertLogged(LiveViewEvent.O3_HEAD_MISS_SPLICE_DECLINED, declineLog);
+            }
+            events.assertNotLoggedAtLevel(LogLevel.CRITICAL);
+        } finally {
+            events.stop();
+        }
+    }
+
     private LiveViewInstance buildHistory(LiveViewRefreshJob job) throws Exception {
         return buildHistory(job, HISTORY_COMMITS);
     }
@@ -4455,6 +5256,65 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         for (int i = 0, n = entries.size(); i < n; i++) {
             capture.capture(entries.getQuick(i), functions, instance.getAnchorWindow(), effectivePositions[i]);
         }
+    }
+
+    /**
+     * Commits {@code rows} above a frontier-root case's T under a replay budget of one row, and drives
+     * the head miss they take one refresh turn at a time. On every turn it parks, its one boundary is
+     * the root at T, frozen {@code capturedBoundaries} times.
+     */
+    private void commitAboveTheFrontierRootRowByRow(
+            LiveViewRefreshJob job,
+            LiveViewInstance instance,
+            String rows,
+            int capturedBoundaries
+    ) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1);
+        try {
+            execute("INSERT INTO base VALUES " + rows);
+            drainWalQueue();
+            int parks = 0;
+            for (int turn = 0; turn < 64; turn++) {
+                setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                if (!job.processNotificationsForTest()) {
+                    break;
+                }
+                final LiveViewCheckpointRepairSession parked = instance.getSuspendedRepair();
+                if (parked != null) {
+                    parks++;
+                    Assert.assertEquals("the splice's one boundary", 1, parked.getBoundaries().size());
+                    Assert.assertEquals("is the root at T", ts(FRONTIER_ROOT_TS), parked.getBoundaries().getQuick(0).maxTimestamp);
+                    Assert.assertEquals("frozen ahead of the park", capturedBoundaries, parked.getCapturedBoundaries());
+                }
+            }
+            Assert.assertTrue("the replay must have parked", parks > 0);
+            Assert.assertNull("the repair must finish", instance.getSuspendedRepair());
+        } finally {
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1_000_000);
+        }
+        driveRefreshToQuiescence(job);
+    }
+
+    private void commitFrontierRootRows(LiveViewRefreshJob job, String rows) throws Exception {
+        execute("INSERT INTO base VALUES " + rows);
+        drainWalQueue();
+        driveRefreshToQuiescence(job);
+    }
+
+    // Commits a late row between a frontier-root case's T and its view's frontier, and asserts its
+    // repair resumed from a root below it, leaving the timeline ladder.
+    private void commitTheLateRowOverTheFrontierRoot(LiveViewRefreshJob job, String row, String ladder, boolean isNanos) throws Exception {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        Assert.assertNotNull(instance);
+        final long resumesBefore = job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR);
+        commitFrontierRootRows(job, row);
+        Assert.assertEquals(
+                "the late row resumes from a root below it",
+                resumesBefore + 1,
+                job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR)
+        );
+        Assert.assertEquals(LiveViewCheckpointRepairPlan.DISPOSITION_RESUME_FROM_ANCHOR, instance.getCheckpointRepairLastDisposition());
+        assertCheckpointLadder(instance, isNanos, frontierRootText(ladder, isNanos));
     }
 
     private long coveredLvSeqTxn(LiveViewInstance instance) {
@@ -4544,6 +5404,36 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         );
         // The staged capture holds the repair's copy of Q, which the view's tracker does not count.
         Assert.assertEquals("the correction touched key 'a' alone", 1, parkedCaptureKeys(parked).size());
+    }
+
+    /**
+     * Reads, at the closing seal of the head miss {@code job} takes next, the timeline its splice
+     * published, flattened as {@link #snapshotTimeline} flattens it, into {@code spliced}, and what the
+     * splice's capture froze into {@code captured}. A head miss whose truncate retired the timeline
+     * leaves {@code spliced} empty.
+     */
+    private void probeTheSpliceAtItsClosingSeal(
+            LiveViewRefreshJob job,
+            LiveViewInstance instance,
+            LongList spliced,
+            StringSink captured
+    ) {
+        final LiveViewCheckpointCaptureLedger ledger = instance.getCheckpointCaptureLedgerForTest();
+        final long windowCaptures = ledger.getWindowCaptures();
+        final long windowIncremental = ledger.getWindowIncrementalCaptures();
+        final long windowKeys = ledger.getWindowKeysImaged();
+        final long functionCaptures = ledger.getFunctionCaptures();
+        final long functionKeys = ledger.getFunctionKeysImaged();
+        hooks(job).setSimulateHeadMissHeadSealStart(() -> {
+            if (hasTimeline(instance)) {
+                spliced.add(snapshotTimeline(instance));
+            }
+            captured.put("windowCaptures=").put(ledger.getWindowCaptures() - windowCaptures)
+                    .put(" windowIncremental=").put(ledger.getWindowIncrementalCaptures() - windowIncremental)
+                    .put(" windowKeys=").put(ledger.getWindowKeysImaged() - windowKeys)
+                    .put(" functionCaptures=").put(ledger.getFunctionCaptures() - functionCaptures)
+                    .put(" functionKeys=").put(ledger.getFunctionKeysImaged() - functionKeys);
+        });
     }
 
     /**
@@ -4786,6 +5676,17 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         }
     }
 
+    // Takes T's day from the base of a frontier-root case with removal, which the view walks past,
+    // keeping its rows and its root.
+    private void removeTheFrontierRootDay(LiveViewRefreshJob job, LiveViewInstance instance, String removal) throws Exception {
+        execute(removal);
+        drainWalQueue();
+        driveRefreshToQuiescence(job);
+        final boolean isNanos = ColumnType.isTimestampNano(instance.getDefinition().getBaseTimestampType());
+        assertCheckpointLadder(instance, isNanos, frontierRootText(FRONTIER_ROOT_TS + " -> 3\n", isNanos));
+        assertFrontierRootRows(FRONTIER_ROOT_ROWS_FROZEN, isNanos);
+    }
+
     private byte[][] restoreRoot(
             LiveViewInstance instance,
             ObjList<WindowFunction> functions,
@@ -4841,6 +5742,34 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
             Assert.assertNotEquals("the root names no data segment", -1, dataSegmentId);
             return dataSegmentId;
         }
+    }
+
+    /**
+     * The frontier-root fixture. The base holds a (x = 1) at 2026-01-01T09:00, and b (x = 2) at 08:00
+     * and a (x = 4) at T, 09:00, of 2026-01-02 before the view over {@code select} exists, so the seed
+     * seals the view's one root at T, counting those 3 rows. Then {@code tieRows} at T, which the
+     * runtime folds and no root records: the case runs on the default checkpoint cadence.
+     */
+    private LiveViewInstance seedFrontierRoot(
+            LiveViewRefreshJob job,
+            String timestampType,
+            String viewOptions,
+            String select,
+            String tieRows
+    ) throws Exception {
+        execute("CREATE TABLE base (ts " + timestampType + ", sym SYMBOL, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("INSERT INTO base VALUES " + FRONTIER_ROOT_SEED_ROWS);
+        drainWalQueue();
+        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms " + viewOptions + "START FROM BEGINNING AS " + select);
+        driveSeedToCompletion(job, "lv");
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        Assert.assertNotNull(instance);
+        final boolean isNanos = ColumnType.isTimestampNano(instance.getDefinition().getBaseTimestampType());
+        final String ladder = frontierRootText(FRONTIER_ROOT_TS + " -> 3\n", isNanos);
+        assertCheckpointLadder(instance, isNanos, ladder);
+        commitFrontierRootRows(job, tieRows);
+        assertCheckpointLadder(instance, isNanos, ladder);
+        return instance;
     }
 
     /**

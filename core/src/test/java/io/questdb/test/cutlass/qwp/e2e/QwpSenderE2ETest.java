@@ -25,6 +25,15 @@
 package io.questdb.test.cutlass.qwp.e2e;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.mv.MatViewBackfillValidator;
+import io.questdb.cairo.mv.MatViewRefreshJob;
+import io.questdb.cairo.mv.MatViewState;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.WalTxnType;
+import io.questdb.cairo.wal.WalUtils;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.client.LineSenderServerException;
 import io.questdb.client.Sender;
 import io.questdb.client.SenderError;
@@ -36,11 +45,13 @@ import io.questdb.client.std.Decimal128;
 import io.questdb.client.std.Decimal256;
 import io.questdb.client.std.Decimal64;
 import io.questdb.client.std.bytes.DirectByteSlice;
+import io.questdb.mp.Job;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -48,8 +59,11 @@ import java.lang.reflect.Array;
 import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.client.cutlass.qwp.protocol.QwpConstants.TYPE_GEOHASH;
@@ -65,6 +79,23 @@ import static io.questdb.client.cutlass.qwp.protocol.QwpConstants.TYPE_GEOHASH;
  * sends data via {@link QwpWebSocketSender}, and asserts the results with SQL queries.
  */
 public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
+    // base max 12:00 and REFRESH LIMIT 1 HOUR put the view's boundary bucket floor at 11:00
+    private static final String MANAGED_ZONE_MESSAGE = "backfill row falls in or past the managed zone of materialized view [view=v, "
+            + "maxRowTs=2024-09-10T12:45:00.000000Z, rowBucket=[2024-09-10T12:00:00.000000Z, 2024-09-10T13:00:00.000000Z), "
+            + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+    // a view without REFRESH LIMIT that gains one once its WAL applies an ALTER: a replay after the apply can pass
+    private static final String PENDING_LIMIT_MESSAGE = "cannot modify materialized view until its REFRESH LIMIT applies [view=v]";
+    // a view row without a timestamp takes the server's time, past the view's frozen zone at every replay
+    private static final String SERVER_TIMESTAMP_MESSAGE = "backfill row without a designated timestamp takes the server's time, "
+            + "which falls in or past the managed zone of materialized view [view=v]";
+    // the rows of createViewWithoutLimit()'s view
+    private static final String UNLIMITED_VIEW_ROWS = """
+            sym\tprice\tts
+            a\t1.0\t2024-09-10T09:00:00.000000Z
+            a\t2.0\t2024-09-10T12:00:00.000000Z
+            """;
+    // a view without REFRESH LIMIT and none on its way: no replay can pass
+    private static final String VIEW_GATE_MESSAGE = "cannot modify materialized view [view=v]";
 
     public static <T> T createDoubleArray(int... shape) {
         int[] indices = new int[shape.length];
@@ -3660,6 +3691,1322 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
     }
 
     @Test
+    public void testMatViewBackfillAfterLimitAddedAndRemovedInOneRunIsTerminal() throws Exception {
+        runInContext((port) -> {
+            // SET REFRESH LIMIT 1 HOUR and SET REFRESH LIMIT 0 HOUR apply in one WAL apply run: the second removes the
+            // limit the first gave, so no limit waits, and a write into the view is refused at the first strike, with
+            // the refusal no replay can pass.
+            createViewWithoutLimit("TIMESTAMP");
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 0 HOUR");
+            drainWalQueue();
+            final TableToken viewToken = engine.verifyTableName("v");
+            Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            assertPermanentViewRefusal(port);
+            assertViewRows(UNLIMITED_VIEW_ROWS);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillCachedHandleWhileLimitReAddedIsRetried() throws Exception {
+        runInContext((port) -> {
+            // A connection keeps the view it resolved past the backfill gate. Once SET REFRESH LIMIT 0 applied and a new
+            // SET REFRESH LIMIT waits in the view's WAL, its rows meet the commit-time check, which refuses them with a
+            // status the sender retries: the replay lands once the new limit applied.
+            createViewWithoutLimit("TIMESTAMP");
+            final TableToken viewToken = engine.verifyTableName("v");
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
+            try (QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                firstErrorFut.complete(err);
+            })) {
+                sender.table("v").symbol("sym", "a").doubleColumn("price", 5.0).at(parseFloorPartialTimestamp("2024-09-10T07:00"), ChronoUnit.MICROS);
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 10_000));
+                execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 0 HOUR");
+                drainWalAndMatViewQueues();
+                execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+                Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+
+                sender.table("v").symbol("sym", "b").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                final long fsn = sender.flushAndGetSequence();
+                final SenderError refusal = firstErrorFut.get(10, TimeUnit.SECONDS);
+                Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                Assert.assertEquals(PENDING_LIMIT_MESSAGE, refusal.getServerMessage());
+                drainWalAndMatViewQueues();
+                Assert.assertTrue(engine.isBackfillableMatView(viewToken));
+                Assert.assertTrue("the replay must land", sender.awaitAckedFsn(fsn, 30_000));
+            }
+            assertRetriablePendingLimitRefusals(errors);
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t5.0\t2024-09-10T07:00:00.000000Z
+                    b\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillForcedRefreshLimitRecordsNothing() throws Exception {
+        // With cairo.wal.apply.suspended.write.denied, an ALTER of a hard-suspended view applies through the view's
+        // table writer at once, outside the view's WAL: SET REFRESH LIMIT leaves nothing on its way, and once SET
+        // REFRESH LIMIT 0 removed the limit, a write into the resumed view is refused at the first strike. The view
+        // refuses writes while it is suspended.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        runInContext((port) -> {
+            createViewWithoutLimit("TIMESTAMP");
+            final TableToken viewToken = engine.verifyTableName("v");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
+            execute("ALTER MATERIALIZED VIEW v SUSPEND WAL");
+            final long viewSeqTxn = seqTxn("v");
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken));
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 0 HOUR");
+            Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            Assert.assertEquals(-1, state.getPendingRefreshLimitSeqTxnForTesting());
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+            execute("ALTER MATERIALIZED VIEW v RESUME WAL");
+            drainWalAndMatViewQueues();
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            assertPermanentViewRefusal(port);
+            assertViewRows(UNLIMITED_VIEW_ROWS);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillPendingLimitRetriedUntilPoisoned() throws Exception {
+        runInContext((port) -> {
+            // The view's WAL does not apply the SET REFRESH LIMIT that waits in it: the sender retries the refused frame
+            // up to its bound of consecutive rejections, then halts with the poisoned-frame terminal, which embeds the
+            // server's last refusal. Nothing of the frame lands, and a new sender's row lands once the limit applied.
+            createViewWithoutLimit("TIMESTAMP");
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+            final long viewSeqTxn = seqTxn("v");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 2);
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                sender.table("v").symbol("sym", "b").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                try {
+                    Assert.assertEquals(0, sender.flushAndGetSequence());
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                }
+                final SenderError terminal;
+                try {
+                    terminal = terminalFut.get(30, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new AssertionError("the retries must end in the poisoned-frame terminal: " + errors, e);
+                }
+                Assert.assertEquals("two refusals, then the terminal: " + errors, 3, errors.size());
+                for (int i = 0; i < 2; i++) {
+                    final SenderError refusal = errors.get(i);
+                    Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                    Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                    Assert.assertEquals(PENDING_LIMIT_MESSAGE, refusal.getServerMessage());
+                    Assert.assertEquals(0, refusal.getFromFsn());
+                    Assert.assertEquals(0, refusal.getToFsn());
+                }
+                Assert.assertSame(terminal, errors.get(2));
+                Assert.assertSame(SenderError.Category.PROTOCOL_VIOLATION, terminal.getCategory());
+                Assert.assertEquals(poisonedFrameMessage(0, 2, PENDING_LIMIT_MESSAGE), terminal.getServerMessage());
+                expectedTerminalCategory = SenderError.Category.PROTOCOL_VIOLATION;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, PENDING_LIMIT_MESSAGE);
+            }
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+
+            drainWalAndMatViewQueues();
+            try (QwpWebSocketSender next = connectWs(port)) {
+                next.table("v").symbol("sym", "b").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                Assert.assertTrue(next.awaitAckedFsn(next.flushAndGetSequence(), 10_000));
+            }
+            assertViewRows("""
+                    sym\tprice\tts
+                    b\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillPendingLimitWithManagedZoneRow() throws Exception {
+        runInContext((port) -> {
+            // A row at 11:20 waits for the view's SET REFRESH LIMIT, then, once the limit of 1 hour applied over the
+            // base max 12:00, for the boundary to move past its bucket: the sender, with its default policy, gets the
+            // pending refusal, then the managed-zone refusal, both retried, and its replay lands once a base row at
+            // 14:00 and its refresh moved the boundary bucket floor to 13:00.
+            createViewWithoutLimit("TIMESTAMP");
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+            final String managedZoneMessage = "backfill row falls in or past the managed zone of materialized view [view=v, "
+                    + "maxRowTs=2024-09-10T11:20:00.000000Z, rowBucket=[2024-09-10T11:00:00.000000Z, 2024-09-10T12:00:00.000000Z), "
+                    + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
+            final CompletableFuture<SenderError> managedZoneErrorFut = new CompletableFuture<>();
+            try (QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                firstErrorFut.complete(err);
+                if (managedZoneMessage.equals(err.getServerMessage())) {
+                    managedZoneErrorFut.complete(err);
+                }
+            })) {
+                sender.table("v").symbol("sym", "b").doubleColumn("price", 9.0).at(parseFloorPartialTimestamp("2024-09-10T11:20"), ChronoUnit.MICROS);
+                final long fsn = sender.flushAndGetSequence();
+                Assert.assertEquals(PENDING_LIMIT_MESSAGE, firstErrorFut.get(10, TimeUnit.SECONDS).getServerMessage());
+                drainWalAndMatViewQueues();
+                Assert.assertTrue(engine.isBackfillableMatView(engine.verifyTableName("v")));
+                managedZoneErrorFut.get(30, TimeUnit.SECONDS);
+                execute("INSERT INTO base_price VALUES ('a', 3.0, '2024-09-10T14:00')");
+                drainWalAndMatViewQueues();
+                Assert.assertTrue("the replay must land", sender.awaitAckedFsn(fsn, 30_000));
+            }
+            // the pending refusals, then the managed-zone ones, all retried
+            boolean isManagedZoneSeen = false;
+            for (int i = 0, n = errors.size(); i < n; i++) {
+                final SenderError error = errors.get(i);
+                Assert.assertSame("errors: " + errors, SenderError.Category.WRITE_ERROR, error.getCategory());
+                Assert.assertSame("errors: " + errors, SenderError.Policy.RETRIABLE, error.getAppliedPolicy());
+                if (managedZoneMessage.equals(error.getServerMessage())) {
+                    isManagedZoneSeen = true;
+                } else {
+                    Assert.assertFalse("a pending refusal after a managed-zone one: " + errors, isManagedZoneSeen);
+                    Assert.assertEquals(PENDING_LIMIT_MESSAGE, error.getServerMessage());
+                }
+            }
+            Assert.assertTrue(isManagedZoneSeen);
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    b\t9.0\t2024-09-10T11:20:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    a\t3.0\t2024-09-10T14:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillPendingLimitWithOtherTablesFrame() throws Exception {
+        runInContext((port) -> {
+            // One frame writes a row of table t and a view row while the view's SET REFRESH LIMIT waits in its WAL. The
+            // view's gate refuses the frame before any of its tables commits, with a status the sender retries, and the
+            // replay after the limit applied stores both rows exactly once.
+            createViewWithoutLimit("TIMESTAMP");
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+            final long tSeqTxn = seqTxn("t");
+            final long viewSeqTxn = seqTxn("v");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
+            try (QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                firstErrorFut.complete(err);
+            })) {
+                sender.table("t").longColumn("x", 1).at(parseFloorPartialTimestamp("2024-09-10T00:00"), ChronoUnit.MICROS);
+                sender.table("v").symbol("sym", "b").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                final long fsn = sender.flushAndGetSequence();
+                final SenderError refusal = firstErrorFut.get(10, TimeUnit.SECONDS);
+                Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                Assert.assertEquals(PENDING_LIMIT_MESSAGE, refusal.getServerMessage());
+                Assert.assertEquals(tSeqTxn, seqTxn("t"));
+                Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+                drainWalAndMatViewQueues();
+                Assert.assertTrue("the replay must land", sender.awaitAckedFsn(fsn, 30_000));
+            }
+            assertRetriablePendingLimitRefusals(errors);
+            Assert.assertEquals(tSeqTxn + 1, seqTxn("t"));
+            drainWalAndMatViewQueues();
+            assertQuery("t").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    x\tts
+                    1\t2024-09-10T00:00:00.000000Z
+                    """);
+            assertViewRows("""
+                    sym\tprice\tts
+                    b\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillWhilePendingRefreshLimitZeroIsTerminal() throws Exception {
+        runInContext((port) -> {
+            // A SET REFRESH LIMIT 0 that waits in the view's WAL gives the view no limit: a write into the view, whose
+            // limit was removed before, is refused at the first strike, with the refusal no replay can pass.
+            createViewWithoutLimit("TIMESTAMP");
+            final TableToken viewToken = engine.verifyTableName("v");
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 0 HOUR");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 0 HOUR");
+            Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            assertPermanentViewRefusal(port);
+            assertViewRows(UNLIMITED_VIEW_ROWS);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillWhileRefreshLimitPendingLandsOnReplay() throws Exception {
+        runInContext((port) -> assertPendingLimitRefusalLandsOnReplay(port, "TIMESTAMP", null));
+    }
+
+    @Test
+    public void testMatViewBackfillWhileRefreshLimitPendingLandsOnReplayNanos() throws Exception {
+        runInContext((port) -> assertPendingLimitRefusalLandsOnReplay(port, "TIMESTAMP_NS", null));
+    }
+
+    @Test
+    public void testMatViewBackfillWhileRefreshLimitPendingLandsOnReplayStoreAndForward() throws Exception {
+        final String sfDir = temp.newFolder("sf-backfill-limit-pending").getAbsolutePath();
+        runInContext((port) -> assertPendingLimitRefusalLandsOnReplay(port, "TIMESTAMP", sfDir));
+    }
+
+    @Test
+    public void testMatViewBackfillWhileRefreshLimitPendingReplayedByNextSlotSender() throws Exception {
+        final String sfDir = temp.newFolder("sf-backfill-limit-pending-slot").getAbsolutePath();
+        runInContext((port) -> {
+            // A store-and-forward sender keeps on disk the frame the server refused while the view's SET REFRESH LIMIT
+            // waits in the view's WAL. Closed without waiting, it leaves the frame to the next sender on its slot, which
+            // replays it once the limit applied: the row lands once, and no error halts either sender.
+            createViewWithoutLimit("TIMESTAMP");
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+            final long viewSeqTxn = seqTxn("v");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
+            try (QwpWebSocketSender sender = (QwpWebSocketSender) Sender.builder(Sender.Transport.WEBSOCKET)
+                    .address("localhost:" + port)
+                    .storeAndForwardDir(sfDir)
+                    .senderId("pending_limit")
+                    .closeFlushTimeoutMillis(0)
+                    .errorHandler(err -> {
+                        errors.add(err);
+                        firstErrorFut.complete(err);
+                    })
+                    .build()
+            ) {
+                sender.table("v").symbol("sym", "b").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                sender.flush();
+                final SenderError refusal = firstErrorFut.get(10, TimeUnit.SECONDS);
+                Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                Assert.assertEquals(PENDING_LIMIT_MESSAGE, refusal.getServerMessage());
+            }
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(engine.isBackfillableMatView(engine.verifyTableName("v")));
+            final long appliedViewSeqTxn = seqTxn("v");
+            try (QwpWebSocketSender next = (QwpWebSocketSender) Sender.builder(Sender.Transport.WEBSOCKET)
+                    .address("localhost:" + port)
+                    .storeAndForwardDir(sfDir)
+                    .senderId("pending_limit")
+                    .errorHandler(errors::add)
+                    .build()
+            ) {
+                // the slot's unacknowledged frame replays as the sender connects
+                TestUtils.assertEventually(() -> Assert.assertEquals(appliedViewSeqTxn + 1, seqTxn("v")));
+                Assert.assertNotNull(next);
+            }
+            assertRetriablePendingLimitRefusals(errors);
+            assertViewRows("""
+                    sym\tprice\tts
+                    b\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillWhileSetTtlPendingIsTerminal() throws Exception {
+        runInContext((port) -> {
+            // Only SET REFRESH LIMIT to a non-zero limit gives a view the limit it needs to take backfill. Another ALTER
+            // that waits in the view's WAL, SET TTL here, leaves a write into the view without a limit refused at the
+            // first strike, with the refusal no replay can pass.
+            createViewWithoutLimit("TIMESTAMP");
+            final TableToken viewToken = engine.verifyTableName("v");
+            execute("ALTER MATERIALIZED VIEW v SET TTL 2 MONTHS");
+            Assert.assertEquals(-1, engine.getMatViewStateStore().getViewState(viewToken).getPendingRefreshLimitSeqTxnForTesting());
+            Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+            assertPermanentViewRefusal(port);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillWriteDuringRefreshLimitStatementIsRetried() throws Exception {
+        runInContext((port) -> {
+            // The view's sequencer holds the SET REFRESH LIMIT before the statement records it in the view's state. A
+            // write in that window finds the statement in flight and is refused with a status the sender retries: the
+            // replay lands once the ALTER applied.
+            createViewWithoutLimit("TIMESTAMP");
+            final TableToken viewToken = engine.verifyTableName("v");
+            final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
+            final long limitSeqTxn = seqTxn("v") + 1;
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
+            final AtomicLong rowFsn = new AtomicLong(-1);
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            try (QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                firstErrorFut.complete(err);
+            })) {
+                state.setOnRefreshLimitSequencedForTesting(() -> {
+                    try {
+                        Assert.assertEquals(limitSeqTxn, seqTxn("v"));
+                        Assert.assertEquals(-1, state.getPendingRefreshLimitSeqTxnForTesting());
+                        sender.table("v").symbol("sym", "b").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                        rowFsn.set(sender.flushAndGetSequence());
+                        final SenderError refusal = firstErrorFut.get(10, TimeUnit.SECONDS);
+                        Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                        Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                        Assert.assertEquals(PENDING_LIMIT_MESSAGE, refusal.getServerMessage());
+                    } catch (Throwable th) {
+                        seamFailure.compareAndSet(null, th);
+                    }
+                });
+                execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+                if (seamFailure.get() != null) {
+                    throw new AssertionError(seamFailure.get());
+                }
+                Assert.assertEquals(limitSeqTxn, state.getPendingRefreshLimitSeqTxnForTesting());
+                drainWalAndMatViewQueues();
+                Assert.assertTrue("the replay must land", sender.awaitAckedFsn(rowFsn.get(), 30_000));
+            }
+            assertRetriablePendingLimitRefusals(errors);
+            assertViewRows("""
+                    sym\tprice\tts
+                    b\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillAtNowInTimestampedBlockRefused() throws Exception {
+        runInContext((port) -> {
+            // One block of a frozen-zone row at a client timestamp and a row without a timestamp, which takes the
+            // server's time: the block is refused whole, at the first strike, as a terminal SCHEMA_MISMATCH that names
+            // the cause, and neither row lands.
+            createBackfillableView("TIMESTAMP");
+            final long viewSeqTxn = seqTxn("v");
+            assertServerTimestampRefusal(port, s -> {
+                s.table("v").symbol("sym", "a").doubleColumn("price", 5.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                s.table("v").symbol("sym", "a").doubleColumn("price", 6.0).atNow();
+            });
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillAtNowRefused() throws Exception {
+        assertMatViewBackfillAtNowRefused("TIMESTAMP", "000000Z");
+    }
+
+    @Test
+    public void testMatViewBackfillAtNowRefusedNanos() throws Exception {
+        assertMatViewBackfillAtNowRefused("TIMESTAMP_NS", "000000000Z");
+    }
+
+    @Test
+    public void testMatViewBackfillBoundaryRows() throws Exception {
+        runInContext((port) -> {
+            // The bucket-whole rule on the 1h grid: base max 12:00 and REFRESH LIMIT 1 HOUR put the boundary bucket
+            // floor at 11:00. A row at 10:59:59.999999 sits in the bucket that ends at 11:00 and lands; a row at 11:00
+            // sits in the bucket that ends at 12:00 and is refused as a write error, which the sender retries.
+            createBackfillableView("TIMESTAMP");
+            try (QwpWebSocketSender sender = connectWs(port)) {
+                sender.table("v").symbol("sym", "a").doubleColumn("price", 3.0)
+                        .at(parseFloorPartialTimestamp("2024-09-10T10:59:59.999999"), ChronoUnit.MICROS);
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 10_000));
+            }
+            assertRetriableRefusal(port, "v",
+                    (s, t) -> s.table(t).symbol("sym", "a").doubleColumn("price", 4.0)
+                            .at(parseFloorPartialTimestamp("2024-09-10T11:00"), ChronoUnit.MICROS),
+                    "backfill row falls in or past the managed zone of materialized view [view=v, maxRowTs=2024-09-10T11:00:00.000000Z, "
+                            + "rowBucket=[2024-09-10T11:00:00.000000Z, 2024-09-10T12:00:00.000000Z), boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; "
+                            + "backfill bucket end must be at-or-before the boundary bucket floor");
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t3.0\t2024-09-10T10:59:59.999999Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillBoundaryRowsNanos() throws Exception {
+        runInContext((port) -> {
+            // As testMatViewBackfillBoundaryRows on a nanosecond base and view, from a sender at micros: the server
+            // checks the block's timestamps after converting them to the column's nanos.
+            createBackfillableView("TIMESTAMP_NS");
+            try (QwpWebSocketSender sender = connectWs(port)) {
+                sender.table("v").symbol("sym", "a").doubleColumn("price", 3.0)
+                        .at(parseFloorPartialTimestamp("2024-09-10T10:59:59.999999"), ChronoUnit.MICROS);
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 10_000));
+            }
+            assertRetriableRefusal(port, "v",
+                    (s, t) -> s.table(t).symbol("sym", "a").doubleColumn("price", 4.0)
+                            .at(parseFloorPartialTimestamp("2024-09-10T11:00"), ChronoUnit.MICROS),
+                    "backfill row falls in or past the managed zone of materialized view [view=v, maxRowTs=2024-09-10T11:00:00.000000000Z, "
+                            + "rowBucket=[2024-09-10T11:00:00.000000000Z, 2024-09-10T12:00:00.000000000Z), boundaryBucketFloor=2024-09-10T11:00:00.000000000Z]; "
+                            + "backfill bucket end must be at-or-before the boundary bucket floor");
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T09:00:00.000000000Z
+                    a\t3.0\t2024-09-10T10:59:59.999999000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillCannotAddColumn() throws Exception {
+        runInContext((port) -> {
+            // A view with REFRESH LIMIT takes backfill into its frozen zone, but not a column it lacks: its columns
+            // change only through ALTER MATERIALIZED VIEW. The refusal repeats under byte-identical replay, so it
+            // reaches the client as a terminal SCHEMA_MISMATCH.
+            execute("CREATE TABLE mv_base (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO mv_base VALUES ('a', 1.0, '2024-09-10T09:10'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW mv_target AS (SELECT sym, last(price) price, ts FROM mv_base SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv_target SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(engine.isBackfillableMatView(engine.verifyTableName("mv_target")));
+
+            // a frozen-zone row: base max 12:00, limit 1h -> boundary 11:00
+            assertCoercionError(port, "mv_target",
+                    (s, t) -> s.table(t)
+                            .symbol("sym", "a")
+                            .doubleColumn("extra", 42.0)
+                            .at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS),
+                    "materialized view has no such column, add it with ALTER MATERIALIZED VIEW ... ADD COLUMN",
+                    "[table=mv_target, column=extra]");
+
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT \"column\", type FROM table_columns('mv_target')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            column\ttype
+                            sym\tSYMBOL
+                            price\tDOUBLE
+                            ts\tTIMESTAMP
+                            """);
+            assertQuery("mv_target")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            sym\tprice\tts
+                            a\t1.0\t2024-09-10T09:00:00.000000Z
+                            a\t2.0\t2024-09-10T12:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillManagedFrameAfterPlainFrame() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        runInContext((port) -> {
+            // A plain table's frame, then a frame with a managed-zone view row, sent back to back so they can share a
+            // commit batch. The view's frame is refused as a write error that names it, which a sender that takes one
+            // strike escalates to the poisoned-frame terminal; the plain table's frame commits once.
+            createBackfillableView("TIMESTAMP");
+            final long tSeqTxn = seqTxn("t");
+            final long viewSeqTxn = seqTxn("v");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 1);
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                sender.table("t").longColumn("x", 1).at(parseFloorPartialTimestamp("2024-09-10T00:00"), ChronoUnit.MICROS);
+                Assert.assertEquals(0, sender.flushAndGetSequence());
+                writeManagedViewRow(sender);
+                try {
+                    Assert.assertEquals(1, sender.flushAndGetSequence());
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                }
+                final SenderError terminal = terminalFut.get(30, TimeUnit.SECONDS);
+                Assert.assertEquals("the refusal, then the terminal: " + errors, 2, errors.size());
+                final SenderError refusal = errors.get(0);
+                Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                Assert.assertEquals(MANAGED_ZONE_MESSAGE, refusal.getServerMessage());
+                Assert.assertEquals("the error names the view's frame", 1, refusal.getFromFsn());
+                Assert.assertEquals(1, refusal.getToFsn());
+                Assert.assertSame(SenderError.Category.PROTOCOL_VIOLATION, terminal.getCategory());
+                Assert.assertEquals(poisonedFrameMessage(1, 1, MANAGED_ZONE_MESSAGE), terminal.getServerMessage());
+                expectedTerminalCategory = SenderError.Category.PROTOCOL_VIOLATION;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, MANAGED_ZONE_MESSAGE);
+            }
+            Assert.assertEquals(tSeqTxn + 1, seqTxn("t"));
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT x FROM t").noLeakCheck().expectSize().returns("x\n1\n");
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillDeferredGroupCapCommitMakesManagedZoneRefusalTerminal() throws Exception {
+        // A deferred group where view rows already committed at qwp.max.uncommitted.rows while another table holds
+        // back the ack must answer a subsequent managed-zone refusal with a terminal SCHEMA_MISMATCH instead of a
+        // retriable WRITE_ERROR: otherwise the client replays from ackedFsn+1 on every retry and stores the same
+        // frozen-zone view rows once per attempt.
+        qwpMaxUncommittedRows = 100;
+        runInContext((port) -> {
+            createBackfillableView("TIMESTAMP");
+            final long tSeqTxn = seqTxn("t");
+            final long viewSeqTxn = seqTxn("v");
+            final long baseFrozenTs = parseFloorPartialTimestamp("2024-09-10T01:00");
+            final long tTs = parseFloorPartialTimestamp("2024-09-10T00:00");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            // allow multiple retries so a retriable WRITE_ERROR would replay and duplicate the committed view rows
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 5);
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                sender.setDeferCommit(true);
+                for (int i = 0; i < 10; i++) {
+                    sender.table("t").longColumn("x", i).at(tTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                Assert.assertEquals(0, sender.flushAndGetSequence());
+
+                for (int i = 0; i < 150; i++) {
+                    sender.table("v").symbol("sym", "b").doubleColumn("price", 10.0 + i)
+                            .at(baseFrozenTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                Assert.assertEquals(1, sender.flushAndGetSequence());
+
+                writeManagedViewRow(sender);
+                try {
+                    sender.flushAndGetSequence();
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                }
+                final SenderError terminal = terminalFut.get(15, TimeUnit.SECONDS);
+                Assert.assertEquals("a single terminal refusal with zero retries: " + errors, 1, errors.size());
+                Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
+                Assert.assertSame(SenderError.Policy.TERMINAL, terminal.getAppliedPolicy());
+                Assert.assertEquals(MANAGED_ZONE_MESSAGE, terminal.getServerMessage());
+                Assert.assertEquals("nothing of the group is acknowledged", -1, sender.getAckedFsn());
+                expectedTerminalCategory = SenderError.Category.SCHEMA_MISMATCH;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, MANAGED_ZONE_MESSAGE);
+            }
+            Assert.assertEquals(tSeqTxn, seqTxn("t"));
+            Assert.assertEquals(viewSeqTxn + 1, seqTxn("v"));
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() FROM t").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            // 2 initial view rows + 150 committed once (no duplicates from retries)
+            assertQuery("SELECT count() FROM v").noLeakCheck().noRandomAccess().expectSize().returns("count\n152\n");
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillDeferredGroupAckedCapCommitRemainsRetriable() throws Exception {
+        // Once every table of a deferred group has committed at the cap so the cumulative ack covers the cap-committed
+        // view rows, a later frame's managed-zone refusal has no unacked view rows behind it and stays a retriable
+        // WRITE_ERROR; the client replays only from that later frame and does not duplicate the earlier view rows.
+        qwpMaxUncommittedRows = 100;
+        runInContext((port) -> {
+            createBackfillableView("TIMESTAMP");
+            final long baseFrozenTs = parseFloorPartialTimestamp("2024-09-10T01:00");
+            final long tTs = parseFloorPartialTimestamp("2024-09-10T00:00");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 2);
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                sender.setDeferCommit(true);
+                for (int i = 0; i < 10; i++) {
+                    sender.table("t").longColumn("x", i).at(tTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                Assert.assertEquals(0, sender.flushAndGetSequence());
+
+                for (int i = 0; i < 150; i++) {
+                    sender.table("v").symbol("sym", "b").doubleColumn("price", 10.0 + i)
+                            .at(baseFrozenTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                Assert.assertEquals(1, sender.flushAndGetSequence());
+
+                // push t past the cap so the whole group is committed and covered by the ack
+                for (int i = 10; i < 110; i++) {
+                    sender.table("t").longColumn("x", i).at(tTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                Assert.assertEquals(2, sender.flushAndGetSequence());
+                Assert.assertTrue("all deferred frames must be acknowledged once every table committed at cap",
+                        sender.awaitAckedFsn(2, 10_000));
+
+                sender.setDeferCommit(false);
+                writeManagedViewRow(sender);
+                try {
+                    sender.flushAndGetSequence();
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                }
+                final SenderError terminal = terminalFut.get(15, TimeUnit.SECONDS);
+                Assert.assertEquals("two retriable refusals, then the poisoned-frame terminal: " + errors, 3, errors.size());
+                for (int i = 0; i < 2; i++) {
+                    Assert.assertSame(SenderError.Category.WRITE_ERROR, errors.get(i).getCategory());
+                    Assert.assertSame(SenderError.Policy.RETRIABLE, errors.get(i).getAppliedPolicy());
+                    Assert.assertEquals(MANAGED_ZONE_MESSAGE, errors.get(i).getServerMessage());
+                    Assert.assertEquals(3, errors.get(i).getFromFsn());
+                    Assert.assertEquals(3, errors.get(i).getToFsn());
+                }
+                Assert.assertSame(SenderError.Category.PROTOCOL_VIOLATION, terminal.getCategory());
+                Assert.assertEquals(poisonedFrameMessage(3, 2, MANAGED_ZONE_MESSAGE), terminal.getServerMessage());
+                expectedTerminalCategory = SenderError.Category.PROTOCOL_VIOLATION;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, MANAGED_ZONE_MESSAGE);
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() FROM t").noLeakCheck().noRandomAccess().expectSize().returns("count\n110\n");
+            assertQuery("SELECT count() FROM v").noLeakCheck().noRandomAccess().expectSize().returns("count\n152\n");
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillSingleFrameCapCommitThenManagedZoneRefusalIsTerminal() throws Exception {
+        // Even in a non-deferred single frame, if an earlier block committed view rows at qwp.max.uncommitted.rows
+        // and a later block of the same frame hits a managed-zone refusal, the refusal must be terminal SCHEMA_MISMATCH
+        // so the sender does not replay the frame and duplicate the committed view rows.
+        qwpMaxUncommittedRows = 100;
+        runInContext((port) -> {
+            createBackfillableView("TIMESTAMP");
+            execute("CREATE MATERIALIZED VIEW v2 AS (SELECT sym, last(price) price, ts FROM base_price SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW v2 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            final long baseFrozenTs = parseFloorPartialTimestamp("2024-09-10T01:00");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 5);
+            final String v2ManagedMsg = MANAGED_ZONE_MESSAGE.replace("view=v,", "view=v2,");
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                for (int i = 0; i < 150; i++) {
+                    sender.table("v").symbol("sym", "b").doubleColumn("price", 10.0 + i)
+                            .at(baseFrozenTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                sender.table("v2").symbol("sym", "a").doubleColumn("price", 95.0)
+                        .at(parseFloorPartialTimestamp("2024-09-10T12:45"), ChronoUnit.MICROS);
+                try {
+                    sender.flushAndGetSequence();
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                }
+                final SenderError terminal = terminalFut.get(15, TimeUnit.SECONDS);
+                Assert.assertEquals("a single terminal refusal with zero retries: " + errors, 1, errors.size());
+                Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
+                Assert.assertSame(SenderError.Policy.TERMINAL, terminal.getAppliedPolicy());
+                Assert.assertEquals(v2ManagedMsg, terminal.getServerMessage());
+                expectedTerminalCategory = SenderError.Category.SCHEMA_MISMATCH;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, v2ManagedMsg);
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() FROM v").noLeakCheck().noRandomAccess().expectSize().returns("count\n152\n");
+            assertQuery("SELECT count() FROM v2").noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillCommitAllPartialMatViewCommitMakesManagedZoneRefusalTerminal() throws Exception {
+        // On a group-closing commit (commitAll), if an earlier view committed and a later view fails at commit time
+        // with a managed-zone refusal, the refusal must be terminal SCHEMA_MISMATCH so the sender does not replay
+        // the group and duplicate the earlier view's committed rows.
+        runInContext((port) -> {
+            createBackfillableView("TIMESTAMP");
+            execute("CREATE MATERIALIZED VIEW v2 AS (SELECT sym, last(price) price, ts FROM base_price SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW v2 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            final TableToken v2Token = engine.verifyTableName("v2");
+            final AtomicInteger v2Checks = new AtomicInteger();
+            final MatViewBackfillValidator v2Validator = new MatViewBackfillValidator(engine, v2Token);
+            // Refuse v2 on its commit check (2nd check, after the early block check passes)
+            try (WalWriter v2Writer = engine.getWalWriter(v2Token)) {
+                v2Writer.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                    if (txnType == WalTxnType.DATA && dedupMode == WalUtils.WAL_DEDUP_MODE_DEFAULT
+                            && v2Checks.incrementAndGet() == 2) {
+                        throw CairoException.managedZoneRefusal().put("frozen zone moved [view=v2]");
+                    }
+                    v2Validator.validate(txnType, dedupMode, txnMinTs, txnMaxTs);
+                });
+            }
+            final long baseFrozenTs = parseFloorPartialTimestamp("2024-09-10T01:00");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 5);
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                sender.setDeferCommit(true);
+                for (int i = 0; i < 10; i++) {
+                    sender.table("v").symbol("sym", "b").doubleColumn("price", 10.0 + i)
+                            .at(baseFrozenTs + i * 1_000_000L, ChronoUnit.MICROS);
+                }
+                Assert.assertEquals(0, sender.flushAndGetSequence());
+
+                sender.setDeferCommit(false);
+                sender.table("v2").symbol("sym", "c").doubleColumn("price", 20.0)
+                        .at(baseFrozenTs, ChronoUnit.MICROS);
+                try {
+                    sender.flushAndGetSequence();
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                }
+                final SenderError terminal = terminalFut.get(15, TimeUnit.SECONDS);
+                Assert.assertEquals("a single terminal refusal with zero retries: " + errors, 1, errors.size());
+                Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
+                Assert.assertSame(SenderError.Policy.TERMINAL, terminal.getAppliedPolicy());
+                Assert.assertEquals("frozen zone moved [view=v2]", terminal.getServerMessage());
+                expectedTerminalCategory = SenderError.Category.SCHEMA_MISMATCH;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, "frozen zone moved [view=v2]");
+                try (WalWriter v2Writer = engine.getWalWriter(v2Token)) {
+                    v2Writer.setPreCommitValidator(new MatViewBackfillValidator(engine, v2Token));
+                }
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() FROM v").noLeakCheck().noRandomAccess().expectSize().returns("count\n12\n");
+            assertQuery("SELECT count() FROM v2").noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillManagedZoneRowRefusedInDeferredGroup() throws Exception {
+        runInContext((port) -> {
+            // A deferred group commits whole or not at all. A managed-zone view row in a later frame of the group is
+            // refused as that frame appends, as a write error, and the group's earlier rows roll back with it. A sender
+            // that takes one strike escalates the refusal to the poisoned-frame terminal.
+            createBackfillableView("TIMESTAMP");
+            final long tSeqTxn = seqTxn("t");
+            final long viewSeqTxn = seqTxn("v");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 1);
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                sender.setDeferCommit(true);
+                sender.table("t").longColumn("x", 1).at(parseFloorPartialTimestamp("2024-09-10T00:00"), ChronoUnit.MICROS);
+                Assert.assertEquals(0, sender.flushAndGetSequence());
+                writeManagedViewRow(sender);
+                try {
+                    Assert.assertEquals(1, sender.flushAndGetSequence());
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                }
+                final SenderError terminal;
+                try {
+                    terminal = terminalFut.get(10, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new AssertionError("the deferred frame with the managed-zone row must be refused as it appends", e);
+                }
+                Assert.assertEquals("the refusal, then the terminal: " + errors, 2, errors.size());
+                final SenderError refusal = errors.get(0);
+                Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                Assert.assertEquals(MANAGED_ZONE_MESSAGE, refusal.getServerMessage());
+                Assert.assertTrue("error fsn span [" + refusal.getFromFsn() + ',' + refusal.getToFsn() + "] should cover the view's frame",
+                        refusal.getFromFsn() <= 1 && refusal.getToFsn() >= 1);
+                Assert.assertSame(SenderError.Category.PROTOCOL_VIOLATION, terminal.getCategory());
+                Assert.assertEquals(poisonedFrameMessage(refusal.getFromFsn(), 1, MANAGED_ZONE_MESSAGE), terminal.getServerMessage());
+                Assert.assertEquals("nothing of the group is acknowledged", -1, sender.getAckedFsn());
+                expectedTerminalCategory = SenderError.Category.PROTOCOL_VIOLATION;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, MANAGED_ZONE_MESSAGE);
+            }
+            Assert.assertEquals(tSeqTxn, seqTxn("t"));
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() FROM t").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillManagedZoneRowRefusedWithOtherTablesAdaptive() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+        assertManagedZoneRowRefusedWithOtherTables(false);
+    }
+
+    @Test
+    public void testMatViewBackfillManagedZoneRowRefusedWithOtherTablesNosync() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertManagedZoneRowRefusedWithOtherTables(false);
+    }
+
+    @Test
+    public void testMatViewBackfillManagedZoneRowRefusedWithOtherTablesSync() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        assertManagedZoneRowRefusedWithOtherTables(false);
+    }
+
+    @Test
+    public void testMatViewBackfillManagedZoneRowRefusedWithOtherTablesViewFirst() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertManagedZoneRowRefusedWithOtherTables(true);
+    }
+
+    @Test
+    public void testMatViewBackfillManagedZoneRowRetriedThenPoisoned() throws Exception {
+        runInContext((port) -> {
+            // A managed-zone row over a base that does not move is refused at every replay: the sender retries it up to
+            // its bound of consecutive rejections, then halts with the poisoned-frame terminal, which embeds the
+            // server's last refusal. Nothing of the frame lands, and a new sender's frozen-zone row does.
+            createBackfillableView("TIMESTAMP");
+            final long viewSeqTxn = seqTxn("v");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 3);
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                writeManagedViewRow(sender);
+                try {
+                    Assert.assertEquals(0, sender.flushAndGetSequence());
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                }
+                final SenderError terminal;
+                try {
+                    terminal = terminalFut.get(30, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new AssertionError("the retries must end in the poisoned-frame terminal: " + errors, e);
+                }
+                Assert.assertEquals("three refusals, then the terminal: " + errors, 4, errors.size());
+                for (int i = 0; i < 3; i++) {
+                    final SenderError refusal = errors.get(i);
+                    Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                    Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                    Assert.assertEquals(MANAGED_ZONE_MESSAGE, refusal.getServerMessage());
+                    Assert.assertEquals(0, refusal.getFromFsn());
+                    Assert.assertEquals(0, refusal.getToFsn());
+                }
+                Assert.assertSame(terminal, errors.get(3));
+                Assert.assertSame(SenderError.Category.PROTOCOL_VIOLATION, terminal.getCategory());
+                Assert.assertEquals(poisonedFrameMessage(0, 3, MANAGED_ZONE_MESSAGE), terminal.getServerMessage());
+                expectedTerminalCategory = SenderError.Category.PROTOCOL_VIOLATION;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, MANAGED_ZONE_MESSAGE);
+            }
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+
+            try (QwpWebSocketSender next = connectWs(port)) {
+                next.table("v").symbol("sym", "a").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                Assert.assertTrue(next.awaitAckedFsn(next.flushAndGetSequence(), 10_000));
+            }
+            Assert.assertEquals(viewSeqTxn + 1, seqTxn("v"));
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillOutOfRangeTimestampKeepsItsRefusal() throws Exception {
+        runInContext((port) -> {
+            // A view row whose designated timestamp the column cannot hold gets the per-value refusal it gets on any
+            // table, not the frozen-zone refusal: the frozen zone is checked only once every value of the block is.
+            createBackfillableView("TIMESTAMP");
+            assertCoercionError(port, "v",
+                    (s, t) -> s.table(t).symbol("sym", "a").doubleColumn("price", 4.0).at(Micros.YEAR_10000, ChronoUnit.MICROS),
+                    "designated timestamp beyond 9999-12-31 is not allowed", "column=ts, value=253402300800000000");
+            assertCoercionError(port, "v",
+                    (s, t) -> s.table(t).symbol("sym", "a").doubleColumn("price", 4.0).at(-1L, ChronoUnit.MICROS),
+                    "designated timestamp before 1970-01-01 is not allowed", "column=ts, value=-1");
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillRefusalLiftedByRefreshLandsOnReplay() throws Exception {
+        runInContext((port) -> assertRefusalLiftedByRefreshLandsOnReplay(port, null));
+    }
+
+    @Test
+    public void testMatViewBackfillRefusalLiftedByRefreshLandsOnReplayStoreAndForward() throws Exception {
+        final String sfDir = temp.newFolder("sf-backfill-refusal-lifted").getAbsolutePath();
+        runInContext((port) -> assertRefusalLiftedByRefreshLandsOnReplay(port, sfDir));
+    }
+
+    @Test
+    public void testMatViewBackfillRefusedByRunningRefreshLandsOnReplay() throws Exception {
+        runInContext((port) -> {
+            // The first refresh after SET REFRESH LIMIT publishes its running floor from its base snapshot. A base row
+            // applied while it runs moves the view's own floor above it, but the check takes the lower floor until the
+            // refresh ends, and the floor it commits until the next refresh: a backfill row between the two floors is
+            // refused meanwhile. The sender, with its default policy, retries, and its replay lands once the refresh of
+            // the newer base row committed the higher floor. The refresh job's seam holds the first refresh with its
+            // floor published while the test sends the row.
+            execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_price VALUES ('a', 1.0, '2024-09-10T09:10'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW v AS (SELECT sym, last(price) price, ts FROM base_price SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(engine.isBackfillableMatView(engine.verifyTableName("v")));
+            // base max 12:30 queues the first refresh under the limit, whose floor is 11:00
+            execute("INSERT INTO base_price VALUES ('a', 3.0, '2024-09-10T12:30')");
+            drainWalQueue();
+            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("v"));
+            final String refusal = "backfill row falls in or past the managed zone of materialized view [view=v, "
+                    + "maxRowTs=2024-09-10T11:20:00.000000Z, rowBucket=[2024-09-10T11:00:00.000000Z, 2024-09-10T12:00:00.000000Z), "
+                    + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
+            final AtomicInteger publications = new AtomicInteger();
+            final AtomicLong rowFsn = new AtomicLong(-1);
+            final AtomicReference<Throwable> seamFailure = new AtomicReference<>();
+            try (QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                firstErrorFut.complete(err);
+            })) {
+                try (MatViewRefreshJob job = createMatViewRefreshJob()) {
+                    job.setOnRunningRefreshFloorPublishedForTesting(() -> {
+                        if (publications.getAndIncrement() > 0) {
+                            return;
+                        }
+                        try {
+                            Assert.assertEquals(parseFloorPartialTimestamp("2024-09-10T11:00"), state.getRunningRefreshFrozenBoundaryFloor());
+                            // base max 14:30 puts the view's own floor at 13:00, above the running floor
+                            execute("INSERT INTO base_price VALUES ('a', 4.0, '2024-09-10T14:30')");
+                            try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                                walApplyJob.applyWalDirect(engine.verifyTableName("base_price"), Job.RUNNING_STATUS);
+                            }
+                            sender.table("v").symbol("sym", "b").doubleColumn("price", 9.0)
+                                    .at(parseFloorPartialTimestamp("2024-09-10T11:20"), ChronoUnit.MICROS);
+                            rowFsn.set(sender.flushAndGetSequence());
+                            final SenderError error = firstErrorFut.get(10, TimeUnit.SECONDS);
+                            Assert.assertSame(SenderError.Category.WRITE_ERROR, error.getCategory());
+                            Assert.assertSame(SenderError.Policy.RETRIABLE, error.getAppliedPolicy());
+                            Assert.assertEquals(refusal, error.getServerMessage());
+                        } catch (Throwable th) {
+                            seamFailure.compareAndSet(null, th);
+                        }
+                    });
+                    drainMatViewQueue(job);
+                }
+                if (seamFailure.get() != null) {
+                    throw new AssertionError(seamFailure.get());
+                }
+                // the first refresh, then the one of the 14:30 row
+                Assert.assertEquals(2, publications.get());
+                Assert.assertTrue("the replay must land", sender.awaitAckedFsn(rowFsn.get(), 30_000));
+            }
+            Assert.assertFalse(errors.isEmpty());
+            for (int i = 0, n = errors.size(); i < n; i++) {
+                final SenderError error = errors.get(i);
+                Assert.assertSame("errors: " + errors, SenderError.Policy.RETRIABLE, error.getAppliedPolicy());
+                Assert.assertEquals(refusal, error.getServerMessage());
+            }
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    b\t9.0\t2024-09-10T11:20:00.000000Z
+                    a\t3.0\t2024-09-10T12:00:00.000000Z
+                    a\t4.0\t2024-09-10T14:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillRejectedAfterRefreshLimitRemoved() throws Exception {
+        runInContext((port) -> {
+            // A connection keeps the table it resolved, past the backfill gate, for as long as it stays open. Rows it
+            // sends after ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT 0 are refused with the gate's message, and none
+            // lands. The refusal repeats under byte-identical replay, so it reaches the client as a terminal
+            // SCHEMA_MISMATCH at the first strike.
+            execute("CREATE TABLE mv_base (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO mv_base VALUES ('a', 1.0, '2024-09-10T09:10'), ('a', 2.0, '2024-09-10T12:00')");
+            execute("CREATE MATERIALIZED VIEW mv_target AS (SELECT sym, last(price) price, ts FROM mv_base SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv_target SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(engine.isBackfillableMatView(engine.verifyTableName("mv_target")));
+
+            final CompletableFuture<SenderError> errorFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = connectWs(port, errorFut::complete, 1);
+            try {
+                // a frozen-zone row: base max 12:00, limit 1h -> boundary 11:00
+                sender.table("mv_target")
+                        .symbol("sym", "a")
+                        .doubleColumn("price", 5.0)
+                        .at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 10_000));
+                drainWalAndMatViewQueues();
+                execute("ALTER MATERIALIZED VIEW mv_target SET REFRESH LIMIT 0 HOUR");
+                drainWalAndMatViewQueues();
+                Assert.assertFalse(engine.isBackfillableMatView(engine.verifyTableName("mv_target")));
+
+                sender.table("mv_target")
+                        .symbol("sym", "a")
+                        .doubleColumn("price", 99.0)
+                        .at(parseFloorPartialTimestamp("2024-09-10T12:00"), ChronoUnit.MICROS);
+                try {
+                    sender.flush();
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the refusal before flush()'s own error poll ran
+                }
+                final SenderError error;
+                try {
+                    error = errorFut.get(10, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new AssertionError("the stale connection's commit must be refused", e);
+                }
+                final String message = error.getServerMessage();
+                Assert.assertTrue(
+                        "expected the gate's message, got: " + message,
+                        message != null && message.contains("cannot modify materialized view [view=mv_target]")
+                );
+                Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, error.getCategory());
+                Assert.assertSame(SenderError.Policy.TERMINAL, error.getAppliedPolicy());
+            } finally {
+                // the refusal may latch a terminal error, which close() reports
+                assertRejectionTerminalOnClose(sender, new CompletableFuture<>(), null);
+            }
+
+            drainWalAndMatViewQueues();
+            assertQuery("mv_target")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            sym\tprice\tts
+                            a\t5.0\t2024-09-10T08:00:00.000000Z
+                            a\t1.0\t2024-09-10T09:00:00.000000Z
+                            a\t2.0\t2024-09-10T12:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillRetryEndsAtPermanentRefusalAfterLimitRemoved() throws Exception {
+        runInContext((port) -> {
+            // The sender retries a refused managed-zone row, and the retry meets what holds by then: once ALTER
+            // MATERIALIZED VIEW ... SET REFRESH LIMIT 0 applied, the view takes no backfill until a DDL gives it a limit
+            // again, so the replay is refused as a terminal SCHEMA_MISMATCH, and nothing of the frame lands. The sender
+            // holds each replay for 2 seconds, far longer than the ALTER takes to apply; a replay that came first would
+            // get the retriable refusal again.
+            createBackfillableView("TIMESTAMP");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = (QwpWebSocketSender) Sender.builder(Sender.Transport.WEBSOCKET)
+                    .address("localhost:" + port)
+                    .errorHandler(err -> {
+                        errors.add(err);
+                        firstErrorFut.complete(err);
+                        if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                            terminalFut.complete(err);
+                        }
+                    })
+                    .reconnectInitialBackoffMillis(2_000)
+                    .maxFrameRejections(1_000)
+                    .build();
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                writeManagedViewRow(sender);
+                try {
+                    Assert.assertEquals(0, sender.flushAndGetSequence());
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched an error before the flush's own error poll ran
+                }
+                final SenderError refusal = firstErrorFut.get(10, TimeUnit.SECONDS);
+                Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                Assert.assertEquals(MANAGED_ZONE_MESSAGE, refusal.getServerMessage());
+
+                execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 0 HOUR");
+                drainWalAndMatViewQueues();
+                Assert.assertFalse(engine.isBackfillableMatView(engine.verifyTableName("v")));
+
+                final SenderError terminal;
+                try {
+                    terminal = terminalFut.get(30, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new AssertionError("the replay must be refused without the limit: " + errors, e);
+                }
+                Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
+                Assert.assertEquals("cannot modify materialized view [view=v]", terminal.getServerMessage());
+                Assert.assertEquals(0, terminal.getFromFsn());
+                final int lastIndex = errors.size() - 1;
+                Assert.assertSame("the terminal comes last: " + errors, terminal, errors.get(lastIndex));
+                for (int i = 0; i < lastIndex; i++) {
+                    final SenderError error = errors.get(i);
+                    Assert.assertSame(SenderError.Category.WRITE_ERROR, error.getCategory());
+                    Assert.assertSame(SenderError.Policy.RETRIABLE, error.getAppliedPolicy());
+                    Assert.assertEquals(MANAGED_ZONE_MESSAGE, error.getServerMessage());
+                }
+                expectedTerminalCategory = SenderError.Category.SCHEMA_MISMATCH;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, "cannot modify materialized view [view=v]");
+            }
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillStraddlingBlockRefusedWhole() throws Exception {
+        runInContext((port) -> {
+            // One block of three view rows, two in the frozen zone and the last in the managed zone: the block is
+            // refused whole, as a write error the sender retries, and none of its rows lands.
+            createBackfillableView("TIMESTAMP");
+            assertRetriableRefusal(port, "v",
+                    (s, t) -> {
+                        s.table(t).symbol("sym", "a").doubleColumn("price", 5.0).at(parseFloorPartialTimestamp("2024-09-10T09:00"), ChronoUnit.MICROS);
+                        s.table(t).symbol("sym", "a").doubleColumn("price", 6.0).at(parseFloorPartialTimestamp("2024-09-10T10:00"), ChronoUnit.MICROS);
+                        s.table(t).symbol("sym", "a").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T12:00"), ChronoUnit.MICROS);
+                    },
+                    "backfill row falls in or past the managed zone of materialized view [view=v, maxRowTs=2024-09-10T12:00:00.000000Z, "
+                            + "rowBucket=[2024-09-10T12:00:00.000000Z, 2024-09-10T13:00:00.000000Z), boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; "
+                            + "backfill bucket end must be at-or-before the boundary bucket floor");
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testMatViewBackfillViewRefusedAtCommitAfterEarlyCheckIsRetried() throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        runInContext((port) -> {
+            // The frozen zone can shrink between a view block's check, as it appends, and the view's commit, as when a
+            // refresh starts in between and publishes its running floor. The commit then refuses the view's frame
+            // after the frames before it committed, as a write error that names the view's frame: the sender replays
+            // from that frame on, and the replay lands once the check passes again. A validator on the view's writer
+            // that refuses only the first commit forces that order.
+            createBackfillableView("TIMESTAMP");
+            final TableToken viewToken = engine.verifyTableName("v");
+            final AtomicInteger userCommitChecks = new AtomicInteger();
+            final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken);
+            // the pool hands this tenant to the connection's writer of the view
+            try (WalWriter viewWriter = engine.getWalWriter(viewToken)) {
+                viewWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                    if (txnType == WalTxnType.DATA && dedupMode == WalUtils.WAL_DEDUP_MODE_DEFAULT
+                            && userCommitChecks.incrementAndGet() == 2) {
+                        throw CairoException.managedZoneRefusal().put("frozen zone moved [view=v]");
+                    }
+                    validator.validate(txnType, dedupMode, txnMinTs, txnMaxTs);
+                });
+            }
+            final long tSeqTxn = seqTxn("t");
+            final long viewSeqTxn = seqTxn("v");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            try (QwpWebSocketSender sender = connectWs(port, errors::add)) {
+                sender.table("t").longColumn("x", 1).at(parseFloorPartialTimestamp("2024-09-10T00:00"), ChronoUnit.MICROS);
+                Assert.assertEquals(0, sender.flushAndGetSequence());
+                sender.table("v").symbol("sym", "a").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                Assert.assertEquals(1, sender.flushAndGetSequence());
+                Assert.assertTrue("the replay of the view's frame must land", sender.awaitAckedFsn(1, 30_000));
+            }
+            Assert.assertEquals("errors: " + errors, 1, errors.size());
+            final SenderError refusal = errors.get(0);
+            Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+            Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+            Assert.assertEquals("frozen zone moved [view=v]", refusal.getServerMessage());
+            Assert.assertEquals("the error names the view's frame", 1, refusal.getFromFsn());
+            Assert.assertEquals(1, refusal.getToFsn());
+            // each attempt checks the view block as it appends and at the commit
+            Assert.assertEquals(4, userCommitChecks.get());
+            // the replay starts at the view's frame: the frame before it, acked first, commits once
+            Assert.assertEquals(tSeqTxn + 1, seqTxn("t"));
+            Assert.assertEquals(viewSeqTxn + 1, seqTxn("v"));
+            try (WalWriter viewWriter = engine.getWalWriter(viewToken)) {
+                viewWriter.setPreCommitValidator(new MatViewBackfillValidator(engine, viewToken));
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT x FROM t").noLeakCheck().expectSize().returns("x\n1\n");
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testMixedTimestampModesMicro() throws Exception {
         runInContext((port) -> {
             String table = "test_qwp_mixed_ts";
@@ -5045,6 +6392,33 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
         }
     }
 
+    // A view row without a timestamp takes the server's time, which lies past every floor of the frozen zone by at least
+    // the REFRESH LIMIT, at every replay: the frame is refused at the first strike, as a terminal SCHEMA_MISMATCH that
+    // names the cause, and the view keeps its rows. A base row that moves the boundary past a client-timestamped row
+    // leaves the row without a timestamp refused. The view's timestamps print with the given fraction.
+    private void assertMatViewBackfillAtNowRefused(String timestampType, String fraction) throws Exception {
+        runInContext((port) -> {
+            createBackfillableView(timestampType);
+            final long viewSeqTxn = seqTxn("v");
+            assertServerTimestampRefusal(port, s -> s.table("v").symbol("sym", "a").doubleColumn("price", 4.0).atNow());
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+
+            // base max 14:00 puts the boundary bucket floor at 13:00, the end of the 12:00 bucket
+            execute("INSERT INTO base_price VALUES ('a', 3.0, '2024-09-10T14:00')");
+            drainWalAndMatViewQueues();
+            try (QwpWebSocketSender sender = connectWs(port)) {
+                writeManagedViewRow(sender);
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 10_000));
+            }
+            assertServerTimestampRefusal(port, s -> s.table("v").symbol("sym", "a").doubleColumn("price", 4.0).atNow());
+            assertViewRows("sym\tprice\tts\n"
+                    + "a\t1.0\t2024-09-10T09:00:00." + fraction + "\n"
+                    + "a\t2.0\t2024-09-10T12:00:00." + fraction + "\n"
+                    + "a\t95.0\t2024-09-10T12:45:00." + fraction + "\n"
+                    + "a\t3.0\t2024-09-10T14:00:00." + fraction + "\n");
+        });
+    }
+
     /**
      * A designated timestamp the column cannot hold is refused by the storage layer, not by the
      * QWP decoder. That refusal repeats under byte-identical replay, so the server must NACK it as
@@ -5118,6 +6492,313 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
         });
     }
 
+    private void assertManagedZoneRowRefusedWithOtherTables(boolean isViewFirst) throws Exception {
+        runInContext((port) -> {
+            // One flush writes rows of two plain tables and a managed-zone view row. The frame is refused before any
+            // of its tables commits, as a write error the sender retries, so a replay cannot commit them twice: the
+            // plain tables get no row. A sender that takes one strike escalates the refusal to the poisoned-frame
+            // terminal. The view and the plain tables take a new sender's rows.
+            createBackfillableView("TIMESTAMP");
+            final long tSeqTxn = seqTxn("t");
+            final long t2SeqTxn = seqTxn("t2");
+            final long viewSeqTxn = seqTxn("v");
+            final long rowTs = parseFloorPartialTimestamp("2024-09-10T00:00");
+            final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+            final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+            final QwpWebSocketSender sender = connectWs(port, err -> {
+                errors.add(err);
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    terminalFut.complete(err);
+                }
+            }, 1);
+            SenderError.Category expectedTerminalCategory = null;
+            try {
+                if (isViewFirst) {
+                    writeManagedViewRow(sender);
+                }
+                sender.table("t").longColumn("x", 1).at(rowTs, ChronoUnit.MICROS);
+                sender.table("t2").longColumn("x", 1).at(rowTs, ChronoUnit.MICROS);
+                if (!isViewFirst) {
+                    writeManagedViewRow(sender);
+                }
+                long publishedFsn;
+                try {
+                    publishedFsn = sender.flushAndGetSequence();
+                } catch (LineSenderServerException e) {
+                    // the I/O thread latched the terminal before the flush's own error poll ran
+                    publishedFsn = -1;
+                }
+                final SenderError terminal;
+                try {
+                    terminal = terminalFut.get(60, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new AssertionError("the managed-zone row must be refused", e);
+                }
+                Assert.assertEquals("the refusal, then the terminal: " + errors, 2, errors.size());
+                final SenderError refusal = errors.get(0);
+                Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+                Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+                Assert.assertEquals(MANAGED_ZONE_MESSAGE, refusal.getServerMessage());
+                if (publishedFsn >= 0) {
+                    Assert.assertTrue("error fsn span [" + refusal.getFromFsn() + ',' + refusal.getToFsn() + "] should cover " + publishedFsn,
+                            refusal.getFromFsn() <= publishedFsn && refusal.getToFsn() >= publishedFsn);
+                }
+                Assert.assertSame(SenderError.Category.PROTOCOL_VIOLATION, terminal.getCategory());
+                Assert.assertEquals(poisonedFrameMessage(refusal.getFromFsn(), 1, MANAGED_ZONE_MESSAGE), terminal.getServerMessage());
+                expectedTerminalCategory = SenderError.Category.PROTOCOL_VIOLATION;
+            } finally {
+                assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, MANAGED_ZONE_MESSAGE);
+            }
+            Assert.assertEquals(tSeqTxn, seqTxn("t"));
+            Assert.assertEquals(t2SeqTxn, seqTxn("t2"));
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+
+            try (QwpWebSocketSender next = connectWs(port)) {
+                next.table("v").symbol("sym", "a").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                next.table("t").longColumn("x", 2).at(rowTs, ChronoUnit.MICROS);
+                Assert.assertTrue(next.awaitAckedFsn(next.flushAndGetSequence(), 10_000));
+            }
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT x FROM t").noLeakCheck().expectSize().returns("x\n2\n");
+            assertQuery("SELECT count() FROM t2").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
+            assertViewRows("""
+                    sym\tprice\tts
+                    a\t7.0\t2024-09-10T08:00:00.000000Z
+                    a\t1.0\t2024-09-10T09:00:00.000000Z
+                    a\t2.0\t2024-09-10T12:00:00.000000Z
+                    """);
+        });
+    }
+
+    // ALTER ... SET REFRESH LIMIT returns once the view's WAL holds the ALTER, and the limit takes effect only when the
+    // WAL applies it. A frozen-zone row written in between is refused with a status the sender, with its default policy
+    // and in store-and-forward mode when sfDir is set, retries on its own: the replay lands the row once the ALTER
+    // applied. No error halts the sender. A nanosecond view takes the row at nanos.
+    private void assertPendingLimitRefusalLandsOnReplay(int port, String timestampType, String sfDir) throws Exception {
+        createViewWithoutLimit(timestampType);
+        execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+        final TableToken viewToken = engine.verifyTableName("v");
+        Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+        final long viewSeqTxn = seqTxn("v");
+        final boolean isNanos = "TIMESTAMP_NS".equals(timestampType);
+        final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+        final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
+        final Sender.LineSenderBuilder builder = Sender.builder(Sender.Transport.WEBSOCKET)
+                .address("localhost:" + port)
+                .errorHandler(err -> {
+                    errors.add(err);
+                    firstErrorFut.complete(err);
+                });
+        if (sfDir != null) {
+            builder.storeAndForwardDir(sfDir);
+        }
+        try (QwpWebSocketSender sender = (QwpWebSocketSender) builder.build()) {
+            final long frozenTs = parseFloorPartialTimestamp("2024-09-10T08:00");
+            if (isNanos) {
+                sender.table("v").symbol("sym", "b").doubleColumn("price", 7.0).at(frozenTs * 1_000L, ChronoUnit.NANOS);
+            } else {
+                sender.table("v").symbol("sym", "b").doubleColumn("price", 7.0).at(frozenTs, ChronoUnit.MICROS);
+            }
+            final long fsn = sender.flushAndGetSequence();
+            final SenderError refusal = firstErrorFut.get(10, TimeUnit.SECONDS);
+            Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+            Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+            Assert.assertEquals(PENDING_LIMIT_MESSAGE, refusal.getServerMessage());
+            Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(engine.isBackfillableMatView(viewToken));
+            Assert.assertTrue("the replay must land", sender.awaitAckedFsn(fsn, 30_000));
+        }
+        assertRetriablePendingLimitRefusals(errors);
+        final String fraction = isNanos ? "000000000Z" : "000000Z";
+        assertViewRows("sym\tprice\tts\n"
+                + "b\t7.0\t2024-09-10T08:00:00." + fraction + "\n"
+                + "a\t1.0\t2024-09-10T09:00:00." + fraction + "\n"
+                + "a\t2.0\t2024-09-10T12:00:00." + fraction + "\n");
+    }
+
+    // Flushes a frozen-zone row into view v from a sender that halts at the first strike: the view has no REFRESH LIMIT
+    // and gains none without a DDL, so the server refuses the row as a terminal SCHEMA_MISMATCH at the first strike,
+    // and the row does not land.
+    private static void assertPermanentViewRefusal(int port) {
+        final long viewSeqTxn = seqTxn("v");
+        final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+        final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+        final QwpWebSocketSender sender = connectWs(port, err -> {
+            errors.add(err);
+            if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                terminalFut.complete(err);
+            }
+        }, 1);
+        SenderError.Category expectedTerminalCategory = null;
+        try {
+            sender.table("v").symbol("sym", "b").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+            try {
+                sender.flush();
+            } catch (LineSenderServerException e) {
+                // the I/O thread latched the terminal before the flush's own error poll ran
+            }
+            final SenderError terminal;
+            try {
+                terminal = terminalFut.get(10, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                throw new AssertionError("the view row must be refused: " + errors, e);
+            }
+            Assert.assertEquals("the first error is the terminal one: " + errors, 1, errors.size());
+            Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
+            Assert.assertSame(SenderError.Policy.TERMINAL, terminal.getAppliedPolicy());
+            Assert.assertEquals(VIEW_GATE_MESSAGE, terminal.getServerMessage());
+            expectedTerminalCategory = SenderError.Category.SCHEMA_MISMATCH;
+        } finally {
+            assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, VIEW_GATE_MESSAGE);
+        }
+        Assert.assertEquals(viewSeqTxn, seqTxn("v"));
+    }
+
+    // Every error the sender saw is the refusal of a write into a view whose REFRESH LIMIT waits in the view's WAL,
+    // which the sender retries.
+    private static void assertRetriablePendingLimitRefusals(CopyOnWriteArrayList<SenderError> errors) {
+        Assert.assertFalse(errors.isEmpty());
+        for (int i = 0, n = errors.size(); i < n; i++) {
+            final SenderError error = errors.get(i);
+            Assert.assertSame("errors: " + errors, SenderError.Category.WRITE_ERROR, error.getCategory());
+            Assert.assertSame("errors: " + errors, SenderError.Policy.RETRIABLE, error.getAppliedPolicy());
+            Assert.assertEquals(PENDING_LIMIT_MESSAGE, error.getServerMessage());
+        }
+    }
+
+    // Flushes the rows the action writes from a sender that halts at the first strike: the server refuses them with
+    // a refusal that a later replay can pass, a RETRIABLE WRITE_ERROR, and the sender, with no replay left, escalates it
+    // to the poisoned-frame terminal, a PROTOCOL_VIOLATION that embeds the server's text. The handler sees the refusal,
+    // with its exact text, then the terminal.
+    private static void assertRetriableRefusal(
+            int port,
+            String table,
+            java.util.function.BiConsumer<QwpWebSocketSender, String> sendAction,
+            String expectedMessage
+    ) {
+        final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+        final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+        final QwpWebSocketSender sender = connectWs(port, err -> {
+            errors.add(err);
+            if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                terminalFut.complete(err);
+            }
+        }, 1);
+        SenderError.Category expectedTerminalCategory = null;
+        try {
+            sendAction.accept(sender, table);
+            long publishedFsn;
+            try {
+                publishedFsn = sender.flushAndGetSequence();
+            } catch (LineSenderServerException e) {
+                // the I/O thread latched the terminal before the flush's own error poll ran
+                publishedFsn = -1;
+            }
+            final SenderError terminal;
+            try {
+                terminal = terminalFut.get(10, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                throw new AssertionError("the refusal must end in the poisoned-frame terminal [table=" + table + ", errors=" + errors + ']', e);
+            }
+            Assert.assertEquals("the refusal, then the terminal: " + errors, 2, errors.size());
+            final SenderError refusal = errors.get(0);
+            Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+            Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+            Assert.assertEquals(expectedMessage, refusal.getServerMessage());
+            if (publishedFsn >= 0) {
+                Assert.assertTrue("error fsn span [" + refusal.getFromFsn() + ',' + refusal.getToFsn()
+                                + "] should cover published " + publishedFsn,
+                        publishedFsn >= refusal.getFromFsn() && publishedFsn <= refusal.getToFsn());
+            }
+            Assert.assertSame(terminal, errors.get(1));
+            Assert.assertSame(SenderError.Category.PROTOCOL_VIOLATION, terminal.getCategory());
+            Assert.assertEquals(poisonedFrameMessage(refusal.getFromFsn(), 1, expectedMessage), terminal.getServerMessage());
+            expectedTerminalCategory = SenderError.Category.PROTOCOL_VIOLATION;
+        } finally {
+            assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, expectedMessage);
+        }
+    }
+
+    // Flushes the view rows the action writes, one or more of them without a timestamp, from a sender that halts at the
+    // first strike: a row without a timestamp takes the server's time, past the frozen zone at every replay, so the
+    // frame is refused at the first strike as a terminal SCHEMA_MISMATCH that names the cause.
+    private static void assertServerTimestampRefusal(int port, java.util.function.Consumer<QwpWebSocketSender> sendAction) {
+        final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+        final CompletableFuture<SenderError> terminalFut = new CompletableFuture<>();
+        final QwpWebSocketSender sender = connectWs(port, err -> {
+            errors.add(err);
+            if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                terminalFut.complete(err);
+            }
+        }, 1);
+        SenderError.Category expectedTerminalCategory = null;
+        try {
+            sendAction.accept(sender);
+            try {
+                sender.flush();
+            } catch (LineSenderServerException e) {
+                // the I/O thread latched the terminal before the flush's own error poll ran
+            }
+            final SenderError terminal;
+            try {
+                terminal = terminalFut.get(10, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                throw new AssertionError("the view row without a timestamp must be refused: " + errors, e);
+            }
+            Assert.assertEquals("the first error is the terminal one: " + errors, 1, errors.size());
+            Assert.assertSame(SenderError.Category.SCHEMA_MISMATCH, terminal.getCategory());
+            Assert.assertSame(SenderError.Policy.TERMINAL, terminal.getAppliedPolicy());
+            Assert.assertEquals(SERVER_TIMESTAMP_MESSAGE, terminal.getServerMessage());
+            expectedTerminalCategory = SenderError.Category.SCHEMA_MISMATCH;
+        } finally {
+            assertRejectionTerminalOnClose(sender, terminalFut, expectedTerminalCategory, SERVER_TIMESTAMP_MESSAGE);
+        }
+    }
+
+    // A managed-zone row is refused until a refresh moves the boundary past it: the sender, with its default policy and
+    // in store-and-forward mode when sfDir is set, replays the frame on its own, and the replay lands the row once. No
+    // error halts the sender.
+    private void assertRefusalLiftedByRefreshLandsOnReplay(int port, String sfDir) throws Exception {
+        createBackfillableView("TIMESTAMP");
+        final CopyOnWriteArrayList<SenderError> errors = new CopyOnWriteArrayList<>();
+        final CompletableFuture<SenderError> firstErrorFut = new CompletableFuture<>();
+        final Sender.LineSenderBuilder builder = Sender.builder(Sender.Transport.WEBSOCKET)
+                .address("localhost:" + port)
+                .errorHandler(err -> {
+                    errors.add(err);
+                    firstErrorFut.complete(err);
+                });
+        if (sfDir != null) {
+            builder.storeAndForwardDir(sfDir);
+        }
+        try (QwpWebSocketSender sender = (QwpWebSocketSender) builder.build()) {
+            writeManagedViewRow(sender);
+            final long fsn = sender.flushAndGetSequence();
+            final SenderError refusal = firstErrorFut.get(10, TimeUnit.SECONDS);
+            Assert.assertSame(SenderError.Category.WRITE_ERROR, refusal.getCategory());
+            Assert.assertSame(SenderError.Policy.RETRIABLE, refusal.getAppliedPolicy());
+            Assert.assertEquals(MANAGED_ZONE_MESSAGE, refusal.getServerMessage());
+            // base max 14:00 puts the boundary bucket floor at 13:00, the end of the row's bucket
+            execute("INSERT INTO base_price VALUES ('a', 3.0, '2024-09-10T14:00')");
+            drainWalAndMatViewQueues();
+            Assert.assertTrue("the replay must land", sender.awaitAckedFsn(fsn, 30_000));
+        }
+        for (int i = 0, n = errors.size(); i < n; i++) {
+            final SenderError error = errors.get(i);
+            Assert.assertSame("errors: " + errors, SenderError.Policy.RETRIABLE, error.getAppliedPolicy());
+            Assert.assertEquals(MANAGED_ZONE_MESSAGE, error.getServerMessage());
+        }
+        // the replay lands once, before or after the refresh of the 14:00 bucket commits
+        assertViewRows("""
+                sym\tprice\tts
+                a\t1.0\t2024-09-10T09:00:00.000000Z
+                a\t2.0\t2024-09-10T12:00:00.000000Z
+                a\t95.0\t2024-09-10T12:45:00.000000Z
+                a\t3.0\t2024-09-10T14:00:00.000000Z
+                """);
+    }
+
     private static void assertThrowsContains(Runnable action, String expectedMsgPart) {
         try {
             action.run();
@@ -5127,6 +6808,11 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
             Assert.assertTrue("Expected LineSenderException containing '" + expectedMsgPart
                     + "' but got: " + msg, msg != null && msg.contains(expectedMsgPart));
         }
+    }
+
+    private void assertViewRows(String expected) throws Exception {
+        drainWalAndMatViewQueues();
+        assertQuery("v").noLeakCheck().timestamp("ts").expectSize().returns(expected);
     }
 
     @SuppressWarnings("unchecked")
@@ -5148,6 +6834,49 @@ public class QwpSenderE2ETest extends AbstractQwpWebSocketTest {
             }
             return (T) arr;
         }
+    }
+
+    // A WAL base table with rows at 09:10 and 12:00 on 2024-09-10 and a view v of its 1h buckets with REFRESH LIMIT
+    // 1 HOUR: base max 12:00 puts the boundary bucket floor at 11:00. Plain WAL tables t and t2 take other rows.
+    private static void createBackfillableView(String timestampType) throws Exception {
+        execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts " + timestampType + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("INSERT INTO base_price VALUES ('a', 1.0, '2024-09-10T09:10'), ('a', 2.0, '2024-09-10T12:00')");
+        execute("CREATE MATERIALIZED VIEW v AS (SELECT sym, last(price) price, ts FROM base_price SAMPLE BY 1h)");
+        drainWalAndMatViewQueues();
+        execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+        execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE t2 (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        drainWalAndMatViewQueues();
+        Assert.assertTrue(engine.isBackfillableMatView(engine.verifyTableName("v")));
+    }
+
+    // A WAL base table with rows at 09:10 and 12:00 on 2024-09-10 and a view v of its 1h buckets without REFRESH
+    // LIMIT: once a limit of 1 HOUR applies, base max 12:00 puts the boundary bucket floor at 11:00. A plain WAL table t
+    // takes other rows.
+    private static void createViewWithoutLimit(String timestampType) throws Exception {
+        execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts " + timestampType + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("INSERT INTO base_price VALUES ('a', 1.0, '2024-09-10T09:10'), ('a', 2.0, '2024-09-10T12:00')");
+        execute("CREATE MATERIALIZED VIEW v AS (SELECT sym, last(price) price, ts FROM base_price SAMPLE BY 1h)");
+        execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        drainWalAndMatViewQueues();
+        final TableToken viewToken = engine.verifyTableName("v");
+        Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+        Assert.assertFalse(engine.isMatViewBackfillOpening(viewToken));
+    }
+
+    // The poisoned-frame terminal of a frame that the server refused, as a WRITE_ERROR with the given text, the given
+    // number of consecutive times.
+    private static String poisonedFrameMessage(long fsn, int strikes, String serverMessage) {
+        return "frame at fsn=" + fsn + " rejected " + strikes + " consecutive times with no acceptance at or beyond it"
+                + " -- poisoned frame, replay cannot succeed (last: server NACK status=0x9 (WRITE_ERROR): " + serverMessage + ')';
+    }
+
+    private static long seqTxn(String tableName) {
+        return engine.getTableSequencerAPI().lastTxn(engine.verifyTableName(tableName));
+    }
+
+    private static void writeManagedViewRow(QwpWebSocketSender sender) {
+        sender.table("v").symbol("sym", "a").doubleColumn("price", 95.0).at(parseFloorPartialTimestamp("2024-09-10T12:45"), ChronoUnit.MICROS);
     }
 
     private enum ArrayDataType {

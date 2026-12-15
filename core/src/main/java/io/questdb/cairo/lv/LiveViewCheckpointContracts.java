@@ -53,9 +53,9 @@ import io.questdb.std.Numbers;
  * resolving references. Published or pinned files cannot be deleted, and current roots
  * cannot reference temporary, mutable or retired objects.
  * <p>
- * Strictly forward inserts cannot affect older roots. O3 repair replaces state roots
- * in {@code [C, H)} and preserves roots outside it, but re-emits durable output over
- * {@code [R, H)}. Reused suffix roots must keep correct effective row positions.
+ * Strictly forward inserts cannot affect older roots. O3 repair re-emits durable output
+ * over {@code [R, H)}, replaces the state roots in that same range and preserves roots
+ * outside it. Reused suffix roots must keep correct effective row positions.
  * Recovery rebuilds {@code (B, F]} from a selected root B, bounded by base seqTxn;
  * F alone cannot exclude apply-ahead corrections.
  * <p>

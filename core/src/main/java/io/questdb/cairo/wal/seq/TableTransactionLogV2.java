@@ -444,7 +444,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
     public long open(Path path) {
         if (!txnMem.isOpen()) {
             txnMem.close(false);
-            openTxnMem(path);
+            mapExistingTxnMem(path);
         }
 
         PackTransport.checkPackStartTxn(txnMem.getLong(PACK_START_TXN_OFFSET_64));
@@ -699,6 +699,18 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
      */
     private boolean isDeviceFlushDeferred() {
         return configuration.getCommitMode() == CommitMode.ADAPTIVE && configuration.getAdaptiveCommitGroupWindowUs() > 0;
+    }
+
+    // A purge can remove the log after its version was read: an open that recreated it would read as an empty log.
+    private void mapExistingTxnMem(Path path) {
+        rootPath.of(path);
+        final int rootLen = rootPath.size();
+        try {
+            final long fd = TableTransactionLog.openExistingTxnLog(ff, rootPath);
+            txnMem.of(ff, fd, false, null, HEADER_SIZE, HEADER_SIZE, MemoryTag.MMAP_TX_LOG);
+        } finally {
+            rootPath.trimTo(rootLen);
+        }
     }
 
     /**

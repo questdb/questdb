@@ -342,6 +342,11 @@ public class MarkoutHorizonRecordCursorFactory extends AbstractJoinRecordCursorF
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return masterCursor == null || masterCursor.isSizeCheap();
+        }
+
+        @Override
         public long preComputedStateSize() {
             return slaveRecordArray.size() + slaveRecordOffsets.size();
         }
@@ -355,6 +360,30 @@ public class MarkoutHorizonRecordCursorFactory extends AbstractJoinRecordCursorF
             }
             final long result = sizeA * sizeB;
             return result < sizeA && sizeB > 0 ? Long.MAX_VALUE : result;
+        }
+
+        @Override
+        public long sizeEstimate() {
+            long sizeA = masterCursor != null ? masterCursor.sizeEstimate() : -1;
+            long sizeB = slaveRowCount;
+            if (sizeA < 0 || sizeB < 0) {
+                return -1;
+            }
+            final long result = sizeA * sizeB;
+            return result < sizeA && sizeB > 0 ? Long.MAX_VALUE : result;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            final long sizeA = masterCursor != null ? masterCursor.sizeUpperBound() : -1;
+            final long sizeB = slaveRowCount;
+            if (sizeA < 0 || sizeB < 0) {
+                return -1;
+            }
+            if (sizeA == 0 || sizeB == 0) {
+                return 0;
+            }
+            return sizeA > Long.MAX_VALUE / sizeB ? Long.MAX_VALUE : sizeA * sizeB;
         }
 
         @Override

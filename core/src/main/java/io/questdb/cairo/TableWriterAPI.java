@@ -132,6 +132,13 @@ public interface TableWriterAPI extends Closeable {
     }
 
     /**
+     * Runs any pre-commit validation on user rows in {@code [minTimestamp, maxTimestamp]}
+     * without committing or mutating the writer. No-op for writers without a pre-commit validator.
+     */
+    default void validateUserRows(long minTimestamp, long maxTimestamp) {
+    }
+
+    /**
      * Returns true when committing this writer would currently block on exclusive table writer
      * contention (for example, a Delta table with an active DDL/index build).
      */

@@ -57,6 +57,18 @@ public class FuzzAddColumnOperation implements FuzzTransactionOperation {
         return true;
     }
 
+    public String getNewColName() {
+        return newColName;
+    }
+
+    public int getNewType() {
+        return newType;
+    }
+
+    public boolean isSymbolTableStatic() {
+        return symbolTableStatic;
+    }
+
     public FuzzAddColumnOperation withoutIndex() {
         return new FuzzAddColumnOperation(newColName, newType, IndexType.NONE, indexValueBlockCapacity, symbolTableStatic);
     }

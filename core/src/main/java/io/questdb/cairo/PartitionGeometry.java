@@ -41,10 +41,10 @@ public class PartitionGeometry implements Closeable, Mutable {
     public static final int NO_PARTITION = -1;
     private static final long FLAG_DIRTY = 1L;
     /**
-     * Stride of {@link #pieces}: the six longs of the on-disk piece entry, then the piece's cumulative row -
+     * Stride of {@link #pieces}: the seven longs of the on-disk piece entry, then the piece's cumulative row -
      * the running sum of the row counts before it.
      */
-    private static final int LONGS_PER_PIECE = 7;
+    private static final int LONGS_PER_PIECE = 8;
     private static final int MIN_PIECE_HOLES = 1024;
     private static final int MIN_RESOLVED_BEFORE_EVICT = 256;
     /**
@@ -52,7 +52,8 @@ public class PartitionGeometry implements Closeable, Mutable {
      * change for a directory - unlike a partition index, which shifts whenever a partition is inserted or removed.
      */
     private static final int LONGS_PER_RESOLVED = 12;
-    private static final int PIECE_CUMULATIVE_LO = 6;
+    private static final int PIECE_CUMULATIVE_LO = 7;
+    private static final int PIECE_DEDUP_SORT_VERSION = 6;
     private static final int PIECE_LAST_WRITE_MICROS = 5;
     private static final int PIECE_ROW_COUNT = 3;
     private static final int PIECE_ROW_OFFSET = 2;
@@ -248,6 +249,20 @@ public class PartitionGeometry implements Closeable, Mutable {
     }
 
     /**
+     * The table dedup version whose keys sort the piece's rows within each designated timestamp, or
+     * {@link PartitionGeometryFile#DEDUP_SORT_VERSION_UNSET} when nothing claims that order. Unset for a plain
+     * partition too: it records the claim as {@link TxReader#PARTITION_DEDUP_SORTED_BIT}, which stands for the
+     * current dedup version.
+     */
+    public long getPieceDedupSortVersion(int partitionIndex, int ordinal) {
+        final int res = resolveInternal(partitionIndex);
+        if (res < 0) {
+            return PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
+        }
+        return pieceLong(res, ordinal, PIECE_DEDUP_SORT_VERSION);
+    }
+
+    /**
      * When this piece's bytes last moved. Unlike {@link #getLastWriteMicros(int)}, which every commit
      * refreshes for the whole partition, this stays put while the piece does.
      */
@@ -364,7 +379,7 @@ public class PartitionGeometry implements Closeable, Mutable {
                 txReader.getPartitionTimestampByIndex(partitionIndex),
                 txReader.getPartitionNameTxn(partitionIndex)
         );
-        return nextPublishGeneration(path, committedRef, committedRecordSize, PartitionGeometryFile.recordSize(pieceCount)) > -1;
+        return nextPublishGeneration(path, committedRef, committedRecordSize, PartitionGeometryFile.maxRecordSize(pieceCount)) > -1;
     }
 
     public boolean isComposite(int partitionIndex) {
@@ -414,7 +429,19 @@ public class PartitionGeometry implements Closeable, Mutable {
         pendingRec = NO_PARTITION;
     }
 
-    public void addPiece(long tsLo, long tsHi, long rowOffset, long rowCount, long writerTxn, long lastWriteMicros) {
+    /**
+     * @param dedupSortVersion the dedup version whose keys sort the piece's rows within each designated timestamp,
+     *                         or {@link PartitionGeometryFile#DEDUP_SORT_VERSION_UNSET}
+     */
+    public void addPiece(
+            long tsLo,
+            long tsHi,
+            long rowOffset,
+            long rowCount,
+            long writerTxn,
+            long lastWriteMicros,
+            long dedupSortVersion
+    ) {
         assert pendingRec != NO_PARTITION : "addPiece outside beginUpdate/commitUpdate";
         // Pieces are looked up by tsLo, so two pieces starting on one timestamp would be ambiguous to readers.
         // A hard check, not an assert: publishing such a list in production would corrupt reads silently.
@@ -435,8 +462,7 @@ public class PartitionGeometry implements Closeable, Mutable {
                 : pending.getQuick(pending.size() - LONGS_PER_PIECE + PIECE_CUMULATIVE_LO)
                   + pending.getQuick(pending.size() - LONGS_PER_PIECE + PIECE_ROW_COUNT);
         pending.add(tsLo, tsHi, rowOffset, rowCount);
-        pending.add(writerTxn, lastWriteMicros);
-        pending.add(cumulativeLo);
+        pending.add(writerTxn, lastWriteMicros, dedupSortVersion, cumulativeLo);
     }
 
     /**
@@ -446,54 +472,106 @@ public class PartitionGeometry implements Closeable, Mutable {
      * runs, kept here so callers that build a pending list (the squash publish branch) commit the folded shape every
      * other publish path already holds. The survivor keeps the earlier piece's {@code tsLo}, {@code rowOffset} and
      * cumulative row, takes the run's last non-empty {@code tsHi}, sums the row counts, and carries the freshest
-     * {@code writerTxn}/{@code lastWriteMicros} pair. Zero-GC: rewrites {@link #pending} in place.
+     * {@code writerTxn}/{@code lastWriteMicros} pair. The dedup sort version survives only when every non-empty folded
+     * piece carries the same one and no two share a boundary timestamp (see {@link #foldedDedupSortVersion}). Zero-GC:
+     * rewrites {@link #pending} in place.
      */
     public void foldPending() {
         assert pendingRec != NO_PARTITION : "foldPending outside beginUpdate/commitUpdate";
-        final int n = pending.size();
-        if (n <= LONGS_PER_PIECE) {
+        foldAdjacentPieces(pending, LONGS_PER_PIECE);
+    }
+
+    /**
+     * Folds every run of list-adjacent pieces in {@code pieces} that is ALSO file-adjacent
+     * ({@code rowOffset == prevRowOffset + prevRowCount}) into one, in a single forward pass.
+     * Supports both the 7-long on-disk piece layout ({@code stride == 7}) and the 8-long in-memory
+     * layout ({@code stride == LONGS_PER_PIECE}, carrying {@code cumulativeLo} at slot 7).
+     */
+    static void foldAdjacentPieces(LongList pieces, int stride) {
+        assert stride == PIECE_CUMULATIVE_LO || stride == LONGS_PER_PIECE : "unexpected piece stride: " + stride;
+        final int n = pieces.size();
+        if (n <= stride) {
             return;
         }
         int w = 0;
-        for (int r = 0; r < n; r += LONGS_PER_PIECE) {
-            final long tsLo = pending.getQuick(r + PIECE_TS_LO);
-            final long tsHi = pending.getQuick(r + PIECE_TS_HI);
-            final long rowOffset = pending.getQuick(r + PIECE_ROW_OFFSET);
-            final long rowCount = pending.getQuick(r + PIECE_ROW_COUNT);
-            final long writerTxn = pending.getQuick(r + PIECE_WRITER_TXN);
-            final long lastWriteMicros = pending.getQuick(r + PIECE_LAST_WRITE_MICROS);
-            final long cumulativeLo = pending.getQuick(r + PIECE_CUMULATIVE_LO);
-            if (w > 0
-                    && rowOffset == pending.getQuick(w - LONGS_PER_PIECE + PIECE_ROW_OFFSET)
-                    + pending.getQuick(w - LONGS_PER_PIECE + PIECE_ROW_COUNT)) {
-                if (rowCount > 0) {
-                    // Must not keep an earlier, smaller tsHi: an empty piece carries no bound, and a tsHi
-                    // cut short makes the transaction clusterer stop the survivor's range early.
-                    pending.setQuick(w - LONGS_PER_PIECE + PIECE_TS_HI, tsHi);
+        for (int r = 0; r < n; r += stride) {
+            final long tsLo = pieces.getQuick(r + PIECE_TS_LO);
+            final long tsHi = pieces.getQuick(r + PIECE_TS_HI);
+            final long rowOffset = pieces.getQuick(r + PIECE_ROW_OFFSET);
+            final long rowCount = pieces.getQuick(r + PIECE_ROW_COUNT);
+            final long writerTxn = pieces.getQuick(r + PIECE_WRITER_TXN);
+            final long lastWriteMicros = pieces.getQuick(r + PIECE_LAST_WRITE_MICROS);
+            final long dedupSortVersion = pieces.getQuick(r + PIECE_DEDUP_SORT_VERSION);
+            if (w > 0) {
+                final int prev = w - stride;
+                if (rowOffset == pieces.getQuick(prev + PIECE_ROW_OFFSET)
+                        + pieces.getQuick(prev + PIECE_ROW_COUNT)) {
+                    // Before the row count and tsHi move: the survivor's own values decide whether the join is sorted.
+                    pieces.setQuick(prev + PIECE_DEDUP_SORT_VERSION, foldedDedupSortVersion(
+                            pieces.getQuick(prev + PIECE_DEDUP_SORT_VERSION),
+                            pieces.getQuick(prev + PIECE_ROW_COUNT),
+                            pieces.getQuick(prev + PIECE_TS_HI),
+                            dedupSortVersion,
+                            rowCount,
+                            tsLo
+                    ));
+                    if (rowCount > 0) {
+                        // Must not keep an earlier, smaller tsHi: an empty piece carries no bound, and a tsHi
+                        // cut short makes the transaction clusterer stop the survivor's range early.
+                        pieces.setQuick(prev + PIECE_TS_HI, tsHi);
+                    }
+                    pieces.setQuick(prev + PIECE_ROW_COUNT, pieces.getQuick(prev + PIECE_ROW_COUNT) + rowCount);
+                    // A fold is as recent as its freshest input.
+                    pieces.setQuick(prev + PIECE_WRITER_TXN,
+                            Math.max(pieces.getQuick(prev + PIECE_WRITER_TXN), writerTxn));
+                    pieces.setQuick(prev + PIECE_LAST_WRITE_MICROS,
+                            Math.max(pieces.getQuick(prev + PIECE_LAST_WRITE_MICROS), lastWriteMicros));
+                    // The survivor keeps its own cumulative row; the absorbed rows change no later piece's, so
+                    // every kept cumulativeLo below stays valid unchanged.
+                    continue;
                 }
-                pending.setQuick(w - LONGS_PER_PIECE + PIECE_ROW_COUNT,
-                        pending.getQuick(w - LONGS_PER_PIECE + PIECE_ROW_COUNT) + rowCount);
-                // A fold is as recent as its freshest input.
-                pending.setQuick(w - LONGS_PER_PIECE + PIECE_WRITER_TXN,
-                        Math.max(pending.getQuick(w - LONGS_PER_PIECE + PIECE_WRITER_TXN), writerTxn));
-                pending.setQuick(w - LONGS_PER_PIECE + PIECE_LAST_WRITE_MICROS,
-                        Math.max(pending.getQuick(w - LONGS_PER_PIECE + PIECE_LAST_WRITE_MICROS), lastWriteMicros));
-                // The survivor keeps its own cumulative row; the absorbed rows change no later piece's, so
-                // every kept cumulativeLo below stays valid unchanged.
-                continue;
             }
             if (w != r) {
-                pending.setQuick(w + PIECE_TS_LO, tsLo);
-                pending.setQuick(w + PIECE_TS_HI, tsHi);
-                pending.setQuick(w + PIECE_ROW_OFFSET, rowOffset);
-                pending.setQuick(w + PIECE_ROW_COUNT, rowCount);
-                pending.setQuick(w + PIECE_WRITER_TXN, writerTxn);
-                pending.setQuick(w + PIECE_LAST_WRITE_MICROS, lastWriteMicros);
-                pending.setQuick(w + PIECE_CUMULATIVE_LO, cumulativeLo);
+                pieces.setQuick(w + PIECE_TS_LO, tsLo);
+                pieces.setQuick(w + PIECE_TS_HI, tsHi);
+                pieces.setQuick(w + PIECE_ROW_OFFSET, rowOffset);
+                pieces.setQuick(w + PIECE_ROW_COUNT, rowCount);
+                pieces.setQuick(w + PIECE_WRITER_TXN, writerTxn);
+                pieces.setQuick(w + PIECE_LAST_WRITE_MICROS, lastWriteMicros);
+                pieces.setQuick(w + PIECE_DEDUP_SORT_VERSION, dedupSortVersion);
+                if (stride == LONGS_PER_PIECE) {
+                    pieces.setQuick(w + PIECE_CUMULATIVE_LO, pieces.getQuick(r + PIECE_CUMULATIVE_LO));
+                }
             }
-            w += LONGS_PER_PIECE;
+            w += stride;
         }
-        pending.setPos(w);
+        pieces.setPos(w);
+    }
+
+    /**
+     * The dedup sort version of a piece that absorbs the piece after it. An empty piece brings no rows and so no
+     * claim of its own; the other piece's claim stands. Otherwise the claim survives only when both pieces carry the
+     * same version AND share no timestamp: two sorted runs at one boundary timestamp joined back to back are one
+     * unsorted run. Pieces ascend, so a shared timestamp means {@code survivorTsHi == absorbedTsLo}.
+     */
+    public static long foldedDedupSortVersion(
+            long survivor,
+            long survivorRowCount,
+            long survivorTsHi,
+            long absorbed,
+            long absorbedRowCount,
+            long absorbedTsLo
+    ) {
+        if (absorbedRowCount == 0) {
+            return survivor;
+        }
+        if (survivorRowCount == 0) {
+            return absorbed;
+        }
+        if (survivor == absorbed && survivorTsHi < absorbedTsLo) {
+            return survivor;
+        }
+        return PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET;
     }
 
     /**
@@ -570,7 +648,8 @@ public class PartitionGeometry implements Closeable, Mutable {
                     pieces.getQuick(at + PIECE_ROW_OFFSET),
                     pieces.getQuick(at + PIECE_ROW_COUNT),
                     pieces.getQuick(at + PIECE_WRITER_TXN),
-                    pieces.getQuick(at + PIECE_LAST_WRITE_MICROS)
+                    pieces.getQuick(at + PIECE_LAST_WRITE_MICROS),
+                    pieces.getQuick(at + PIECE_DEDUP_SORT_VERSION)
             );
             liveRows += pieces.getQuick(at + PIECE_ROW_COUNT);
         }
@@ -736,7 +815,7 @@ public class PartitionGeometry implements Closeable, Mutable {
         try {
             for (int generation = from; generation <= TxReader.PARTITION_GEOMETRY_MAX_GENERATION; generation++) {
                 // -1 when there is no file at all, which is the ordinary case.
-                if (ff.length(PartitionGeometryFile.geometryFileName(partitionDir, generation)) < PartitionGeometryFile.recordSize(1)) {
+                if (ff.length(PartitionGeometryFile.geometryFileName(partitionDir, generation)) < PartitionGeometryFile.MIN_RECORD_SIZE) {
                     return generation;
                 }
                 partitionDir.trimTo(dirLen);
@@ -839,6 +918,7 @@ public class PartitionGeometry implements Closeable, Mutable {
             pieces.setQuick(at + PIECE_ROW_COUNT, geometryFile.getPieceRowCount(p));
             pieces.setQuick(at + PIECE_WRITER_TXN, geometryFile.getPieceWriterTxn(p));
             pieces.setQuick(at + PIECE_LAST_WRITE_MICROS, geometryFile.getPieceLastWriteMicros(p));
+            pieces.setQuick(at + PIECE_DEDUP_SORT_VERSION, geometryFile.getPieceDedupSortVersion(p));
             pieces.setQuick(at + PIECE_CUMULATIVE_LO, cumulativeLo);
             cumulativeLo += geometryFile.getPieceRowCount(p);
         }
@@ -851,7 +931,9 @@ public class PartitionGeometry implements Closeable, Mutable {
         resolved.setQuick(slot + RES_LAST_WRITE_MICROS, geometryFile.getLastWriteMicros());
         resolved.setQuick(slot + RES_WRITER_TXN, geometryFile.getWriterTxn());
         resolved.setQuick(slot + RES_SEQ_TXN, geometryFile.getSeqTxn());
-        resolved.setQuick(slot + RES_COMMITTED_RECORD_SIZE, PartitionGeometryFile.recordSize(count));
+        // The on-disk size: a legacy record is narrower than the current layout, and the next record appends
+        // right after it.
+        resolved.setQuick(slot + RES_COMMITTED_RECORD_SIZE, geometryFile.getReadRecordSize());
         resolved.setQuick(slot + RES_GEOMETRY_REF, ref);
         resolved.setQuick(slot + RES_FLAGS, 0);
         resolved.setQuick(slot + RES_GEOMETRY_VERSION, txReader.getGeometryVersion());

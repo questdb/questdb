@@ -193,8 +193,23 @@ class EncodedSortRecordCursor implements DelegatingRecordCursor {
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return baseCursor == null || baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return baseCursor != null ? baseCursor.sizeEstimate() : -1;
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
     }
 
     @Override
@@ -207,13 +222,9 @@ class EncodedSortRecordCursor implements DelegatingRecordCursor {
         // Consult the breaker before consuming the base, so an empty base scan still observes cancellation.
         circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         final boolean isVariable = keyType.isVariable();
-        long estimatedSize = baseCursor.size();
         long maxEntries = maxEntryMemBytes / entrySize;
-        if (estimatedSize > 0) {
-            if (estimatedSize > maxEntries) {
-                throwLimitOverflow();
-            }
-            entryMem.setCapacity(estimatedSize * longsPerEntry);
+        if (!SortKeyEncoder.presizeEntries(baseCursor, entryMem, maxEntries, longsPerEntry)) {
+            throwLimitOverflow();
         }
 
         entryMem.clear();
@@ -232,15 +243,6 @@ class EncodedSortRecordCursor implements DelegatingRecordCursor {
                 if (count * entrySize + keyHeap.getAppendOffset() > maxEntryMemBytes) {
                     throwLimitOverflow();
                 }
-            }
-        } else if (estimatedSize > 0) {
-            while (baseCursor.hasNext()) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                long chainOffset = recordChain.put(record, -1L);
-                long addr = entryMem.getAppendAddress();
-                encoder.encode(record, addr, chainOffset);
-                entryMem.skip(longsPerEntry);
-                count++;
             }
         } else {
             while (baseCursor.hasNext()) {

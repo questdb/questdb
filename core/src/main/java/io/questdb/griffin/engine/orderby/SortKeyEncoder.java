@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -162,6 +163,59 @@ public class SortKeyEncoder implements QuietCloseable {
         this.decimal128Sink = hasDecimal128 ? new Decimal128() : null;
         this.decimal256Sink = hasDecimal256 ? new Decimal256() : null;
         this.stringView = keyShape == KeyShape.STRING ? new DirectString() : null;
+    }
+
+    /**
+     * Pre-sizes {@code entryMem} before scanning {@code baseCursor}.
+     * When {@code baseCursor.isSizeCheap()}, uses the exact {@code size()} and returns {@code false}
+     * if it exceeds {@code maxEntries} so the caller can fail fast before scanning. Otherwise tries
+     * the logical upper bound ({@code sizeUpperBound()}) first to avoid 2x doubling on cold Delta
+     * tables with late Runs, falling back to the O(1) {@code sizeEstimate()} if the upper bound
+     * exceeds {@code maxEntries} or fails to allocate under the memory limit.
+     */
+    static boolean presizeEntries(
+            RecordCursor baseCursor,
+            DirectLongList entryMem,
+            long maxEntries,
+            long longsPerEntry
+    ) {
+        if (baseCursor.isSizeCheap()) {
+            final long exactSize = baseCursor.size();
+            if (exactSize > maxEntries) {
+                return false;
+            }
+            if (exactSize > 0) {
+                entryMem.setCapacity(exactSize * longsPerEntry);
+            }
+            return true;
+        }
+        long failedHigh = Long.MAX_VALUE;
+        final long high = baseCursor.sizeUpperBound();
+        if (high > 0 && high <= maxEntries) {
+            try {
+                entryMem.setCapacity(high * longsPerEntry);
+                return true;
+            } catch (CairoException e) {
+                if (!e.isOutOfMemory()) {
+                    throw e;
+                }
+                failedHigh = high;
+            }
+        }
+        final long low = baseCursor.sizeEstimate();
+        if (low > 0 && low < failedHigh) {
+            final long target = Math.min(low, maxEntries);
+            if (target > 0) {
+                try {
+                    entryMem.setCapacity(target * longsPerEntry);
+                } catch (CairoException e) {
+                    if (!e.isOutOfMemory()) {
+                        throw e;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     public static void buildRankMap(SymbolTable symbolTable, DirectIntList rankMap) {

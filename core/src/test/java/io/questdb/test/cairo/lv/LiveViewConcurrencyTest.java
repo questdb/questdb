@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.file.BlockFileWriter;
@@ -36,6 +37,7 @@ import io.questdb.cairo.lv.ForwardingLiveViewStateStore;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairSession;
 import io.questdb.cairo.lv.LiveViewEvent;
+import io.questdb.cairo.lv.LiveViewInMemoryBuffer;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewLifecycleState;
@@ -44,6 +46,7 @@ import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewRefreshTask;
 import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.lv.LiveViewStateStore;
+import io.questdb.cairo.lv.LiveViewSymbolCache;
 import io.questdb.cairo.lv.WalSegmentPageFrameCursor;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
@@ -2833,6 +2836,26 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         assertNoRefreshFaults("lv");
     }
 
+    // Whether the published slot's symbol horizon passes the committed symbol count of the view's
+    // table, which lvReader reads: the test the rewind makes of a pinned slot before it refuses.
+    // Called on the refresh driver's thread, the only thread that stamps a horizon.
+    private static boolean isPublishedSlotPastCommittedSymbols(LiveViewInstance instance, TableReader lvReader) {
+        final LiveViewInMemoryTier tier = instance.getInMemoryTier();
+        if (tier == null) {
+            return false;
+        }
+        lvReader.reload();
+        final LiveViewSymbolCache cache = tier.getSymbolCache();
+        final LiveViewInMemoryBuffer slot = tier.getSlot(tier.getPublishedIdx());
+        for (int i = 0, n = cache.symbolColumnCount(); i < n; i++) {
+            final int col = cache.symbolColumnIndexAt(i);
+            if (slot.newSymbolMaxId(col) > lvReader.getSymbolMapReader(col).getSymbolCount()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isTierSlotWritable(LiveViewInMemoryTier tier, int slotIdx) {
         if (tier.tryAcquireWrite(slotIdx) == null) {
             return false;
@@ -3297,6 +3320,41 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             }
             return rows;
         }
+    }
+
+    // Starts a reader that opens a cursor over the anchored view, which pins the published slot
+    // of its in-mem tier, and returns once the cursor is open. The reader holds its pin until
+    // release counts down, then checks its rows as readAnchoredViewOnce does.
+    private Thread startSlotPinner(
+            long[] tsv,
+            int[] symIdx,
+            ObjList<String> symbols,
+            long[] iv,
+            long[] dayCounts,
+            CountDownLatch release,
+            AtomicLong checkedRows,
+            ConcurrentLinkedQueue<Throwable> errors
+    ) {
+        final CountDownLatch isOpen = new CountDownLatch(1);
+        final Thread pinner = new Thread(() -> {
+            try {
+                checkedRows.addAndGet(readAnchoredViewOnce(
+                        tsv, symIdx, symbols, iv, dayCounts, -1, 0, null,
+                        () -> {
+                            isOpen.countDown();
+                            awaitLatch(release, "the driver must release the pinner");
+                        }
+                ));
+            } catch (Throwable th) {
+                errors.add(th);
+            } finally {
+                isOpen.countDown();
+                clearWorkerThreadLocals();
+            }
+        }, "lv-symbol-pinner");
+        pinner.start();
+        awaitLatch(isOpen, "the pinner must open its cursor");
+        return pinner;
     }
 
     // Opens a fresh cursor over the (ts, sym, i, v) sum() view and fully drains it, checking
@@ -5235,10 +5293,11 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     // its tier pin - for a few milliseconds part-way through. Every thread starts on one
     // barrier.
     // <p>
-    // Whether a reader's pin meets a recovery is down to timing, and some seeds leave it rare.
-    // Until a rewind was refused, the driver holds a cursor of its own whenever the lead holds
-    // rows: it opens it on the slot that lists them, runs its ticks until a flush commits them,
-    // then checks the rows it kept. A recovery that strands those ids meanwhile meets its pin.
+    // Whether a reader's pin meets a recovery is down to timing, and some runs never arrange it.
+    // Until a rewind was refused, each armed tick also arms the recovery's runtime restore,
+    // which runs ahead of the tier rebuild and its rewind: when the published slot lists a
+    // symbol id the view's table has not committed, the driver starts a reader that opens a
+    // cursor there and holds its pin until the tick ends, then checks the rows it kept.
     // <p>
     // The driver stops the writers once SYMBOL_SOAK_REFUSALS rewinds were refused, or the
     // dataset runs out, so a run lasts as long as the race takes. The soak's evidence, from the
@@ -5334,63 +5393,61 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             final int writerThreadCount = threads.size();
             threads.add(new Thread(() -> {
                 final Rnd driverRnd = new Rnd(driverSeed, driverSeed >>> 1);
-                final Runnable tick = () -> {
-                    // A fraction of FLUSH EVERY per tick, so a flush lands every few ticks
-                    // and the ticks between leave the lead resident for the fault to discard.
-                    setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS / 6);
-                    drainWalQueue();
-                    // Armed for these turns alone: the base's own apply and the final oracle
-                    // read the same files, and must never meet the fault. Either fault
-                    // discards the lead the earlier ticks drained, with the interned values
-                    // no flush committed, once the failing turn has fed rows of its own. The
-                    // WAL read fault fails a later WAL read of the drain, after it fed the
-                    // commits before it. The applied scan fault fails the out-of-order
-                    // repair's read of the applied base, after the hand-off dropped the lead.
-                    // Each recovery restores the runtime from the timeline, which commits
-                    // nothing, and its tier rebuild tries the rewind.
-                    final boolean isArmed = driverRnd.nextInt(3) == 0;
-                    if (isArmed) {
-                        if (driverRnd.nextInt(4) != 0) {
-                            fault.arm(1 + driverRnd.nextInt(3));
-                        } else {
-                            fault.armAppliedScan();
-                        }
-                    }
-                    drainJob(job);
-                    if (isArmed) {
-                        if (fault.hasFired() || fault.hasAppliedScanFired()) {
-                            firedFaults.incrementAndGet();
-                        }
-                        fault.disarmAll();
-                    }
-                    drainWalQueue();
-                    // The driver is the job's own thread, so it reads the job's stats.
-                    if (job.getStatsForTest().get(LiveViewRefreshStats.SYMBOL_REWIND_REFUSAL_COUNT) >= SYMBOL_SOAK_REFUSALS) {
-                        isStopRequested.set(true);
-                    }
-                    refreshTicks.incrementAndGet();
-                };
-                try {
+                try (TableReader lvReader = engine.getReader(instance.getLiveViewToken())) {
                     barrier.await(REFRESH_TICK_WAIT_NANOS, TimeUnit.NANOSECONDS);
+                    final AtomicReference<Thread> pinner = new AtomicReference<>();
                     while (isRunning.get() && errors.isEmpty()) {
-                        if (job.getStatsForTest().get(LiveViewRefreshStats.SYMBOL_REWIND_REFUSAL_COUNT) > 0
-                                || instance.getLeadRowCount() == 0) {
-                            tick.run();
-                            continue;
+                        // A fraction of FLUSH EVERY per tick, so a flush lands every few ticks
+                        // and the ticks between leave the lead resident for the fault to discard.
+                        setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS / 6);
+                        drainWalQueue();
+                        // Armed for these turns alone: the base's own apply and the final oracle
+                        // read the same files, and must never meet the fault. Either fault
+                        // discards the lead the earlier ticks drained, with the interned values
+                        // no flush committed, once the failing turn has fed rows of its own. The
+                        // WAL read fault fails a later WAL read of the drain, after it fed the
+                        // commits before it. The applied scan fault fails the out-of-order
+                        // repair's read of the applied base, after the hand-off dropped the lead.
+                        // Each recovery restores the runtime from the timeline, which commits
+                        // nothing, and its tier rebuild tries the rewind.
+                        final boolean isArmed = driverRnd.nextInt(3) == 0;
+                        final CountDownLatch pinRelease = new CountDownLatch(1);
+                        if (isArmed) {
+                            if (driverRnd.nextInt(4) != 0) {
+                                fault.arm(1 + driverRnd.nextInt(3));
+                            } else {
+                                fault.armAppliedScan();
+                            }
+                            if (job.getStatsForTest().get(LiveViewRefreshStats.SYMBOL_REWIND_REFUSAL_COUNT) == 0) {
+                                fault.armRuntimeRestore(() -> {
+                                    if (isPublishedSlotPastCommittedSymbols(instance, lvReader)) {
+                                        pinnedLeads.incrementAndGet();
+                                        pinner.set(startSlotPinner(tsv, symIdx, symbols, iv, dayCounts, pinRelease, checkedRows, errors));
+                                    }
+                                });
+                            }
                         }
-                        pinnedLeads.incrementAndGet();
-                        final long lastFlushTimeUs = instance.getLastFlushTimeUs();
-                        checkedRows.addAndGet(readAnchoredViewOnce(
-                                tsv, symIdx, symbols, iv, dayCounts, -1, 0, null,
-                                () -> {
-                                    do {
-                                        tick.run();
-                                    } while (isRunning.get()
-                                            && errors.isEmpty()
-                                            && instance.getLastFlushTimeUs() == lastFlushTimeUs
-                                            && job.getStatsForTest().get(LiveViewRefreshStats.SYMBOL_REWIND_REFUSAL_COUNT) == 0);
-                                }
-                        ));
+                        try {
+                            drainJob(job);
+                        } finally {
+                            pinRelease.countDown();
+                            final Thread pinnerThread = pinner.getAndSet(null);
+                            if (pinnerThread != null) {
+                                TestUtils.joinThreads(pinnerThread);
+                            }
+                        }
+                        if (isArmed) {
+                            if (fault.hasFired() || fault.hasAppliedScanFired()) {
+                                firedFaults.incrementAndGet();
+                            }
+                            fault.disarmAll();
+                        }
+                        drainWalQueue();
+                        // The driver is the job's own thread, so it reads the job's stats.
+                        if (job.getStatsForTest().get(LiveViewRefreshStats.SYMBOL_REWIND_REFUSAL_COUNT) >= SYMBOL_SOAK_REFUSALS) {
+                            isStopRequested.set(true);
+                        }
+                        refreshTicks.incrementAndGet();
                     }
                 } catch (Throwable th) {
                     errors.add(th);

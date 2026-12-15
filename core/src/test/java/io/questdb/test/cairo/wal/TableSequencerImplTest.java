@@ -284,6 +284,59 @@ public class TableSequencerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOpenClosesTxnLogWhenItsSizeCannotBeReadV1() throws Exception {
+        // V2 maps the log's header at a fixed size, so only V1 reads the size of the log it maps
+        final AtomicBoolean isSizeCheckFailing = new AtomicBoolean();
+        final AtomicLong txnLogFd = new AtomicLong(-1);
+        final AtomicBoolean isTxnLogClosed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                if (fd > -1 && fd == txnLogFd.get()) {
+                    isTxnLogClosed.set(true);
+                }
+                return super.close(fd);
+            }
+
+            @Override
+            public long length(long fd) {
+                if (fd > -1 && fd == txnLogFd.get()) {
+                    throw CairoException.critical(5).put("Checking file size failed");
+                }
+                return super.length(fd);
+            }
+
+            @Override
+            public long openRWExisting(LPSZ name) {
+                final long fd = super.openRWExisting(name);
+                if (fd > -1 && isSizeCheckFailing.get() && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                    txnLogFd.set(fd);
+                    isTxnLogClosed.set(false);
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            final TableToken tableToken = createWalTable(testName.getMethodName());
+            engine.clear();
+
+            isSizeCheckFailing.set(true);
+            final CairoException ex = Assert.assertThrows(
+                    CairoException.class,
+                    () -> engine.getTableSequencerAPI().openSequencer(tableToken)
+            );
+            isSizeCheckFailing.set(false);
+            TestUtils.assertContains(ex.getFlyweightMessage(), "Checking file size failed");
+            Assert.assertTrue("the failed open must close the log it opened", isTxnLogClosed.get());
+            txnLogFd.set(-1);
+
+            addIntColumn(tableToken, "c1");
+            assertSequencerMetadata(tableToken, 1, new String[]{"c1"}, new String[0]);
+            assertMaxStructureVersion(tableToken, 1);
+        });
+    }
+
+    @Test
     public void testOpenFailsClosedWhenSequencerMetaVersionIsUnsupportedV1() throws Exception {
         testOpenFailsClosedWhenSequencerMetaVersionIsUnsupported();
     }
@@ -303,6 +356,17 @@ public class TableSequencerImplTest extends AbstractCairoTest {
     public void testOpenIgnoresUncommittedMetadataSidecarTailV2() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10);
         testOpenIgnoresUncommittedMetadataSidecarTail();
+    }
+
+    @Test
+    public void testOpenNeverRecreatesTxnLogPurgedMidOpenV1() throws Exception {
+        testOpenNeverRecreatesTxnLogPurgedMidOpen();
+    }
+
+    @Test
+    public void testOpenNeverRecreatesTxnLogPurgedMidOpenV2() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10);
+        testOpenNeverRecreatesTxnLogPurgedMidOpen();
     }
 
     @Test
@@ -980,6 +1044,56 @@ public class TableSequencerImplTest extends AbstractCairoTest {
             addIntColumn(tableToken, "c3");
             assertSequencerMetadata(tableToken, 2, new String[]{"c1", "c3"}, new String[]{"c2"});
             assertMaxStructureVersion(tableToken, 2);
+        });
+    }
+
+    /**
+     * A purge that removes the transaction log while a sequencer opens it, after the open has read the log's
+     * version and before it maps the log, leaves the log missing. An open that brought it back would leave a
+     * zero-filled log that reads as a valid, empty one.
+     */
+    private void testOpenNeverRecreatesTxnLogPurgedMidOpen() throws Exception {
+        final AtomicReference<String> txnLogPath = new AtomicReference<>();
+        final AtomicBoolean isPurgeArmed = new AtomicBoolean();
+        final AtomicBoolean isPurged = new AtomicBoolean();
+        final AtomicLong versionReadFd = new AtomicLong(-1);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean close(long fd) {
+                final boolean isClosed = super.close(fd);
+                if (fd > -1 && versionReadFd.compareAndSet(fd, -1)) {
+                    try (Path path = new Path()) {
+                        isPurged.set(super.removeQuiet(path.of(txnLogPath.get()).$()));
+                    }
+                }
+                return isClosed;
+            }
+
+            @Override
+            public long openRWExisting(LPSZ name) {
+                final long fd = super.openRWExisting(name);
+                if (fd > -1 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME) && isPurgeArmed.compareAndSet(true, false)) {
+                    versionReadFd.set(fd);
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            final TableToken tableToken = createWalTable(testName.getMethodName());
+            engine.clear();
+            try (Path path = new Path()) {
+                pathToSequencerFile(path, tableToken, WalUtils.TXNLOG_FILE_NAME);
+                txnLogPath.set(path.toString());
+                isPurgeArmed.set(true);
+
+                final CairoException ex = Assert.assertThrows(
+                        CairoException.class,
+                        () -> engine.getTableSequencerAPI().openSequencer(tableToken)
+                );
+                Assert.assertTrue("precondition: the log was removed inside the open", isPurged.get());
+                TestUtils.assertContains(ex.getFlyweightMessage(), "does not exist");
+                Assert.assertFalse("the sequencer open must not recreate the purged log", ff.exists(path.$()));
+            }
         });
     }
 

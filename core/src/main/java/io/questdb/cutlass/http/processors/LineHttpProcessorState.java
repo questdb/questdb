@@ -354,6 +354,15 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             if (exception.isAuthorizationError()) {
                 errorRec = LOG.error();
                 status = Status.SECURITY_ERROR;
+            } else if (exception.isSchemaMismatch()) {
+                // the request's rows are refused, and would be again at every retry: a client error
+                errorRec = LOG.error();
+                status = Status.APPEND_ERROR;
+            } else if (exception.isManagedZoneRefusal()) {
+                // refreshes, base rows and the clock move the view's frozen-zone boundary on, past the rows: the
+                // client retries
+                errorRec = LOG.error();
+                status = Status.MANAGED_ZONE_REFUSAL;
             } else {
                 errorRec = LOG.critical();
                 status = Status.INTERNAL_ERROR;
@@ -446,6 +455,11 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
                 .put(", errno: ").put(ex.getErrno())
                 .put(", error: ").put(ex.getFlyweightMessage());
         errorLine = line + 1;
+        if (ex.isManagedZoneRefusal()) {
+            // the backfill gate's refusal of a view whose REFRESH LIMIT waits in its WAL, which the WAL apply lifts
+            // without user action: the client retries
+            return Status.MANAGED_ZONE_REFUSAL;
+        }
         return ex.isAuthorizationError() ? Status.SECURITY_ERROR : Status.INTERNAL_ERROR;
     }
 
@@ -552,7 +566,8 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
         COLUMN_ADD_ERROR("invalid", 400),
         COMMITTED(null, 204),
         NOT_ACCEPTING_WRITES("not accepting writes", 421),
-        TABLE_SCHEMA_CHANGED("retry operation", 503);
+        TABLE_SCHEMA_CHANGED("retry operation", 503),
+        MANAGED_ZONE_REFUSAL("retry operation", 503);
 
         private final String codeStr;
         private final int responseCode;

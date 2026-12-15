@@ -583,6 +583,17 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     boolean isUpdate();
 
+    /**
+     * Whether the parser parsed the model from the text of a view the statement reads, rather than from the
+     * statement's own text, see {@link #setWrittenInView}. A sub-query of an expression the text of a view writes
+     * reads its tables through the view, as the FROM clause of the view does, see
+     * {@code SqlOptimiser.optimiseExpressionModels()}. One the statement writes, or a value the statement declares
+     * gives to a variable the view reads in an expression, reads them as the principal that runs the statement. A
+     * value the view reads as a table, with {@code FROM @v}, becomes a source of the text of the view, and reads its
+     * tables through the view, as it does in the FROM clause of the view.
+     */
+    boolean isWrittenInView();
+
     void makeCorrelatedAtDepth(int depth, int flags);
 
     void mergePartially(IQueryModel baseModel, ObjectPool<QueryColumn> queryColumnPool);
@@ -772,6 +783,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void setViewNameExpr(ExpressionNode viewNameExpr);
 
     void setWhereClause(ExpressionNode whereClause);
+
+    void setWrittenInView(boolean isWrittenInView);
 
     /**
      * Detaches the table-name function this model owns and hands it to the caller. A non-null

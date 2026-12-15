@@ -292,19 +292,24 @@ public final class AsyncHashJoinGroupByRecordCursorFactory extends AbstractRecor
         final AsyncHashJoinGroupByAtom atom = (AsyncHashJoinGroupByAtom) sequence.getAtom();
         final int slotId = atom.maybeAcquire(workerId, stealingSequence == sequence, breaker);
         try {
+            if (!sequence.isActive()) {
+                return;
+            }
             final AsyncHashJoinGroupByAtom.Slot slot = atom.getSlot(slotId);
             final PageFrameMemoryPool pool = atom.getFilterContext().getMemoryPool(slotId);
             try {
                 // Decoder initialization and map allocation must both release the acquired slot on failure.
                 final PageFrameMemoryRecord probeRecord = slot.probeRecord;
-                probeRecord.init(pool.navigateTo(frameIndex));
+                final PageFrameMemory frameMemory = pool.navigateTo(frameIndex);
+                probeRecord.init(frameMemory);
                 final GroupByMapFragment fragment = atom.getFragment(slotId);
                 if (atom.isSharded()) {
                     fragment.shard();
                 }
                 final Map map = fragment == null ? null
                         : fragment.isNotSharded() ? fragment.reopenMap() : fragment.getShards().getQuick(0);
-                final long rowCount = sequence.getFrameRowCount(frameIndex);
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                final long rowCount = frameMemory.getRowCount();
                 // One loop method per probe implementation, so that a hot call site sees one
                 // receiver class. The branch below runs once per page frame, not per row.
                 if (atom.isCountedByKey()) {
@@ -354,6 +359,9 @@ public final class AsyncHashJoinGroupByRecordCursorFactory extends AbstractRecor
             } finally {
                 pool.releaseDecodedFrameBuffers();
             }
+        } catch (Throwable th) {
+            sequence.onReducerError(th);
+            throw th;
         } finally {
             atom.release(slotId);
         }
@@ -1938,6 +1946,9 @@ public final class AsyncHashJoinGroupByRecordCursorFactory extends AbstractRecor
         final AsyncHashJoinGroupByAtom atom = (AsyncHashJoinGroupByAtom) sequence.getAtom();
         final int slotId = atom.maybeAcquire(workerId, stealingSequence == sequence, breaker);
         try {
+            if (!sequence.isActive()) {
+                return;
+            }
             final AsyncHashJoinGroupByAtom.Slot slot = atom.getSlot(slotId);
             final AsyncFilterContext filterCtx = atom.getFilterContext();
             final PageFrameMemoryPool pool = filterCtx.getMemoryPool(slotId);
@@ -1946,7 +1957,8 @@ public final class AsyncHashJoinGroupByRecordCursorFactory extends AbstractRecor
                 final PageFrameMemoryRecord probeRecord = slot.probeRecord;
                 final PageFrameMemory frameMemory = pool.navigateTo(frameIndex);
                 probeRecord.init(frameMemory);
-                final long rowCount = sequence.getFrameRowCount(frameIndex);
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                final long rowCount = frameMemory.getRowCount();
                 // Phase one: narrow the frame to the rows the probe filter keeps. The compiled
                 // filter reads raw column addresses, so column tops and Parquet type casts, which
                 // the logical record resolves per row, fall back to the interpreted filter.
@@ -2024,6 +2036,9 @@ public final class AsyncHashJoinGroupByRecordCursorFactory extends AbstractRecor
             } finally {
                 pool.releaseDecodedFrameBuffers();
             }
+        } catch (Throwable th) {
+            sequence.onReducerError(th);
+            throw th;
         } finally {
             atom.release(slotId);
         }

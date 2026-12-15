@@ -243,6 +243,19 @@ class AbstractViewTest extends AbstractCairoTest {
         Assert.assertFalse(engine.verifyTableName(tableName).isWal());
     }
 
+    // A principal that reads views only on the authority of the views it names: it is denied SELECT on the columns
+    // of every table, as by denyBaseTableSelectContext(), and SELECT on the view of the name, as by
+    // denyViewSelectContext().
+    static SqlExecutionContext denyBaseTableAndViewSelectContext(String viewName) {
+        return new SqlExecutionContextImpl(engine, 1).with(
+                new DenyBaseTableAndViewSelectSecurityContext(viewName),
+                bindVariableService,
+                null,
+                -1,
+                null
+        );
+    }
+
     // A principal that reads a view, and a base table through it, only on the authority of the view: it is
     // denied SELECT on the columns of every table, and the error lists the columns the read needs.
     static SqlExecutionContext denyBaseTableSelectContext() {
@@ -402,6 +415,25 @@ class AbstractViewTest extends AbstractCairoTest {
         assertViewDefinition(viewName, viewQuery, expectedDependencies);
         assertViewDefinitionFile(viewName, viewQuery);
         assertViewState(viewName);
+    }
+
+    private static final class DenyBaseTableAndViewSelectSecurityContext extends AllowAllSecurityContext {
+        private final DenyBaseTableSelectSecurityContext tableSecurityContext = new DenyBaseTableSelectSecurityContext();
+        private final DenyViewSelectSecurityContext viewSecurityContext;
+
+        private DenyBaseTableAndViewSelectSecurityContext(String viewName) {
+            this.viewSecurityContext = new DenyViewSelectSecurityContext(viewName);
+        }
+
+        @Override
+        public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+            tableSecurityContext.authorizeSelect(tableToken, columnNames);
+        }
+
+        @Override
+        public void authorizeSelect(ViewDefinition viewDefinition) {
+            viewSecurityContext.authorizeSelect(viewDefinition);
+        }
     }
 
     private static final class DenyBaseTableSelectSecurityContext extends AllowAllSecurityContext {

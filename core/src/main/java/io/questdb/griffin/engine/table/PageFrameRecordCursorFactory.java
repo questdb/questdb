@@ -584,6 +584,18 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
     }
 
     @Override
+    public boolean supportsReversePageFrameScan() {
+        final int order = partitionFrameCursorFactory.getOrder();
+        return framingSupported
+                && !singleRowFactory
+                && filter == null
+                && rowCursorFactory.isEntity()
+                && !rowCursorFactory.isUsingIndex()
+                && (order == ORDER_ASC || order == ORDER_DESC)
+                && rowCursorFactory.isForwardScan() == (order == ORDER_ASC);
+    }
+
+    @Override
     public boolean supportsTimeFrameCursor() {
         // Time frames are supported only for full table scan cursors, i.e. "x" queries.
         return framingSupported && supportsRandomAccess

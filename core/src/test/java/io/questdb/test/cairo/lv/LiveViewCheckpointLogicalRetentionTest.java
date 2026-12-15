@@ -7960,7 +7960,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     assertSealRetries(instance, sealFailuresBefore + 5, fault, 8, resetsBefore + 3);
                     Assert.assertTrue("and the next one four", instance.isSealOnCooldown(currentMicros + 239_000_000L));
                     Assert.assertFalse(instance.isSealOnCooldown(currentMicros + 241_000_000L));
-                    assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
+                    assertTimelineRetirePending(instance, generationBefore, generationBefore);
+                    assertSpliceMarkerLive(instance);
                     events.assertLogged(LiveViewEvent.SEAL_FAILING_KEEPING_TIMELINE, "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
                     events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=4, backoffMicros=120000000]");
                     events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=5, backoffMicros=240000000]");
@@ -8172,8 +8173,10 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                         Numbers.LONG_NULL,
                         LiveViewReplacementCommitWitness.FAIL_CANCELLATION
                 );
+                fault.failMarkerWrites(1);
                 fault.failTheCheckAfterTheNextTimelineUnlink();
                 commitAndStopAtTheReplacementCommit(witness, job, "('2026-01-01T00:01:00.000000Z', 'a', 100.0)");
+                Assert.assertEquals("the pre-commit marker write fails, forcing a pre-commit retire", 1, fault.getRefusedMarkerWrites());
                 Assert.assertEquals("the retire's check of the timeline fails", 1, fault.getFailedTimelineChecks());
                 assertMarkersRecorded(witness, Numbers.LONG_NULL);
                 Assert.assertTrue(instance.isCheckpointTimelineRetirePending());
@@ -8319,7 +8322,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     fault.failMarkerWrites(0);
                     fault.unlock();
                 }
-                Assert.assertEquals("the retire's marker write and the retry's", 2, fault.getRefusedMarkerWrites());
+                Assert.assertEquals("the pre-commit marker write, the retire's, and the retry's", 3, fault.getRefusedMarkerWrites());
                 Assert.assertTrue(instance.isCheckpointTimelineRetirePending());
                 Assert.assertEquals("the closing seal is refused", sealFailuresBefore + 1, instance.getCheckpointSealFailures());
                 assertTimelineOnDisk(instance, true);
@@ -8397,7 +8400,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     } finally {
                         fault.unlock();
                     }
-                    assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
+                    assertTimelineRetirePending(instance, generationBefore, generationBefore);
+                    assertSpliceMarkerLive(instance);
                 }
                 releaseSavePointHolds("base");
                 engine.releaseInactive();
@@ -8442,7 +8446,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("its retire", resetsBefore + 1, instance.getCheckpointTimelineResets());
                     Assert.assertEquals("meets the lock", 3, fault.getRefusedTimelineUnlinks());
                     Assert.assertEquals("no truncate marker replaces the retire's", markerRenamesBefore, fault.getMarkerRenames());
-                    assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
+                    assertTimelineRetirePending(instance, generationBefore, generationBefore);
+                    assertSpliceMarkerLive(instance);
                     events.assertLogged(LiveViewEvent.TIMELINE_PREFIX_PRESERVE_FAILED, "[view=lv");
                     events.assertLogged(KEPT_TIMELINE_REFUSAL);
                     fault.unlock();
@@ -8474,8 +8479,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                         + "2026-01-01T00:06:00.000000Z\ta\t6.0\t15.0\n";
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final LiveViewInstance instance = commitFourRootsOverTheDayTheBaseLoses(job);
+                    final long generationBefore = superblockGeneration(instance);
                     changeBelowEveryRootUnderALock(job, fault);
-                    assertMarkerNames(Numbers.LONG_NULL);
+                    assertMarkerNames(generationBefore);
                     final long sealFailuresBefore = instance.getCheckpointSealFailures();
                     fault.unlock();
                     fault.lockMarker(true);
@@ -8484,7 +8490,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("the retry and the seal's append each meet the marker's lock", 2, fault.getRefusedMarkerUnlinks());
                     Assert.assertEquals("the seal is refused", sealFailuresBefore + 1, instance.getCheckpointSealFailures());
                     assertNoHistory(instance);
-                    assertMarkerNames(Numbers.LONG_NULL);
+                    assertMarkerNames(generationBefore);
                     events.assertLoggedRE(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED, Pattern.quote(HEAD_SEAL_FAILED) + "[^\\n]*" + Pattern.quote(LEFTOVER_MARKER_REFUSAL));
 
                     fault.lockMarker(false);
@@ -8758,6 +8764,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 createDepartureView();
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final LiveViewInstance instance = commitFourRoots(job, false);
+                    final long generationBefore = superblockGeneration(instance);
                     final long sealFailuresBefore = instance.getCheckpointSealFailures();
                     final long resetsBefore = instance.getCheckpointTimelineResets();
                     changeBelowEveryRootUnderALock(job, fault);
@@ -8794,7 +8801,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertTrue("and the next one four", instance.isSealOnCooldown(currentMicros + 239_000_000L));
                     Assert.assertFalse(instance.isSealOnCooldown(currentMicros + 241_000_000L));
                     assertNoHistory(instance);
-                    assertMarkerNames(Numbers.LONG_NULL);
+                    assertMarkerNames(generationBefore);
                     Assert.assertEquals("no head arm stands", Numbers.LONG_NULL, instance.getHeadCheckpointBaseSeqTxn());
                     Assert.assertEquals("nor a timeline arm", Numbers.LONG_NULL, instance.getCheckpointTimelineWalPurgeFloor());
                     events.assertLogged(LiveViewEvent.SEAL_FAILING_KEEPING_TIMELINE, "[view=lv, consecutiveFailures=3, backoffMicros=60000000]");
@@ -8833,6 +8840,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     LiveViewRefreshJob second = new LiveViewRefreshJob(1, 2, engine, 1)
             ) {
                 final LiveViewInstance instance = commitFourRoots(first, false);
+                final long generationBefore = superblockGeneration(instance);
                 final long sealFailuresBefore = instance.getCheckpointSealFailures();
                 changeBelowEveryRootUnderALock(first, fault);
                 fault.unlock();
@@ -8845,7 +8853,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 Assert.assertEquals("whose removal meets the lock too", 3, fault.getRefusedMarkerUnlinks());
                 Assert.assertTrue("the third refusal pauses the seal", instance.isSealOnCooldown(currentMicros));
                 assertNoHistory(instance);
-                assertMarkerNames(Numbers.LONG_NULL);
+                assertMarkerNames(generationBefore);
 
                 fault.lockMarker(false);
                 setCurrentMicros(currentMicros + 61_000_000L);
@@ -10651,7 +10659,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     } finally {
                         fault.failMarkerWrites(0);
                     }
-                    Assert.assertEquals("the retire's marker write and the retry's", 2, fault.getRefusedMarkerWrites());
+                    Assert.assertEquals("the pre-commit marker write, the retire's, and the retry's", 3, fault.getRefusedMarkerWrites());
                     Assert.assertTrue(instance.isCheckpointTimelineRetirePending());
                     assertTimelineOnDisk(instance, true);
                     assertNoRepairMarker(instance);
@@ -10730,7 +10738,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("and is refused", sealFailuresBefore + 2, instance.getCheckpointSealFailures());
                     Assert.assertEquals("the retry's check fails too", isTheCheckFailing ? 2 : 0, fault.getFailedTimelineChecks());
                     Assert.assertEquals("the retry rewrites no live marker", markerRenamesBefore, fault.getMarkerRenames());
-                    assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
+                    assertTimelineRetirePending(instance, generationBefore, generationBefore);
+                    assertSpliceMarkerLive(instance);
                     Assert.assertEquals("checks that failed", isTheCheckFailing ? 2 : 0, events.count(LiveViewEvent.RETIRED_TIMELINE_CHECK_FAILED, "[view=lv"));
                     Assert.assertEquals("only the retire that kept the file first logs it", 1, events.count(LiveViewEvent.RETIRED_TIMELINE_KEPT, "[view=lv"));
                     final long resumesBefore = job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR);
@@ -10743,7 +10752,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     Assert.assertEquals("the rebuild's retire, then its closing seal's retry of it", 5, fault.getRefusedTimelineUnlinks());
                     Assert.assertEquals("the third refusal", sealFailuresBefore + 3, instance.getCheckpointSealFailures());
                     Assert.assertTrue("pauses the seal", instance.isSealOnCooldown(currentMicros));
-                    assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
+                    assertTimelineRetirePending(instance, generationBefore, generationBefore);
+                    assertSpliceMarkerLive(instance);
                     assertViewRows(CHANGE_BELOW_EVERY_ROOT_LATE_ROW_ROWS + CHANGE_BELOW_EVERY_ROOT_ROW_0005, DEPARTURE_ROWS_QUERY);
                     assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
 
@@ -10805,7 +10815,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 );
                 Assert.assertEquals("its two seals are refused", sealFailuresBefore + 3, instance.getCheckpointSealFailures());
                 Assert.assertTrue("the third refusal on the view pauses the seal", instance.isSealOnCooldown(currentMicros));
-                assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
+                assertTimelineRetirePending(instance, generationBefore, generationBefore);
+                assertSpliceMarkerLive(instance);
                 assertViewRows(CHANGE_BELOW_EVERY_ROOT_LATE_ROW_ROWS + CHANGE_BELOW_EVERY_ROOT_ROW_0005, DEPARTURE_ROWS_QUERY);
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
 
@@ -10835,8 +10846,9 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
         try {
             assertMemoryLeak(fault, () -> {
                 createDepartureView();
+                final long generationBefore;
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-                    commitFourRoots(job, false);
+                    generationBefore = superblockGeneration(commitFourRoots(job, false));
                     changeBelowEveryRootUnderALock(job, fault, isTheCheckFailing);
                 }
                 restartAndRefresh();
@@ -10844,7 +10856,7 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 assertRebuiltFromAppliedBase("lv");
                 final LiveViewInstance restarted = viewInstance();
                 Assert.assertTrue("the rebuild's retire meets the lock too", restarted.isCheckpointTimelineRetirePending());
-                assertMarkerNames(Numbers.LONG_NULL);
+                assertMarkerNames(generationBefore);
                 assertViewRows(CHANGE_BELOW_EVERY_ROOT_ROWS, DEPARTURE_ROWS_QUERY);
                 assertViewMatchesRecompute(DEPARTURE_VIEW_SQL);
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
@@ -10891,7 +10903,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     final LiveViewInstance instance = commitFourRootsOverTheDayTheBaseLoses(job);
                     final long generationBefore = superblockGeneration(instance);
                     changeBelowEveryRootUnderALock(job, fault, isTheCheckFailing);
-                    assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
+                    assertTimelineRetirePending(instance, generationBefore, generationBefore);
+                    assertSpliceMarkerLive(instance);
                 }
                 assertViewRows(CHANGE_BELOW_EVERY_ROOT_OVER_THE_LOST_DAY_ROWS, DEPARTURE_ROWS_QUERY);
                 assertRestartsBlockedByTheRepairMarker(CHANGE_BELOW_EVERY_ROOT_OVER_THE_LOST_DAY_ROWS, OWED_ROOT_HISTORY_FLOOR);
@@ -10921,7 +10934,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                 } finally {
                     fault.unlock();
                 }
-                assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
+                assertTimelineRetirePending(instance, generationBefore, generationBefore);
+                assertSpliceMarkerLive(instance);
                 execute("DROP LIVE VIEW lv");
                 drainWalQueue();
                 driveRefreshToQuiescence(job);
@@ -10965,14 +10979,14 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                         }
                         isPendingAtTheSeal.set(instance.isCheckpointTimelineRetirePending());
                     });
-                    fault.failMarkerWrites(1);
+                    fault.failMarkerWrites(2);
                     try {
                         changeBelowEveryRootUnderALock(job, fault, isTheCheckFailing);
                     } finally {
                         hooks(job).setSimulateHeadMissHeadSealStart(null);
                         fault.failMarkerWrites(0);
                     }
-                    Assert.assertEquals("the retire's marker write fails", 1, fault.getRefusedMarkerWrites());
+                    Assert.assertEquals("the pre-commit and retire marker writes fail", 2, fault.getRefusedMarkerWrites());
                     Assert.assertTrue("the retire refuses the kept timeline all the same", isPendingAtTheSeal.get());
                     Assert.assertFalse("with no marker beside it", isMarkerAtTheSeal.get());
                     events.assertLogged(LiveViewEvent.KEPT_TIMELINE_REPAIR_MARKER_WRITE_FAILED, "[view=lv");
@@ -11058,10 +11072,8 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                     }
                     Assert.assertEquals("the retire's check fails", isTheCheckFailing ? 1 : 0, events.count(LiveViewEvent.RETIRED_TIMELINE_CHECK_FAILED, "[view=lv"));
                     Assert.assertEquals("the view refuses the timeline", 1, events.count(LiveViewEvent.RETIRED_TIMELINE_KEPT, "[view=lv"));
-                    assertTimelineRetirePending(instance, generationBefore, Numbers.LONG_NULL);
-                    try (Path dir = checkpointsDir(instance)) {
-                        Assert.assertEquals("nor any seqTxn", Numbers.LONG_NULL, LiveViewCheckpointRepairMarker.readLvSeqTxn(configuration, dir));
-                    }
+                    assertTimelineRetirePending(instance, generationBefore, generationBefore);
+                    assertSpliceMarkerLive(instance);
                     Assert.assertEquals("the closing seal is refused", sealFailuresBefore + 1, instance.getCheckpointSealFailures());
                     Assert.assertEquals("the rebuild retires once", resetsBefore + 1, instance.getCheckpointTimelineResets());
 
@@ -11133,10 +11145,12 @@ public class LiveViewCheckpointLogicalRetentionTest extends AbstractLiveViewTest
                             LiveViewReplacementCommitWitness.FAIL_CANCELLATION
                     );
                     fault.lock(false);
+                    fault.failMarkerWrites(1);
                     if (isTheCheckFailing) {
                         fault.failTheCheckAfterTheNextTimelineUnlink();
                     }
                     commitAndStopAtTheReplacementCommit(witness, job, "('2026-01-01T00:01:00.000000Z', 'a', 100.0)");
+                    Assert.assertEquals("the pre-commit marker write fails, forcing a pre-commit retire", 1, fault.getRefusedMarkerWrites());
                     Assert.assertEquals("the retire's check of the timeline fails", isTheCheckFailing ? 1 : 0, fault.getFailedTimelineChecks());
                     assertMarkersRecorded(witness, Numbers.LONG_NULL);
                     Assert.assertEquals("the retire meets the lock ahead of the commit", 1, fault.getRefusedTimelineUnlinks());

@@ -70,6 +70,25 @@ public class LineTcpReceiverFuzzTest extends AbstractLineTcpReceiverFuzzTest {
     }
 
     @Test
+    public void testBackfillViewMixedWithTablesDisconnectOnError() throws Exception {
+        // Rows of REFRESH LIMIT views over several connections next to the lines of tables, each connection open for a
+        // session: the server drops a connection at its first refused line, its default.
+        initLoadParameters(5 + random.nextInt(30), 2 + random.nextInt(4), 2 + random.nextInt(4), 1 + random.nextInt(4), 0);
+        initFuzzParameters(4, 4, 4, 10, 4, true, true, false);
+        initBackfillViewParameters(true);
+        runTest();
+    }
+
+    @Test
+    public void testBackfillViewMixedWithTablesKeepConnectionOnError() throws Exception {
+        // As testBackfillViewMixedWithTablesDisconnectOnError(), but the server skips a refused line and parses on.
+        initLoadParameters(5 + random.nextInt(30), 2 + random.nextInt(4), 2 + random.nextInt(4), 1 + random.nextInt(4), 0);
+        initFuzzParameters(4, 4, 4, 10, 4, true, true, false);
+        initBackfillViewParameters(false);
+        runTest();
+    }
+
+    @Test
     public void testDuplicatesReorderingColumns() throws Exception {
         initLoadParameters(100, Os.isWindows() ? 3 : 5, 5, 5, 50);
         initFuzzParameters(4, 4, -1, -1, -1, true, true, false);

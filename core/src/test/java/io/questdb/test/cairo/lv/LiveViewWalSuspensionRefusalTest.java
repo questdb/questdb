@@ -55,6 +55,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * a one-shot observer runs what the statement runs right before the next commit to the view's WAL.
  */
 public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
+    private static final String MID_DRAIN_RESTORE = "[view=lv, cause=mid-drain refresh failure";
     private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @After
@@ -144,7 +145,7 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 Assert.assertEquals(1, instance.getRefreshFaultCount());
                 Assert.assertEquals("a recovered fault is charged to the duration budget only", 0, instance.getFlushRetryCount());
                 Assert.assertNotEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
-                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, MID_DRAIN_RESTORE);
                 events.assertLogged(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, "[view=lv");
                 events.assertNotLogged(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED);
 
@@ -652,6 +653,8 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                 engine.buildViewGraphs();
                 final int pausesBefore = events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv");
                 final int recompilesBefore = events.count(LiveViewEvent.REDERIVE_RECOMPILING, "[view=lv");
+                final int rederivesBefore = countRederivesAfterWalLoss();
+                final int restoresBefore = events.count(LiveViewEvent.RUNTIME_RESTORED, MID_DRAIN_RESTORE);
                 try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                     final AtomicBoolean isFailureArmed = new AtomicBoolean();
                     if (isDrifted) {
@@ -683,7 +686,8 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                         drainJob(job);
                     }
                     Assert.assertTrue(label + ": the re-derive must have met the armed failure", isFailureArmed.get());
-                    events.assertNotLogged(LiveViewEvent.REDERIVED_AFTER_WAL_LOSS, LiveViewEvent.REDERIVED_AFTER_WAL_LOSS_AND_METADATA_CHANGE);
+                    Assert.assertEquals(label, rederivesBefore, countRederivesAfterWalLoss());
+                    Assert.assertEquals(label, restoresBefore, events.count(LiveViewEvent.RUNTIME_RESTORED, MID_DRAIN_RESTORE));
                     Assert.assertEquals(label, recompilesBefore + (isDrifted ? 1 : 0),
                             events.count(LiveViewEvent.REDERIVE_RECOMPILING, "[view=lv"));
                     if (!isRefused) {
@@ -697,6 +701,7 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                         Assert.assertFalse(label, instance.isCheckpointRecoveryBlocked());
                         Assert.assertEquals(label, pausesBefore + 1, events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv"));
                         events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED);
+                        Assert.assertTrue(label, instance.isWindowStateDirty());
                         Assert.assertFalse(label, drivePass(job));
 
                         hooks(job).setSimulateBaseApplyDuringRederive(null);
@@ -708,6 +713,11 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
                         }
                         driveRefreshToQuiescence(job);
                         Assert.assertFalse(label, instance.isInvalid());
+                        Assert.assertFalse(label, instance.isWindowStateDirty());
+                        Assert.assertEquals(label + ": recovery after RESUME WAL must restore from the surviving checkpoint timeline",
+                                restoresBefore + 1, events.count(LiveViewEvent.RUNTIME_RESTORED, MID_DRAIN_RESTORE));
+                        Assert.assertEquals(label + ": after RESUME WAL the view must re-derive once from the applied base",
+                                rederivesBefore + 1, countRederivesAfterWalLoss());
                         assertViewMatchesRecompute();
                     }
                 }
@@ -810,6 +820,11 @@ public class LiveViewWalSuspensionRefusalTest extends AbstractLiveViewTxTest {
 
     private static int countPauses() {
         return events.count(LiveViewEvent.REFRESH_PAUSED_WAL_SUSPENDED, "[view=lv");
+    }
+
+    private static int countRederivesAfterWalLoss() {
+        return events.count(LiveViewEvent.REDERIVED_AFTER_WAL_LOSS, "[view=lv")
+                + events.count(LiveViewEvent.REDERIVED_AFTER_WAL_LOSS_AND_METADATA_CHANGE, "[view=lv");
     }
 
     // One pass with the clock moved past the refresh-retry back-off and FLUSH EVERY.

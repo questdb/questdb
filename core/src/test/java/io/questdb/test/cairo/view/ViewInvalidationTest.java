@@ -514,6 +514,7 @@ public class ViewInvalidationTest extends AbstractViewTest {
                     viewToken,
                     legacySql,
                     current.getDependencies(),
+                    current.getFormatVersion(),
                     current.getSeqTxn() + 1,
                     writer,
                     path
