@@ -489,6 +489,7 @@ public class PostingIndexWriter implements IndexWriter {
                 activeKeyCount = 0;
                 coverCount = 0;
                 pendingTxnAtSeal = -1;
+                isSealCoveredBySavePoint = SEAL_NOT_COVERED;
                 releasePendingPurges();
                 chain.resetState();
             }
@@ -1438,6 +1439,12 @@ public class PostingIndexWriter implements IndexWriter {
     @TestOnly
     public long getValueMemSizeForTesting() {
         return valueMemSize;
+    }
+
+    /** Whether this writer still holds the table writer's save point callback. */
+    @TestOnly
+    public boolean hasSealSavePointCallbackForTesting() {
+        return isSealCoveredBySavePoint != SEAL_NOT_COVERED;
     }
 
     /**
