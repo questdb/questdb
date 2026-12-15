@@ -90,10 +90,10 @@ public class JoinOwnershipTest {
             // The configuration throws before either constructor uses its record sinks.
             if (factoryKind == 1) {
                 new HashOuterJoinFilteredLightRecordCursorFactory(configuration, metadata, master, slave,
-                        keyTypes, valueTypes, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, null, nullKeyGate, null);
+                        keyTypes, valueTypes, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, null, false, nullKeyGate, null);
             } else {
                 new HashOuterJoinFilteredRecordCursorFactory(configuration, metadata, master, slave,
-                        keyTypes, valueTypes, null, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, nullKeyGate);
+                        keyTypes, valueTypes, null, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, false, nullKeyGate);
             }
         });
         Assert.assertSame(failure, actual);

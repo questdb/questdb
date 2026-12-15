@@ -42,6 +42,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRandomRecordCursor;
+import io.questdb.griffin.engine.EmptyTableRecordCursor;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
 
@@ -116,7 +117,7 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
         // The empty result never iterates and never consults the circuit breaker on its own.
         // Honor cancellation once at open, so a gated-out query still observes a tripped breaker.
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-        return EmptyTableRandomRecordCursor.INSTANCE;
+        return base.recordCursorSupportsRandomAccess() ? EmptyTableRandomRecordCursor.INSTANCE : EmptyTableRecordCursor.INSTANCE;
     }
 
     @Override

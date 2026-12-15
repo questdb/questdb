@@ -762,6 +762,15 @@ public final class LogicalPlans {
     }
 
     /**
+     * Whether two columns of the type hold the same value wherever join keys on them match, so that any function
+     * computes the same from either: every type join keys compare by value, see {@link #isKeyMatchType}, LONG256 and
+     * DECIMAL. FLOAT, DOUBLE and arrays fail it, as their keys compare the bits of floating-point values.
+     */
+    public static boolean isKeyValueType(int type) {
+        return isKeyMatchType(type, type) || type == ColumnType.LONG256 || ColumnType.isDecimal(type);
+    }
+
+    /**
      * The function that compares two columns of these types as a join key does: {@code =}, except for a TIMESTAMP and a
      * TIMESTAMP_NS column, where {@code =} fails on a TIMESTAMP that TIMESTAMP_NS cannot hold, while a join key matches
      * it with no TIMESTAMP_NS.

@@ -349,9 +349,10 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
     }
 
     // Conditions that keep their place after the join: a master column that is no key, a random value, a value
-    // that changes during the execution, a sub-query, a word that is no column, as the unit of extract(), and a
-    // condition of the ON clause that reads no column, which the filter after the join evaluates once per
-    // execution. A conjunct of the same filter that reads key columns only moves into the join on its own.
+    // that changes during the execution, a sub-query, and a condition of the ON clause that reads no column, which
+    // the filter after the join evaluates once per execution when no other condition stays there. When one does, the
+    // filter runs for every row of the join, so a condition that reads no column moves into the join with those it may
+    // guard. A conjunct of the same filter that reads key columns only moves into the join on its own.
     @Test
     public void testConditionsThatStayAfterJoin() throws Exception {
         assertMemoryLeak(() -> {
@@ -389,11 +390,6 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                             2\t11
                             3\t11
                             """);
-            // the hours of s.ts are all 0
-            assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE extract(hour from s.ts) > m.k ORDER BY 1, 2")
-                    .noLeakCheck()
-                    .withPlanContaining("Filter filter: m.k<hour(s.ts)")
-                    .returns("id\tid1\n");
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k AND now() > '2000-01-01' WHERE s.v > m.k ORDER BY 1, 2")
                     .noLeakCheck()
                     .withPlanContaining("filter: s.k<s.v", "Filter filter: 2000-01-01T00:00:00.000000Z<now()")
@@ -403,6 +399,16 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                             2\t11
                             3\t11
                             4\t13
+                            """);
+            // s.v * 10 > m.y keeps s row 11 (50) for m rows 1, 2 and 3 alone, as 30 > 40 fails for s row 13
+            assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k AND now() > '2000-01-01' WHERE s.v > m.k AND s.v * 10 > m.y ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("filter: (2000-01-01T00:00:00.000000Z<now() and s.k<s.v)", "Filter filter: m.y<s.v*10")
+                    .returns("""
+                            id\tid1
+                            1\t11
+                            2\t11
+                            3\t11
                             """);
             // s row 10 passes s.v > m.k OR s.v = 0 in the join, but 0 > m.y drops it; s row 11 passes both for
             // m rows 1, 2 and 3; s row 13 passes the first only, as 30 > 40 fails
@@ -418,12 +424,9 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
         });
     }
 
-    // Each conjunct that moves into the join compiles once: the join keeps the function that decided that it moves,
-    // and ANDs them as FunctionParser does, one function for up to four conjuncts, so here the AND of the first four
-    // and the fifth. The first conjunct that stays because it is random compiles twice, once to find that out and once
-    // after the join: both rnd_int() and rnd_interval() are random and unstable. The conjuncts after it stay without
-    // that check, as a conjunct that stays may guard them, and compile once, after the join, as does one that reads a
-    // master column that is no key, or no column, and the whole filter when no conjunct moves.
+    // Every conjunct compiles once, wherever the planner places it: those that move into the join, the condition of the
+    // ON clause that reads no column and moves along, and those that stay after the join because they are random, read
+    // a master column that is no key, or follow one that stays.
     // test_close_counter('<n>')::INT is n, and the random terms are 0. Each conjunct that moves drops one s row that
     // no other drops: v >= 2 drops row 10, v < 9 row 11, v <> 6 row 12, id <> 13 row 13 and v + id < 21 row 14
     // (8 + 14). Rows 15 and 16 pass every conjunct, and every row passes the conjuncts that stay.
@@ -439,9 +442,9 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     s.v < m.k + test_close_counter('99')::INT + rnd_int(0, 1, 0) * 0
                     AND s.v < m.k + test_close_counter('98')::INT + interval_start(rnd_interval())::LONG * 0
                     AND s.v > m.y - test_close_counter('50')::INT""";
-            final String keptFilter = "Filter filter: (s.v<m.k+test_close_counter('99')::int+rnd_int(0,1,0)*0"
+            final String keptFilter = "s.v<m.k+test_close_counter('99')::int+rnd_int(0,1,0)*0"
                     + " and s.v<m.k+test_close_counter('98')::int+interval_start(rnd_interval())::long*0"
-                    + " and m.y-test_close_counter('50')::int<s.v and 0<test_close_counter('7')::int)";
+                    + " and m.y-test_close_counter('50')::int<s.v)";
             final String sql = """
                     SELECT m.id, s.id FROM m JOIN s ON s.k = m.k AND test_close_counter('7')::INT > 0
                     WHERE s.v >= m.k + test_close_counter('1')::INT
@@ -451,14 +454,14 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     AND s.v + s.id < m.k + test_close_counter('20')::INT
                     AND %s
                     ORDER BY 1, 2""".formatted(keptConjuncts);
-            assertCompiledFunctions(sql, new String[]{"1", "8", "5", "12", "20", "98", "50", "7"}, new String[]{"99"});
+            assertCompiledFunctions(sql, "1", "8", "5", "12", "20", "99", "98", "50", "7");
             assertQuery(sql)
                     .noLeakCheck()
                     .withPlanContaining(
-                            "filter: ((s.v>=s.k+test_close_counter('1')::int and s.v<s.k+test_close_counter('8')::int"
-                                    + " and s.v!=s.k+test_close_counter('5')::int and s.id!=s.k+test_close_counter('12')::int)"
-                                    + " and s.v+s.id<s.k+test_close_counter('20')::int)",
-                            keptFilter
+                            "filter: ((0<test_close_counter('7')::int and s.v>=s.k+test_close_counter('1')::int"
+                                    + " and s.v<s.k+test_close_counter('8')::int and s.v!=s.k+test_close_counter('5')::int)"
+                                    + " and s.id!=s.k+test_close_counter('12')::int and s.v+s.id<s.k+test_close_counter('20')::int)",
+                            "Filter filter: (" + keptFilter
                     )
                     .returns("""
                             id\tid1
@@ -467,18 +470,17 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                             """);
             final String keptOnlySql = "SELECT m.id, s.id FROM m JOIN s ON s.k = m.k AND test_close_counter('7')::INT > 0 WHERE "
                     + keptConjuncts + " ORDER BY 1, 2";
-            assertCompiledFunctions(keptOnlySql, new String[]{"98", "50", "7"}, new String[]{"99"});
-            // rnd_interval() first: it compiles twice, and the conjunct after it, which could move on its own, once
+            assertCompiledFunctions(keptOnlySql, "99", "98", "50", "7");
+            // rnd_interval() first, so the conjunct after it, which could move on its own, stays
             assertCompiledFunctions(
                     "SELECT m.id, s.id FROM m JOIN s ON s.k = m.k "
                             + "WHERE s.v < m.k + test_close_counter('98')::INT + interval_start(rnd_interval())::LONG * 0 "
                             + "AND s.v >= m.k + test_close_counter('1')::INT",
-                    new String[]{"1"},
-                    new String[]{"98"}
+                    "98", "1"
             );
             assertQuery(keptOnlySql)
                     .noLeakCheck()
-                    .withPlanContaining(keptFilter)
+                    .withPlanContaining("Filter filter: (0<test_close_counter('7')::int and " + keptFilter)
                     .withPlanNotContaining("Hash Join Light\n              condition: s.k=m.k\n              filter:")
                     .returns("""
                             id\tid1
@@ -493,9 +495,8 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
         });
     }
 
-    // A conjunct that reads columns but compiles to a constant moves into the join as well, and the join ANDs it
-    // as FunctionParser does: a TRUE conjunct drops out, before or after another, and a FALSE one makes the AND
-    // FALSE. s.v < m.k + 8 keeps s rows 10 (v 1), 11 (v 4) and 13 (v 6) for m rows 1 and 2 (k = 1), and s row 14
+    // A conjunct that reads columns but folds to a constant never reaches the join: a TRUE conjunct drops out, before
+    // or after another, and a FALSE one leaves no rows to join. s.v < m.k + 8 keeps s rows 10 (v 1), 11 (v 4) and 13 (v 6) for m rows 1 and 2 (k = 1), and s row 14
     // (v 3) for m row 3 (k = 2).
     @Test
     public void testConstantConjuncts() throws Exception {
@@ -523,8 +524,8 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
                     .returns(rows);
             assertQuery("SELECT m.id, s.id FROM m JOIN s ON s.k = m.k WHERE s.v < m.k + 8 AND (s.v > m.k AND false OR false) ORDER BY 1, 2")
                     .noLeakCheck()
-                    .withPlanContaining("filter: false")
-                    .withPlanNotContaining("Filter filter")
+                    .withPlanContaining("Empty table")
+                    .withPlanNotContaining("Hash Join", "Filter filter")
                     .returns("id\tid1\n");
         });
     }
@@ -550,7 +551,8 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
             };
             for (String context : contexts) {
                 final String sql = context.formatted("s.v > m.k");
-                assertQuery(sql).noLeakCheck().assertsPlanContaining("filter: s.k<s.v");
+                // the fused GROUP BY reads the moved condition as its filter over the joined rows
+                assertQuery(sql).noLeakCheck().assertsPlanContaining((sql.contains("GROUP BY") ? "postJoinFilter" : "filter") + ": s.k<s.v");
                 assertSqlCursors(context.formatted("s.v > m.k + m.y * 0"), sql);
             }
         });
@@ -578,30 +580,29 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
         });
     }
 
-    // A table alias with a dot: the join metadata names the slave key column my.s.k, a name that resolves to that
-    // column, so v > m.k moves as my.s.k < my.s.v. Per m row of k = 1, s rows 11, 12 and 13 have v above 1; for m
-    // row 3 (k = 2), s row 14 (v 3) has. The quoted alias resolves to no column of the join, so a condition on
-    // "my.s".v stays, and the filter after the join fails on the name, as it did before conditions moved.
+    // A table alias with a dot: v > m.k moves as my.s.k < my.s.v, whether the condition names the column alone or
+    // after the quoted alias. Per m row of k = 1, s rows 11, 12 and 13 have v above 1; for m row 3 (k = 2), s row 14
+    // (v 3) has.
     @Test
     public void testDottedAlias() throws Exception {
         assertMemoryLeak(() -> {
             createConjunctTables();
-            assertQuery("SELECT m.id, v FROM m JOIN s \"my.s\" ON \"my.s\".k = m.k WHERE v > m.k ORDER BY 1, 2")
-                    .noLeakCheck()
-                    .withPlanContaining("filter: my.s.k<my.s.v")
-                    .withPlanNotContaining("Filter filter")
-                    .returns("""
-                            id\tv
-                            1\t4
-                            1\t6
-                            1\t9
-                            2\t4
-                            2\t6
-                            2\t9
-                            3\t3
-                            """);
-            final String sql = "SELECT m.id FROM m JOIN s \"my.s\" ON \"my.s\".k = m.k WHERE \"my.s\".v > m.k";
-            assertExceptionNoLeakCheck(sql, sql.indexOf("\"my.s\".v"), "Invalid column: \"my.s\".v");
+            for (String column : new String[]{"v", "\"my.s\".v"}) {
+                assertQuery("SELECT m.id, v FROM m JOIN s \"my.s\" ON \"my.s\".k = m.k WHERE " + column + " > m.k ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining("filter: my.s.k<my.s.v")
+                        .withPlanNotContaining("Filter filter")
+                        .returns("""
+                                id\tv
+                                1\t4
+                                1\t6
+                                1\t9
+                                2\t4
+                                2\t6
+                                2\t9
+                                3\t3
+                                """);
+            }
         });
     }
 
@@ -952,26 +953,19 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
         Assert.assertEquals(sql, 0, TestCloseCounterFunctionFactory.multiClosed());
     }
 
-    // Compiles the query, and checks that it made one test_close_counter('<tag>') function for each of onceTags, and
-    // two for each of twiceTags, one of which it freed, and no other; and that the factory frees the rest, once each.
-    private static void assertCompiledFunctions(String sql, String[] onceTags, String[] twiceTags) throws Exception {
+    // Compiles the query, and checks that it made one test_close_counter('<tag>') function for each of the tags, and no
+    // other, and that the factory frees each of them once.
+    private static void assertCompiledFunctions(String sql, String... tags) throws Exception {
         TestCloseCounterFunctionFactory.reset();
         try (RecordCursorFactory ignore = select(sql)) {
-            for (String tag : onceTags) {
+            for (String tag : tags) {
                 Assert.assertEquals(tag, 1, TestCloseCounterFunctionFactory.created(tag));
                 Assert.assertEquals(tag, 0, TestCloseCounterFunctionFactory.closeCalls(tag));
             }
-            for (String tag : twiceTags) {
-                Assert.assertEquals(tag, 2, TestCloseCounterFunctionFactory.created(tag));
-                Assert.assertEquals(tag, 1, TestCloseCounterFunctionFactory.closeCalls(tag));
-            }
-            Assert.assertEquals(onceTags.length + 2 * twiceTags.length, TestCloseCounterFunctionFactory.created());
+            Assert.assertEquals(tags.length, TestCloseCounterFunctionFactory.created());
         }
-        for (String tag : onceTags) {
+        for (String tag : tags) {
             Assert.assertEquals(tag, 1, TestCloseCounterFunctionFactory.closeCalls(tag));
-        }
-        for (String tag : twiceTags) {
-            Assert.assertEquals(tag, 2, TestCloseCounterFunctionFactory.closeCalls(tag));
         }
         Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
     }

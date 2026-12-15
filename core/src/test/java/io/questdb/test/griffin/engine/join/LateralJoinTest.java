@@ -12140,9 +12140,9 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // a has more rows than o, so the hash join of the lateral join hashes o and evaluates the comparison once
-    // per row of a whose x some row of o has: a rows 10, 11 and 12, not once per row of the join, seven. o rows
-    // 1, 2 and 3 share x = 1, which a rows 10 and 11 pass (10us and 11us > 1us); a row 12 fails 1us > 2us.
+    // The lateral join equates o.x with a.x, so the comparison reads a alone and its scan evaluates it, once per row of
+    // a, 6, not once per row of the join, 7. o rows 1, 2 and 3 share x = 1, which a rows 10 and 11 pass (10us and
+    // 11us > 1us); a row 12 fails 1us > 2us, and no row of o has the x of a rows 13, 14 and 15.
     @Test
     public void testLateralWhereKeyAndCorrelatedComparisonOncePerInnerRow() throws Exception {
         node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
@@ -12164,10 +12164,10 @@ public class LateralJoinTest extends AbstractCairoTest {
                 }
             }
             Assert.assertEquals(6, rows);
-            Assert.assertEquals(3, TestTimestampCounterFactory.COUNTER.get());
+            Assert.assertEquals(6, TestTimestampCounterFactory.COUNTER.get());
             assertQuery(sql)
                     .noLeakCheck()
-                    .assertsPlanContaining("Hash Join Light", "filter: l.__qdb_outer_ref__0_x::timestamp<test_timestamp_counter");
+                    .assertsPlanContaining("Hash Join Light", "Async Filter workers: 1\n                  filter: x::timestamp<test_timestamp_counter");
         });
     }
 
