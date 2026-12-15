@@ -2963,6 +2963,69 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLong128Values() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, s SYMBOL, a LONG128, b LONG128, u UUID)");
+            execute("""
+                    INSERT INTO t VALUES
+                        (1, 'x', to_long128(1, 2), to_long128(3, 4), NULL),
+                        (2, 'y', to_long128(-1, -2), NULL, NULL),
+                        (3, 'x', NULL, to_long128(9_223_372_036_854_775_807, -9_223_372_036_854_775_807), NULL),
+                        (4, 'y', to_long128(NULL, 5), to_long128(-9_223_372_036_854_775_807, NULL), NULL),
+                        (NULL, 'z', to_long128(0, 0), to_long128(5, 6), NULL)
+                    """);
+            assertQuery("SELECT k, CASE k WHEN 1 THEN a WHEN 2 THEN b WHEN 3 THEN to_long128(7, 8) END c FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t00000000-0000-0002-0000-000000000001
+                            2\t
+                            3\t00000000-0000-0008-0000-000000000007
+                            4\t
+                            null\t
+                            """);
+            assertQuery("SELECT k, CASE k WHEN 1 THEN b WHEN 4 THEN to_long128(7, 8) ELSE a END c FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t00000000-0000-0004-0000-000000000003
+                            2\tffffffff-ffff-fffe-ffff-ffffffffffff
+                            3\t
+                            4\t00000000-0000-0008-0000-000000000007
+                            null\t00000000-0000-0000-0000-000000000000
+                            """);
+            assertQuery("SELECT k, CASE s WHEN 'x' THEN a WHEN 'y' THEN b END c FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t00000000-0000-0002-0000-000000000001
+                            2\t
+                            3\t
+                            4\t80000000-0000-0000-8000-000000000001
+                            null\t
+                            """);
+            // a value with one NULL half is no NULL
+            assertQuery("SELECT k, CASE a WHEN to_long128(1, 2) THEN b WHEN NULL THEN to_long128(7, 8) ELSE a END c FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t00000000-0000-0004-0000-000000000003
+                            2\tffffffff-ffff-fffe-ffff-ffffffffffff
+                            3\t00000000-0000-0008-0000-000000000007
+                            4\t00000000-0000-0005-8000-000000000000
+                            null\t00000000-0000-0000-0000-000000000000
+                            """);
+            assertQuery("SELECT CASE k WHEN 1 THEN a ELSE u END FROM t")
+                    .noLeakCheck()
+                    .fails(26, "inconvertible types: LONG128 -> UUID [from=LONG128, to=UUID]");
+        });
+    }
+
+    @Test
     public void testLong256KeyMatchesAsEquals() throws Exception {
         // '=' reads text as the hex digits after a two-character prefix, so 'zz' reads as 0. The
         // keys 'long1' to 'long3' differ from 0x01 in that long only, and so does row 8 from 'long1'.

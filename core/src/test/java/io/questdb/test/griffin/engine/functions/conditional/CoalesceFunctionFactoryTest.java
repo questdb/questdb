@@ -730,6 +730,19 @@ public class CoalesceFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLong128Unsupported() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (a LONG128, b LONG128)");
+            assertQuery("SELECT coalesce(a, b) FROM t")
+                    .noLeakCheck()
+                    .fails(7, "coalesce cannot be used with LONG128 data type");
+            assertQuery("SELECT coalesce(a, NULL) FROM t")
+                    .noLeakCheck()
+                    .fails(7, "coalesce cannot be used with LONG128 data type");
+        });
+    }
+
+    @Test
     public void testLong2Args() throws Exception {
         assertQuery("select coalesce(b, a, x) c1, coalesce(b, a) c2, a, b, x\n" +
                 "from alex")

@@ -508,6 +508,7 @@ public class CaseCommon {
         typeEscalationMap.put(Numbers.encodeLowHighInts(UUID, STRING), UUID);
         typeEscalationMap.put(Numbers.encodeLowHighInts(UUID, VARCHAR), UUID);
 
+        typeEscalationMap.put(Numbers.encodeLowHighInts(LONG128, LONG128), LONG128);
         typeEscalationMap.put(Numbers.encodeLowHighInts(LONG256, LONG256), LONG256);
         typeEscalationMap.put(Numbers.encodeLowHighInts(BINARY, BINARY), BINARY);
     }

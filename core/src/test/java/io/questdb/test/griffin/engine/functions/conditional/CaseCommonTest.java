@@ -221,9 +221,10 @@ public class CaseCommonTest extends BaseFunctionFactoryTest {
     private static void addGlobalExceptions(Map<Short, Set<Short>> map) {
         for (short i = MIN_COLUMN_TYPE_ID; i <= MAX_COLUMN_TYPE_ID; i++) {
             Set<Short> ignored = map.get(i);
-            boolean ignoreAll = isGeoType(i) || isAuxType(i) || i == ColumnType.BINARY || i == ColumnType.LONG128;
+            boolean ignoreAll = isGeoType(i) || isAuxType(i);
+            boolean ignoreOthers = i == ColumnType.BINARY || i == ColumnType.LONG128;
             for (short j = MIN_COLUMN_TYPE_ID; j <= MAX_COLUMN_TYPE_ID; j++) {
-                if (ignoreAll || isGeoType(j) || isAuxType(j) || j == ColumnType.BINARY || j == ColumnType.LONG128) {
+                if (ignoreAll || isGeoType(j) || isAuxType(j) || (ignoreOthers || j == ColumnType.BINARY || j == ColumnType.LONG128) && j != i) {
                     ignored.add(j);
                 }
             }
@@ -606,6 +607,7 @@ public class CaseCommonTest extends BaseFunctionFactoryTest {
             case ColumnType.LONG256:
                 function.getLong256A(null);
                 break;
+            case ColumnType.LONG128:
             case ColumnType.UUID:
                 function.getLong128Lo(null);
                 function.getLong128Hi(null);
@@ -719,10 +721,12 @@ public class CaseCommonTest extends BaseFunctionFactoryTest {
                 return parseFunction("rnd_long256()", null, functionParser);
             case ColumnType.UUID:
                 return parseFunction("rnd_uuid4()", null, functionParser);
+            case ColumnType.LONG128:
+                return parseFunction("to_long128(rnd_long(), rnd_long())", null, functionParser);
             case ColumnType.VARCHAR:
                 return parseFunction("rnd_varchar()", null, functionParser);
             case ColumnType.BINARY:
-                return parseFunction("rnd_bin(10)", null, functionParser);
+                return parseFunction("rnd_bin(10, 20, 2)", null, functionParser);
             case ColumnType.IPv4:
                 return parseFunction("rnd_ipv4()", null, functionParser);
 
