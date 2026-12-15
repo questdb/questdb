@@ -784,21 +784,30 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
             try (ServerMain serverMain = new ServerMain(getBootstrap())) {
                 serverMain.start();
                 final HttpServerConfiguration httpConfig = serverMain.getConfiguration().getHttpServerConfiguration();
-                Assert.assertEquals(HttpServerConfiguration.DEFAULT_RECV_TIME_SLICE_MICROS, httpConfig.getRecvTimeSliceMicros());
+                Assert.assertEquals(HttpServerConfiguration.DEFAULT_RECV_TIME_SLICE_MILLIS, httpConfig.getRecvTimeSliceMillis());
 
                 try (FileWriter w = new FileWriter(serverConf)) {
                     w.write("http.net.bind.to=0.0.0.0:9001\n");
-                    w.write("http.recv.time.slice=250us\n");
+                    w.write("http.recv.time.slice=3\n");
                 }
                 assertReloadConfigEventually();
-                Assert.assertEquals(250, httpConfig.getRecvTimeSliceMicros());
+                // a plain number without a unit is in milliseconds
+                Assert.assertEquals(3, httpConfig.getRecvTimeSliceMillis());
 
                 try (FileWriter w = new FileWriter(serverConf)) {
                     w.write("http.net.bind.to=0.0.0.0:9001\n");
-                    w.write("http.recv.time.slice=5ms\n");
+                    w.write("http.recv.time.slice=1s\n");
                 }
                 assertReloadConfigEventually();
-                Assert.assertEquals(5_000, httpConfig.getRecvTimeSliceMicros());
+                Assert.assertEquals(1_000, httpConfig.getRecvTimeSliceMillis());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("http.net.bind.to=0.0.0.0:9001\n");
+                    w.write("http.recv.time.slice=500us\n");
+                }
+                assertReloadConfigEventually();
+                // the value has millisecond precision
+                Assert.assertEquals(0, httpConfig.getRecvTimeSliceMillis());
             }
         });
     }

@@ -70,6 +70,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.datetime.Clock;
 import io.questdb.std.datetime.NanosecondClock;
+import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.DirectUtf8String;
@@ -165,8 +166,8 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     private int recvBufferSize;
     private long recvPos;
     // how long a dispatcher turn may receive from the connection before its worker yields to other
-    // connections, see HttpServerConfiguration.getRecvTimeSliceMicros()
-    private long recvTimeSliceNanos;
+    // connections, see HttpServerConfiguration.getRecvTimeSliceMillis()
+    private long recvTimeSliceMillis;
     private long recvTurnStartNanos;
     // the session sent with the request, null if there was none, or it expired or has been revoked
     private HttpSessionStore.SessionInfo requestSession;
@@ -241,7 +242,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             this.forceFragmentationReceiveChunkSize = contextConfiguration.getForceRecvFragmentationChunkSize();
             this.recvBufferReadSize = Math.min(forceFragmentationReceiveChunkSize, recvBufferSize);
             this.nanosecondClock = contextConfiguration.getNanosecondClock();
-            this.recvTimeSliceNanos = toNanos(configuration.getRecvTimeSliceMicros());
+            this.recvTimeSliceMillis = configuration.getRecvTimeSliceMillis();
             this.selectCache = selectCache;
         } catch (Throwable th) {
             // Reverse order of acquisition. multipartContentParser only delegates close() to the
@@ -272,7 +273,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
     /**
      * Starts the clock on the current receive task, which can run up to
-     * {@link HttpServerConfiguration#getRecvTimeSliceMicros()} and then should
+     * {@link HttpServerConfiguration#getRecvTimeSliceMillis()} and then should
      * cooperatively yield back control.
      */
     public void beginRecvTurn() {
@@ -553,7 +554,9 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
      * it has already received and yield back.
      */
     public boolean hasRecvTurnTimeLeft() {
-        return isRecvTurnStarted && nanosecondClock.getTicks() - recvTurnStartNanos < recvTimeSliceNanos;
+        // The whole elapsed millis are below the slice exactly when the elapsed nanos are below the
+        // slice in nanos, and the slice never has to be scaled up, so no value can overflow.
+        return isRecvTurnStarted && (nanosecondClock.getTicks() - recvTurnStartNanos) / Nanos.MILLI_NANOS < recvTimeSliceMillis;
     }
 
     @Override
@@ -712,11 +715,6 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
     boolean hasPendingRetry() {
         return pendingRetry;
-    }
-
-    // converts micros to nanos and also coerces the value to stay within bounds.
-    private static long toNanos(long micros) {
-        return micros >= Long.MAX_VALUE / 1_000 ? Long.MAX_VALUE : Math.max(micros, 0) * 1_000;
     }
 
     private boolean authenticateQwpBrowser(HttpRequestProcessor processor) {
@@ -1729,7 +1727,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         }
         // re-read buffer sizes in case the config was reloaded
         responseSink.of(socket, configuration.getSendBufferSize());
-        recvTimeSliceNanos = toNanos(configuration.getRecvTimeSliceMicros());
+        recvTimeSliceMillis = configuration.getRecvTimeSliceMillis();
         headerParser.reopen(configuration.getHttpContextConfiguration().getRequestHeaderBufferSize());
         multipartContentHeaderParser.reopen(configuration.getHttpContextConfiguration().getMultipartHeaderBufferSize());
 

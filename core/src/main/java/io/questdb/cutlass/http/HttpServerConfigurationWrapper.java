@@ -307,8 +307,8 @@ public class HttpServerConfigurationWrapper implements DynamicFiberWorkerPoolCon
     }
 
     @Override
-    public long getRecvTimeSliceMicros() {
-        return getDelegate().getRecvTimeSliceMicros();
+    public long getRecvTimeSliceMillis() {
+        return getDelegate().getRecvTimeSliceMillis();
     }
 
     @Override

@@ -59,7 +59,7 @@ public class HttpRecvTimeSliceBootstrapTest extends AbstractBootstrapTest {
                     // hold the QWP client's default batch.
                     PropertyKey.HTTP_RECV_BUFFER_SIZE.getEnvVarName(), "262144"
             )) {
-                Assert.assertEquals(0, serverMain.getConfiguration().getHttpServerConfiguration().getRecvTimeSliceMicros());
+                Assert.assertEquals(0, serverMain.getConfiguration().getHttpServerConfiguration().getRecvTimeSliceMillis());
                 final int httpPort = serverMain.getHttpServerPort();
 
                 // one request whose body is far larger than the receive buffer

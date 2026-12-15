@@ -57,13 +57,13 @@ import java.nio.charset.StandardCharsets;
  * Tests the time an HTTP connection gets per dispatcher turn ({@code http.recv.time.slice}): once
  * a turn has received for that long, the worker re-registers the connection for read and serves
  * other connections. Each test drives the connection one turn at a time over a socket whose peer
- * sends a scripted byte stream. The turn's clock advances by {@link #RECV_MICROS} with each
+ * sends a scripted byte stream. The turn's clock advances by {@link #RECV_MILLIS} with each
  * receive, the time it takes to receive and process what arrived, so a turn's receives are
  * countable, and each test asserts how many bytes each turn took from the socket.
  */
 public class HttpRecvTimeSliceTest extends AbstractCairoTest {
     // the time each receive takes on the turn's clock
-    private static final long RECV_MICROS = 100;
+    private static final long RECV_MILLIS = 3;
     // the most bytes one receive returns
     private static final int RECV_SIZE = 1_000;
     private static final RescheduleContext NO_RETRY = _ -> {
@@ -73,7 +73,7 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
     @Test
     public void testChunkedBodyYieldsOnceTimeSliceIsUsedUp() throws Exception {
         final byte[] body = body(9_800);
-        assertTurns(chunkedRequest(body, 700), body, 3 * RECV_MICROS, 3);
+        assertTurns(chunkedRequest(body, 700), body, 3 * RECV_MILLIS, 3);
     }
 
     @Test
@@ -90,7 +90,7 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
             final byte[] twoRequests = concat(request, request);
 
             // the first request uses up the time slice, so the turn ends before the second request
-            try (Connection connection = new Connection(twoRequests, RECV_MICROS)) {
+            try (Connection connection = new Connection(twoRequests, RECV_MILLIS)) {
                 connection.nf.recvSize = request.length;
                 connection.runTurn();
                 Assert.assertEquals(request.length, connection.nf.delivered);
@@ -101,7 +101,7 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
             }
 
             // with time left after the first request, the turn serves the second one too
-            try (Connection connection = new Connection(twoRequests, RECV_MICROS + 1)) {
+            try (Connection connection = new Connection(twoRequests, RECV_MILLIS + 1)) {
                 connection.nf.recvSize = request.length;
                 connection.runTurn();
                 Assert.assertEquals(twoRequests.length, connection.nf.delivered);
@@ -113,7 +113,7 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
     @Test
     public void testContentLengthBodyYieldsOnceTimeSliceIsUsedUp() throws Exception {
         final byte[] body = body(10_000);
-        assertTurns(contentLengthRequest(body), body, 3 * RECV_MICROS, 3);
+        assertTurns(contentLengthRequest(body), body, 3 * RECV_MILLIS, 3);
     }
 
     @Test
@@ -136,14 +136,14 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
     public void testNextConnectionReadsReloadedTimeSlice() throws Exception {
         assertMemoryLeak(() -> {
             final byte[] request = contentLengthRequest(body(10_000));
-            final long[] timeSliceMicros = {3 * RECV_MICROS};
-            try (Connection connection = new Connection(request, timeSliceMicros, Integer.MAX_VALUE)) {
+            final long[] timeSliceMillis = {3 * RECV_MILLIS};
+            try (Connection connection = new Connection(request, timeSliceMillis, Integer.MAX_VALUE)) {
                 connection.runTurn();
                 Assert.assertEquals(3 * RECV_SIZE, connection.nf.delivered);
 
                 // The configuration reloads, and the pooled context serves its next connection with
                 // the new time slice.
-                timeSliceMicros[0] = RECV_MICROS;
+                timeSliceMillis[0] = RECV_MILLIS;
                 connection.context.clear();
                 connection.nf.connect(request);
                 connection.context.of(1);
@@ -164,7 +164,7 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
 
             // The time slice fits exactly one request. The first one uses it up, then asks for a retry
             // when it completes. The rerun is a turn of its own, so it serves the second request as well.
-            try (Connection connection = new Connection(twoRequests, RECV_MICROS)) {
+            try (Connection connection = new Connection(twoRequests, RECV_MILLIS)) {
                 connection.nf.available = request.length;
                 connection.processor.retriesToRequest = 1;
                 Assert.assertFalse(connection.context.handleClientOperation(IOOperation.READ, connection.selector, rescheduleContext));
@@ -216,16 +216,14 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
         final byte[] request = contentLengthRequest(body);
         final long[] timeSlices = {
                 Long.MIN_VALUE, -1, 0, 1,
-                RECV_MICROS - 1, RECV_MICROS, RECV_MICROS + 1,
-                3 * RECV_MICROS - 1, 3 * RECV_MICROS, 3 * RECV_MICROS + 1,
-                // the longest slice that still counts in nanoseconds, then the shortest that does not
-                Long.MAX_VALUE / 1_000 - 1, Long.MAX_VALUE / 1_000,
+                RECV_MILLIS - 1, RECV_MILLIS, RECV_MILLIS + 1,
+                3 * RECV_MILLIS - 1, 3 * RECV_MILLIS, 3 * RECV_MILLIS + 1,
                 Long.MAX_VALUE
         };
         for (long timeSlice : timeSlices) {
             // A turn receives until its time is used up, so it ends with the receive that reaches
             // the slice, and it always receives at least once.
-            final long recvsPerTurn = timeSlice <= 0 ? 1 : Math.ceilDiv(timeSlice, RECV_MICROS);
+            final long recvsPerTurn = timeSlice <= 0 ? 1 : Math.ceilDiv(timeSlice, RECV_MILLIS);
             assertTurns(request, body, timeSlice, recvsPerTurn);
         }
     }
@@ -254,31 +252,31 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertTurns(byte[] request, byte[] body, long timeSliceMicros, long recvsPerTurn) throws Exception {
+    private static void assertTurns(byte[] request, byte[] body, long timeSliceMillis, long recvsPerTurn) throws Exception {
         // a turn takes at most every receive the request needs
         final long recvs = Math.min(recvsPerTurn, (request.length + RECV_SIZE - 1) / RECV_SIZE);
-        assertTurns(request, body, timeSliceMicros, Integer.MAX_VALUE, recvs * RECV_SIZE);
+        assertTurns(request, body, timeSliceMillis, Integer.MAX_VALUE, recvs * RECV_SIZE);
     }
 
     private static void assertTurns(
             byte[] request,
             byte[] body,
-            long timeSliceMicros,
+            long timeSliceMillis,
             int forceRecvFragmentationChunkSize,
             long bytesPerTurn
     ) throws Exception {
         assertMemoryLeak(() -> {
-            try (Connection connection = new Connection(request, new long[]{timeSliceMicros}, forceRecvFragmentationChunkSize)) {
+            try (Connection connection = new Connection(request, new long[]{timeSliceMillis}, forceRecvFragmentationChunkSize)) {
                 final long turns = (request.length + bytesPerTurn - 1) / bytesPerTurn;
                 for (long turn = 1; turn <= turns; turn++) {
                     connection.runTurn();
                     Assert.assertEquals(
-                            "bytes received after turn " + turn + " [timeSliceMicros=" + timeSliceMicros + ']',
+                            "bytes received after turn " + turn + " [timeSliceMillis=" + timeSliceMillis + ']',
                             Math.min(request.length, turn * bytesPerTurn),
                             connection.nf.delivered
                     );
                     Assert.assertEquals(
-                            "completed requests after turn " + turn + " [timeSliceMicros=" + timeSliceMicros + ']',
+                            "completed requests after turn " + turn + " [timeSliceMillis=" + timeSliceMillis + ']',
                             turn == turns ? 1 : 0,
                             connection.processor.completedRequests
                     );
@@ -353,14 +351,14 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
             }
         };
 
-        Connection(byte[] stream, long timeSliceMicros) throws TlsSessionInitFailedException {
-            this(stream, new long[]{timeSliceMicros}, Integer.MAX_VALUE);
+        Connection(byte[] stream, long timeSliceMillis) throws TlsSessionInitFailedException {
+            this(stream, new long[]{timeSliceMillis}, Integer.MAX_VALUE);
         }
 
-        // reads the time slice from timeSliceMicros[0] each time the configuration is asked for it
+        // reads the time slice from timeSliceMillis[0] each time the configuration is asked for it
         Connection(
                 byte[] stream,
-                long[] timeSliceMicros,
+                long[] timeSliceMillis,
                 int forceRecvFragmentationChunkSize
         ) throws TlsSessionInitFailedException {
             nf = new ScriptedNetworkFacade(stream);
@@ -378,8 +376,8 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
             };
             final HttpServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration, contextConfig) {
                 @Override
-                public long getRecvTimeSliceMicros() {
-                    return timeSliceMicros[0];
+                public long getRecvTimeSliceMillis() {
+                    return timeSliceMillis[0];
                 }
             };
             context = new HttpConnectionContext(httpConfig, (_, log) -> new PlainSocket(nf, log));
@@ -436,7 +434,7 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
     }
 
     // A peer that has sent the first `available` bytes of a stream. Each receive returns at most
-    // `recvSize` of the bytes not yet received and advances the clock by RECV_MICROS; once they are
+    // `recvSize` of the bytes not yet received and advances the clock by RECV_MILLIS; once they are
     // all received, recv reports that the socket would block, or, after the peer closed, that the
     // connection ended.
     private static class ScriptedNetworkFacade extends NetworkFacadeImpl {
@@ -464,7 +462,7 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
             for (int i = 0; i < n; i++) {
                 Unsafe.putByte(buffer + i, stream[delivered++]);
             }
-            nowNanos += RECV_MICROS * 1_000;
+            nowNanos += RECV_MILLIS * 1_000_000;
             return n;
         }
 
