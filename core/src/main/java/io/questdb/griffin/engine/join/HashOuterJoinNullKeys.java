@@ -67,11 +67,17 @@ import org.jetbrains.annotations.Nullable;
  * later join drops every row this join NULL-extends, so this join NULL-extends none and seeks none. The join opens
  * the cursor of the gate when it opens its own, so that the gate reads the rows the later join reads, and asks it for
  * a row once per execution, when it first meets a row it might NULL-extend.
+ * <p>
+ * A join under a LIMIT that reads its first rows may defer matching the rows of the NULL key chain to the probed
+ * rows until the probe ends, see {@link #isMatchDeferred}: the rows of the chain then come out as soon as a pass over
+ * the probed rows finds that none matches them, so that the LIMIT stops the join before it matches the rest.
  */
 final class HashOuterJoinNullKeys {
     private static final long NO_CHAIN = -1;
     private static final long UNMATCHED_ROWS_CAPACITY = 64;
     private final SlaveChains chains;
+    // the most rows of the NULL key chain one pass over the probed rows matches, see loadDeferredRows(); 0 for none
+    private final long deferredBatchRows;
     private final Function filter;
     private final Map joinKeyMap;
     private final RecordSink masterSink;
@@ -83,12 +89,17 @@ final class HashOuterJoinNullKeys {
     // the row ids of the slave rows on the NULL key chain no master row matched yet, see matchNullKeyRows()
     private final DirectLongList unmatchedRowIds = new DirectLongList(UNMATCHED_ROWS_CAPACITY, MemoryTag.NATIVE_DEFAULT, true);
     private SqlExecutionCircuitBreaker circuitBreaker;
+    // the rows of the batch loadDeferredRows() loaded that matchDeferredRows() left unmatched
+    private long deferredRowCount;
+    // the next of them nextDeferredRow() moves to
+    private long deferredRowIndex;
     private @Nullable RecordCursor gateCursor;
     private boolean hasGateRow;
     private boolean hasMasterRow;
     private boolean hasNullKeyChain;
     private boolean hasNullKeyRowsToMatch;
     private boolean hasPassingSlaveRow;
+    private boolean isDeferredChainStarted;
     private boolean isGateSought;
     private boolean isMasterHashed;
     private boolean isMatchRecorded;
@@ -108,10 +119,13 @@ final class HashOuterJoinNullKeys {
             @Nullable Function nullKeyCheck,
             @Nullable Function slaveNullKeyCheck,
             @Nullable NullKeyMatch nullKeyMatch,
-            @Nullable RecordCursorFactory nullKeyGate
+            @Nullable RecordCursorFactory nullKeyGate,
+            long deferredBatchRows
     ) {
         assert nullKeyGate == null || nullExtension == JoinNullExtension.BY_ON_RESIDUAL : "NULL key gate of a join its keys NULL-extend";
+        assert deferredBatchRows == 0 || nullKeyMatch == NullKeyMatch.PER_PAIR : "deferred NULL key match of an ON residual that reads one input";
         this.chains = chains;
+        this.deferredBatchRows = deferredBatchRows;
         this.filter = filter;
         this.joinKeyMap = joinKeyMap;
         this.masterSink = masterSink;
@@ -144,7 +158,7 @@ final class HashOuterJoinNullKeys {
             if (value != null && hasGateRow()) {
                 hasNullKeyChain = true;
                 nullKeyChainHead = chains.chainHead(value);
-                hasNullKeyRowsToMatch = !isPerHashedRow;
+                hasNullKeyRowsToMatch = !isPerHashedRow && deferredBatchRows == 0;
             }
         }
     }
@@ -183,6 +197,14 @@ final class HashOuterJoinNullKeys {
     }
 
     /**
+     * Whether the join defers matching the rows of the NULL key chain to the probed rows until the probe ends, see
+     * {@link #loadDeferredRows}, instead of matching them as it probes, see {@link #matchNullKeyRows}.
+     */
+    boolean isMatchDeferred() {
+        return deferredBatchRows > 0;
+    }
+
+    /**
      * Whether the join drops {@code masterRecord}, which no slave row on its key chain passes the ON residual with,
      * instead of NULL-extending it: a key of the row is not NULL, or some slave row on another chain passes the ON
      * residual with it on {@code joined}, which pairs the master row with the slave record. {@code probed} is the value
@@ -212,6 +234,79 @@ final class HashOuterJoinNullKeys {
             isPassingSlaveRowSought = true;
         }
         return hasPassingSlaveRow;
+    }
+
+    /**
+     * Loads the next batch of rows of the NULL key chain the join defers matching, see {@link #isMatchDeferred}: at
+     * most the batch size of rows the chain holds past the previous batch, which {@code matchIdsMap} does not record as
+     * matched, see {@link #recordMatch}; false when the chain holds no such row. The join then reads its probed rows
+     * once, from the first, and passes each to {@link #matchDeferredRows} while a row of the batch is left.
+     */
+    boolean loadDeferredRows(Record slaveRecord, Map matchIdsMap) {
+        unmatchedRowIds.reopen();
+        unmatchedRowIds.clear();
+        deferredRowCount = 0;
+        deferredRowIndex = 0;
+        if (!hasNullKeyChain) {
+            return false;
+        }
+        if (!isDeferredChainStarted) {
+            chains.toChain(nullKeyChainHead);
+            isDeferredChainStarted = true;
+        }
+        while (unmatchedRowIds.size() < deferredBatchRows && chains.nextChainRow()) {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            final MapKey keys = matchIdsMap.withKey();
+            keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
+            if (keys.findValue() == null) {
+                unmatchedRowIds.add(slaveRecord.getRowId());
+            }
+        }
+        deferredRowCount = unmatchedRowIds.size();
+        return deferredRowCount > 0;
+    }
+
+    /**
+     * Drops from the batch {@link #loadDeferredRows} loaded the rows that pass the ON residual with the current probed
+     * row on {@code joined}, which pairs the probed row with {@code slaveRecord}, recording them in
+     * {@code matchIdsMap}; returns whether a row of the batch is left.
+     */
+    boolean matchDeferredRows(Record joined, Record slaveRecord, Map matchIdsMap) {
+        long unmatched = 0;
+        for (long i = 0; i < deferredRowCount; i++) {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            final long rowId = unmatchedRowIds.get(i);
+            chains.toRow(rowId);
+            if (filter.getBool(joined)) {
+                addMatch(slaveRecord, matchIdsMap);
+            } else {
+                unmatchedRowIds.set(unmatched++, rowId);
+            }
+        }
+        deferredRowCount = unmatched;
+        return unmatched > 0;
+    }
+
+    /**
+     * Moves the slave record to the next row of the batch {@link #loadDeferredRows} loaded that no probed row
+     * matched, and returns false past the last.
+     */
+    boolean nextDeferredRow() {
+        if (deferredRowIndex < deferredRowCount) {
+            chains.toRow(unmatchedRowIds.get(deferredRowIndex++));
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Starts the rows of the NULL key chain the join defers matching again from the first, as the join reads its rows
+     * again from the start.
+     */
+    void restartDeferredRows() {
+        isDeferredChainStarted = false;
+        deferredRowCount = 0;
+        deferredRowIndex = 0;
     }
 
     /**
@@ -325,6 +420,7 @@ final class HashOuterJoinNullKeys {
      */
     void of(SqlExecutionContext executionContext) throws SqlException {
         circuitBreaker = executionContext.getCircuitBreaker();
+        restartDeferredRows();
         hasMasterRow = false;
         isGateSought = false;
         isMatchRecorded = false;

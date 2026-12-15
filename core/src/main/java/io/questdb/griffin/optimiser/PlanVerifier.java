@@ -140,6 +140,7 @@ public final class PlanVerifier {
     public static final String JOIN_MATCH_FILTER = "join step match filter is not the ON residual of a step that NULL-extends an input";
     public static final String JOIN_NULL_EXTENSION = "join step NULL-extended by its ON residual is not a LEFT, RIGHT or FULL hash join with an ON residual";
     public static final String JOIN_NULL_KEY_CHECK = "join step NULL key check contradicts whether it NULL-extends master rows by its ON residual";
+    public static final String JOIN_NULL_KEY_DEFERRAL = "join step defers matching its NULL key chain where it is not the light RIGHT or FULL hash join under a LIMIT that reads the first rows, or by another batch than the rows the LIMIT reads";
     public static final String JOIN_NULL_KEY_GATE = "join step NULL key gate is not the gate over the input of the first later INNER step keyed on its key columns before a step that NULL-extends its master";
     public static final String JOIN_ON_KEPT = "join step that does not commute lost an ON condition fact in decorrelation";
     public static final String JOIN_ORDER = "ordered join inputs are not a permutation of the inputs";

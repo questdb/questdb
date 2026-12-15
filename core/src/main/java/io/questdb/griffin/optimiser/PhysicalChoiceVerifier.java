@@ -882,6 +882,10 @@ final class PhysicalChoiceVerifier {
         if (!isBuildSideSettled(join, position, step)) {
             return PlanVerifier.JOIN_BUILD_SIDE;
         }
+        if (step.isAlgorithmDecided() && step.getDeferredNullKeyBatchRows() != 0
+                && (step.getDeferredNullKeyBatchRows() < 0 || !PlanToFactoryRules.isNullKeyMatchDeferrable(join, step))) {
+            return PlanVerifier.JOIN_NULL_KEY_DEFERRAL;
+        }
         // The first step reads the first input, an input of the join, see PlanToFactoryRules.inputAccess.
         return position > 1 && PlanToFactoryRules.isMasterReadByRowId(step)
                 && isUnsatisfied(PhysicalProperties.masterSupportsRandomAccess(join, position), isPlanned)
@@ -910,6 +914,10 @@ final class PhysicalChoiceVerifier {
         final LimitPlan.Application application = limit.getApplication();
         if (application == null) {
             return isPlanned ? PlanVerifier.CHOICE_UNPLANNED : null;
+        }
+        final JoinInput deferred = PlanToFactoryRules.deferredNullKeyStep(limit);
+        if (deferred != null && deferred.getDeferredNullKeyBatchRows() != PlanToFactoryRules.deferredNullKeyBatchRows(limit)) {
+            return PlanVerifier.JOIN_NULL_KEY_DEFERRAL;
         }
         final LogicalPlan limited = limit.getChild();
         final SortPlan sort = LogicalPlans.hasSortUnderStableProjects(limited) ? (SortPlan) LogicalPlans.skipProjects(limited) : null;

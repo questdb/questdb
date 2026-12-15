@@ -982,6 +982,23 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
+     * Lets the light RIGHT or FULL hash join under the LIMIT match the rows of its NULL key chain to its probed rows
+     * only once the probe ends, see {@link PlanToFactoryRules#deferredNullKeyStep}, a batch of as many rows as the
+     * LIMIT reads per pass over the probed rows, see {@link PlanToFactoryRules#deferredNullKeyBatchRows}. Matched as
+     * the join probes, those rows cost an evaluation of the ON residual per probed row each, and come out only after
+     * the last probed row; deferred, the first rows of the chain no probed row matches come out after a pass that
+     * evaluates the ON residual of a probed row with the rows of one batch, so that the LIMIT stops the join before it
+     * matches the rest. A LIMIT that reads the last rows reads every row, and one whose count only execution knows
+     * may, so the join matches the rows as it probes under either.
+     */
+    static void planDeferredNullKeyMatch(LimitPlan limit) {
+        final JoinInput step = PlanToFactoryRules.deferredNullKeyStep(limit);
+        if (step != null) {
+            step.setDeferredNullKeyBatchRows(PlanToFactoryRules.deferredNullKeyBatchRows(limit));
+        }
+    }
+
+    /**
      * Lets the smaller input drive every light INNER hash join that no decision pinned since
      * {@link OperatorPlanning#planOperators} planned it, recording the input {@link #planBuildSide} decides it hashes;
      * a decision that acted on an order the step's master gave pinned it to {@link BuildSide#FIXED_MASTER}, see

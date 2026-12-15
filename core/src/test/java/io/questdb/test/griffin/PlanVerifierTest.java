@@ -1527,6 +1527,32 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinNullKeyDeferral() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE nd_a (id INT, k INT, v INT)");
+            execute("CREATE TABLE nd_b (id INT, k INT, v INT)");
+            final String sql = "SELECT a.id, b.id FROM nd_a a FULL JOIN nd_b b ON a.v >= b.v WHERE a.k = b.k";
+            // The FULL step under a LIMIT that reads 3 rows defers matching its NULL key chain by batches of 3 rows.
+            assertAlgorithmContradicts(sql + " LIMIT 3", LimitPlan.class, limit -> {
+                final JoinInput step = nullExtendedStep((JoinPlan) LogicalPlans.skipProjects(limit.getChild()));
+                Assert.assertEquals(3, step.getDeferredNullKeyBatchRows());
+                step.setDeferredNullKeyBatchRows(4);
+            }, PlanVerifier.JOIN_NULL_KEY_DEFERRAL);
+            // A LIMIT that reads the last rows reads every row.
+            assertAlgorithmContradicts(sql + " LIMIT -3", LimitPlan.class, limit -> {
+                final JoinInput step = nullExtendedStep((JoinPlan) LogicalPlans.skipProjects(limit.getChild()));
+                Assert.assertEquals(0, step.getDeferredNullKeyBatchRows());
+                step.setDeferredNullKeyBatchRows(3);
+            }, PlanVerifier.JOIN_NULL_KEY_DEFERRAL);
+            assertAlgorithmContradicts(sql + " LIMIT 3", JoinPlan.class, join -> nullExtendedStep(join).setDeferredNullKeyBatchRows(-1),
+                    PlanVerifier.JOIN_NULL_KEY_DEFERRAL);
+            // A LEFT step hashes no row it NULL-extends.
+            assertAlgorithmContradicts(sql.replace("FULL JOIN", "LEFT JOIN") + " LIMIT 3", JoinPlan.class,
+                    join -> nullExtendedStep(join).setDeferredNullKeyBatchRows(3), PlanVerifier.JOIN_NULL_KEY_DEFERRAL);
+        });
+    }
+
+    @Test
     public void testJoinNullKeyCheck() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE nk_a (id INT, w INT)");
