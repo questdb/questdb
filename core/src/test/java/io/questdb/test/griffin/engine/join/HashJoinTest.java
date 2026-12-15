@@ -2694,13 +2694,14 @@ public class HashJoinTest extends AbstractCairoTest {
     @Test
     public void testHashOuterJoinNullKeyGateHonorsCircuitBreaker() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE a (k INT, x INT)");
-            execute("CREATE TABLE b (k INT, x INT)");
-            execute("CREATE TABLE c (k INT, x INT)");
-            execute("INSERT INTO a VALUES (1, 1), (NULL, 999)");
-            execute("INSERT INTO b VALUES (1, 10)");
-            execute("INSERT INTO b SELECT (x + 1)::INT, 2 FROM long_sequence(200)");
-            execute("INSERT INTO c VALUES (1, 0)");
+            // a TIMESTAMP_NS master key pairs with no exact type, so the LEFT join reads no key table and keeps its gate
+            execute("CREATE TABLE a (k TIMESTAMP_NS, x INT)");
+            execute("CREATE TABLE b (k TIMESTAMP, x INT)");
+            execute("CREATE TABLE c (k TIMESTAMP, x INT)");
+            execute("INSERT INTO a VALUES (1_000::TIMESTAMP_NS, 1), (NULL, 999)");
+            execute("INSERT INTO b VALUES (1::TIMESTAMP, 10)");
+            execute("INSERT INTO b SELECT (x + 1)::TIMESTAMP, 2 FROM long_sequence(200)");
+            execute("INSERT INTO c VALUES (1::TIMESTAMP, 0)");
 
             final String sql = "SELECT a.k, a.x, b.x FROM a LEFT JOIN b ON a.x < b.x JOIN c ON a.k = c.k AND b.k = c.k";
             assertCircuitBreakerTripsOnSecondRow(sql, false, "Null key gate", 1);
