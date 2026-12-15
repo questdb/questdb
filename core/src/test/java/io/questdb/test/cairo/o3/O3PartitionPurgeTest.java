@@ -47,11 +47,14 @@ import io.questdb.mp.MPSequence;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -78,6 +81,7 @@ import java.util.Collection;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
 
@@ -454,6 +458,52 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
             checkOnDisk(failures, "the purge task ran, the save point names it", tt, left, true);
             Assert.assertEquals("", failures.toString());
             assertQuery("SELECT count() FROM t").expectSize().noRandomAccess().returns("count\n6\n");
+        });
+    }
+
+    @Test
+    public void testAdaptivePurgeKeepsSavePointCopiesOutOfQueryMemory() throws Exception {
+        // The purge job tags the save point copies it reads NATIVE_O3, as it does its other memory, so that memory
+        // metrics count them as O3 work. NATIVE_DEFAULT would count them with query memory, and so would the test
+        // harness, whose factory memory (FACTORY_TAGS) a test checks while a purge task may run beside its query.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+        setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_INTERVAL, 0);
+        final AtomicLong queryMemoryBefore = new AtomicLong(-1);
+        final AtomicLong o3MemoryBefore = new AtomicLong();
+        // per section read: its length, then the query and O3 memory the purge task holds while it reads
+        final LongList sectionReads = new LongList();
+        final FilesFacade probeFf = new TestFilesFacadeImpl() {
+            @Override
+            public long read(long fd, long address, long len, long offset) {
+                if (offset == DurableEpochManifest.FILE_SIZE && queryMemoryBefore.get() > -1) {
+                    sectionReads.add(len);
+                    sectionReads.add(getMemUsedByFactories() - queryMemoryBefore.get());
+                    sectionReads.add(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_O3) - o3MemoryBefore.get());
+                }
+                return super.read(fd, address, len, offset);
+            }
+        };
+        assertMemoryLeak(probeFf, () -> {
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName() + ", v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t SELECT timestamp_sequence('2020-01-01', 86_400_000_000L)::" + timestampType.getTypeName() + ", x FROM long_sequence(10)");
+            drainWalQueue();
+            // a second save point that names the same partitions
+            execute("INSERT INTO t VALUES ('2020-10-26T01:00:00.000000Z', 0)");
+            drainWalQueue();
+            purgeJob.drain(0);
+            execute("ALTER TABLE t DROP PARTITION WHERE ts < '2020-01-05'");
+            drainWalQueue();
+            queryMemoryBefore.set(getMemUsedByFactories());
+            o3MemoryBefore.set(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_O3));
+            purgeJob.drain(0);
+            queryMemoryBefore.set(-1);
+            Assert.assertTrue("the purge task read no save point", sectionReads.size() > 0);
+            for (int i = 0, n = sectionReads.size(); i < n; i += 3) {
+                final long len = sectionReads.getQuick(i);
+                Assert.assertEquals("query memory the purge task holds with a " + len + "-byte _txn copy", 0, sectionReads.getQuick(i + 1));
+                Assert.assertTrue("O3 memory the purge task holds with a " + len + "-byte _txn copy", sectionReads.getQuick(i + 2) >= len);
+            }
+            assertQuery("SELECT count() FROM t").expectSize().noRandomAccess().returns("count\n7\n");
         });
     }
 

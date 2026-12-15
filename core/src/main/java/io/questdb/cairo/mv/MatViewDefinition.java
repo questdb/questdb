@@ -32,7 +32,6 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.file.AppendableBlock;
 import io.questdb.cairo.file.BlockFileReader;
-import io.questdb.cairo.file.BlockFileUtils;
 import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.file.ReadableBlock;
 import io.questdb.cairo.sql.TableMetadata;
@@ -689,9 +688,9 @@ public class MatViewDefinition implements Mutable {
         offset += Character.BYTES;
 
         // Backwards compatible: _mv extra blocks written before passthrough views existed do not
-        // carry this flag, so default to false when the block ends here. A block's length counts its header.
+        // carry this flag, so default to false when the block ends here.
         boolean passthrough = false;
-        if (BlockFileUtils.BLOCK_HEADER_SIZE + offset < block.length()) {
+        if (offset < block.length()) {
             passthrough = block.getBool(offset);
         }
 
