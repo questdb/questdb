@@ -50,6 +50,7 @@ import io.questdb.griffin.engine.join.FrozenHashJoinBuild;
 import io.questdb.griffin.engine.join.HashJoinGroupByRecord;
 import io.questdb.griffin.engine.join.IntHashJoinBuild;
 import io.questdb.griffin.engine.join.SymbolKeyTranslator;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -120,6 +121,7 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
             AsyncFilterContext buildFilterContext,
             Function buildOnFilter,
             @Nullable ObjList<Function> workerBuildOnFilters,
+            @Nullable IntHashSet buildOnFilterColumns,
             HashJoinGroupByMetadata metadata,
             HashJoinGroupByFunctions functions,
             AsyncFilterContext filterContext,
@@ -143,6 +145,7 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                     buildFilterContext,
                     buildOnFilter,
                     workerBuildOnFilters,
+                    buildOnFilterColumns,
                     metadata.getKeyLayout(),
                     metadata.getBuildColumns(),
                     metadata.getProbeColumnCount(),

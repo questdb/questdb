@@ -284,6 +284,15 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
         return buildOnFilter != null ? buildOnFilter.filter : null;
     }
 
+    /**
+     * The build-scan columns that {@link #getBuildOnFilter()} reads; null without a build ON
+     * filter or when the planner did not record its columns.
+     */
+    @Nullable
+    public IntHashSet getBuildOnFilterColumns() {
+        return buildOnFilter != null ? buildOnFilter.filterColumns : null;
+    }
+
     public HashJoinKeyLayout getKeyLayout() {
         return keyLayout;
     }
@@ -574,6 +583,9 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
     public static final class BuildOnFilter implements QuietCloseable {
         // The leading conjuncts, compiled against the build scan's columns.
         private final Function filter;
+        // The build-scan columns that the leading conjuncts read; null when unknown.
+        @Nullable
+        private final IntHashSet filterColumns;
         private final boolean isSized;
         // The rest of the residual, compiled against the joined rows' metadata; null when the leading
         // conjuncts make up the whole residual.
@@ -586,15 +598,17 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
         private ObjList<Function> workerRemainders;
 
         /**
-         * @param filter  the leading conjuncts of the residual that read the build alone, compiled
-         *                against the build scan's columns
-         * @param isSized true when one of the conjuncts can cost far more on a build row than the
-         *                hash insert it spares, so that an execution runs them over the build's rows
-         *                only for a build table no larger than the probe table
+         * @param filter        the leading conjuncts of the residual that read the build alone,
+         *                      compiled against the build scan's columns
+         * @param isSized       true when one of the conjuncts can cost far more on a build row than
+         *                      the hash insert it spares, so that an execution runs them over the
+         *                      build's rows only for a build table no larger than the probe table
+         * @param filterColumns the build-scan columns that {@code filter} reads; null when unknown
          */
-        public BuildOnFilter(Function filter, boolean isSized) {
+        public BuildOnFilter(Function filter, boolean isSized, @Nullable IntHashSet filterColumns) {
             this.filter = filter;
             this.isSized = isSized;
+            this.filterColumns = filterColumns;
         }
 
         @Override

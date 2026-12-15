@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
+import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -152,6 +153,14 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     private static final UnorderedPageFrameReducer COUNT_PARTITIONS = HashJoinBuildStage::countPartitions;
     private static final UnorderedPageFrameReducer PARTITION_FRAME = HashJoinBuildStage::partitionFrame;
     private final RecordCursorFactory buildFactory;
+    // Build-scan frame columns decoded from Parquet frames during build when buildOnFilter is
+    // inactive (key columns + build WHERE filter columns); null to decode every column.
+    @Nullable
+    private final IntHashSet buildDecodeColumns;
+    // Same, plus buildOnFilter columns, used when buildOnFilter is active; null to decode every
+    // column.
+    @Nullable
+    private final IntHashSet buildDecodeColumnsWithOnFilter;
     // The build scan's WHERE filter, if any, and the owner pool that walks the build frames.
     private final AsyncFilterContext buildFilterContext;
     private final HashJoinBuildFrames buildFrames;
@@ -290,13 +299,14 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             AsyncFilterContext buildFilterContext,
             @Nullable Function buildOnFilter,
             @Nullable ObjList<Function> workerBuildOnFilters,
+            @Nullable IntHashSet buildOnFilterColumns,
             HashJoinKeyLayout keyLayout,
             IntList payloadBuildColumns,
             int probeColumnCount,
             boolean isKeyCapacityPresized,
             int workerCount
     ) {
-        this(configuration, buildFactory, buildFilterContext, buildOnFilter, workerBuildOnFilters, false, keyLayout,
+        this(configuration, buildFactory, buildFilterContext, buildOnFilter, workerBuildOnFilters, buildOnFilterColumns, false, keyLayout,
                 payloadBuildColumns, null, probeColumnCount, null, 0, isKeyCapacityPresized, false, ORDER_ASC, workerCount, 0);
     }
 
@@ -320,7 +330,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             int buildOrder,
             int workerCount
     ) {
-        this(configuration, buildFactory, buildFilterContext, null, null, false, keyLayout, payloadBuildColumns,
+        this(configuration, buildFactory, buildFilterContext, null, null, null, false, keyLayout, payloadBuildColumns,
                 probeBuildColumns, probeColumnCount, null, 0, false, true, buildOrder, workerCount, 1);
     }
 
@@ -337,6 +347,8 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      *                                 without them
      * @param workerBuildOnFilters     each worker's copy of them, borrowed; null when they are thread
      *                                 safe or absent
+     * @param buildOnFilterColumns     the build-scan columns that {@code buildOnFilter} reads; null
+     *                                 without them or when unknown
      * @param isBuildOnFilterSized     true when an execution runs them over the build's rows only when
      *                                 it presizes the key table
      * @param probeBuildColumns        the build-scan frame columns that probe tasks read, or null to
@@ -352,6 +364,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             AsyncFilterContext buildFilterContext,
             @Nullable Function buildOnFilter,
             @Nullable ObjList<Function> workerBuildOnFilters,
+            @Nullable IntHashSet buildOnFilterColumns,
             boolean isBuildOnFilterSized,
             HashJoinKeyLayout keyLayout,
             IntList payloadBuildColumns,
@@ -362,7 +375,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             int buildOrder,
             int workerCount
     ) {
-        this(configuration, buildFactory, buildFilterContext, buildOnFilter, workerBuildOnFilters, isBuildOnFilterSized, keyLayout,
+        this(configuration, buildFactory, buildFilterContext, buildOnFilter, workerBuildOnFilters, buildOnFilterColumns, isBuildOnFilterSized, keyLayout,
                 payloadBuildColumns, probeBuildColumns, probeColumnCount, swapKeySourceLayout, swapKeySourceColumnCount, false, true, buildOrder, workerCount, 1);
     }
 
@@ -372,6 +385,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             AsyncFilterContext buildFilterContext,
             @Nullable Function buildOnFilter,
             @Nullable ObjList<Function> workerBuildOnFilters,
+            @Nullable IntHashSet buildOnFilterColumns,
             boolean isBuildOnFilterSized,
             HashJoinKeyLayout keyLayout,
             IntList payloadBuildColumns,
@@ -393,6 +407,11 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         assert swapKeySourceLayout == null || swapKeySourceLayout.getSymbolKeyProbeColumns().size() == keyLayout.getSymbolKeyProbeColumns().size();
         this.buildFactory = buildFactory;
         this.buildFilterContext = buildFilterContext;
+        final int buildColumnCount = buildFactory.getMetadata().getColumnCount();
+        this.buildDecodeColumns = newBuildDecodeColumns(keyLayout, buildFilterContext, false, null, buildColumnCount);
+        this.buildDecodeColumnsWithOnFilter = buildOnFilter != null
+                ? newBuildDecodeColumns(keyLayout, buildFilterContext, true, buildOnFilterColumns, buildColumnCount)
+                : this.buildDecodeColumns;
         // Only a parallel hash join's stage decides per execution whether it runs the build ON filter.
         assert !isBuildOnFilterSized || (buildOnFilter != null && isKeyCapacityPresizedPerExecution);
         this.buildOnFilter = buildOnFilter;
@@ -1140,6 +1159,48 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      * build's loop. Should a failure of the environment pass for one, the pairs raise it again, as
      * they run the filter where the serial join does.
      */
+    private static boolean hasFilterColumnTops(PageFrameMemory frameMemory, @Nullable IntHashSet filterColumns) {
+        if (filterColumns == null) {
+            return frameMemory.hasColumnTops();
+        }
+        // Check only columns the compiled filter reads so unprojected Parquet payload columns
+        // (which publish address 0) do not disable JIT filtering.
+        for (int i = 0, n = filterColumns.size(); i < n; i++) {
+            final int col = filterColumns.get(i);
+            if (frameMemory.getPageAddress(col) == 0 && frameMemory.getAuxPageAddress(col) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static @Nullable IntHashSet newBuildDecodeColumns(
+            HashJoinKeyLayout keyLayout,
+            AsyncFilterContext buildFilterContext,
+            boolean hasBuildOnFilter,
+            @Nullable IntHashSet buildOnFilterColumns,
+            int buildColumnCount
+    ) {
+        if (buildFilterContext.getFilter(-1) != null && buildFilterContext.getFilterUsedColumnIndexes() == null) {
+            return null;
+        }
+        if (hasBuildOnFilter && buildOnFilterColumns == null) {
+            return null;
+        }
+        final IntHashSet columns = new IntHashSet();
+        final IntList keyColumns = keyLayout.getBuildKeyColumns();
+        for (int i = 0, n = keyColumns.size(); i < n; i++) {
+            columns.add(keyColumns.getQuick(i));
+        }
+        if (buildFilterContext.getFilter(-1) != null) {
+            columns.addAll(buildFilterContext.getFilterUsedColumnIndexes());
+        }
+        if (hasBuildOnFilter) {
+            columns.addAll(buildOnFilterColumns);
+        }
+        return columns.size() < buildColumnCount ? columns : null;
+    }
+
     private static boolean isAbandonable(Throwable th) {
         if (th instanceof CairoException e) {
             return !e.isInterruption() && !e.isOutOfMemory();
@@ -1491,7 +1552,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         if (filter != null) {
             final CompiledFilter compiledFilter = buildFilterContext.getCompiledFilter();
             if (compiledFilter == null
-                    || frameMemory.hasColumnTops()
+                    || hasFilterColumnTops(frameMemory, buildFilterContext.getFilterUsedColumnIndexes())
                     || frameMemory.hasColumnTypeCasts()) {
                 AsyncFilterUtils.applyFilter(filter, rows, record, rowCount);
             } else {
@@ -1965,7 +2026,8 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         isBuildPrepared = true;
         buildCount++;
         buildFrames.loadFrames();
-        buildFilterContext.initMemoryPools(buildFrames.getAddressCache(), memoryTracker);
+        final IntHashSet buildProjection = isBuildOnFilterActive ? buildDecodeColumnsWithOnFilter : buildDecodeColumns;
+        buildFilterContext.initMemoryPools(buildFrames.getAddressCache(), memoryTracker, ParquetDecodeHint.MONOTONIC, buildProjection);
         isBuildFiltered = buildFilterContext.getFilter(-1) != null || isBuildOnFilterActive;
         final int frameCount = buildFrames.getFrameCount();
         isLargeBuild = isParallelBuildCapable && frameCount > 0

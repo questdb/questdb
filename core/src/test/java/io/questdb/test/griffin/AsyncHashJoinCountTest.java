@@ -43,6 +43,7 @@ import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.jit.JitUtil;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.str.StringSink;
@@ -115,6 +116,182 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
         TestLatchedCounterFunctionFactory.reset(null);
         sqlExecutionContext.restoreToDefaultPageFrameSizes();
         sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+    }
+
+    @Test
+    public void testCalculateSizeSkipsPayloadCopyOnNonEnumeratedStages() throws Exception {
+        // Force payload copy whenever a stage is eligible, so any skipped copy proves count-only
+        // execution omitted it for non-enumerated stages.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MIN_PROBE_RATIO, "0");
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_PARALLEL_MIN_PROBE_RATIO, "0");
+        assertMemoryLeak(() -> {
+            createTables();
+            sqlExecutionContext.changePageFrameSizes(4, 4);
+
+            // 1. Non-enumerated 3-table star join: calculateSize() skips payload copy on both stages,
+            //    while hasNext() copies both; toTop() -> hasNext() after calculateSize() returns exact rows.
+            assertCountOnlyPayloadCopy(
+                    "SELECT t.v, d1.w, d2.w2 FROM t JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk",
+                    new boolean[]{false, false},
+                    new boolean[]{true, true}
+            );
+
+            // 2. Mixed enumerated + non-enumerated star join: stage 0 (ON residual) copies,
+            //    stages 1 and 2 (non-enumerated) skip copy.
+            assertCountOnlyPayloadCopy(
+                    "SELECT t.v, d1.w, d2.w2, d3.w3 FROM t LEFT JOIN d1 ON t.k = d1.k AND d1.w > t.v % 9 " +
+                            "JOIN d2 ON t.lk = d2.lk LEFT JOIN d3 ON t.sym = d3.s",
+                    new boolean[]{true, false, false},
+                    new boolean[]{true, true, true}
+            );
+
+            // 3. Swapped 3-table star join: stage 0 (swapped left input supplying keys to stage 1)
+            //    is enumerated and copies; stage 1 is non-enumerated and skips copy.
+            assertCountOnlyPayloadCopy(
+                    "SELECT d1.w, t.v, d3.w3 FROM d1 JOIN t ON d1.k = t.k LEFT JOIN d3 ON d1.s = d3.s",
+                    new boolean[]{true, false},
+                    new boolean[]{true, true}
+            );
+
+            // 4. Swapped 2-table join with no filters: stage 0 is non-enumerated and skips copy.
+            assertCountOnlyPayloadCopy(
+                    "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k",
+                    new boolean[]{false},
+                    new boolean[]{true}
+            );
+
+            // 5. Pushed build-only ON filter that eliminates the pair residual: stage 0 is
+            //    non-enumerated and skips copy.
+            assertCountOnlyPayloadCopy(
+                    PUSHED,
+                    new boolean[]{false},
+                    new boolean[]{true}
+            );
+
+            // 6. Negative LIMIT over 3-table star join triggers calculateSize() first, skips copy
+            //    on non-enumerated stages, and reads the tail accurately after toTop(); positive
+            //    LIMIT bounds the probe rows passed to maybeCopyPayload().
+            final String negLimitSql = "SELECT t.v, d1.w, d2.w2 FROM t JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk LIMIT -5";
+            final String expectedNegLimit = ordinaryRows(negLimitSql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(negLimitSql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(negLimitSql, join);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(negLimitSql, expectedNegLimit, printRows(cursor, factory.getMetadata(), Integer.MAX_VALUE));
+                    Assert.assertFalse(negLimitSql + " stage 0 copied", join.getAtom().getStage(0).isPayloadCopied());
+                    Assert.assertFalse(negLimitSql + " stage 1 copied", join.getAtom().getStage(1).isPayloadCopied());
+                }
+            }
+            final String posLimitSql = "SELECT t.v, d1.w, d2.w2 FROM t JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk LIMIT 5";
+            final String expectedPosLimit = ordinaryRows(posLimitSql, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(posLimitSql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(posLimitSql, join);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(posLimitSql, expectedPosLimit, printRows(cursor, factory.getMetadata(), Integer.MAX_VALUE));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCalculateSizeParquetStarJoinUnderTightMemoryLimit() throws Exception {
+        // Wide fixed-size Parquet build tables: each stage holds 16 LONG payload columns (128 B/row)
+        // over 1_200 rows (~150 KiB/stage, ~300 KiB across 2 stages if copied). Under a tight
+        // per-query memory limit, SELECT count(*) skips copying non-enumerated payloads and succeeds
+        // cleanly with zero leaked memory on both FIBER_HOST and LEGACY pools.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 300);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MIN_PROBE_RATIO, "0");
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_PARALLEL_MIN_PROBE_RATIO, "0");
+        for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+            assertMemoryLeak(() -> executeOnWorkers(mode, 4, null, configuration, LOG, (db, context) -> {
+                context.setParallelHashJoinEnabled(true);
+                context.changePageFrameSizes(300, 300);
+                db.execute("DROP TABLE IF EXISTS f_cnt", context);
+                db.execute("DROP TABLE IF EXISTS d1_cnt", context);
+                db.execute("DROP TABLE IF EXISTS d2_cnt", context);
+                db.execute("CREATE TABLE f_cnt AS (" +
+                        "SELECT x id, (x % 1_200 + 1)::INT k1, (x % 1_200 + 1)::INT k2, " +
+                        "timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(2_400)) TIMESTAMP(ts) PARTITION BY DAY", context);
+                for (String d : new String[]{"d1_cnt", "d2_cnt"}) {
+                    db.execute("CREATE TABLE " + d + " AS (" +
+                            "SELECT x::INT k, x c0, x c1, x c2, x c3, x c4, x c5, x c6, x c7, " +
+                            "x c8, x c9, x c10, x c11, x c12, x c13, x c14, x c15, " +
+                            "timestamp_sequence('2024-01-01', 72_000_000) dts FROM long_sequence(1_201)) TIMESTAMP(dts) PARTITION BY DAY", context);
+                    db.execute("ALTER TABLE " + d + " CONVERT PARTITION TO PARQUET WHERE dts < '2024-01-02'", context);
+                }
+
+                final String countSql = "SELECT count(*) FROM (" +
+                        "SELECT f_cnt.id, d1_cnt.c0 a0, d1_cnt.c1 a1, d1_cnt.c2 a2, d1_cnt.c3 a3, " +
+                        "d1_cnt.c4 a4, d1_cnt.c5 a5, d1_cnt.c6 a6, d1_cnt.c7 a7, d1_cnt.c8 a8, d1_cnt.c9 a9, " +
+                        "d1_cnt.c10 a10, d1_cnt.c11 a11, d1_cnt.c12 a12, d1_cnt.c13 a13, d1_cnt.c14 a14, d1_cnt.c15 a15, " +
+                        "d2_cnt.c0 b0, d2_cnt.c1 b1, d2_cnt.c2 b2, d2_cnt.c3 b3, d2_cnt.c4 b4, d2_cnt.c5 b5, " +
+                        "d2_cnt.c6 b6, d2_cnt.c7 b7, d2_cnt.c8 b8, d2_cnt.c9 b9, d2_cnt.c10 b10, d2_cnt.c11 b11, " +
+                        "d2_cnt.c12 b12, d2_cnt.c13 b13, d2_cnt.c14 b14, d2_cnt.c15 b15 " +
+                        "FROM f_cnt JOIN d1_cnt ON f_cnt.k1 = d1_cnt.k JOIN d2_cnt ON f_cnt.k2 = d2_cnt.k)";
+                final long expectedCount = 2_400;
+
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 320 * 1024);
+                try (RecordCursorFactory factory = db.select(countSql, context)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(mode + ": " + countSql, join);
+                    final MemoryTracker tracker;
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        tracker = context.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(mode + ": count", expectedCount, cursor.getRecord().getLong(0));
+                        Assert.assertFalse(cursor.hasNext());
+                        for (int k = 0; k < 2; k++) {
+                            final HashJoinBuildStage stage = join.getAtom().getStage(k);
+                            Assert.assertFalse(mode + ": stage " + k + " must not copy payload", stage.isPayloadCopied());
+                            Assert.assertEquals(mode + ": stage " + k + " copy size", 0, stage.getPayloadCopySize());
+                        }
+                    }
+                    Assert.assertEquals(mode + ": leaked memory", 0, tracker.getUsed());
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                }
+            }));
+        }
+    }
+
+    private static void assertCountOnlyPayloadCopy(
+            String sql,
+            boolean[] expectedCopiedOnCount,
+            boolean[] expectedCopiedOnRead
+    ) throws SqlException {
+        final String expected = ordinaryRows(sql, sqlExecutionContext);
+        final long expectedRowCount = lineCount(expected);
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            final RecordMetadata metadata = factory.getMetadata();
+
+            // Path A: calculateSize() from unbuilt cursor skips copy on non-enumerated stages,
+            // and subsequent toTop() -> hasNext() still produces exact rows in order.
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+                cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                Assert.assertEquals(sql, expectedRowCount, counter.get());
+                for (int k = 0; k < expectedCopiedOnCount.length; k++) {
+                    final HashJoinBuildStage stage = join.getAtom().getStage(k);
+                    Assert.assertEquals(sql + " count stage " + k, expectedCopiedOnCount[k], stage.isPayloadCopied());
+                    Assert.assertEquals(sql + " count stage " + k + " copySize>0", expectedCopiedOnCount[k], stage.getPayloadCopySize() > 0);
+                }
+                cursor.toTop();
+                Assert.assertEquals(sql + " toTop after count", expected, printRows(cursor, metadata, Integer.MAX_VALUE));
+            }
+
+            // Path B: hasNext() from unbuilt cursor copies every eligible stage as usual.
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertEquals(sql + " read", expected, printRows(cursor, metadata, Integer.MAX_VALUE));
+                for (int k = 0; k < expectedCopiedOnRead.length; k++) {
+                    final HashJoinBuildStage stage = join.getAtom().getStage(k);
+                    Assert.assertEquals(sql + " read stage " + k, expectedCopiedOnRead[k], stage.isPayloadCopied());
+                }
+            }
+        }
     }
 
     @Test

@@ -28,8 +28,10 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -41,6 +43,8 @@ import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.StaleViewCheckFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.join.HashJoinPayloadSource;
+import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.ExtraNullColumnCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinBuildFrames;
@@ -63,6 +67,7 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -107,6 +112,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
     @After
     public void restorePageFrameSizes() {
         sqlExecutionContext.restoreToDefaultPageFrameSizes();
+        sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
         TestLatchedCounterFunctionFactory.reset(null);
     }
 
@@ -1049,6 +1055,279 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                     true
             );
         });
+    }
+
+    @Test
+    public void testBuildPhaseParquetProjection() throws Exception {
+        // Build-phase Parquet pools decode only key columns, build WHERE filter columns, and active
+        // build-only ON filter columns, leaving selected payload columns undecoded during build.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 100);
+        assertMemoryLeak(() -> {
+            createWideParquetTables();
+            execute("CREATE TABLE b_src AS (" +
+                    "SELECT x::INT k, (x % 4)::INT lk, (x % 10)::INT x, ((x + 3) % 10)::INT z, " +
+                    "rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(200)) TIMESTAMP(bts) PARTITION BY DAY");
+            encodeTablePartitionToParquet("b_src", "b_build_proj.parquet", 50);
+
+            // 1. Unfiltered wide Parquet build (INT key): projects only k.
+            assertBuildPhaseProjection(
+                    "SELECT a.id, b.v, b.x, b.z FROM a JOIN b ON a.k = b.k",
+                    false, false, "k"
+            );
+
+            // 2. Unfiltered wide Parquet build (composite staged key): projects only k, lk.
+            assertBuildPhaseProjection(
+                    "SELECT a.id, b.v, b.x, b.z FROM a JOIN b ON a.k = b.k AND a.lk = b.lk",
+                    false, false, "k", "lk"
+            );
+
+            // 3. Filtered build with JIT WHERE filter (0% selectivity and partial selectivity), JIT on and off.
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                sqlExecutionContext.setJitMode(jitMode);
+                assertBuildPhaseProjection(
+                        "SELECT a.id, b.v, b.z FROM a JOIN b ON a.k = b.k WHERE b.x = 99",
+                        false, jitMode == SqlJitMode.JIT_MODE_ENABLED, "k", "x"
+                );
+                assertBuildPhaseProjection(
+                        "SELECT a.id, b.v, b.z FROM a JOIN b ON a.k = b.k WHERE b.x < 3",
+                        false, jitMode == SqlJitMode.JIT_MODE_ENABLED, "k", "x"
+                );
+            }
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+
+            // 4. Filtered build with interpreted WHERE filter (LIKE).
+            assertBuildPhaseProjection(
+                    "SELECT a.id, b.v, b.z FROM a JOIN b ON a.k = b.k WHERE b.v LIKE 'v1%'",
+                    false, false, "k", "v"
+            );
+
+            // 5. LEFT JOIN with unsized build-only ON filter: projects k, x.
+            assertBuildPhaseProjection(
+                    "SELECT a.id, b.v, b.z FROM a LEFT JOIN b ON a.k = b.k AND b.x > 5",
+                    false, false, "k", "x"
+            );
+
+            // 6. LEFT JOIN with both WHERE filter and build-only ON filter: projects k, x, z.
+            assertBuildPhaseProjection(
+                    "SELECT a.id, s.v FROM a LEFT JOIN (SELECT * FROM b WHERE z > 4) s ON a.k = s.k AND s.x > 5",
+                    false, true, "k", "x", "z"
+            );
+
+            // 7. LEFT JOIN with sized build-only ON filter over native build (Parquet rejects
+            //    var-size ON residuals because fallback to pair evaluation would read var-size Parquet):
+            //    - build (401 rows) <= probe a (800 rows): buildOnFilter active -> projects k, v.
+            //    - build (401 rows) > probe a_small (50 rows): buildOnFilter inactive -> projects only k.
+            execute("CREATE TABLE b_nat AS (" +
+                    "SELECT x::INT k, (x % 10)::INT x, ((x + 3) % 10)::INT z, " +
+                    "rpad('v' || x, 64, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(401)) TIMESTAMP(bts) PARTITION BY DAY");
+            execute("CREATE TABLE a_small AS (" +
+                    "SELECT x id, (x % 20 + 1)::INT k, (x % 10)::INT y, " +
+                    "timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(50)) TIMESTAMP(ts) PARTITION BY DAY");
+            assertBuildPhaseProjection(
+                    "SELECT a.id, b_nat.x, b_nat.z FROM a LEFT JOIN b_nat ON a.k = b_nat.k AND b_nat.v ~ 'v1'",
+                    false, false, "k", "v"
+            );
+            assertBuildPhaseProjection(
+                    "SELECT a_small.id, b_nat.x, b_nat.z FROM a_small LEFT JOIN b_nat ON a_small.k = b_nat.k AND b_nat.v ~ 'v1'",
+                    false, false, "k"
+            );
+
+            // 8. Swapped INNER join where left input b (401 rows) < right input a (800 rows):
+            //    swapStage hashes b and projects only k.
+            assertBuildPhaseProjection(
+                    "SELECT b.v, b.z, a.id FROM b JOIN a ON b.k = a.k",
+                    true, false, "k"
+            );
+
+            // 9. read_parquet() build (unfiltered LEFT JOIN and JIT-filtered INNER JOIN).
+            assertBuildPhaseProjection(
+                    "SELECT a.id, bp.v, bp.z FROM a LEFT JOIN read_parquet('b_build_proj.parquet') bp ON a.k = bp.k",
+                    false, false, "k"
+            );
+            assertBuildPhaseProjection(
+                    "SELECT a.id, bp.v, bp.z FROM a JOIN read_parquet('b_build_proj.parquet') bp ON a.k = bp.k WHERE bp.x < 3",
+                    false, true, "k", "x"
+            );
+
+            // 10. Narrow build where key + filter cover every build column: full-projection fast path (null).
+            execute("CREATE TABLE b_narrow AS (" +
+                    "SELECT x::INT k, (x % 10)::INT x, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(101)) TIMESTAMP(bts) PARTITION BY DAY");
+            execute("ALTER TABLE b_narrow CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-02'");
+            assertBuildPhaseProjection(
+                    "SELECT a.id, b_narrow.x FROM a JOIN b_narrow ON a.k = b_narrow.k WHERE b_narrow.x < 3 AND (b_narrow.bts > '2020-01-01' OR b_narrow.x = 0)",
+                    false, true, (String[]) null
+            );
+
+            // 11. Column top on filter column (falls back from JIT to interpreted) and on unprojected
+            //     payload column (keeps JIT active and reads NULL payload), plus lazy Parquet type cast.
+            execute("CREATE TABLE b_top AS (" +
+                    "SELECT x::INT k, (x % 10)::INT x, rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(201)) TIMESTAMP(bts) PARTITION BY DAY");
+            execute("ALTER TABLE b_top CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-02'");
+            execute("ALTER TABLE b_top ADD COLUMN added_filter INT");
+            execute("ALTER TABLE b_top ADD COLUMN added_payload VARCHAR");
+            assertBuildPhaseProjection(
+                    "SELECT a.id, b_top.v, b_top.added_payload FROM a JOIN b_top ON a.k = b_top.k WHERE b_top.x < 3",
+                    false, true, "k", "x"
+            );
+            assertBuildPhaseProjection(
+                    "SELECT a.id, b_top.v FROM a JOIN b_top ON a.k = b_top.k WHERE b_top.added_filter IS NULL",
+                    false, true, "k", "added_filter"
+            );
+            // Short-string VARCHAR filter column (data address 0, aux address non-zero) with JIT filter.
+            execute("CREATE TABLE b_short_vc AS (" +
+                    "SELECT x::INT k, ('s' || (x % 5))::VARCHAR sv, rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(201)) TIMESTAMP(bts) PARTITION BY DAY");
+            execute("ALTER TABLE b_short_vc CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-02'");
+            assertBuildPhaseProjection(
+                    "SELECT a.id, b_short_vc.v FROM a JOIN b_short_vc ON a.k = b_short_vc.k WHERE b_short_vc.sv IS NOT NULL",
+                    false, true, "k", "sv"
+            );
+
+            // 12. Fused AsyncHashJoinGroupBy also projects build-phase Parquet pools.
+            for (String[] gbCase : new String[][]{
+                    {"SELECT count(*), sum(a.y), sum(b.z) FROM a JOIN b ON a.k = b.k WHERE b.x < 3", "k", "x"},
+                    {"SELECT count(*), sum(a.y), sum(b.z) FROM a LEFT JOIN b ON a.k = b.k AND b.x > 5", "k", "x"},
+            }) {
+                final String gbSql = gbCase[0];
+                final String gbExpected = ordinary(gbSql, sqlExecutionContext);
+                try (RecordCursorFactory factory = select(gbSql)) {
+                    final RecordCursorFactory inner = unwrapOuterProjection(factory);
+                    Assert.assertTrue(gbSql + "\n" + plan(factory, sqlExecutionContext), inner instanceof AsyncHashJoinGroupByRecordCursorFactory);
+                    final AsyncHashJoinGroupByRecordCursorFactory fused = (AsyncHashJoinGroupByRecordCursorFactory) inner;
+                    final ObjList<RecordCursorFactory> children = findAll(fused, sqlExecutionContext, RecordCursorFactory.class);
+                    final RecordMetadata buildMeta = children.getLast().getMetadata();
+                    Assert.assertTrue(gbSql, buildMeta.getColumnIndexQuiet("z") >= 0);
+                    assertCursorResultAndCheck(factory, sqlExecutionContext, gbExpected, gbSql, false, () -> {
+                        final HashJoinBuildStage stage = fused.getAtom().getBuildingStage();
+                        assertBuildPoolProjection(gbSql, stage.getBuildFilterContext(), buildMeta, gbCase[1], gbCase[2]);
+                    });
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBuildPhaseParquetProjectionMemoryLimit() throws Exception {
+        // 4 row groups of 100 rows = 400 Parquet rows with 10 wide VARCHAR payload columns (~1000 B each).
+        // Full unprojected decode of 4 row groups across 4 workers exceeds ~4 MiB; with build-phase
+        // projection to {k, flag} (or {k}), build pools decode only ~800 B/row-group and fit comfortably
+        // within a 768 KiB per-query memory limit on both FIBER_HOST and LEGACY pools.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 100);
+        for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+            assertMemoryLeak(() -> executeOnWorkers(mode, 4, null, configuration, LOG, (db, context) -> {
+                context.setParallelHashJoinEnabled(true);
+                context.changePageFrameSizes(100, 100);
+                db.execute("DROP TABLE IF EXISTS f_mem", context);
+                db.execute("DROP TABLE IF EXISTS d_mem", context);
+                db.execute("CREATE TABLE f_mem AS (" +
+                        "SELECT x id, (x % 400 + 1)::INT k, " +
+                        "timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(800)) TIMESTAMP(ts) PARTITION BY DAY", context);
+                db.execute("CREATE TABLE d_mem AS (" +
+                        "SELECT x::INT k, (CASE WHEN x % 2 = 0 THEN 0 ELSE 2 END)::INT flag, " +
+                        "rpad('0_' || x, 1000, 'a')::VARCHAR v0, rpad('1_' || x, 1000, 'b')::VARCHAR v1, " +
+                        "rpad('2_' || x, 1000, 'c')::VARCHAR v2, rpad('3_' || x, 1000, 'd')::VARCHAR v3, " +
+                        "rpad('4_' || x, 1000, 'e')::VARCHAR v4, rpad('5_' || x, 1000, 'f')::VARCHAR v5, " +
+                        "rpad('6_' || x, 1000, 'g')::VARCHAR v6, rpad('7_' || x, 1000, 'h')::VARCHAR v7, " +
+                        "rpad('8_' || x, 1000, 'i')::VARCHAR v8, rpad('9_' || x, 1000, 'j')::VARCHAR v9, " +
+                        "timestamp_sequence('2024-01-01', 216_000_000) dts FROM long_sequence(401)) TIMESTAMP(dts) PARTITION BY DAY", context);
+                db.execute("ALTER TABLE d_mem CONVERT PARTITION TO PARQUET WHERE dts < '2024-01-02'", context);
+
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 768 * 1024);
+                try {
+                    // 0% selectivity JIT-filtered wide Parquet build: succeeds well under 768 KiB.
+                    final String zeroSelSql = "SELECT f_mem.id, d_mem.v0, d_mem.v1, d_mem.v2, d_mem.v3, d_mem.v4, " +
+                            "d_mem.v5, d_mem.v6, d_mem.v7, d_mem.v8, d_mem.v9 " +
+                            "FROM f_mem JOIN d_mem ON f_mem.k = d_mem.k WHERE d_mem.flag = 1";
+                    final String expectedZero = ordinary(zeroSelSql, context);
+                    try (RecordCursorFactory factory = db.select(zeroSelSql, context)) {
+                        final AsyncHashJoinRecordCursorFactory join = find(factory);
+                        Assert.assertNotNull(mode + ": " + zeroSelSql, join);
+                        final MemoryTracker[] tracker = new MemoryTracker[1];
+                        assertCursorResultAndCheck(factory, context, expectedZero, mode + ": " + zeroSelSql, false, () -> {
+                            tracker[0] = context.getMemoryTracker();
+                            Assert.assertTrue(mode + ": expected parallel build", join.getAtom().getStage(0).isBuiltInRounds());
+                        });
+                        Assert.assertNotNull(tracker[0]);
+                        Assert.assertEquals(mode + ": leaked memory", 0, tracker[0].getUsed());
+                    }
+
+                    // Fused AsyncHashJoinGroupBy over 0% selectivity wide Parquet build under 768 KiB.
+                    final String gbZeroSql = "SELECT count(*) FROM f_mem JOIN d_mem ON f_mem.k = d_mem.k WHERE d_mem.flag = 1";
+                    final String expectedGbZero = ordinary(gbZeroSql, context);
+                    try (RecordCursorFactory factory = db.select(gbZeroSql, context)) {
+                        final MemoryTracker[] tracker = new MemoryTracker[1];
+                        assertCursorResultAndCheck(factory, context, expectedGbZero, mode + ": " + gbZeroSql, false, () ->
+                                tracker[0] = context.getMemoryTracker()
+                        );
+                        Assert.assertNotNull(tracker[0]);
+                        Assert.assertEquals(mode + ": leaked memory", 0, tracker[0].getUsed());
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                }
+            }));
+        }
+    }
+
+    private static void assertBuildPhaseProjection(
+            String sql,
+            boolean isSwapped,
+            boolean expectCompiledFilter,
+            @Nullable String... expectedBuildColumns
+    ) throws SqlException {
+        final String expected = ordinary(sql, sqlExecutionContext);
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            assertCursorResultAndCheck(factory, sqlExecutionContext, expected, sql, true, () -> {
+                Assert.assertEquals(sql, isSwapped, join.getAtom().isSwapped());
+                final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                final AsyncFilterContext buildFilterContext = stage.getBuildFilterContext();
+                Assert.assertEquals(sql + " compiledFilter", expectCompiledFilter, buildFilterContext.getCompiledFilter() != null);
+                final HashJoinInput buildInput = isSwapped
+                        ? join.getSpec().getLeftInput()
+                        : join.getSpec().getStage(0).getBuildInput();
+                assertBuildPoolProjection(sql, buildFilterContext, buildInput.getFactory().getMetadata(), expectedBuildColumns);
+            });
+        }
+    }
+
+    private static void assertBuildPoolProjection(
+            String label,
+            AsyncFilterContext buildFilterContext,
+            RecordMetadata buildMeta,
+            @Nullable String... expectedBuildColumns
+    ) {
+        final int[] expectedCols;
+        if (expectedBuildColumns == null) {
+            expectedCols = null;
+        } else {
+            expectedCols = new int[expectedBuildColumns.length];
+            for (int i = 0; i < expectedBuildColumns.length; i++) {
+                expectedCols[i] = buildMeta.getColumnIndex(expectedBuildColumns[i]);
+            }
+        }
+        assertPoolProjection(label + " owner", expectedCols, buildFilterContext.getOwnerMemoryPool());
+        final ObjList<PageFrameMemoryPool> workerPools = buildFilterContext.getPerWorkerMemoryPools();
+        for (int i = 0, n = workerPools.size(); i < n; i++) {
+            assertPoolProjection(label + " worker=" + i, expectedCols, workerPools.getQuick(i));
+        }
+    }
+
+    private static void assertPoolProjection(String label, @Nullable int[] expectedCols, PageFrameMemoryPool pool) {
+        final IntHashSet actual = pool.getProjection();
+        if (expectedCols == null) {
+            Assert.assertNull(label + " expected null (full) projection, got " + actual, actual);
+        } else {
+            Assert.assertNotNull(label + " expected non-null projection", actual);
+            assertIntSetEquals(label, expectedCols, actual);
+        }
     }
 
     private static void assertProbeDecodeMask(String sql, boolean expectedProbeMask) throws SqlException {

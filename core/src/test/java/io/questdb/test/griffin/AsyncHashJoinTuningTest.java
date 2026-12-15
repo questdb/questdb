@@ -231,10 +231,13 @@ public class AsyncHashJoinTuningTest extends AbstractCairoTest {
                 // LIMIT lo, hi uses upper bound (10 < 12.8 -> no copy; 20 >= 12.8 -> copies).
                 assertCopiedWithRowCount(baseSql + " LIMIT 2, 10", 40, false);
                 assertCopiedWithRowCount(baseSql + " LIMIT 2, 20", 40, true);
-                // LIMIT >= ratio (16 >= 12.8) or >= probeRows (64) or negative/NULL copies.
+                // LIMIT >= ratio (16 >= 12.8) or >= probeRows (64) copies.
                 assertCopiedWithRowCount(baseSql + " LIMIT 16", 40, true);
                 assertCopiedWithRowCount(baseSql + " LIMIT 64", 40, true);
-                assertCopiedWithRowCount(baseSql + " LIMIT -5", 40, true);
+                // Negative LIMIT enters calculateSize() first, which skips payload copy on
+                // non-enumerated stages, while an enumerated stage (with a pair filter) still copies.
+                assertCopiedWithRowCount(baseSql + " LIMIT -5", 40, false);
+                assertCopiedWithRowCount(baseSql + " WHERE d.w1 > t.v LIMIT -5", 40, true);
                 // Client pagination (firstReadRows = 8 < 12.8) skips copy; unlimited (Long.MAX_VALUE) copies.
                 assertCopiedUnderFirstReadRows(baseSql, 8, false);
                 assertCopiedUnderFirstReadRows(baseSql, 20, true);

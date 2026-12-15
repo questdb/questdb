@@ -54,6 +54,7 @@ import io.questdb.griffin.engine.join.SymbolKeyTranslator;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -106,7 +107,7 @@ public final class AsyncHashJoinGroupByRecordCursorFactory extends AbstractRecor
             boolean isOuter,
             int workerCount
     ) {
-        this(engine, probeFactory, buildFactory, buildFilterContext, buildOnFilter, null, metadata, functions, filterContext,
+        this(engine, probeFactory, buildFactory, buildFilterContext, buildOnFilter, null, null, metadata, functions, filterContext,
                 isOuter, workerCount, isOuter ? IQueryModel.JOIN_LEFT_OUTER : IQueryModel.JOIN_INNER, false);
     }
 
@@ -117,6 +118,7 @@ public final class AsyncHashJoinGroupByRecordCursorFactory extends AbstractRecor
             AsyncFilterContext buildFilterContext,
             @Nullable Function buildOnFilter,
             @Nullable ObjList<Function> workerBuildOnFilters,
+            @Nullable IntHashSet buildOnFilterColumns,
             HashJoinGroupByMetadata metadata,
             HashJoinGroupByFunctions functions,
             AsyncFilterContext filterContext,
@@ -146,7 +148,7 @@ public final class AsyncHashJoinGroupByRecordCursorFactory extends AbstractRecor
                 throw new IllegalArgumentException("unsupported fused hash join execution inputs");
             }
             AsyncHashJoinGroupByAtom atom = new AsyncHashJoinGroupByAtom(engine, buildFactory, buildFilterContext,
-                    buildOnFilter, workerBuildOnFilters, metadata, functions, filterContext, isOuter, workerCount);
+                    buildOnFilter, workerBuildOnFilters, buildOnFilterColumns, metadata, functions, filterContext, isOuter, workerCount);
             // A probe filter belongs to the query, not to a frame, so the reducer is fixed here:
             // queries without one keep the dense loops that never test a filter per row.
             final UnorderedPageFrameReducer reducer = filterContext.getFilter(-1) != null

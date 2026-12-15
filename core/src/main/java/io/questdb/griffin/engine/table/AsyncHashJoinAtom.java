@@ -315,6 +315,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                     buildInput.getFilterContext(),
                     stageSpec.getBuildOnFilter(),
                     stageSpec.getWorkerBuildOnFilters(),
+                    stageSpec.getBuildOnFilterColumns(),
                     stageSpec.isBuildOnFilterSized(),
                     keyLayout,
                     stageSpec.getPayloadColumns(),
@@ -989,17 +990,30 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
     /**
      * Copies each stage's payload columns when the probe is large enough to repay the copy, which
      * the consumer then reads for the joined rows, and the workers for the stages' filters and, in a
-     * swapped execution, for the later stages' keys. A probe whose filter the join stole copies a
-     * stage only when the stage's Parquet frames decode past a reader's decode cache, and a probe
-     * bounded by a LIMIT or client first-read row count weighs every build row, Parquet rows
+     * swapped execution, for the later stages' keys. A count-only build skips non-enumerated stages
+     * because count-only tasks never read their payload columns. A probe whose filter the join stole
+     * copies a stage only when the stage's Parquet frames decode past a reader's decode cache, and a
+     * probe bounded by a LIMIT or client first-read row count weighs every build row, Parquet rows
      * included, against the probe ratio unless the frames overflow a reader's decode cache. See
      * {@link HashJoinBuildStage#maybeCopyPayload}.
      * The owner calls this once the probe's frames are known and before it dispatches the probes,
      * which then read the copies.
      */
-    void maybeCopyPayload(long probeRows, boolean isProbeLimited, SqlExecutionCircuitBreaker circuitBreaker, UnorderedPageFrameSequence<HashJoinBuildRoundAtom> buildRounds) {
+    void maybeCopyPayload(
+            long probeRows,
+            boolean isProbeLimited,
+            boolean isCountOnly,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            UnorderedPageFrameSequence<HashJoinBuildRoundAtom> buildRounds
+    ) {
         final HashJoinBuildRoundAtom roundAtom = buildRounds.getAtom();
         for (int k = 0, n = executionStages.size(); k < n; k++) {
+            if (isCountOnly) {
+                final HashJoinStageStepper stageStepper = k == 0 ? templateStepper : specs.getQuick(k).getTemplateStepper();
+                if (!stageStepper.isEnumerated) {
+                    continue;
+                }
+            }
             final HashJoinBuildStage stage = executionStages.getQuick(k);
             roundAtom.setBuildingStage(stage);
             stage.maybeCopyPayload(probeRows, isProbeFiltered, isProbeLimited, circuitBreaker, buildRounds);

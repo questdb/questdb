@@ -234,7 +234,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
     public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
         refreshStartTimes();
         if (!isBuilt) {
-            build();
+            build(true);
         }
         // Rows are left to count: those of the frame that the cursor holds, which the current tuple's
         // chains imply, or of frames not yet collected.
@@ -346,7 +346,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
     @Override
     public boolean hasNext() {
         if (!isBuilt) {
-            build();
+            build(false);
         }
         if (chainStageCount > 0 && nextChainMatch()) {
             circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
@@ -416,7 +416,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
         counter.add(HashJoinStageStepper.addRowCounts(count, rows) - count);
     }
 
-    private void build() {
+    private void build(boolean isCountOnly) {
         try {
             refreshStartTimes();
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
@@ -437,7 +437,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
                 }
                 probeRowCount = probeRows;
                 final boolean isProbeLimited = limitRows < probeRows;
-                atom.maybeCopyPayload(isProbeLimited ? limitRows : probeRows, isProbeLimited, circuitBreaker, buildRounds);
+                atom.maybeCopyPayload(isProbeLimited ? limitRows : probeRows, isProbeLimited, isCountOnly, circuitBreaker, buildRounds);
                 final HashJoinTupleRing ring = atom.getRing();
                 // Where the builds cap the frames' rows, a probe row may yield several tuples, and a
                 // task may write its cap of them.

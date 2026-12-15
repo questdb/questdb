@@ -3697,7 +3697,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         // The conjuncts are parts of a residual that runs on the workers, so they can too.
         assert isParallelHashJoinFilter(filter);
-        final HashJoinStageSpec.BuildOnFilter buildOnFilter = new HashJoinStageSpec.BuildOnFilter(filter, isSized);
+        final IntHashSet buildOnFilterColumns = collectParallelHashJoinFilterColumns(filter, pushed, buildMetadata);
+        final HashJoinStageSpec.BuildOnFilter buildOnFilter = new HashJoinStageSpec.BuildOnFilter(filter, isSized, buildOnFilterColumns);
         try {
             buildOnFilter.ofWorkerFilters(compileWorkerFiltersConditionally(executionContext, filter, workerCount, pushed, buildMetadata));
             if (pushedCount < conjunctCount) {
@@ -6890,18 +6891,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 functions = compileHashJoinGroupByFunctions(model, metadata, workerCount, executionContext);
                 // A large build runs on the workers, so each worker gets a filter context slot and,
                 // where a filter is not thread safe, a copy of each build filter.
+                IntHashSet buildOnFilterColumns = null;
                 if (metadata.getBuildOnFilter() != null) {
                     // The build applies it per build frame, next to the build scan's own filter.
                     buildOnFilter = compileBooleanFilter(metadata.getBuildOnFilter(), buildInput.getMetadata(), executionContext);
                     workerBuildOnFilters = compileWorkerFiltersConditionally(executionContext, buildOnFilter,
                             workerCount, metadata.getBuildOnFilter(), buildInput.getMetadata());
+                    buildOnFilterColumns = collectParallelHashJoinFilterColumns(buildOnFilter, metadata.getBuildOnFilter(), buildInput.getMetadata());
                 }
+                IntHashSet buildFilterColumns = null;
                 if (!buildInput.supportsPageFrameCursor()) {
                     // The build runs the stolen build filter over each frame it walks.
                     RecordCursorFactory filterFactory = buildInput;
                     Function borrowedFilter = filterFactory.getFilter();
                     workerBuildFilters = compileWorkerFiltersConditionally(executionContext, borrowedFilter,
                             workerCount, filterFactory.getStealFilterExpr(), filterFactory.getBaseFactory().getMetadata());
+                    buildFilterColumns = collectParallelHashJoinFilterColumns(borrowedFilter, filterFactory.getStealFilterExpr(),
+                            filterFactory.getBaseFactory().getMetadata());
                     // Until halfClose succeeds the original factory owns every stolen handle.
                     filterFactory.halfClose();
                     build = filterFactory.getBaseFactory();
@@ -6913,7 +6919,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     build = buildInput;
                 }
                 buildFilterContext = new AsyncFilterContext(configuration, buildCompiledFilter, buildBindVarMemory,
-                        buildBindVarFunctions, buildFilter, null, workerBuildFilters, workerCount, 0, 0, 0);
+                        buildBindVarFunctions, buildFilter, buildFilterColumns, workerBuildFilters, workerCount, 0, 0, 0);
                 buildFilter = null;
                 workerBuildFilters = null;
                 buildCompiledFilter = null;
@@ -6964,7 +6970,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 filterContext = null;
                 return new AsyncHashJoinGroupByRecordCursorFactory(executionContext.getCairoEngine(),
                         probeOwned, buildOwned, buildFiltersOwned, buildOnFilterOwned, workerBuildOnFiltersOwned,
-                        metadata, functionsOwned, filtersOwned,
+                        buildOnFilterColumns, metadata, functionsOwned, filtersOwned,
                         candidate.getPhysicalJoinType() == IQueryModel.JOIN_LEFT_OUTER, workerCount,
                         candidate.getLogicalJoinType(), candidate.isInputSwapped());
             }

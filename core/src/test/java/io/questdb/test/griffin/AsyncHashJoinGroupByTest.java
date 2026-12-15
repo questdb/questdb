@@ -1460,6 +1460,11 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                     final String sql = aggregates + INNER + " where " + filter[0];
                     try (Fixture f = new Fixture(sql, "r", ints(0, 1, 2, 3), "p where " + filter[1], ints(0, 1, 2), null, null)) {
                         assertBuiltInRounds(f, sql, Boolean.parseBoolean(filter[2]));
+                        // Fixture leaves filterUsedColumnIndexes null, so build pools fall back to full projection.
+                        try (RecordCursor cursor = f.getCursor()) {
+                            Assert.assertTrue(sql, cursor.hasNext());
+                            Assert.assertNull(sql, f.factory.getAtom().getBuildingStage().getBuildFilterContext().getOwnerMemoryPool().getProjection());
+                        }
                     }
                 }
             }
@@ -1471,6 +1476,11 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                 hook.buildOnFilterSql = "installed_kwp > 6";
                 try (Fixture f = new Fixture(sql, "r", ints(0, 1, 2, 3), "p", ints(0, 1, 2), null, hook)) {
                     assertBuiltInRounds(f, sql, false);
+                    // Fixture leaves buildOnFilterColumns null, so build pools fall back to full projection.
+                    try (RecordCursor cursor = f.getCursor()) {
+                        Assert.assertTrue(sql, cursor.hasNext());
+                        Assert.assertNull(sql, f.factory.getAtom().getBuildingStage().getBuildFilterContext().getOwnerMemoryPool().getProjection());
+                    }
                 }
             }
         });
