@@ -3742,6 +3742,35 @@ public class LatestByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLatestOnJoinOnConditionsOfForwardAndCommaJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            createLatestJoinTables();
+            // the ON clause of pb reads pc, joined later, so binding collects the join graph again with pb deferred;
+            // pa.id < 4 still filters pa before LATEST ON, and only there
+            assertQuery("SELECT pa.id, pb.v, pc.w FROM pa JOIN pb ON pb.k = pc.k AND pa.id < 4 JOIN pc ON pc.k = pa.x LATEST ON ts PARTITION BY s")
+                    .noRandomAccess()
+                    .withPlanContaining("LatestByDeferredListValuesFiltered\n", "filter: id<4\n")
+                    .withPlanNotContaining("pa.id<4")
+                    .returns("""
+                            id\tv\tw
+                            3\t20\t200
+                            """);
+            // the comma group binds its RIGHT JOIN on its own, with no ON clause run before LATEST ON
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT pa.id, pb.v, pc.w FROM pa, pb RIGHT JOIN pc ON pc.k = pb.k
+                        WHERE pa.x = pc.k AND pa.id < 4 LATEST ON ts PARTITION BY s
+                    ) ORDER BY id""")
+                    .expectSize()
+                    .returns("""
+                            id\tv\tw
+                            2\tnull\t700
+                            3\t20\t200
+                            """);
+        });
+    }
+
+    @Test
     public void testLatestOnJoinOnConditions() throws Exception {
         assertMemoryLeak(() -> {
             createLatestJoinTables();
