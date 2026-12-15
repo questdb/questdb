@@ -36,6 +36,8 @@ public abstract class AbstractJoinCursor implements NoRandomAccessRecordCursor {
     protected final int columnSplit;
     // Cached NullIncludingSymbolTable wrappers for columns on a null-extended join side.
     private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
+    // Whether a child that knows it has no rows, see isKnownEmpty(), empties the join; set when the cursor opens.
+    protected boolean isKnownEmpty;
     protected RecordCursor masterCursor;
     protected RecordCursor slaveCursor;
 
@@ -66,6 +68,11 @@ public abstract class AbstractJoinCursor implements NoRandomAccessRecordCursor {
         }
         final SymbolTable st = slaveCursor.getSymbolTable(columnIndex - columnSplit);
         return isSlaveNullExtended() ? wrapNullExtendedSymbolTable(columnIndex, st) : st;
+    }
+
+    @Override
+    public boolean isKnownEmpty() {
+        return isKnownEmpty;
     }
 
     @Override

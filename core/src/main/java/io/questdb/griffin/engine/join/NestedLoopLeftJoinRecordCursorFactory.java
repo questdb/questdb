@@ -220,6 +220,7 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             filterSymbolTableSource.of(masterCursor, slaveCursor);
             filter.init(filterSymbolTableSource, executionContext);
             record.of(masterCursor.getRecord(), slaveCursor.getRecord());
+            isKnownEmpty = masterCursor.isKnownEmpty();
             isMasterHasNextPending = true;
             isMatch = false;
             circuitBreaker = executionContext.getCircuitBreaker();

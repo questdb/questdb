@@ -447,7 +447,10 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 }
             }
             slaveChainCursor = null;
-            isMapBuilt = false;
+            // a child without rows empties the join, which then reads neither child
+            isKnownEmpty = masterCursor.isKnownEmpty() || slaveCursor.isKnownEmpty();
+            isMapBuilt = isKnownEmpty;
+            isMapEmpty = isKnownEmpty;
             // Adopt the cursors last so an initSources() breach above leaves them unset for the getCursor() catch.
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;
