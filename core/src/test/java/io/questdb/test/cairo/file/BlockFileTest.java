@@ -844,7 +844,7 @@ public class BlockFileTest extends AbstractCairoTest {
         while (cursor.hasNext()) {
             ReadableBlock block = cursor.next();
             final int type = block.type();
-            final long msgLen = block.length() - BlockFileUtils.BLOCK_HEADER_SIZE;
+            final long msgLen = block.length();
             switch (type) {
                 case MSG_TYPE_A1:
                     readMsgA1(block, regionVersion);

@@ -1842,6 +1842,36 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewWithExistingTableNameTakenAfterItsCheck() throws Exception {
+        // IF NOT EXISTS found the name free, and another session took it before the view was made: a materialized
+        // view satisfies IF NOT EXISTS, while a table fails the CREATE, and either stays as it is
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String create = "create materialized view if not exists test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by day";
+            try (SqlExecutionContext staleContext = newContextMissing("test")) {
+                execute("create table test (ts timestamp, x int) timestamp(ts) partition by day wal");
+                final TableToken tableToken = engine.verifyTableName("test");
+                try {
+                    execute(create, staleContext);
+                    Assert.fail("expected to fail: " + create);
+                } catch (SqlException e) {
+                    Assert.assertEquals(39, e.getPosition());
+                    TestUtils.assertEquals("table or view with the requested name already exists", e.getFlyweightMessage());
+                }
+                Assert.assertEquals(tableToken, engine.verifyTableName("test"));
+                Assert.assertNull(engine.getDependentViewGraph().getViewDefinition(tableToken));
+                execute("drop table test");
+
+                final String query = "select ts, avg(v) as avg from " + TABLE1 + " sample by 4h";
+                execute("create materialized view test as (" + query + ") partition by day");
+                execute(create, staleContext);
+                assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 4, 'h', null, null);
+                assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 4, 'h', null, null);
+            }
+        });
+    }
+
+    @Test
     public void testCreateMatViewWithIndex() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
