@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -137,6 +138,48 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1);
         assertExecutionModes();
+    }
+
+    @Test
+    public void testFanOutCountAtLimitBoundsAcrossFrames() throws Exception {
+        // Rows 8 down to 1 unnest into 3, 1, 2, 0 (NULL), 3, 0 (empty), 1 and 2 rows, over page frames of two rows and
+        // two partitions, so the counts from the last row are 3, 4, 6, 6, 9, 9, 10 and 12. LIMIT -1 to -13 stops exactly
+        // at the rows of a master row (3, 4, 6, 9, 10, 12), one below (2, 5, 8, 11) and one above (7, 13) such a bound,
+        // and within the rows of a master row split across two frames.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 2);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 2);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tb (id INT, x INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tb VALUES
+                    (1, 1, ARRAY[1.0, 1.5], '2024-01-05T01:00:00.000000Z'),
+                    (2, 2, ARRAY[2.0], '2024-01-05T02:00:00.000000Z'),
+                    (3, 3, ARRAY[]::DOUBLE[], '2024-01-05T03:00:00.000000Z'),
+                    (4, 4, ARRAY[4.0, 4.25, 4.5], '2024-01-05T04:00:00.000000Z'),
+                    (5, 5, NULL, '2024-01-06T01:00:00.000000Z'),
+                    (6, 6, ARRAY[6.0, 6.5], '2024-01-06T02:00:00.000000Z'),
+                    (7, 7, ARRAY[7.0], '2024-01-06T03:00:00.000000Z'),
+                    (8, 8, ARRAY[8.0, 8.25, 8.5], '2024-01-06T04:00:00.000000Z')
+                    """);
+            final String sql = "SELECT t.id, u.val FROM tb t, UNNEST(t.arr) u(val) WHERE t.x > 0";
+            final String[] queryRows = queryText(sql).split("\n");
+            Assert.assertEquals(13, queryRows.length);
+            try (RecordCursorFactory factory = select(sql + " LIMIT $1")) {
+                bindVariableService.clear();
+                bindVariableService.setLong(0, 1_000_000);
+                Assert.assertEquals(String.join("\n", queryRows) + "\n", printFactory(factory));
+                for (int n = 1; n <= 13; n++) {
+                    final StringBuilder expected = new StringBuilder(queryRows[0]).append('\n');
+                    for (int i = Math.max(1, queryRows.length - n); i < queryRows.length; i++) {
+                        expected.append(queryRows[i]).append('\n');
+                    }
+                    assertFanOutLimit(sql + " LIMIT -" + n, expected.toString());
+                    bindVariableService.setLong(0, -n);
+                    Assert.assertEquals("LIMIT -" + n, expected.toString(), printFactory(factory));
+                    Assert.assertEquals("LIMIT -" + n, expected.toString(), printFactory(factory));
+                }
+            }
+        });
     }
 
     @Test
@@ -953,6 +996,12 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                 .expectSize()
                 .sizeMayVary()
                 .returns(expected);
+    }
+
+    private static String queryText(String sql) throws SqlException {
+        final StringSink sink = new StringSink();
+        printSql(sql, sink);
+        return sink.toString();
     }
 
     private void createTable() throws Exception {

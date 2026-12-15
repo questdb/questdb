@@ -55,6 +55,15 @@ public final class MasterSuffixRows {
     }
 
     /**
+     * True when the master cursor counted the rows UNNEST returns for its master rows and stopped once they reached the
+     * rows the LIMIT keeps, so that it reads no older master rows; see
+     * {@link AsyncFilteredNegativeLimitRecordCursor#isFanOutCountReached()}.
+     */
+    public boolean isFanOutCountReached() {
+        return lastRows != null && lastRows.isOpen() && lastRows.isRead() && lastRows.isFanOutCountReached();
+    }
+
+    /**
      * Has the master cursor return, from its next toTop(), master rows before the ones it returned. Returns false,
      * changing nothing, when there are none.
      */
