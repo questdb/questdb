@@ -2639,6 +2639,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return false;
     }
 
+    // Returns true if the factory chain contains a VirtualRecordCursorFactory whose projected
+    // functions are not stable within one execution (for example, systimestamp(), systimestamp_ns(),
+    // or sysdate()). On the light join path, VirtualFunctionRecordCursor.recordAt() clears memos and
+    // re-samples those functions on every probe, so single-side filter caching must be disabled.
+    private static boolean hasUnstableVirtualProjection(RecordCursorFactory factory) {
+        RecordCursorFactory cur = factory;
+        while (cur != null) {
+            if (cur instanceof VirtualRecordCursorFactory v && !v.areFunctionsStableWithinExecution()) {
+                return true;
+            }
+            cur = cur.getBaseFactory();
+        }
+        return false;
+    }
+
     private static boolean isAndOperation(@Nullable ExpressionNode node) {
         return node != null && node.paramCount == 2 && node.type == OPERATION && isAndKeyword(node.token);
     }
@@ -6042,11 +6057,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
 
             if (filter != null) {
-                final boolean hasBuildSideBucketFilter = masterNullKeyColIndices == null
-                        && ((joinType == IQueryModel.JOIN_RIGHT_OUTER && isSlaveOnlyFilter)
-                        || (joinType == IQueryModel.JOIN_FULL_OUTER && (isSlaveOnlyFilter || isMasterOnlyFilter)));
-                if (hasBuildSideBucketFilter) {
-                    valueTypes.add(LONG); // lazy per-bucket filter state / compacted slice offset
+                // Only light build-side compaction caches filter verdicts across probe rows:
+                // slave is build-side for RIGHT/FULL, and master can be swapped to build-side for FULL.
+                final boolean lightMasterOnly = isMasterOnlyFilter
+                        && (masterNullKeyColIndices != null
+                        || joinType != IQueryModel.JOIN_FULL_OUTER
+                        || !hasUnstableVirtualProjection(master));
+                final boolean lightSlaveOnly = isSlaveOnlyFilter
+                        && (masterNullKeyColIndices != null
+                        || !hasUnstableVirtualProjection(slave));
+                final boolean hasSingleSideState = masterNullKeyColIndices == null
+                        && (joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER)
+                        && (lightSlaveOnly || lightMasterOnly);
+                if (hasSingleSideState) {
+                    valueTypes.add(INT); // per-bucket filter/match state or compacted slice offset
                 }
                 return new HashOuterJoinFilteredLightRecordCursorFactory(
                         configuration,
@@ -6059,8 +6083,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         slaveKeyCopier,
                         masterMetadata.getColumnCount(),
                         filter,
-                        isMasterOnlyFilter,
-                        isSlaveOnlyFilter,
+                        lightMasterOnly,
+                        lightSlaveOnly,
                         masterNullKeyColIndices,
                         masterNullKeyColTypes,
                         context,

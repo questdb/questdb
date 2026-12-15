@@ -157,7 +157,7 @@ public abstract class AbstractHashOuterJoinLightRecordCursor extends AbstractJoi
             MapValue value = key.createValue();
             if (value.isNew()) {
                 value.putInt(0, rowIDChain.put(record.getRowId(), LongChain.CHAIN_END));
-                value.putLong(1, HashOuterJoinFilteredLightRecordCursorFactory.BUCKET_UNFILTERED);
+                value.putInt(1, HashOuterJoinFilteredLightRecordCursorFactory.BUCKET_UNFILTERED);
             } else {
                 value.putInt(0, rowIDChain.put(record.getRowId(), value.getInt(0)));
             }
