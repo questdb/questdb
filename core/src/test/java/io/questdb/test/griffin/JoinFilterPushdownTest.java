@@ -126,7 +126,7 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                             3	13
                             4	null
                             """,
-                    1, 0, false, false, false);
+                    1, 0, false, true, false);
         });
     }
 
@@ -444,6 +444,69 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                             3	13
                             """,
                     1, 1, false, false, false, 3);
+        });
+    }
+
+    @Test
+    public void testOuterConjunctOverSeveralInputsFiltersEarliestJoin() throws Exception {
+        // A conjunct of a WHERE around a sub-query that reads several of its joined tables filters at the first join
+        // that has them all. It stays above a RIGHT JOIN whose NULL-extended rows it keeps, above a LIMIT, and when
+        // it may take another value for a row.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, x INT)");
+            execute("CREATE TABLE b (k INT, y INT)");
+            execute("CREATE TABLE c (k INT, z INT)");
+            execute("INSERT INTO a VALUES (1, 1), (1, 5), (2, 3), (3, null), (null, 2)");
+            execute("INSERT INTO b VALUES (1, 2), (2, 1), (2, 4), (3, null), (4, 9)");
+            execute("INSERT INTO c VALUES (1, 10), (1, 11), (2, 20), (4, 40), (null, 5)");
+            final String less = """
+                    k\tx\ty\tz
+                    1\t1\t2\t10
+                    1\t1\t2\t11
+                    2\t3\t4\t20
+                    """;
+            final String query = "SELECT * FROM (SELECT a.k, a.x, b.y, c.z FROM a %s) WHERE %s ORDER BY k, x, y, z";
+            for (String join : new String[]{"JOIN", "LEFT JOIN"}) {
+                assertQuery(query.formatted("JOIN b ON b.k = a.k " + join + " c ON c.k = b.k", "x < y"))
+                        .noLeakCheck()
+                        .withPlanContaining("condition: c.k=b.k\n", "Filter filter: a.x<b.y\n", "condition: b.k=a.k\n")
+                        .returns(less);
+            }
+            assertQuery(query.formatted("JOIN b ON b.k = a.k JOIN c ON c.k = b.k", "x < y AND z > x + y"))
+                    .noLeakCheck()
+                    .withPlanContaining("Filter filter: a.x+b.y<c.z\n", "condition: c.k=b.k\n", "Filter filter: a.x<b.y\n", "condition: b.k=a.k\n")
+                    .returns(less);
+            assertQuery(query.formatted("LEFT JOIN b ON b.k = a.k CROSS JOIN c", "x >= y AND z > 11"))
+                    .noLeakCheck()
+                    .withPlanContaining("Cross Join\n", "Filter filter: a.x>=b.y\n", "condition: b.k=a.k\n", "filter: 11<z\n")
+                    .returns("""
+                            k\tx\ty\tz
+                            1\t5\t2\t20
+                            1\t5\t2\t40
+                            2\t3\t1\t20
+                            2\t3\t1\t40
+                            3\tnull\tnull\t20
+                            3\tnull\tnull\t40
+                            """);
+            assertQuery(query.formatted("JOIN b ON b.k = a.k RIGHT JOIN c ON c.k = b.k", "x >= y"))
+                    .noLeakCheck()
+                    .withPlanContaining("Filter filter: a.x>=b.y\n", "Hash Right Outer Join Light\n", "condition: b.k=a.k\n")
+                    .returns("""
+                            k\tx\ty\tz
+                            null\tnull\tnull\t5
+                            null\tnull\tnull\t40
+                            1\t5\t2\t10
+                            1\t5\t2\t11
+                            2\t3\t1\t20
+                            """);
+            assertQuery(query.formatted("JOIN b ON b.k = a.k JOIN c ON c.k = b.k LIMIT 100", "x < y"))
+                    .noLeakCheck()
+                    .withPlanContaining("Filter filter: x<y\n", "Limit value: 100", "condition: c.k=b.k\n")
+                    .returns(less);
+            assertQuery(query.formatted("JOIN b ON b.k = a.k JOIN c ON c.k = b.k", "x < y + rnd_int(0, 1, 0) * 0"))
+                    .noLeakCheck()
+                    .withPlanContaining("Filter filter: a.x<b.y+rnd_int(0,1,0)*0", "condition: c.k=b.k\n", "condition: b.k=a.k\n")
+                    .returns(less);
         });
     }
 

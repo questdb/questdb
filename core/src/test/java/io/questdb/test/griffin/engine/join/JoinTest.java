@@ -2906,10 +2906,8 @@ public class JoinTest extends AbstractCairoTest {
 
     @Test
     public void testCrossJoinBeforeRightJoinRunsBeforeLaterJoins() throws Exception {
-        // A join after the non-equi RIGHT JOIN keeps the joins written before it in written order, as on
-        // master, so the CROSS JOIN runs before the keyed join. It skips the rows of a that the keyed join
-        // drops, which master joins with every row of c first (#7759). A LEFT JOIN after the RIGHT JOIN keeps
-        // no such order, and the CROSS JOIN runs after the keyed join.
+        // Nothing reads c, so the CROSS JOIN runs right after the non-equi RIGHT JOIN, for the rows that the keyed
+        // join keeps, whichever join follows.
         assertMemoryLeak(() -> {
             createTablesForCrossJoinBeforeRightJoin();
             assertQuery("SELECT a.k, c.y, b.k bk, d.k dk, b2.k b2k FROM a CROSS JOIN c JOIN b ON a.k = b.k RIGHT JOIN d ON a.x >= d.k JOIN b b2 ON b2.k = a.k")
@@ -5294,12 +5292,34 @@ public class JoinTest extends AbstractCairoTest {
                     38,
                     "join condition references a table joined later [column=a2]"
             );
-            // the read-back may be indirect: g1 reads g2, g2 reads g3, g3 reads g1
+            // the read-back may be indirect: g1 reads g3, g3 reads g2, g2 reads g1
             assertExceptionNoLeakCheck(
-                    "SELECT * FROM g0 LEFT JOIN g1 ON a1 < a2 JOIN g2 ON a2 = b3 JOIN g3 ON a3 = b1 FULL JOIN g4 ON a4 < a0",
-                    57,
-                    "join condition references a table joined later [column=b3]"
+                    "SELECT * FROM g0 LEFT JOIN g1 ON a1 < a3 LEFT JOIN g2 ON a2 = b1 JOIN g3 ON a3 = b2 FULL JOIN g4 ON a4 < a0",
+                    38,
+                    "join condition references a table joined later [column=a3]"
             );
+            // a2 = b3 filters where g3 joins, so g2 reads nothing and runs before g1, which reads it
+            execute("INSERT INTO g0 VALUES (1, 10), (2, 20)");
+            execute("INSERT INTO g1 VALUES (1, 5), (7, 6)");
+            execute("INSERT INTO g2 VALUES (3, 0), (9, 0)");
+            execute("INSERT INTO g3 VALUES (5, 3), (6, 9), (5, 9)");
+            execute("INSERT INTO g4 VALUES (0, 0), (5, 5)");
+            final String expected = """
+                    a0\ta1\ta2\ta3\ta4
+                    null\tnull\tnull\tnull\t5
+                    1\t1\t3\t5\t0
+                    1\t1\t9\t5\t0
+                    1\t7\t9\t6\t0
+                    2\t1\t3\t5\t0
+                    2\t1\t9\t5\t0
+                    2\t7\t9\t6\t0
+                    """;
+            assertQuery("SELECT a0, a1, a2, a3, a4 FROM g0 LEFT JOIN g1 ON a1 < a2 JOIN g2 ON a2 = b3 JOIN g3 ON a3 = b1 FULL JOIN g4 ON a4 < a0 ORDER BY a0, a1, a2, a3, a4")
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("SELECT a0, a1, a2, a3, a4 FROM g0 CROSS JOIN g2 LEFT JOIN g1 ON a1 < a2 JOIN g3 ON a3 = b1 AND a2 = b3 FULL JOIN g4 ON a4 < a0 ORDER BY a0, a1, a2, a3, a4")
+                    .noLeakCheck()
+                    .returns(expected);
         });
     }
 
@@ -9702,12 +9722,8 @@ public class JoinTest extends AbstractCairoTest {
 
     @Test
     public void testJoinInnerOnRuntimeConstantGateBetweenKeyedOuterJoins() throws Exception {
-        // The gate of testJoinInnerOnRuntimeConstantGateKeepsJitFilter sits on the table of the INNER join, so the
-        // joins below it open whatever the bind variable is. The nested loop LEFT join to cn runs after the RIGHT
-        // join to l, which the query writes after it, and checks that join for each of its rows, see
-        // OuterJoinNullCheck. A gate above the INNER join would leave the RIGHT join to l unopened while the bind
-        // variable is false, and the check would leave that join out, see
-        // testKeylessLeftJoinAfterOuterJoinUnderRuntimeConstantInnerOnGate.
+        // The gate sits above the INNER join, below the RIGHT join to f. While it is false, it keeps the joins below it
+        // closed, among them the nested loop LEFT join to cn, which checks the RIGHT join to l for each of its rows.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (k INT, x INT)");
             execute("INSERT INTO a VALUES (1, 1), (2, 5)");
@@ -9748,36 +9764,36 @@ public class JoinTest extends AbstractCairoTest {
                             Encode sort
                               keys: [fk]
                                 SelectedRecord
-                                    Nested Loop Left Join
-                                      filter: a.x>=cn.y
-                                      outerJoinCheck: true
-                                        Hash Right Outer Join Light
-                                          condition: f.k=b.k
+                                    Hash Right Outer Join Light
+                                      condition: f.k=b.k
+                                        Filter filter: :flag::boolean
                                             Hash Join Light
                                               condition: b.k=l.k
-                                                Hash Right Outer Join Light
-                                                  condition: l.k=a.k
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: a
-                                                    Hash
+                                                Nested Loop Left Join
+                                                  filter: a.x>=cn.y
+                                                  outerJoinCheck: true
+                                                    Hash Right Outer Join Light
+                                                      condition: l.k=a.k
                                                         PageFrame
                                                             Row forward scan
-                                                            Frame forward scan on: l
-                                                Hash
-                                                    Filter filter: :flag::boolean
-                                                        Async JIT Filter workers: 1
-                                                          filter: 0<w
+                                                            Frame forward scan on: a
+                                                        Hash
                                                             PageFrame
                                                                 Row forward scan
-                                                                Frame forward scan on: b
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: f
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: cn
+                                                                Frame forward scan on: l
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: cn
+                                                Hash
+                                                    Async JIT Filter workers: 1
+                                                      filter: 0<w
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: b
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: f
                             """)
                     .returns(expectedFalse);
             assertQuery(query).noLeakCheck().fullFatJoins().returns(expectedFalse);
@@ -9790,9 +9806,8 @@ public class JoinTest extends AbstractCairoTest {
     @Test
     public void testJoinInnerOnRuntimeConstantGateKeepsJitFilter() throws Exception {
         // A bind variable or now() in an INNER join ON clause has one value per execution. Before a RIGHT or FULL
-        // join, the table of the INNER join takes it, see testJoinInnerOnBindVariableBeforeNullingJoin. The filter
-        // of the table tested it on every row and could not compile to JIT. A gate now tests it once per execution,
-        // and the filter keeps the conjunct of the table in JIT form.
+        // join, a gate above the INNER join tests it once per execution, and the filter of the table keeps its own
+        // conjunct in JIT form.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (k INT, x INT, v INT)");
             execute("INSERT INTO a VALUES (1, 1, 1), (2, 2, 2)");
@@ -9806,13 +9821,13 @@ public class JoinTest extends AbstractCairoTest {
                         SelectedRecord
                             Hash %s Outer Join Light
                               condition: c.k=a.k
-                                Hash Join Light
-                                  condition: b2.v=a.v
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: a
-                                    Hash
-                                        Filter filter: %s
+                                Filter filter: %s
+                                    Hash Join Light
+                                      condition: b2.v=a.v
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
                                             Async JIT Filter workers: 1
                                               filter: 0<w
                                                 PageFrame
@@ -9865,8 +9880,7 @@ public class JoinTest extends AbstractCairoTest {
                 }
             }
 
-            // the filter of the table also failed to compile to JIT when a function folded a conjunct to a
-            // constant; the gate drops a constant true
+            // a conjunct that folds to true leaves no gate
             assertQuery("""
                     SELECT a.k, b2.v bv2, c.k ck
                     FROM a
@@ -16193,8 +16207,8 @@ public class JoinTest extends AbstractCairoTest {
 
     @Test
     public void testLeftJoinWithoutKeyBeforeRightJoinRunsAfterKeyedJoin() throws Exception {
-        // A LEFT JOIN without a key gets an ordering edge from the RIGHT JOIN that pins it ahead of it, like a
-        // CROSS JOIN, and it runs after the keyed join written after it, as on master.
+        // A LEFT JOIN without a key runs after the keyed join written after it and after the RIGHT JOIN, for the rows
+        // that both keep.
         assertMemoryLeak(() -> {
             createTablesForCrossJoinBeforeRightJoin();
             assertQuery("SELECT a.k, b.k bk, e.k ek, d.k dk FROM a LEFT JOIN e ON e.k > a.k JOIN b ON a.k = b.k RIGHT JOIN d ON a.x >= d.k")
@@ -16202,10 +16216,11 @@ public class JoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Nested Loop Right Join
-                                  filter: a.x>=d.k
-                                    Nested Loop Left Join
-                                      filter: a.k<e.k
+                                Nested Loop Left Join
+                                  filter: a.k<e.k
+                                  outerJoinCheck: true
+                                    Nested Loop Right Join
+                                      filter: a.x>=d.k
                                         Hash Join Light
                                           condition: b.k=a.k
                                             PageFrame
@@ -16217,10 +16232,10 @@ public class JoinTest extends AbstractCairoTest {
                                                     Frame forward scan on: b
                                         PageFrame
                                             Row forward scan
-                                            Frame forward scan on: e
+                                            Frame forward scan on: d
                                     PageFrame
                                         Row forward scan
-                                        Frame forward scan on: d
+                                        Frame forward scan on: e
                             """)
                     .returns("""
                             k\tbk\tek\tdk
@@ -20798,7 +20813,12 @@ public class JoinTest extends AbstractCairoTest {
                     {"a CROSS JOIN b" + keys + " RIGHT JOIN e ON e.k = a.k", "condition: e.k=a.k|" + followed, "Cross Join"},
                     {"a CROSS JOIN b LEFT JOIN e ON e.k = a.k" + keys, followed + "|condition: e.k=a.k", "Cross Join"},
                     {"a CROSS JOIN b LEFT JOIN e ON e.k = b.k" + keys, "condition: e.k=b.k|" + followed, "Cross Join"},
-                    {"a CROSS JOIN b RIGHT JOIN e ON e.k = a.k" + keys, "condition: d.k=c.v and d.v=a.v|condition: c.k=b.k", "b.k=c.k"}
+                    {"a CROSS JOIN b RIGHT JOIN e ON e.k = a.k" + keys, "condition: d.k=c.v and d.v=a.v|condition: c.k=b.k", "b.k=c.k"},
+                    // the keyed joins that need no other table run first, then the LEFT JOIN without a key, then the CROSS JOIN
+                    {"a LEFT JOIN b ON b.v > a.v CROSS JOIN c JOIN d ON d.k = c.k JOIN e ON e.k = a.k",
+                            "condition: d.k=c.k|Cross Join|Nested Loop Left Join|filter: a.v<b.v|condition: e.k=a.k", "outerJoinCheck"},
+                    {"a LEFT JOIN b ON b.v > a.v CROSS JOIN c CROSS JOIN d JOIN e ON e.k = d.k",
+                            "Cross Join|condition: e.k=d.k|Cross Join|Nested Loop Left Join|filter: a.v<b.v", "outerJoinCheck"}
             });
         });
     }
