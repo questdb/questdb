@@ -349,6 +349,7 @@ public class LtJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
             currentJoinKeyMap.clear();
             currentJoinKeyMap = joinKeyMapA;
             assert currentJoinKeyMap.size() == 0;
+            record.of(masterRecord, joinKeyMapA.getRecord());
             slaveTimestamp = Long.MIN_VALUE;
             danglingSlaveRecord = false;
             masterCursor.toTop();

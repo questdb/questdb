@@ -406,6 +406,13 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
+     * True when a key pairs the master column with the slave column.
+     */
+    public boolean hasKey(int masterColumnId, int slaveColumnId) {
+        return keyPairCounts.keyIndex(Numbers.encodeLowHighInts(masterColumnId, slaveColumnId)) < 0;
+    }
+
+    /**
      * True when a key is on the column, master or slave side.
      */
     public boolean hasKeyOn(int columnId) {
