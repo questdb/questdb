@@ -490,7 +490,7 @@ public class WalApplyDeltaBlockTest extends AbstractCairoTest {
     public void testDedupBlockNoDuplicates() throws Exception {
         assertMemoryLeak(() -> {
             // Dedup enabled, distinct timestamps across transactions: exercises the SHUFFLE_INDEX_FORMAT branch
-            // of fillDedupWalBlockRowTxnOffsets.
+            // of fillWalBlockRowTxnOffsetsFromReverseIndex.
             final long applied = createDedupTable("dedup_no_dups", "DEDUP UPSERT KEYS(ts, k)");
             for (int k = 0; k < 5; k++) {
                 execute("INSERT INTO dedup_no_dups VALUES ("
