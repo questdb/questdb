@@ -4691,6 +4691,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: b
+                                        Null key gate
+                                            Async JIT Filter workers: 1
+                                              filter: k=null
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: c
                                     Hash
                                         PageFrame
                                             Row forward scan
