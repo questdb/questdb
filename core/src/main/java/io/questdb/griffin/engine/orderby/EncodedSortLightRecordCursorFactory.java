@@ -94,6 +94,11 @@ public class EncodedSortLightRecordCursorFactory extends AbstractRecordCursorFac
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;
     }

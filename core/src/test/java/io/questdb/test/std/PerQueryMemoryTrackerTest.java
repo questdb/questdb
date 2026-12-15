@@ -190,6 +190,87 @@ public class PerQueryMemoryTrackerTest {
     }
 
     @Test
+    public void testGetAvailableBytesAcrossQueryGroupAndProcessLimits() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // 1) Unlimited plain tracker returns Long.MAX_VALUE.
+            try (PerQueryMemoryTrackerProvider provider = newProvider(0, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                try {
+                    Assert.assertEquals(Long.MAX_VALUE, t.getAvailableBytes());
+                } finally {
+                    t.close();
+                }
+            }
+
+            // 2) Limited plain tracker returns signed headroom, including negative deficit when used > limit.
+            try (PerQueryMemoryTrackerProvider provider = newProvider(1_024, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                long ptr = 0;
+                try {
+                    Assert.assertEquals(1_024L, t.getAvailableBytes());
+                    ptr = Unsafe.malloc(600, MemoryTag.NATIVE_DEFAULT, t);
+                    Assert.assertEquals(424L, t.getAvailableBytes());
+                    Unsafe.putLongVolatile(t.nativeAddress() + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 400L);
+                    Assert.assertEquals(-200L, t.getAvailableBytes());
+                } finally {
+                    if (ptr != 0) {
+                        Unsafe.free(ptr, 600, MemoryTag.NATIVE_DEFAULT, t);
+                    }
+                    t.close();
+                }
+            }
+
+            // 3) Resource Group tracker with queryLimit == 0 enforces group and process headroom.
+            final long groupBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            final long processBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            Vect.memset(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
+            Vect.memset(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
+            final ResourceMemoryTestTracker rg = new ResourceMemoryTestTracker();
+            boolean isResourceMemoryConfigured = false;
+            try {
+                rg.bindResourceMemory(groupBlock, processBlock);
+                isResourceMemoryConfigured = true;
+                // All limits zero => Long.MAX_VALUE.
+                Assert.assertEquals(Long.MAX_VALUE, rg.getAvailableBytes());
+
+                // Group limit active with queryLimit == 0.
+                Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 10_000L);
+                Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_USED_OFFSET, 3_000L);
+                Assert.assertEquals(7_000L, rg.getAvailableBytes());
+
+                // Tighter process limit wins over group limit.
+                Unsafe.putLongVolatile(processBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 5_000L);
+                Unsafe.putLongVolatile(processBlock + Unsafe.MEMORY_TRACKER_USED_OFFSET, 4_200L);
+                Assert.assertEquals(800L, rg.getAvailableBytes());
+
+                // Tighter query limit wins over both group and process limits.
+                rg.updateLimit(groupBlock, 500L);
+                Assert.assertEquals(500L, rg.getAvailableBytes());
+
+                // Over-limit group usage yields negative signed headroom.
+                Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_USED_OFFSET, 11_500L);
+                Assert.assertEquals(-1_500L, rg.getAvailableBytes());
+
+                rg.detachAndClearResourceMemory();
+                isResourceMemoryConfigured = false;
+
+                // Destroyed tracker (nativeAddress == 0) safely returns Long.MAX_VALUE.
+                rg.destroy();
+                Assert.assertEquals(Long.MAX_VALUE, rg.getAvailableBytes());
+            } finally {
+                if (isResourceMemoryConfigured) {
+                    rg.detachAndClearResourceMemory();
+                }
+                if (rg.nativeAddress() != 0) {
+                    rg.destroy();
+                }
+                Unsafe.free(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+                Unsafe.free(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            }
+        });
+    }
+
+    @Test
     public void testGetEffectiveLimit() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final long groupBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);

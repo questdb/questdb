@@ -94,6 +94,14 @@ public interface PageFrameMemory {
     int getFrameIndex();
 
     /**
+     * Returns the decoded byte size of this frame when it holds a full-projection,
+     * full-window, non-row-filtered decode, or {@code -1} otherwise.
+     */
+    default long getFullWindowDecodedBytes() {
+        return -1L;
+    }
+
+    /**
      * Returns data vector address for a column.
      */
     long getPageAddress(int columnIndex);

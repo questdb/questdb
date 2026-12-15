@@ -127,6 +127,21 @@ public class FilterOnValuesRecordCursorFactory extends AbstractPageFrameRecordCu
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        if (filter != null && !filter.isStableWithinExecution()) {
+            return false;
+        }
+        if (cursorFactories != null) {
+            for (int i = 0, n = cursorFactories.size(); i < n; i++) {
+                if (!cursorFactories.getQuick(i).getFunction().isStableWithinExecution()) {
+                    return false;
+                }
+            }
+        }
+        return partitionFrameCursorFactory.isStableWithinExecution();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;
     }

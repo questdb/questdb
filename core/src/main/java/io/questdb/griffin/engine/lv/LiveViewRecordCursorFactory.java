@@ -515,6 +515,11 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
         }
     }
 
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
     /**
      * Serves disk only - but only in the sense that this factory adds nothing here. The
      * caller ({@code AsyncWindowJoinAtom} and the HORIZON JOIN atoms) feeds the returned

@@ -30,6 +30,7 @@ import io.questdb.cairo.RecordArray;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.sql.DelegatingRecordCursor;
 import io.questdb.cairo.sql.PageFrameAddressCache;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
@@ -45,6 +46,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
@@ -161,6 +163,13 @@ class EncodedSortLimitedLightRecordCursor implements DelegatingRecordCursor, Rec
             Misc.free(spareRecords);
             baseCursor = Misc.free(baseCursor);
             baseRecord = null;
+        }
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        if (records == null && baseCursor != null) {
+            baseCursor.collectFrameMemoryPools(out);
         }
     }
 
@@ -292,6 +301,11 @@ class EncodedSortLimitedLightRecordCursor implements DelegatingRecordCursor, Rec
         } else {
             baseCursor.recordAt(record, atRowId);
         }
+    }
+
+    @Override
+    public long resolveBaseRowId(long rowId) {
+        return records == null && baseCursor != null ? baseCursor.resolveBaseRowId(rowId) : rowId;
     }
 
     @Override

@@ -195,6 +195,11 @@ public class VirtualRecordCursorFactory extends AbstractRecordCursorFactory {
         return base.isNonDeterministic();
     }
 
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.areFunctionsStableWithinExecution(functions) && base.isStableAcrossRewinds();
+    }
+
     // Mirrors isNonDeterministic() on the weaker within-execution property: projections of
     // now() or bind variables are non-deterministic across executions, yet re-initialize to
     // the same execution-scoped snapshot on every open, so they keep this factory stable.

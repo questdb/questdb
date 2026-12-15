@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -85,6 +86,13 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
         baseCursor = Misc.free(baseCursor);
         for (int i = 0, n = functions.size(); i < n; i++) {
             functions.getQuick(i).cursorClosed();
+        }
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        if (baseCursor != null) {
+            baseCursor.collectFrameMemoryPools(out);
         }
     }
 
@@ -176,6 +184,11 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
         } else {
             throw new UnsupportedOperationException();
         }
+    }
+
+    @Override
+    public long resolveBaseRowId(long rowId) {
+        return baseCursor != null ? baseCursor.resolveBaseRowId(rowId) : rowId;
     }
 
     @Override

@@ -49,7 +49,6 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFactory {
     private RecordCursorFactory base;
@@ -109,6 +108,11 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
             }
         }
         return base.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.areFunctionsStableWithinExecution(groupByFunctions) && base.isStableAcrossRewinds();
     }
 
     @Override
@@ -407,7 +411,6 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
         }
 
         @Override
-        @TestOnly
         public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
             baseCursor.collectFrameMemoryPools(out);
         }

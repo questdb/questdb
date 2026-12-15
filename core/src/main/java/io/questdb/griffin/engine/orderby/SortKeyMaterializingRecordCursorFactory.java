@@ -91,6 +91,11 @@ public class SortKeyMaterializingRecordCursorFactory extends AbstractRecordCurso
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;
     }

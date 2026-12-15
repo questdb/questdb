@@ -24,6 +24,7 @@
 
 package io.questdb.test.cutlass.pgwire;
 
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -78,6 +79,38 @@ public class PGNestedLoopOuterJoinTest extends BasePGTest {
                     2,null
                     null,9
                     """);
+        });
+    }
+
+    @Test
+    public void testImpliedKeyFullJoinPartialFetchCapsPhase3Batch() throws Exception {
+        // Online Phase 3 batch doubling starts at 1 row so PGWire Execute(maxRows=1) via JDBC
+        // setFetchSize(1) resolves 1 slave row (~500 evals) instead of 4_096 without calling
+        // expectLimitedIteration() on full-stream paginated queries.
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE m_ik (k INT, v INT)");
+                statement.execute("INSERT INTO m_ik SELECT (1 + (x % 50))::INT, 10::INT FROM long_sequence(500)");
+                statement.execute("CREATE TABLE b_ik (id INT, k INT, u INT)");
+                statement.execute("INSERT INTO b_ik SELECT x::INT, NULL::INT, 100::INT FROM long_sequence(1_000)");
+            }
+            connection.setAutoCommit(false);
+            final String sql = "SELECT m.v, b.id FROM m_ik m FULL JOIN b_ik b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
+            TestLatchedCounterFunctionFactory.reset(null);
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setFetchSize(1);
+                try (ResultSet rs = statement.executeQuery()) {
+                    Assert.assertTrue(rs.next());
+                    Assert.assertNull(rs.getObject(1));
+                    Assert.assertEquals(1_000, rs.getInt(2));
+                }
+                final int evals = TestLatchedCounterFunctionFactory.getCount();
+                // Without online doubling starting at 1, batch=1_000 x M=500 = 500_000 evals; with cap=1, evals == 500.
+                Assert.assertTrue("expected <= 2_000 ON filter evals on PGWire fetchSize=1, got " + evals,
+                        evals > 0 && evals <= 2_000);
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
         });
     }
 

@@ -156,6 +156,14 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.areFunctionsStableWithinExecution(keyFunctions)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(groupByFunctions)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(recordFunctions)
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         for (int i = 0, n = keyFunctions.size(); i < n; i++) {
             if (!keyFunctions.getQuick(i).isStableWithinExecution()) {

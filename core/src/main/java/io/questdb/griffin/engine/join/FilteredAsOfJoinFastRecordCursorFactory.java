@@ -200,6 +200,11 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return super.isStableAcrossRewinds() && slaveRecordFilter.isStableWithinExecution();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

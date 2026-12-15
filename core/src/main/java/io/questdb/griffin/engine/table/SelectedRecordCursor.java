@@ -36,7 +36,6 @@ import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 class SelectedRecordCursor implements RecordCursor {
     private final IntList columnCrossIndex;
@@ -66,7 +65,6 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
-    @TestOnly
     public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
         baseCursor.collectFrameMemoryPools(out);
     }
@@ -122,6 +120,11 @@ class SelectedRecordCursor implements RecordCursor {
     @Override
     public void recordAt(Record record, long atRowId) {
         baseCursor.recordAt(((SelectedRecord) record).getBaseRecord(), atRowId);
+    }
+
+    @Override
+    public long resolveBaseRowId(long rowId) {
+        return baseCursor.resolveBaseRowId(rowId);
     }
 
     @Override

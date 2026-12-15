@@ -312,6 +312,13 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return probeFilter.isStableWithinExecution()
+                && unfiltered.isStableAcrossRewinds()
+                && (filtered != null ? filtered.isStableAcrossRewinds() : serialFilter.isStableWithinExecution());
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         return probeFilter.isStableWithinExecution()
                 && unfiltered.isStableWithinExecution()

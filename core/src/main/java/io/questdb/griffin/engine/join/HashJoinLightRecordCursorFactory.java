@@ -199,6 +199,11 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return super.isStableAcrossRewinds() && (slaveFilter == null || slaveFilter.isStableWithinExecution());
+    }
+
+    @Override
     public boolean isTailWindowBlocking() {
         return preservesScanOrder;
     }

@@ -243,6 +243,12 @@ public class CachedWindowRecordCursorFactory extends AbstractRecordCursorFactory
         return windowMapGroups;
     }
 
+    // CachedWindowRecordCursor materializes every row into recordChain once and replays it on toTop().
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
     @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;

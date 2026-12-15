@@ -88,6 +88,11 @@ public class FilteredRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return filter.isStableWithinExecution() && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         return filter.isStableWithinExecution() && base.isStableWithinExecution();
     }

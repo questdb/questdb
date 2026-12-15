@@ -118,6 +118,42 @@ public abstract class MemoryTracker implements Closeable {
     }
 
     /**
+     * Returns the tightest signed remaining headroom across the query limit and, for Resource
+     * Group trackers, the group and process limits. Returns {@link Long#MAX_VALUE} when no limit
+     * is active on any level.
+     */
+    public final long getAvailableBytes() {
+        final long base = nativeAddress;
+        if (base == 0) {
+            return Long.MAX_VALUE;
+        }
+        long minAvailable = Long.MAX_VALUE;
+        final long queryLimit = Unsafe.getLongVolatile(base + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
+        if (queryLimit > 0) {
+            minAvailable = queryLimit - Math.max(Unsafe.getLongVolatile(base + Unsafe.MEMORY_TRACKER_USED_OFFSET), 0);
+        }
+        if (Unsafe.getLongVolatile(base + RESOURCE_MEMORY_MAGIC_OFFSET) == RESOURCE_MEMORY_MAGIC) {
+            final long groupAddress = Unsafe.getLongVolatile(base + RESOURCE_MEMORY_GROUP_OFFSET);
+            if (groupAddress != 0) {
+                final long groupLimit = Unsafe.getLongVolatile(groupAddress + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
+                if (groupLimit > 0) {
+                    final long groupAvailable = groupLimit - Math.max(Unsafe.getLongVolatile(groupAddress + Unsafe.MEMORY_TRACKER_USED_OFFSET), 0);
+                    minAvailable = Math.min(minAvailable, groupAvailable);
+                }
+            }
+            final long processAddress = Unsafe.getLongVolatile(base + RESOURCE_MEMORY_PROCESS_OFFSET);
+            if (processAddress != 0) {
+                final long processLimit = Unsafe.getLongVolatile(processAddress + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET);
+                if (processLimit > 0) {
+                    final long processAvailable = processLimit - Math.max(Unsafe.getLongVolatile(processAddress + Unsafe.MEMORY_TRACKER_USED_OFFSET), 0);
+                    minAvailable = Math.min(minAvailable, processAvailable);
+                }
+            }
+        }
+        return minAvailable;
+    }
+
+    /**
      * Returns the narrowest positive limit active on this tracker (across query, Resource Group,
      * and process scopes), or {@code 0} when no scope has a configured limit.
      */

@@ -39,6 +39,7 @@ import io.questdb.griffin.engine.orderby.EncodedTopKBuffer;
 import io.questdb.griffin.engine.orderby.LimitedSizeLongTreeChain;
 import io.questdb.griffin.engine.orderby.SortKeyType;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
 
@@ -83,6 +84,13 @@ class AsyncTopKRecordCursor implements RecordCursor, RecordCursor.RowIdSource {
             } finally {
                 isOpen = false;
             }
+        }
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        if (frameMemoryPool != null) {
+            out.add(frameMemoryPool);
         }
     }
 
@@ -182,8 +190,12 @@ class AsyncTopKRecordCursor implements RecordCursor, RecordCursor.RowIdSource {
     }
 
     private void buildChain() {
+        final boolean isKnownDecodedBytesRecordingRequested = frameMemoryPool.isKnownDecodedBytesRecordingRequested();
         frameSequence.prepareForDispatch();
         frameSequence.getAtom().getFilterContext().initMemoryPools(frameSequence.getPageFrameAddressCache(), frameSequence.getMemoryTracker(), ParquetDecodeHint.SCATTERED);
+        if (isKnownDecodedBytesRecordingRequested) {
+            frameMemoryPool.enableKnownDecodedBytesRecording();
+        }
         frameSequence.dispatchAndAwait();
 
         // merge the per-worker results into the owner buffer (encoded) or chain (tree)

@@ -387,6 +387,15 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractRecordCursorFac
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return filter.isStableWithinExecution()
+                && RecordCursorFactory.isFunctionStableWithinExecution(limitLoFunction)
+                && RecordCursorFactory.isFunctionStableWithinExecution(fanOutLimitFunction)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(bindVarFunctions)
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         return filter.isStableWithinExecution() && base.isStableWithinExecution();
     }

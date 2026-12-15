@@ -29,7 +29,6 @@ import io.questdb.std.DirectLongLongSortedList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
@@ -146,7 +145,6 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
      * Appends each {@link PageFrameMemoryPool} owned by this cursor or its child cursors
      * to {@code out} in deterministic order (master before slave for joins).
      */
-    @TestOnly
     default void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
     }
 
@@ -337,6 +335,16 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
      * a memory size in bytes, but a stable value used to detect state changes.
      */
     long preComputedStateSize();
+
+    /**
+     * Maps a row id produced by this cursor's records to the underlying page-frame row id
+     * whose upper bits encode the page-frame index. Cursors that map logical row indices through
+     * an indirection list override this so callers can inspect the true frame index without
+     * invoking {@link #recordAt(Record, long)}.
+     */
+    default long resolveBaseRowId(long rowId) {
+        return rowId;
+    }
 
     /**
      * Declares which projected column indexes the parent cursor will read during forward

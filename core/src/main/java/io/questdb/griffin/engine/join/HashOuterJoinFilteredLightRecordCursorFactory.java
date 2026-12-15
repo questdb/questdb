@@ -39,6 +39,7 @@ import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -55,10 +56,15 @@ import io.questdb.griffin.model.JoinContext;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
+import io.questdb.std.DirectLongList;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.Long256Impl;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Rows;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -365,6 +371,11 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
     @Override
     public @Nullable RecordCursorFactory getTailWindowBase() {
         return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER && filter.isStableWithinExecution() ? masterFactory : null;
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return super.isStableAcrossRewinds() && filter.isStableWithinExecution() && !filter.isRandom();
     }
 
     @Override
@@ -981,10 +992,15 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
     // pairs and emits a NULL-extended row only when its key equals the opposite side's NULL sentinel
     // AND the written ON filter finds no match on the opposite side.
     private class ImpliedKeyHashOuterJoinLightRecordCursor extends AbstractHashOuterJoinLightRecordCursor {
+        private static final int PHASE3_INITIAL_BATCH_CAPACITY = 64;
+        private static final long PHASE3_MAX_BATCH_ROWS = 4_096L;
+        private static final long PHASE3_MAX_TRACKED_BATCH_BYTES = 8_192L;
+        private static final long PHASE3_MIN_TRACKED_BATCH_BYTES = 512L;
         private static final int SINGLE_PASS_EMIT_MATCH = 1;
         private static final int SINGLE_PASS_EMIT_NULL_EXTENDED = 2;
         private static final int SINGLE_PASS_NULL_MISS_THRESHOLD = 2;
         private static final int SINGLE_PASS_SUPPRESSED = 0;
+        private final boolean isPhase3Stable;
         private final boolean isPreservingMaster;
         private final boolean isPreservingSlave;
         private final Record masterNullRecord;
@@ -992,21 +1008,53 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         private final @Nullable Map matchIdsMap;
         private final @Nullable Decimal128 nullCheckDecimal128;
         private final @Nullable Decimal256 nullCheckDecimal256;
+        private final @Nullable DirectLongList phase3Batch;
+        private final @Nullable ObjList<PageFrameMemoryPool> phase3SlavePools;
         private final FullOuterJoinRecord record;
         private int consecutiveNullMisses;
         private boolean hasAnyMasterRow;
         private boolean hasAnyNonNullMasterRow;
+        private boolean hasPendingPhase3RowId;
+        private boolean hasPhase3ParquetSlave;
+        private boolean hasPhase3SingleRow;
         private boolean isCurrentMasterKeyNull;
         private boolean isKnownEmpty;
+        private boolean isLastPhase3BatchEmpty;
         private boolean isMasterHintScattered;
         private boolean isMasterNullChecked;
+        private boolean isPendingPhase3FilterChecked;
         private boolean isPhase3PrunedByMasterNull;
+        private boolean isPhase3SlavePoolsChecked;
+        private boolean isPhase3TrackedClosePending;
         private boolean isScanningUnmatchedSlave;
         private boolean isSlaveEmpty;
         private boolean isUnmatchedSlaveBucketProbed;
         private boolean lastSlaveScanReverse;
         private boolean masterHasAnyFilterMatch;
+        private @Nullable MemoryTracker memoryTracker;
+        private long pendingPhase3RowId;
         private int phase2ChainSteps;
+        private long phase3BaseWorkDone;
+        private @Nullable IntHashSet phase3BatchFrames;
+        private long phase3BatchHi;
+        private long phase3BatchLo;
+        private long phase3CompletedColdFrames;
+        private long phase3DeferredBaseWork;
+        private long phase3DeferredHi;
+        private long phase3DeferredLo;
+        private long phase3EmitIdx;
+        private long phase3EvaluatedRows;
+        private long phase3LastBatchColdFrames;
+        private long phase3LastBatchMasterRows;
+        private long phase3LastMasterRows = 1L;
+        private long phase3OomRowCap = Long.MAX_VALUE;
+        private long phase3OverheadWork;
+        private int phase3OversizedBatchFrame = -1;
+        private long phase3RemainingLimitedRows = -1L;
+        private long phase3SingleRowId;
+        private long phase3SlaveBudgetBytes = Long.MAX_VALUE;
+        private int phase3SlaveFrameLimit = Integer.MAX_VALUE;
+        private int phase3UnmeasuredSingleFrame = -1;
         private boolean slaveHasAnyFilterMatch;
 
         public ImpliedKeyHashOuterJoinLightRecordCursor(
@@ -1023,8 +1071,16 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             this.matchIdsMap = matchIdsMap;
             this.nullCheckDecimal128 = hasColumnTypeTag(masterNullKeyColTypes, ColumnType.DECIMAL128) ? new Decimal128() : null;
             this.nullCheckDecimal256 = hasColumnTypeTag(masterNullKeyColTypes, ColumnType.DECIMAL256) ? new Decimal256() : null;
+            this.isPhase3Stable = filter.isStableWithinExecution()
+                    && !filter.isRandom()
+                    && masterFactory.isStableAcrossRewinds()
+                    && slaveFactory.isStableAcrossRewinds();
             this.isPreservingMaster = joinType == IQueryModel.JOIN_LEFT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER;
             this.isPreservingSlave = joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER;
+            this.phase3Batch = isPreservingSlave && isPhase3Stable
+                    ? new DirectLongList(PHASE3_INITIAL_BATCH_CAPACITY, MemoryTag.NATIVE_RECORD_CHAIN, true)
+                    : null;
+            this.phase3SlavePools = isPreservingSlave ? new ObjList<>(2) : null;
             this.record = tagSpec != null
                     ? new CoalescedTagFullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord, tagSpec, getDynamicSymbolDicts())
                     : new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
@@ -1033,9 +1089,19 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
 
         @Override
         public void close() {
-            if (isOpen && matchIdsMap != null) {
-                matchIdsMap.close();
+            if (isOpen) {
+                if (matchIdsMap != null) {
+                    matchIdsMap.close();
+                }
             }
+            if (phase3Batch != null) {
+                phase3Batch.close();
+                phase3Batch.setMemoryTracker(null);
+            }
+            if (phase3SlavePools != null) {
+                phase3SlavePools.clear();
+            }
+            memoryTracker = null;
             super.close();
         }
 
@@ -1046,11 +1112,547 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
 
         @Override
         public boolean hasNext() {
+            if (hasNext0()) {
+                if (phase3RemainingLimitedRows > 0L && phase3RemainingLimitedRows < Long.MAX_VALUE) {
+                    phase3RemainingLimitedRows--;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public boolean isKnownEmpty() {
+            return isKnownEmpty;
+        }
+
+        @Override
+        public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
+            if (maxRowsAfterSkip != UNBOUNDED_ROW_COUNT && maxRowsAfterSkip >= 0L) {
+                final long toSkip = Math.max(0L, rowCount.get());
+                phase3RemainingLimitedRows = toSkip >= Long.MAX_VALUE - maxRowsAfterSkip
+                        ? Long.MAX_VALUE
+                        : toSkip + maxRowsAfterSkip;
+            }
+            super.skipRows(rowCount, maxRowsAfterSkip);
+        }
+
+        @Override
+        public void toTop() {
+            super.toTop();
+            filter.toTop();
+            consecutiveNullMisses = 0;
+            hasAnyMasterRow = false;
+            hasAnyNonNullMasterRow = false;
+            masterHasAnyFilterMatch = false;
+            isCurrentMasterKeyNull = false;
+            isMasterNullChecked = false;
+            isPhase3PrunedByMasterNull = false;
+            isScanningUnmatchedSlave = false;
+            isUnmatchedSlaveBucketProbed = false;
+            lastSlaveScanReverse = false;
+            phase2ChainSteps = 0;
+            resetPhase3BatchState();
+            masterOnlyFilterGate.reset(masterOnlyJoinKeyFilters);
+            record.hasMaster(true);
+            record.hasSlave(true);
+            if (matchIdsMap != null) {
+                matchIdsMap.clear();
+            }
+            if (!isMapBuilt) {
+                isSlaveEmpty = false;
+                slaveHasAnyFilterMatch = false;
+                enablePhase3SlaveKnownDecodedBytes();
+            }
+        }
+
+        private static long saturatedAdd(long a, long b) {
+            return a >= Long.MAX_VALUE - b ? Long.MAX_VALUE : a + b;
+        }
+
+        private static long saturatedMul(long a, long b) {
+            assert a > 0L && b > 0L;
+            return a >= Long.MAX_VALUE / b ? Long.MAX_VALUE : a * b;
+        }
+
+        private void addPhase3BatchFrame(int frame) {
+            if (phase3BatchFrames == null) {
+                phase3BatchFrames = new IntHashSet();
+            }
+            phase3BatchFrames.add(frame);
+        }
+
+        private void buildSlaveMap(Record keyRecord) {
+            if (!isSlaveOnlyFilter) {
+                populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveKeySink, slaveChain, keyRecord);
+            } else {
+                final Record rawSlaveRecord = slaveCursor.getRecord();
+                record.of(masterRecord, rawSlaveRecord);
+                record.hasMaster(false);
+                record.hasSlave(true);
+                try {
+                    while (slaveCursor.hasNext()) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                        if (!slaveHasAnyFilterMatch && filter.getBool(record)) {
+                            slaveHasAnyFilterMatch = true;
+                        }
+                        MapKey key = joinKeyMap.withKey();
+                        key.put(keyRecord, slaveKeySink);
+                        MapValue value = key.createValue();
+                        if (value.isNew()) {
+                            value.putInt(0, slaveChain.put(rawSlaveRecord.getRowId(), -1));
+                        } else {
+                            value.putInt(0, slaveChain.put(rawSlaveRecord.getRowId(), value.getInt(0)));
+                        }
+                    }
+                } finally {
+                    record.of(masterRecord, slaveRecord);
+                    record.hasMaster(true);
+                    record.hasSlave(true);
+                }
+            }
+            isSlaveEmpty = joinKeyMap.size() == 0;
+            lastSlaveScanReverse = false;
+        }
+
+        private boolean canEmitNullExtendedByJoinKeyFilters() {
+            if (joinKeyFilters == null) {
+                return true;
+            }
+            record.hasMaster(true);
+            record.hasSlave(false);
+            return matchesJoinKeyFilters();
+        }
+
+        private boolean canPruneCurrentMasterRow() {
+            return !isPreservingSlave || isPhase3PrunedByMasterNull || !isCurrentMasterKeyNull;
+        }
+
+        private boolean collectPhase3Batch() {
+            if (phase3Batch != null && phase3DeferredLo == phase3DeferredHi) {
+                phase3Batch.clear();
+            }
+            if (phase3BatchFrames != null) {
+                phase3BatchFrames.clear();
+            }
+            phase3BatchLo = 0L;
+            phase3BatchHi = 0L;
+            phase3EmitIdx = 0L;
+            phase3UnmeasuredSingleFrame = -1;
+            hasPhase3SingleRow = false;
+
+            phase3CompletedColdFrames = saturatedAdd(phase3CompletedColdFrames, phase3LastBatchColdFrames);
+            phase3LastBatchColdFrames = 0L;
+            final long rowCap = computePhase3RowCap();
+            final long maxBatchColdFrames = phase3CompletedColdFrames;
+            long batchColdFrames = 0L;
+            long batchSize = 0L;
+            long skippedAfterCandidate = 0L;
+            long firstRowId = -1L;
+            int batchDistinctFrames = 0;
+            long batchRetainedBytes = 0L;
+            int lastFrame = -1;
+            boolean hasUnmeasuredFirstFrame = false;
+            int unmeasuredFirstFrame = -1;
+            long unmeasuredFirstRowId = -1L;
+
+            while (batchSize < rowCap && (phase3DeferredLo < phase3DeferredHi || hasPendingPhase3RowId || slaveChainCursor.hasNext())) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                final long rowId;
+                final boolean isFromDeferred;
+                final boolean isFromPending;
+                final boolean isFilterChecked;
+                if (phase3DeferredLo < phase3DeferredHi) {
+                    rowId = phase3Batch.get(phase3DeferredLo);
+                    isFromDeferred = true;
+                    isFromPending = true;
+                    isFilterChecked = true;
+                } else if (hasPendingPhase3RowId) {
+                    rowId = pendingPhase3RowId;
+                    hasPendingPhase3RowId = false;
+                    isFromDeferred = false;
+                    isFromPending = true;
+                    isFilterChecked = isPendingPhase3FilterChecked;
+                    isPendingPhase3FilterChecked = false;
+                } else {
+                    rowId = slaveChainCursor.next();
+                    isFromDeferred = false;
+                    isFromPending = false;
+                    isFilterChecked = false;
+                }
+
+                if (!isFromPending && isSlaveMatchedInPhase2(rowId)) {
+                    if (batchSize > 0L && ++skippedAfterCandidate >= computePhase3SkipLimit(batchSize)) {
+                        break;
+                    }
+                    continue;
+                }
+
+                int frame = -1;
+                boolean isDecodedFrame = false;
+                boolean isNewFrame = false;
+                boolean isColdFrame = false;
+                long frameBytes = -1L;
+                if (hasPhase3ParquetSlave) {
+                    frame = Rows.toPartitionIndex(slaveCursor.resolveBaseRowId(rowId));
+                    isDecodedFrame = isSlaveFrameDecoded(frame);
+                    if (isDecodedFrame) {
+                        isNewFrame = frame != lastFrame
+                                && !(hasUnmeasuredFirstFrame && frame == unmeasuredFirstFrame)
+                                && (phase3BatchFrames == null || !phase3BatchFrames.contains(frame));
+                    }
+                }
+
+                if (batchSize == 0 && isDecodedFrame) {
+                    frameBytes = getSlaveFrameRetainedBytes(frame);
+                    isColdFrame = frameBytes < 0L;
+                } else if (batchSize > 0 && isNewFrame) {
+                    frameBytes = getSlaveFrameRetainedBytes(frame);
+                    if (!isFromDeferred) {
+                        if (frameBytes < 0L
+                                && ((!hasUnmeasuredFirstFrame && batchDistinctFrames == 0)
+                                || skippedAfterCandidate > 0L
+                                || batchColdFrames >= maxBatchColdFrames
+                                || (phase3RemainingLimitedRows >= 0L && batchSize >= phase3RemainingLimitedRows))) {
+                            parkPhase3PendingRow(rowId, isFilterChecked);
+                            break;
+                        }
+                        if (hasUnmeasuredFirstFrame) {
+                            if (phase3SlaveFrameLimit <= 1 || phase3SlaveBudgetBytes == 0L) {
+                                parkPhase3PendingRow(rowId, isFilterChecked);
+                                break;
+                            }
+                            if (frameBytes >= 0L) {
+                                touchSlaveFrame(frame);
+                            }
+                            final long firstBytes = measureAndTrackSlaveFrame(unmeasuredFirstFrame, unmeasuredFirstRowId);
+                            batchDistinctFrames = 1;
+                            batchRetainedBytes = firstBytes;
+                            hasUnmeasuredFirstFrame = false;
+                            frameBytes = getSlaveFrameRetainedBytes(frame);
+                            if (frameBytes < 0L
+                                    && (skippedAfterCandidate > 0L
+                                    || batchColdFrames >= maxBatchColdFrames
+                                    || (phase3RemainingLimitedRows >= 0L && batchSize >= phase3RemainingLimitedRows))) {
+                                parkPhase3PendingRow(rowId, isFilterChecked);
+                                break;
+                            }
+                        }
+                        if (batchDistinctFrames >= phase3SlaveFrameLimit
+                                || (batchDistinctFrames > 0 && batchRetainedBytes >= phase3SlaveBudgetBytes)) {
+                            parkPhase3PendingRow(rowId, isFilterChecked);
+                            break;
+                        }
+                        if (batchDistinctFrames > 0) {
+                            final long remainingBudget = phase3SlaveBudgetBytes - batchRetainedBytes;
+                            if (frameBytes >= 0L) {
+                                if (frameBytes > remainingBudget) {
+                                    parkPhase3PendingRow(rowId, isFilterChecked);
+                                    break;
+                                }
+                            } else {
+                                final long knownBytes = getSlaveFrameKnownDecodedBytes(frame);
+                                if (knownBytes < 0L || knownBytes > remainingBudget) {
+                                    parkPhase3PendingRow(rowId, isFilterChecked);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    isColdFrame = frameBytes < 0L;
+                }
+
+                if (phase3OversizedBatchFrame >= 0 && isDecodedFrame && frame != phase3OversizedBatchFrame) {
+                    evictSlaveFrame(phase3OversizedBatchFrame);
+                    phase3OversizedBatchFrame = -1;
+                }
+
+                boolean isRecordAtDone = false;
+                if (joinKeyFilters != null && !isFilterChecked) {
+                    slaveCursor.recordAt(slaveRecord, rowId);
+                    isRecordAtDone = true;
+                    record.hasMaster(false);
+                    record.hasSlave(true);
+                    if (!matchesJoinKeyFilters()) {
+                        if (isNewFrame && isDecodedFrame) {
+                            final long rejectedBytes = getSlaveFrameRetainedBytes(frame);
+                            if (rejectedBytes >= 0L) {
+                                if (batchSize > 0) {
+                                    if (batchDistinctFrames > 0
+                                            && (rejectedBytes > phase3SlaveBudgetBytes - batchRetainedBytes
+                                            || (phase3SlaveBudgetBytes > 0L && rejectedBytes >= phase3SlaveBudgetBytes))) {
+                                        evictSlaveFrame(frame);
+                                        break;
+                                    }
+                                    if (phase3SlaveBudgetBytes > 0L && rejectedBytes >= phase3SlaveBudgetBytes) {
+                                        phase3OversizedBatchFrame = frame;
+                                    } else {
+                                        addPhase3BatchFrame(frame);
+                                        batchDistinctFrames++;
+                                        batchRetainedBytes += rejectedBytes;
+                                    }
+                                } else if (phase3SlaveBudgetBytes > 0L && rejectedBytes >= phase3SlaveBudgetBytes) {
+                                    phase3OversizedBatchFrame = frame;
+                                }
+                            }
+                        }
+                        if (batchSize > 0L && ++skippedAfterCandidate >= computePhase3SkipLimit(batchSize)) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                if (!isFromDeferred && isNewFrame && isDecodedFrame && batchSize > 0 && batchDistinctFrames > 0 && frameBytes < 0L) {
+                    if (!isRecordAtDone) {
+                        slaveCursor.recordAt(slaveRecord, rowId);
+                    }
+                    frameBytes = getSlaveFrameRetainedBytes(frame);
+                    if (frameBytes >= 0L && frameBytes > phase3SlaveBudgetBytes - batchRetainedBytes) {
+                        evictSlaveFrame(frame);
+                        parkPhase3PendingRow(rowId, true);
+                        break;
+                    }
+                }
+
+                if (isFromDeferred) {
+                    phase3DeferredLo++;
+                    if (batchSize == 0) {
+                        firstRowId = rowId;
+                    } else {
+                        if (batchSize == 1) {
+                            phase3Batch.set(0L, firstRowId);
+                        }
+                        phase3Batch.set(batchSize, rowId);
+                    }
+                    batchSize++;
+                    if (phase3DeferredLo == phase3DeferredHi) {
+                        phase3DeferredLo = 0L;
+                        phase3DeferredHi = 0L;
+                        phase3Batch.setPos(batchSize == 1 ? 0L : batchSize);
+                    }
+                } else {
+                    if (batchSize == 0) {
+                        firstRowId = rowId;
+                    } else if (batchSize == 1) {
+                        if (!tryAddPhase3Candidate(firstRowId) || !tryAddPhase3Candidate(rowId)) {
+                            phase3OomRowCap = 1L;
+                            phase3Batch.close();
+                            parkPhase3PendingRow(rowId, true);
+                            break;
+                        }
+                    } else if (!tryAddPhase3Candidate(rowId)) {
+                        phase3OomRowCap = batchSize;
+                        parkPhase3PendingRow(rowId, true);
+                        break;
+                    }
+                    batchSize++;
+                }
+
+                if (isDecodedFrame) {
+                    lastFrame = frame;
+                    if (isNewFrame) {
+                        if (isColdFrame) {
+                            batchColdFrames++;
+                        }
+                        if (batchDistinctFrames == 0 && !hasUnmeasuredFirstFrame) {
+                            if (frameBytes < 0L && isRecordAtDone) {
+                                frameBytes = getSlaveFrameRetainedBytes(frame);
+                            }
+                            if (frameBytes >= 0L) {
+                                addPhase3BatchFrame(frame);
+                                touchSlaveFrame(frame);
+                                batchDistinctFrames = 1;
+                                batchRetainedBytes = frameBytes;
+                            } else {
+                                hasUnmeasuredFirstFrame = true;
+                                unmeasuredFirstFrame = frame;
+                                unmeasuredFirstRowId = rowId;
+                            }
+                        } else if (frameBytes >= 0L) {
+                            addPhase3BatchFrame(frame);
+                            touchSlaveFrame(frame);
+                            batchDistinctFrames++;
+                            batchRetainedBytes += frameBytes;
+                        }
+                    }
+                }
+            }
+
+            phase3LastBatchColdFrames = batchColdFrames;
+            if (hasPhase3ParquetSlave
+                    && phase3SlaveBudgetBytes > 0L
+                    && batchDistinctFrames == 1
+                    && batchRetainedBytes >= phase3SlaveBudgetBytes) {
+                phase3OversizedBatchFrame = lastFrame;
+            }
+            phase3UnmeasuredSingleFrame = hasUnmeasuredFirstFrame ? unmeasuredFirstFrame : -1;
+            shrinkPhase3BatchIfPending(batchSize);
+            if (batchSize == 1) {
+                phase3SingleRowId = firstRowId;
+                hasPhase3SingleRow = true;
+                return true;
+            }
+            phase3BatchHi = batchSize;
+            phase3EmitIdx = batchSize;
+            return batchSize > 0;
+        }
+
+        private long computePhase3RowCap() {
+            if (!isPhase3Stable) {
+                return 1L;
+            }
+            // Online 2x doubling bounded by earned BASE ON-filter work keeps early-stop overhead
+            // <= 2x while keeping master scans O(log(min(S, B)) + S/B). After an all-suppressed
+            // batch, dividing by 2*lastMasterRows retains headroom for increasing suppression depths.
+            long cap = Math.min(PHASE3_MAX_BATCH_ROWS, Math.max(1L, phase3EvaluatedRows));
+            final long spareOverhead = computePhase3SpareOverhead();
+            final long lastMasterRows = Math.max(1L, phase3LastMasterRows);
+            final long denom = isLastPhase3BatchEmpty ? saturatedMul(2L, lastMasterRows) : lastMasterRows;
+            final long extraByWork = spareOverhead / denom;
+            final long workCap = extraByWork >= PHASE3_MAX_BATCH_ROWS - 1L
+                    ? PHASE3_MAX_BATCH_ROWS
+                    : 1L + extraByWork;
+            cap = Math.min(cap, workCap);
+            if (!isLastPhase3BatchEmpty && phase3RemainingLimitedRows >= 0L) {
+                cap = Math.min(cap, Math.max(1L, phase3RemainingLimitedRows));
+            }
+            final long trackedCap = computePhase3TrackedRowCap();
+            return Math.max(1L, Math.min(cap, Math.min(trackedCap, phase3OomRowCap)));
+        }
+
+        private long computePhase3SkipLimit(long batchSize) {
+            assert batchSize > 0L;
+            if (phase3RemainingLimitedRows >= 0L && batchSize >= phase3RemainingLimitedRows) {
+                return 1L;
+            }
+            return Math.max(1L, Math.min(phase3LastMasterRows, saturatedMul(batchSize, 16L)));
+        }
+
+        private long computePhase3SpareOverhead() {
+            final long unconfirmed = saturatedAdd(phase3OverheadWork, phase3DeferredBaseWork);
+            return phase3BaseWorkDone > unconfirmed ? phase3BaseWorkDone - unconfirmed : 0L;
+        }
+
+        private long computePhase3TrackedRowCap() {
+            assert phase3Batch != null;
+            if (memoryTracker == null) {
+                return PHASE3_MAX_BATCH_ROWS;
+            }
+            final long rawAvailable = memoryTracker.getAvailableBytes();
+            if (rawAvailable == Long.MAX_VALUE) {
+                return PHASE3_MAX_BATCH_ROWS;
+            }
+            final long existingBytes = phase3Batch.getCapacity() * Long.BYTES;
+            final long maxNeededAvailable = PHASE3_MAX_TRACKED_BATCH_BYTES << 4;
+            final long available = rawAvailable >= maxNeededAvailable
+                    ? maxNeededAvailable
+                    : Math.max(0L, rawAvailable + existingBytes);
+            final long allowedBytes = Math.min(PHASE3_MAX_TRACKED_BATCH_BYTES, available >>> 4);
+            final boolean hasDeferred = phase3DeferredLo < phase3DeferredHi;
+            if (allowedBytes < PHASE3_MIN_TRACKED_BATCH_BYTES) {
+                if (hasDeferred) {
+                    isPhase3TrackedClosePending = true;
+                } else {
+                    phase3Batch.close();
+                    isPhase3TrackedClosePending = false;
+                }
+                return 1L;
+            }
+            if (existingBytes > allowedBytes) {
+                if (hasDeferred) {
+                    isPhase3TrackedClosePending = true;
+                } else {
+                    phase3Batch.close();
+                    isPhase3TrackedClosePending = false;
+                }
+            } else {
+                isPhase3TrackedClosePending = false;
+            }
+            return Long.highestOneBit(allowedBytes >>> 3);
+        }
+
+        private void deferPhase3ExcessRows(long deferFrom, long deferTo) {
+            assert phase3Batch != null && deferFrom < deferTo;
+            final long count = deferTo - deferFrom;
+            if (phase3DeferredLo == phase3DeferredHi) {
+                phase3DeferredLo = deferFrom;
+                phase3DeferredHi = deferTo;
+                return;
+            }
+            final long dstLo = phase3DeferredLo - count;
+            assert dstLo >= deferFrom;
+            for (long j = count - 1; j >= 0; j--) {
+                phase3Batch.set(dstLo + j, phase3Batch.get(deferFrom + j));
+            }
+            phase3DeferredLo = dstLo;
+        }
+
+        private void enablePhase3SlaveKnownDecodedBytes() {
+            if (!isPreservingSlave || !isPhase3Stable || slaveCursor == null) {
+                return;
+            }
+            assert phase3SlavePools != null;
+            phase3SlavePools.clear();
+            slaveCursor.collectFrameMemoryPools(phase3SlavePools);
+            for (int i = 0, n = phase3SlavePools.size(); i < n; i++) {
+                phase3SlavePools.getQuick(i).enableKnownDecodedBytesRecording();
+            }
+            phase3SlavePools.clear();
+        }
+
+        private void evictSlaveFrame(int frameIndex) {
+            assert phase3SlavePools != null;
+            for (int i = 0, n = phase3SlavePools.size(); i < n; i++) {
+                phase3SlavePools.getQuick(i).evictFrame(frameIndex);
+            }
+        }
+
+        private long getSlaveFrameKnownDecodedBytes(int frameIndex) {
+            assert phase3SlavePools != null;
+            long totalBytes = -1L;
+            for (int i = 0, n = phase3SlavePools.size(); i < n; i++) {
+                final PageFrameMemoryPool pool = phase3SlavePools.getQuick(i);
+                if (!pool.isFrameDecoded(frameIndex)) {
+                    continue;
+                }
+                final long bytes = pool.getKnownFrameDecodedBytes(frameIndex);
+                if (bytes < 0L) {
+                    return -1L;
+                }
+                totalBytes = totalBytes < 0L ? bytes : totalBytes + bytes;
+            }
+            return totalBytes;
+        }
+
+        private long getSlaveFrameRetainedBytes(int frameIndex) {
+            assert phase3SlavePools != null;
+            long totalBytes = -1L;
+            for (int i = 0, n = phase3SlavePools.size(); i < n; i++) {
+                final long bytes = phase3SlavePools.getQuick(i).getFrameRetainedBytes(frameIndex);
+                if (bytes >= 0L) {
+                    totalBytes = totalBytes < 0L ? bytes : totalBytes + bytes;
+                }
+            }
+            return totalBytes;
+        }
+
+        private boolean hasNext0() {
             if (!isMapBuilt) {
                 final Record keyRecord = symbolTranslatingRecord != null ? symbolTranslatingRecord : slaveCursor.getRecord();
                 buildSlaveMap(keyRecord);
                 masterOnlyFilterGate.setBucketStats(slaveChain.size(), joinKeyMap.size());
                 isMapBuilt = true;
+            }
+
+            if (phase3EmitIdx < phase3BatchHi) {
+                assert phase3Batch != null;
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                slaveCursor.recordAt(slaveRecord, phase3Batch.get(phase3EmitIdx++));
+                phase3BaseWorkDone = saturatedAdd(phase3BaseWorkDone, phase3LastBatchMasterRows);
+                record.hasMaster(false);
+                record.hasSlave(true);
+                return true;
             }
 
             if (slaveChainCursor != null) {
@@ -1076,14 +1678,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                     slaveChainCursor = null;
                     lastSlaveScanReverse = true;
                 } else {
-                    while (slaveChainCursor.hasNext()) {
-                        slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
-                        if (shouldEmitUnmatchedSlave()) {
-                            return true;
-                        }
-                    }
-                    slaveChainCursor = null;
-                    return false;
+                    return nextUnmatchedSlave();
                 }
             }
 
@@ -1218,95 +1813,68 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 MapValue value = key.findValue();
                 if (value != null) {
                     slaveChainCursor = slaveChain.getCursor(value.getInt(0));
-                    while (slaveChainCursor.hasNext()) {
-                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                        slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
-                        if (shouldEmitUnmatchedSlave()) {
-                            return true;
-                        }
-                    }
-                    slaveChainCursor = null;
+                    return nextUnmatchedSlave();
                 }
             }
             return false;
         }
 
-        @Override
-        public boolean isKnownEmpty() {
-            return isKnownEmpty;
-        }
-
-        @Override
-        public void toTop() {
-            super.toTop();
-            filter.toTop();
-            consecutiveNullMisses = 0;
-            hasAnyMasterRow = false;
-            hasAnyNonNullMasterRow = false;
-            masterHasAnyFilterMatch = false;
-            isCurrentMasterKeyNull = false;
-            isMasterNullChecked = false;
-            isPhase3PrunedByMasterNull = false;
-            isScanningUnmatchedSlave = false;
-            isUnmatchedSlaveBucketProbed = false;
-            lastSlaveScanReverse = false;
-            phase2ChainSteps = 0;
-            masterOnlyFilterGate.reset(masterOnlyJoinKeyFilters);
-            record.hasMaster(true);
-            record.hasSlave(true);
-            if (matchIdsMap != null) {
-                matchIdsMap.clear();
+        private void initPhase3SlavePoolLimits() {
+            assert phase3SlavePools != null;
+            isPhase3SlavePoolsChecked = true;
+            phase3SlavePools.clear();
+            slaveCursor.collectFrameMemoryPools(phase3SlavePools);
+            if (phase3SlavePools.size() == 0) {
+                hasPhase3ParquetSlave = false;
+                phase3SlaveFrameLimit = Integer.MAX_VALUE;
+                phase3SlaveBudgetBytes = Long.MAX_VALUE;
+                return;
             }
-            if (!isMapBuilt) {
-                isSlaveEmpty = false;
-                slaveHasAnyFilterMatch = false;
-            }
-        }
-
-        private void buildSlaveMap(Record keyRecord) {
-            if (!isSlaveOnlyFilter) {
-                populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveKeySink, slaveChain, keyRecord);
-            } else {
-                final Record rawSlaveRecord = slaveCursor.getRecord();
-                record.of(masterRecord, rawSlaveRecord);
-                record.hasMaster(false);
-                record.hasSlave(true);
-                try {
-                    while (slaveCursor.hasNext()) {
-                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                        if (!slaveHasAnyFilterMatch && filter.getBool(record)) {
-                            slaveHasAnyFilterMatch = true;
-                        }
-                        MapKey key = joinKeyMap.withKey();
-                        key.put(keyRecord, slaveKeySink);
-                        MapValue value = key.createValue();
-                        if (value.isNew()) {
-                            value.putInt(0, slaveChain.put(rawSlaveRecord.getRowId(), -1));
-                        } else {
-                            value.putInt(0, slaveChain.put(rawSlaveRecord.getRowId(), value.getInt(0)));
-                        }
+            boolean hasDecoded = false;
+            int minMaxFrames = Integer.MAX_VALUE;
+            long minBudgetBytes = Long.MAX_VALUE;
+            for (int i = 0, n = phase3SlavePools.size(); i < n; i++) {
+                final PageFrameMemoryPool pool = phase3SlavePools.getQuick(i);
+                // Release FRAME_MEMORY / RECORD_A / RECORD_B pins left by Phase 1 or Phase 2 so
+                // every cached buffer slot and byte of budget is evictable during Phase 3 while
+                // staying warm in LRU for cache hits.
+                pool.unbindAll();
+                if (pool.hasDecodedFrames()) {
+                    hasDecoded = true;
+                    final int maxFrames = pool.getMaxCachedBuffers();
+                    if (maxFrames < minMaxFrames) {
+                        minMaxFrames = maxFrames;
                     }
-                } finally {
-                    record.of(masterRecord, slaveRecord);
-                    record.hasMaster(true);
-                    record.hasSlave(true);
+                    final long budgetBytes = pool.getEffectiveBudgetBytes();
+                    if (budgetBytes < minBudgetBytes) {
+                        minBudgetBytes = budgetBytes;
+                    }
                 }
             }
-            isSlaveEmpty = joinKeyMap.size() == 0;
-            lastSlaveScanReverse = false;
+            hasPhase3ParquetSlave = hasDecoded;
+            phase3SlaveFrameLimit = hasDecoded ? Math.max(1, minMaxFrames) : Integer.MAX_VALUE;
+            phase3SlaveBudgetBytes = hasDecoded ? minBudgetBytes : Long.MAX_VALUE;
         }
 
-        private boolean canEmitNullExtendedByJoinKeyFilters() {
-            if (joinKeyFilters == null) {
-                return true;
+        private boolean isPhase3MasterScanNeeded() {
+            return hasAnyMasterRow && hasAnyNonNullMasterRow && !isSlaveOnlyFilter && !isMasterOnlyFilter;
+        }
+
+        private boolean isSlaveFrameDecoded(int frameIndex) {
+            assert phase3SlavePools != null;
+            for (int i = 0, n = phase3SlavePools.size(); i < n; i++) {
+                if (phase3SlavePools.getQuick(i).isFrameDecoded(frameIndex)) {
+                    return true;
+                }
             }
-            record.hasMaster(true);
-            record.hasSlave(false);
-            return matchesJoinKeyFilters();
+            return false;
         }
 
-        private boolean canPruneCurrentMasterRow() {
-            return !isPreservingSlave || isPhase3PrunedByMasterNull || !isCurrentMasterKeyNull;
+        private boolean isSlaveMatchedInPhase2(long rowId) {
+            assert matchIdsMap != null;
+            final MapKey keys = matchIdsMap.withKey();
+            keys.putLong(rowId);
+            return keys.findValue() != null;
         }
 
         private void markSlaveMatched(Record matchedSlave) {
@@ -1319,6 +1887,297 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         private boolean matchesJoinKeyFilters() {
             assert joinKeyFilters != null;
             return ImpliedKeyFilterGate.matchesAll(joinKeyFilters, record);
+        }
+
+        private long measureAndTrackSlaveFrame(int frame, long rowId) {
+            long bytes = getSlaveFrameRetainedBytes(frame);
+            if (bytes < 0L) {
+                slaveCursor.recordAt(slaveRecord, rowId);
+                bytes = getSlaveFrameRetainedBytes(frame);
+            } else {
+                touchSlaveFrame(frame);
+            }
+            addPhase3BatchFrame(frame);
+            return Math.max(0L, bytes);
+        }
+
+        private boolean nextUnmatchedSlave() {
+            if (!isPhase3MasterScanNeeded()) {
+                while (slaveChainCursor.hasNext()) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                    final long rowId = slaveChainCursor.next();
+                    if (isSlaveMatchedInPhase2(rowId)) {
+                        continue;
+                    }
+                    slaveCursor.recordAt(slaveRecord, rowId);
+                    if (shouldEmitUnmatchedSlaveNoMasterScan()) {
+                        return true;
+                    }
+                }
+                slaveChainCursor = null;
+                return false;
+            }
+
+            if (!isPhase3SlavePoolsChecked) {
+                initPhase3SlavePoolLimits();
+            }
+
+            while (collectPhase3Batch()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                if (hasPhase3SingleRow) {
+                    hasPhase3SingleRow = false;
+                    final boolean isRowEmitted = resolvePhase3SingleRow(phase3SingleRowId);
+                    if (phase3EvaluatedRows < PHASE3_MAX_BATCH_ROWS) {
+                        phase3EvaluatedRows++;
+                    }
+                    trackUnmeasuredOversizedPhase3Frame();
+                    isLastPhase3BatchEmpty = !isRowEmitted;
+                    if (isRowEmitted) {
+                        return true;
+                    }
+                    continue;
+                }
+                if (phase3BatchHi > 0) {
+                    final long resolvedRows = resolvePhase3Batch();
+                    if (phase3EvaluatedRows < PHASE3_MAX_BATCH_ROWS) {
+                        phase3EvaluatedRows = Math.min(PHASE3_MAX_BATCH_ROWS, phase3EvaluatedRows + resolvedRows);
+                    }
+                    trackUnmeasuredOversizedPhase3Frame();
+                    if (phase3BatchLo < phase3BatchHi) {
+                        assert phase3Batch != null;
+                        isLastPhase3BatchEmpty = false;
+                        phase3EmitIdx = phase3BatchLo;
+                        slaveCursor.recordAt(slaveRecord, phase3Batch.get(phase3EmitIdx++));
+                        phase3BaseWorkDone = saturatedAdd(phase3BaseWorkDone, phase3LastBatchMasterRows);
+                        record.hasMaster(false);
+                        record.hasSlave(true);
+                        return true;
+                    }
+                    isLastPhase3BatchEmpty = true;
+                }
+            }
+            if (phase3Batch != null) {
+                phase3Batch.close();
+            }
+            slaveChainCursor = null;
+            return false;
+        }
+
+        private void parkPhase3PendingRow(long rowId, boolean isFilterChecked) {
+            pendingPhase3RowId = rowId;
+            hasPendingPhase3RowId = true;
+            isPendingPhase3FilterChecked = isFilterChecked;
+        }
+
+        private void resetPhase3BatchState() {
+            hasPendingPhase3RowId = false;
+            hasPhase3ParquetSlave = false;
+            hasPhase3SingleRow = false;
+            isLastPhase3BatchEmpty = false;
+            isPendingPhase3FilterChecked = false;
+            isPhase3SlavePoolsChecked = false;
+            isPhase3TrackedClosePending = false;
+            pendingPhase3RowId = -1L;
+            phase3BaseWorkDone = 0L;
+            phase3BatchHi = 0L;
+            phase3BatchLo = 0L;
+            phase3CompletedColdFrames = 0L;
+            phase3DeferredBaseWork = 0L;
+            phase3DeferredHi = 0L;
+            phase3DeferredLo = 0L;
+            phase3EmitIdx = 0L;
+            phase3EvaluatedRows = 0L;
+            phase3LastBatchColdFrames = 0L;
+            phase3LastBatchMasterRows = 0L;
+            phase3LastMasterRows = 1L;
+            phase3OomRowCap = Long.MAX_VALUE;
+            phase3OverheadWork = 0L;
+            phase3OversizedBatchFrame = -1;
+            phase3RemainingLimitedRows = -1L;
+            phase3SingleRowId = -1L;
+            phase3SlaveBudgetBytes = Long.MAX_VALUE;
+            phase3SlaveFrameLimit = Integer.MAX_VALUE;
+            phase3UnmeasuredSingleFrame = -1;
+            if (phase3Batch != null) {
+                phase3Batch.close();
+            }
+            if (phase3BatchFrames != null) {
+                phase3BatchFrames.clear();
+            }
+            if (phase3SlavePools != null) {
+                phase3SlavePools.clear();
+            }
+        }
+
+        // Phase 2 already evaluated every NULL-key master row against every NULL-key slave row
+        // (and marked matches in matchIdsMap); only non-NULL master rows remain untested. Scanning
+        // master once per candidate batch bounds master rewinds to O(1) while ping-pong compaction
+        // preserves original emission order and keeps slave Parquet frames inside their decode cache.
+        // Only stable Phase 3 inputs enter this batched path; unstable inputs stay single-row. When
+        // scanning one more non-NULL master row would push cumulative excess work past earned BASE
+        // work, the excess tail beyond the first live candidate is parked in-place inside phase3Batch
+        // (and never on the final master row) so early-stopping queries remain strictly <= 2x competitive.
+        private long resolvePhase3Batch() {
+            assert isPhase3Stable && phase3Batch != null && phase3BatchHi > 0;
+            // Batch 1 always runs resolvePhase3SingleRow() first (cap=1) and hints master SCATTERED.
+            assert isMasterHintScattered;
+            masterCursor.toTop();
+            record.hasMaster(true);
+            record.hasSlave(true);
+            final long initialCount = phase3BatchHi - phase3BatchLo;
+            final long spareOverhead = computePhase3SpareOverhead();
+            long masterRowsScanned = 0L;
+            long batchExcessWork = 0L;
+            long batchMultiEliminatedWork = 0L;
+            long batchTailEliminatedWork = 0L;
+            long deferredCount = 0L;
+            boolean hasNextMasterRow = false;
+            boolean isReverse = true;
+            while (phase3BatchHi - phase3BatchLo > 1L && masterCursor.hasNext()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                if (isNullKey(
+                        masterRecord,
+                        masterNullKeyColIndices,
+                        masterNullKeyColTypes,
+                        nullCheckDecimal128,
+                        nullCheckDecimal256
+                )) {
+                    continue;
+                }
+                final long excess = (phase3BatchHi - phase3BatchLo) - 1L;
+                if (masterRowsScanned > 0L && excess > spareOverhead - batchExcessWork) {
+                    assert saturatedMul(excess, masterRowsScanned) <= spareOverhead;
+                    deferPhase3ExcessRows(phase3BatchLo + 1L, phase3BatchHi);
+                    phase3BatchHi = phase3BatchLo + 1L;
+                    phase3OverheadWork = saturatedAdd(phase3OverheadWork, saturatedMul(masterRowsScanned, excess));
+                    deferredCount += excess;
+                    hasNextMasterRow = true;
+                    break;
+                }
+                masterRowsScanned++;
+                batchExcessWork = saturatedAdd(batchExcessWork, excess);
+                final long prevLive = phase3BatchHi - phase3BatchLo;
+                if (!isReverse) {
+                    long write = phase3BatchLo;
+                    for (long i = phase3BatchLo; i < phase3BatchHi; i++) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                        final long rowId = phase3Batch.get(i);
+                        slaveCursor.recordAt(slaveRecord, rowId);
+                        if (!filter.getBool(record)) {
+                            if (write != i) {
+                                phase3Batch.set(write, rowId);
+                            }
+                            write++;
+                        }
+                    }
+                    phase3BatchHi = write;
+                } else {
+                    long write = phase3BatchHi;
+                    for (long i = phase3BatchHi - 1; i >= phase3BatchLo; i--) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                        final long rowId = phase3Batch.get(i);
+                        slaveCursor.recordAt(slaveRecord, rowId);
+                        if (!filter.getBool(record)) {
+                            write--;
+                            if (write != i) {
+                                phase3Batch.set(write, rowId);
+                            }
+                        }
+                    }
+                    phase3BatchLo = write;
+                }
+                isReverse = !isReverse;
+                final long liveCount = phase3BatchHi - phase3BatchLo;
+                if (liveCount < prevLive) {
+                    batchMultiEliminatedWork = saturatedAdd(batchMultiEliminatedWork, saturatedMul(masterRowsScanned, prevLive - liveCount));
+                }
+            }
+            if (phase3BatchHi - phase3BatchLo == 1L) {
+                boolean isSinglePositioned = false;
+                while (hasNextMasterRow || masterCursor.hasNext()) {
+                    if (hasNextMasterRow) {
+                        hasNextMasterRow = false;
+                    } else {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                        if (isNullKey(
+                                masterRecord,
+                                masterNullKeyColIndices,
+                                masterNullKeyColTypes,
+                                nullCheckDecimal128,
+                                nullCheckDecimal256
+                        )) {
+                            continue;
+                        }
+                    }
+                    if (!isSinglePositioned) {
+                        slaveCursor.recordAt(slaveRecord, phase3Batch.get(phase3BatchLo));
+                        isSinglePositioned = true;
+                    }
+                    masterRowsScanned++;
+                    if (filter.getBool(record)) {
+                        batchTailEliminatedWork = masterRowsScanned;
+                        phase3BatchHi = phase3BatchLo;
+                        break;
+                    }
+                }
+            }
+            record.hasMaster(false);
+            phase3BaseWorkDone = saturatedAdd(phase3BaseWorkDone, batchTailEliminatedWork);
+            if (deferredCount == 0L) {
+                phase3BaseWorkDone = saturatedAdd(phase3BaseWorkDone, batchMultiEliminatedWork);
+            } else {
+                phase3DeferredBaseWork = saturatedAdd(phase3DeferredBaseWork, batchMultiEliminatedWork);
+            }
+            if (phase3DeferredLo == phase3DeferredHi && phase3DeferredBaseWork > 0L) {
+                phase3BaseWorkDone = saturatedAdd(phase3BaseWorkDone, phase3DeferredBaseWork);
+                phase3DeferredBaseWork = 0L;
+            }
+            phase3LastMasterRows = Math.max(1L, masterRowsScanned);
+            phase3LastBatchMasterRows = masterRowsScanned;
+            return initialCount - deferredCount;
+        }
+
+        private boolean resolvePhase3SingleRow(long rowId) {
+            if (!isMasterHintScattered) {
+                masterCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
+                isMasterHintScattered = true;
+            }
+            masterCursor.toTop();
+            slaveCursor.recordAt(slaveRecord, rowId);
+            record.hasMaster(true);
+            record.hasSlave(true);
+            long masterRowsScanned = 0L;
+            while (masterCursor.hasNext()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                if (isNullKey(
+                        masterRecord,
+                        masterNullKeyColIndices,
+                        masterNullKeyColTypes,
+                        nullCheckDecimal128,
+                        nullCheckDecimal256
+                )) {
+                    continue;
+                }
+                masterRowsScanned++;
+                if (filter.getBool(record)) {
+                    record.hasMaster(false);
+                    phase3LastMasterRows = masterRowsScanned;
+                    phase3BaseWorkDone = saturatedAdd(phase3BaseWorkDone, masterRowsScanned);
+                    if (phase3DeferredLo == phase3DeferredHi && phase3DeferredBaseWork > 0L) {
+                        phase3BaseWorkDone = saturatedAdd(phase3BaseWorkDone, phase3DeferredBaseWork);
+                        phase3DeferredBaseWork = 0L;
+                    }
+                    return false;
+                }
+            }
+            record.hasMaster(false);
+            phase3LastMasterRows = Math.max(1L, masterRowsScanned);
+            phase3BaseWorkDone = saturatedAdd(phase3BaseWorkDone, masterRowsScanned);
+            if (phase3DeferredLo == phase3DeferredHi && phase3DeferredBaseWork > 0L) {
+                phase3BaseWorkDone = saturatedAdd(phase3BaseWorkDone, phase3DeferredBaseWork);
+                phase3DeferredBaseWork = 0L;
+            }
+            return true;
         }
 
         private int scanNullKeySinglePass(int chainHead) {
@@ -1433,13 +2292,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             return true;
         }
 
-        private boolean shouldEmitUnmatchedSlave() {
-            assert matchIdsMap != null;
-            MapKey keys = matchIdsMap.withKey();
-            keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
-            if (keys.findValue() != null) {
-                return false;
-            }
+        private boolean shouldEmitUnmatchedSlaveNoMasterScan() {
             if (!hasAnyMasterRow) {
                 record.hasMaster(false);
                 record.hasSlave(true);
@@ -1462,46 +2315,88 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                     return false;
                 }
             }
-            // Phase 2 already evaluated every NULL-key master row against this NULL-key slave row
-            // (and would have marked it in matchIdsMap on any match); only non-NULL master rows
-            // remain untested, avoiding double evaluation of volatile ON predicates.
-            if (!hasAnyNonNullMasterRow) {
-                record.hasMaster(false);
-                record.hasSlave(true);
-                return true;
-            }
-            if (!isMasterHintScattered) {
-                masterCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
-                isMasterHintScattered = true;
-            }
-            masterCursor.toTop();
-            record.hasMaster(true);
+            assert !hasAnyNonNullMasterRow;
+            record.hasMaster(false);
             record.hasSlave(true);
-            while (masterCursor.hasNext()) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                if (isNullKey(
-                        masterRecord,
-                        masterNullKeyColIndices,
-                        masterNullKeyColTypes,
-                        nullCheckDecimal128,
-                        nullCheckDecimal256
-                )) {
-                    continue;
+            return true;
+        }
+
+        private void shrinkPhase3BatchIfPending(long batchSize) {
+            if (!isPhase3TrackedClosePending) {
+                return;
+            }
+            assert phase3Batch != null;
+            if (phase3DeferredLo == phase3DeferredHi) {
+                if (batchSize <= 1) {
+                    phase3Batch.close();
+                } else {
+                    final long targetCap = Long.highestOneBit(batchSize - 1L) << 1;
+                    if (targetCap < phase3Batch.getCapacity()) {
+                        phase3Batch.setPos(batchSize);
+                        phase3Batch.setCapacity(targetCap);
+                    }
                 }
-                if (filter.getBool(record)) {
-                    record.hasMaster(false);
+                isPhase3TrackedClosePending = false;
+                return;
+            }
+            final long active = batchSize == 1 ? 0L : batchSize;
+            final long remainingDeferred = phase3DeferredHi - phase3DeferredLo;
+            final long liveLongs = active + remainingDeferred;
+            final long targetCap = liveLongs <= 1L ? 1L : Long.highestOneBit(liveLongs - 1L) << 1;
+            if (targetCap < phase3Batch.getCapacity()) {
+                if (phase3DeferredLo > active) {
+                    for (long i = 0L; i < remainingDeferred; i++) {
+                        phase3Batch.set(active + i, phase3Batch.get(phase3DeferredLo + i));
+                    }
+                    phase3DeferredLo = active;
+                    phase3DeferredHi = liveLongs;
+                }
+                phase3Batch.setPos(active);
+                phase3Batch.setCapacity(targetCap);
+            }
+        }
+
+        private void touchSlaveFrame(int frameIndex) {
+            assert phase3SlavePools != null;
+            for (int i = 0, n = phase3SlavePools.size(); i < n; i++) {
+                phase3SlavePools.getQuick(i).touchCachedFrame(frameIndex);
+            }
+        }
+
+        private void trackUnmeasuredOversizedPhase3Frame() {
+            if (hasPhase3ParquetSlave && phase3UnmeasuredSingleFrame >= 0 && phase3SlaveBudgetBytes > 0L && phase3OversizedBatchFrame < 0) {
+                final long bytes = getSlaveFrameRetainedBytes(phase3UnmeasuredSingleFrame);
+                if (bytes >= phase3SlaveBudgetBytes) {
+                    phase3OversizedBatchFrame = phase3UnmeasuredSingleFrame;
+                }
+            }
+        }
+
+        private boolean tryAddPhase3Candidate(long rowId) {
+            assert phase3Batch != null;
+            try {
+                phase3Batch.reopen();
+                phase3Batch.add(rowId);
+                return true;
+            } catch (CairoException e) {
+                if (e.isOutOfMemory()) {
                     return false;
                 }
+                throw e;
             }
-            record.hasMaster(false);
-            return true;
         }
 
         @Override
         protected void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
-            if (!isOpen && matchIdsMap != null) {
-                matchIdsMap.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
-                matchIdsMap.reopen();
+            memoryTracker = sqlExecutionContext.getMemoryTracker();
+            if (!isOpen) {
+                if (matchIdsMap != null) {
+                    matchIdsMap.setMemoryTracker(memoryTracker);
+                    matchIdsMap.reopen();
+                }
+                if (phase3Batch != null) {
+                    phase3Batch.setMemoryTracker(memoryTracker);
+                }
             }
             ofWithoutAdopt(masterCursor, slaveCursor, sqlExecutionContext);
             isKnownEmpty = !isPreservingSlave && masterCursor.isKnownEmpty();
@@ -1522,6 +2417,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             isUnmatchedSlaveBucketProbed = false;
             lastSlaveScanReverse = false;
             phase2ChainSteps = 0;
+            resetPhase3BatchState();
             masterOnlyFilterGate.reset(masterOnlyJoinKeyFilters);
             record.of(masterRecord, slaveRecord);
             record.hasMaster(true);
@@ -1535,6 +2431,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;
+            enablePhase3SlaveKnownDecodedBytes();
         }
     }
 }

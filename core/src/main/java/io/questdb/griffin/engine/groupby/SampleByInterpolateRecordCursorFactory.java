@@ -299,6 +299,17 @@ public class SampleByInterpolateRecordCursorFactory extends AbstractRecordCursor
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.isFunctionStableWithinExecution(timezoneNameFunc)
+                && RecordCursorFactory.isFunctionStableWithinExecution(offsetFunc)
+                && RecordCursorFactory.isFunctionStableWithinExecution(sampleFromFunc)
+                && RecordCursorFactory.isFunctionStableWithinExecution(sampleToFunc)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(groupByFunctions)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(recordFunctions)
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;
     }

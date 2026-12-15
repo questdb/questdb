@@ -431,6 +431,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
     public ConcurrentTimeFrameCursor newTimeFrameCursor() {
         return base.newTimeFrameCursor();
     }
@@ -840,7 +845,6 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
 
         @Override
-        @TestOnly
         public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
             base.collectFrameMemoryPools(out);
         }

@@ -76,7 +76,6 @@ public abstract class AbstractPageFrameRecordCursor implements PageFrameRecordCu
     }
 
     @Override
-    @TestOnly
     public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
         out.add(frameMemoryPool);
     }

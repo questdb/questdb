@@ -199,6 +199,11 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsLongTopK(int columnIndex) {
         // Only the master columns below the split exist in the base. The spliced columns
         // come from this factory's own records, so the base cannot answer for them.

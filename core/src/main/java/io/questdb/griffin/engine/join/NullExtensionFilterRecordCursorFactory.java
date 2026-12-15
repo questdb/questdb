@@ -162,6 +162,11 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }
@@ -205,7 +210,6 @@ public final class NullExtensionFilterRecordCursorFactory extends AbstractRecord
         }
 
         @Override
-        @TestOnly
         public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
             baseCursor.collectFrameMemoryPools(out);
         }

@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.ParquetDecodeHint;
@@ -45,6 +46,7 @@ import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -185,6 +187,11 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
                 isOpen = false;
             }
         }
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        out.add(frameMemoryPool);
     }
 
     @Override
@@ -480,7 +487,14 @@ class AsyncFilteredRecordCursor implements AsyncFilteredRecordCursorFactory.Reco
                     }
                     if (frameRowCount > 0 && frameSequence.isActive()) {
                         dispatchLimit.onFrameCollected(frameRowCount, scannedFrameRows, isLocalFrame);
-                        record.init(task.getFrameMemory());
+                        final PageFrameMemory frameMemory = task.getFrameMemory();
+                        if (frameMemoryPool.isRecordingKnownDecodedBytes()) {
+                            final long decodedBytes = frameMemory.getFullWindowDecodedBytes();
+                            if (decodedBytes >= 0L) {
+                                frameMemoryPool.recordKnownFrameDecodedBytes(frameIndex, decodedBytes);
+                            }
+                        }
+                        record.init(frameMemory);
                         break;
                     } else {
                         // Force reset frame size if frameSequence was canceled or failed.

@@ -256,6 +256,16 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.isFunctionStableWithinExecution(fromFunc)
+                && RecordCursorFactory.isFunctionStableWithinExecution(toFunc)
+                && RecordCursorFactory.isFunctionStableWithinExecution(offsetFunc)
+                && RecordCursorFactory.isFunctionStableWithinExecution(tzFunc)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(constantFills)
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         // Fill rows are synthesized per hasNext() and have no row id.
         return false;

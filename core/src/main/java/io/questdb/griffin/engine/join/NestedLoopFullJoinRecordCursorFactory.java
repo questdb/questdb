@@ -129,6 +129,11 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return super.isStableAcrossRewinds() && filter.isStableWithinExecution();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

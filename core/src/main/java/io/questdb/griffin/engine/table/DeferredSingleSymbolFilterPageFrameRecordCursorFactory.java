@@ -131,6 +131,11 @@ public class DeferredSingleSymbolFilterPageFrameRecordCursorFactory extends Page
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return (symbolFunc == null || symbolFunc.isStableWithinExecution()) && super.isStableAcrossRewinds();
+    }
+
+    @Override
     public void revertFromSampleByIndexPageFrameCursorFactory() {
         convertedToFrame = false;
     }

@@ -25,12 +25,14 @@
 package io.questdb.griffin.engine.union;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 
 public abstract class AbstractSetRecordCursor implements RecordCursor {
     protected SqlExecutionCircuitBreaker circuitBreaker;
@@ -47,6 +49,18 @@ public abstract class AbstractSetRecordCursor implements RecordCursor {
         Throwable failure = Misc.freeBestEffort(null, a);
         failure = Misc.freeBestEffort(failure, b);
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        if (cursorA != null) {
+            cursorA.collectFrameMemoryPools(out);
+        }
+    }
+
+    @Override
+    public long resolveBaseRowId(long rowId) {
+        return cursorA != null ? cursorA.resolveBaseRowId(rowId) : rowId;
     }
 
     @Override

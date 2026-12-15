@@ -224,6 +224,18 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        final AsyncGroupByAtom atom = frameSequence.getAtom();
+        final AsyncFilterContext filterCtx = atom.getFilterContext();
+        return RecordCursorFactory.areFunctionsStableWithinExecution(atom.getOwnerKeyFunctions())
+                && RecordCursorFactory.areFunctionsStableWithinExecution(atom.getOwnerGroupByFunctions())
+                && RecordCursorFactory.areFunctionsStableWithinExecution(recordFunctions)
+                && RecordCursorFactory.isFunctionStableWithinExecution(filterCtx.getFilter(-1))
+                && RecordCursorFactory.areFunctionsStableWithinExecution(filterCtx.getBindVarFunctions())
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsLongTopK(int columnIndex) {
         final int columnType = getMetadata().getColumnType(columnIndex);
         return columnType == ColumnType.LONG || ColumnType.isTimestamp(columnType);

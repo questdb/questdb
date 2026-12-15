@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemory;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
@@ -51,6 +52,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -182,6 +184,13 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             return true;
         }
         return base.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.isFunctionStableWithinExecution(cursor.leftFunction)
+                && RecordCursorFactory.isFunctionStableWithinExecution(cursor.rightFunction)
+                && base.isStableAcrossRewinds();
     }
 
     @Override
@@ -370,6 +379,13 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            if (base != null) {
+                base.collectFrameMemoryPools(out);
+            }
+        }
+
+        @Override
         public Record getRecord() {
             return base.getRecord();
         }
@@ -411,6 +427,11 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public void recordAt(Record record, long atRowId) {
             base.recordAt(record, atRowId);
+        }
+
+        @Override
+        public long resolveBaseRowId(long rowId) {
+            return base != null ? base.resolveBaseRowId(rowId) : rowId;
         }
 
         @Override

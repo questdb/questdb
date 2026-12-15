@@ -74,6 +74,22 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     int SCAN_DIRECTION_FORWARD = 1;
     int SCAN_DIRECTION_OTHER = 0;
 
+    static boolean areFunctionsStableWithinExecution(@Nullable ObjList<? extends Function> functions) {
+        if (functions != null) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                final Function f = functions.getQuick(i);
+                if (f != null && !f.isStableWithinExecution()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static boolean isFunctionStableWithinExecution(@Nullable Function function) {
+        return function == null || function.isStableWithinExecution();
+    }
+
     /**
      * Returns true if this factory may be peeled by the parallel top-K gate, so the
      * page-frame leaf below it can be wrapped by {@code AsyncTopKRecordCursorFactory}
@@ -379,6 +395,25 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
         }
         final RecordCursorFactory base = getBaseFactory();
         return base != null && base.isRewindRecomputing();
+    }
+
+    /**
+     * Returns true if rewinding an already-open cursor via {@link RecordCursor#toTop()} yields
+     * the same rows and column values on every pass within the current execution.
+     * <p>
+     * Unlike {@link #isStableWithinExecution()}, which governs separate {@link #getCursor} opens
+     * (for example scalar-subquery pruning in {@code WhereClauseParser}), this property assumes a
+     * single already-open cursor: factories backed by an open file descriptor such as
+     * {@code read_parquet()} remain rewind-stable even though a second {@code getCursor} open
+     * could observe external file changes.
+     * <p>
+     * Fail-safe: defaults to {@link #isStableWithinExecution()}, so unknown factories report
+     * unstable and never enable rewind-batching optimizations.
+     *
+     * @return true if every {@code toTop()} pass on an open cursor yields the same rows and values
+     */
+    default boolean isStableAcrossRewinds() {
+        return isStableWithinExecution();
     }
 
     /**

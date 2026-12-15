@@ -45,6 +45,7 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
@@ -145,6 +146,11 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
                 isOpen = false;
             }
         }
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        out.add(frameMemoryPool);
     }
 
     @Override

@@ -37,7 +37,6 @@ import io.questdb.griffin.engine.functions.cast.CastToSymbolTable;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 public abstract class AbstractJoinCursor implements NoRandomAccessRecordCursor {
     protected final int columnSplit;
@@ -94,7 +93,6 @@ public abstract class AbstractJoinCursor implements NoRandomAccessRecordCursor {
     }
 
     @Override
-    @TestOnly
     public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
         masterCursor.collectFrameMemoryPools(out);
         slaveCursor.collectFrameMemoryPools(out);

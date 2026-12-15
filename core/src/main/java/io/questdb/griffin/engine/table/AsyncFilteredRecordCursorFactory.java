@@ -348,6 +348,14 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return filter.isStableWithinExecution()
+                && RecordCursorFactory.isFunctionStableWithinExecution(limitLoFunction)
+                && RecordCursorFactory.isFunctionStableWithinExecution(fanOutLimitFunction)
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         return filter.isStableWithinExecution() && base.isStableWithinExecution();
     }

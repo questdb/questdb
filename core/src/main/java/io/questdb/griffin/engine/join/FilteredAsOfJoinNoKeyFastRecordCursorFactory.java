@@ -140,6 +140,11 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return super.isStableAcrossRewinds() && slaveRecordFilter.isStableWithinExecution();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }
