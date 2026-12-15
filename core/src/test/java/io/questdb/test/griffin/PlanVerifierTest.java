@@ -1573,11 +1573,32 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinKeyTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE kt_a (id INT, w INT)");
+            execute("CREATE TABLE kt_b (id INT, x INT, k INT)");
+            execute("CREATE TABLE kt_c (id INT, k INT)");
+            final String query = "SELECT a.id, b.id, c.id FROM kt_a a LEFT JOIN kt_b b ON b.x > 1 JOIN kt_c c ON a.w = c.k AND b.k = c.k";
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                Assert.assertSame(join.getOrderedInputs().getLast(), step.getKeyTableStep());
+                Assert.assertNull(step.getNullKeyGateStep());
+                step.setKeyTableStep(null);
+            }, PlanVerifier.JOIN_KEY_TABLE);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                step.setKeyTableStep(join.getOrderedInputs().getQuick(0));
+            }, PlanVerifier.JOIN_KEY_TABLE);
+        });
+    }
+
+    @Test
     public void testJoinNullKeyGate() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE ng_a (id INT, w INT)");
-            execute("CREATE TABLE ng_b (id INT, x INT, k INT)");
-            execute("CREATE TABLE ng_c (id INT, k INT)");
+            // a TIMESTAMP_NS master key pairs with no exact type, so the LEFT join reads no key table and keeps its gate
+            execute("CREATE TABLE ng_a (id INT, w TIMESTAMP_NS)");
+            execute("CREATE TABLE ng_b (id INT, x INT, k TIMESTAMP)");
+            execute("CREATE TABLE ng_c (id INT, k TIMESTAMP)");
             final String query = "SELECT a.id, b.id, c.id FROM ng_a a LEFT JOIN ng_b b ON b.x > 1 JOIN ng_c c ON a.w = c.k AND b.k = c.k";
             assertAlgorithmContradicts(query, JoinPlan.class, join -> {
                 final JoinInput step = nullExtendedStep(join);

@@ -4728,6 +4728,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                             Frame forward scan on: b
                             """);
 
+            // the key table of the INNER join answers whether c holds the NULL key, so the LEFT join needs no gate
             assertQuery("select count() from a left join b on rnd_boolean() join c on a.k = c.k and b.k = c.k")
                     .noLeakCheck()
                     .assertsPlan("""
@@ -4737,6 +4738,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     Hash Left Outer Join Light
                                       condition: b.k=a.k
                                       impliedKey: true
+                                      keyTable: c.k=b.k
                                       filter: rnd_boolean()
                                         PageFrame
                                             Row forward scan
@@ -4745,12 +4747,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: b
-                                        Null key gate
-                                            Async JIT Filter workers: 1
-                                              filter: k=null
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: c
                                     Hash
                                         PageFrame
                                             Row forward scan

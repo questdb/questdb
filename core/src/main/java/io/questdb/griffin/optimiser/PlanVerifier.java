@@ -136,6 +136,7 @@ public final class PlanVerifier {
     public static final String JOIN_FILTER_ORIGINS = "join filter conjuncts and their origins differ in length";
     public static final String JOIN_INPUT_SOURCE = "join input has neither a plan nor an UNNEST, or both";
     public static final String JOIN_KEY_LOOKUP = "join key lookups contradict the keys operator planning checks instead of looking them up";
+    public static final String JOIN_KEY_TABLE = "join step key table is not that of the first later INNER step that hashes its slave and keys on columns of the step, before a step that NULL-extends its master";
     public static final String JOIN_KEY_TRANSLATION = "join key symbol translation contradicts the key types, static symbol tables or shared columns";
     public static final String JOIN_MATCH_FILTER = "join step match filter is not the ON residual of a step that NULL-extends an input";
     public static final String JOIN_NULL_EXTENSION = "join step NULL-extended by its ON residual is not a LEFT, RIGHT or FULL hash join with an ON residual";

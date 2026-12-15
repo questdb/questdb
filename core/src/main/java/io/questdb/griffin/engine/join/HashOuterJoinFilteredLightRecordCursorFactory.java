@@ -69,6 +69,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
     private final JoinSymbolTableSource filterSymbolTableSource;
     private final boolean isFilterPerMasterRow;
     private final JoinKind joinType;
+    private final @Nullable JoinKeyTableRead keyTableRead;
     private final RecordSink masterKeySink;
     private final int @Nullable [] masterSymbolKeyColumnIndices;
     private final JoinNullExtension nullExtension;
@@ -106,6 +107,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             @Nullable NullKeyMatch nullKeyMatch,
             boolean isFilterPerMasterRow,
             @Nullable RecordCursorFactory nullKeyGate,
+            @Nullable JoinKeyTableRead keyTableRead,
             @Nullable BuildSide buildSide
     ) {
         super(metadata, joinCondition, masterFactory, slaveFactory);
@@ -119,6 +121,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         this.nullKeyMatch = nullKeyMatch;
         this.isFilterPerMasterRow = isFilterPerMasterRow;
         this.nullKeyGate = nullKeyGate;
+        this.keyTableRead = keyTableRead;
         this.masterSymbolKeyColumnIndices = masterSymbolKeyColumnIndices;
         this.slaveSymbolKeyColumnIndices = slaveSymbolKeyColumnIndices;
         try {
@@ -224,6 +227,9 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         if (nullExtension == JoinNullExtension.BY_ON_RESIDUAL) {
             sink.attr("impliedKey").val(true);
         }
+        if (keyTableRead != null) {
+            sink.attr("keyTable").val(keyTableRead.table());
+        }
         if (symbolTranslatingRecord != null) {
             sink.attr("symbolKeyJoin").val(true);
         }
@@ -285,7 +291,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         AbstractHashOuterJoinFilteredLightRecordCursor(int columnSplit, Map joinKeyMap, LongChain slaveChain) {
             super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
             nullKeys = new HashOuterJoinNullKeys(new NullKeyChains(), filter, joinKeyMap, masterKeySink, nullExtension, nullKeyCheck, slaveNullKeyCheck,
-                    nullKeyMatch, nullKeyGate);
+                    nullKeyMatch, nullKeyGate, keyTableRead, getMetadata());
         }
 
         @Override
@@ -359,6 +365,13 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
 
             @Override
+            public boolean hasSeveralRows(MapValue value) {
+                final LongChain.Cursor rows = slaveChain.getCursor(value.getInt(0));
+                rows.next();
+                return rows.hasNext();
+            }
+
+            @Override
             public boolean nextChainRow() {
                 if (chain.hasNext()) {
                     slaveCursor.recordAt(slaveRecord, chain.next());
@@ -423,7 +436,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 key.put(masterRecord, masterKeySink);
                 MapValue value = key.findValue();
                 record.hasSlave(true);
-                if (value != null && (!isFilterPerMasterRow || filter.getBool(record))) {
+                if (value != null && (!isFilterPerMasterRow || filter.getBool(record)) && !nullKeys.isChainSkipped(record, value)) {
                     slaveChainCursor = slaveChain.getCursor(value.getInt(0));
                     while (slaveChainCursor.hasNext()) {
                         circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
@@ -560,7 +573,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 if (isHashedNullExtended) {
                     nullKeys.matchNullKeyRows(record, slaveRecord, matchIdsMap, value);
                 }
-                if (value != null) {
+                if (value != null && !nullKeys.isChainSkipped(record, value)) {
                     slaveChainCursor = slaveChain.getCursor(value.getInt(0));
                     while (slaveChainCursor.hasNext()) {
                         circuitBreaker.statefulThrowExceptionIfTrippedOrYield();

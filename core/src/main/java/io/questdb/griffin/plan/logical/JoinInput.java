@@ -68,6 +68,7 @@ public final class JoinInput implements PlanFactSource {
     private JoinKind joinType;
     private BoundExpression keyCheck;
     private BoundExpression keyFilter;
+    private JoinInput keyTableStep;
     private int markoutSequenceColumnId = -1;
     private int markoutTimestampColumnId = -1;
     private BoundExpression matchFilter;
@@ -151,6 +152,7 @@ public final class JoinInput implements PlanFactSource {
         joinedRowFilter = null;
         keyCheck = null;
         keyFilter = null;
+        keyTableStep = null;
         joinType = null;
         markoutSequenceColumnId = -1;
         markoutTimestampColumnId = -1;
@@ -289,6 +291,16 @@ public final class JoinInput implements PlanFactSource {
      */
     public JoinNullExtension getNullExtension() {
         return nullExtension;
+    }
+
+    /**
+     * The later INNER hash join step of the join whose key table this step reads, which operator planning records for a
+     * step NULL-extended by its ON residual, see {@link PlanToFactoryRules#keyTableStep}: the step evaluates its ON
+     * residual on no pair of rows that the later step drops for its key; null when the step reads none.
+     */
+    public JoinInput getKeyTableStep() {
+        PlanFacts.checkDecided(algorithm != null, "JoinInput.keyTableStep");
+        return keyTableStep;
     }
 
     /**
@@ -637,6 +649,13 @@ public final class JoinInput implements PlanFactSource {
 
     public void setMasterNullingReduced(boolean isMasterNullingReduced) {
         this.isMasterNullingReduced = isMasterNullingReduced;
+    }
+
+    /**
+     * Records the later step whose key table this step reads, see {@link #getKeyTableStep}.
+     */
+    public void setKeyTableStep(JoinInput keyTableStep) {
+        this.keyTableStep = keyTableStep;
     }
 
     public void setMatchFilter(BoundExpression matchFilter) {

@@ -42,6 +42,9 @@ import org.junit.Assert;
 import org.junit.Test;
 
 public class OuterJoinTest extends AbstractCairoTest {
+    private static final String KEY_TABLE = "keyTable: c.k=b.k";
+    private static final String NULL_KEY_GATE = "Null key gate";
+
     @Test
     public void testFullJoinReducedByWhereRunsFusedGroupBy() throws Exception {
         assertMemoryLeak(() -> {
@@ -1597,7 +1600,14 @@ public class OuterJoinTest extends AbstractCairoTest {
     @Test
     public void testImpliedKeyNullKeyGateDropsRowsNoGateRowJoins() throws Exception {
         assertMemoryLeak(() -> {
-            for (String[] types : new String[][]{{"INT", "INT", "INT"}, {"SHORT", "SHORT", "SHORT"}, {"SYMBOL", "VARCHAR", "STRING"}}) {
+            // the key table of the INNER join answers for the gate when the implied key pairs exact types; a
+            // TIMESTAMP_NS master key pairs with none, so the LEFT join keeps its gate
+            for (String[] types : new String[][]{
+                    {"INT", "INT", "INT", KEY_TABLE},
+                    {"SHORT", "SHORT", "SHORT", KEY_TABLE},
+                    {"SYMBOL", "VARCHAR", "STRING", KEY_TABLE},
+                    {"TIMESTAMP_NS", "TIMESTAMP", "TIMESTAMP", NULL_KEY_GATE}
+            }) {
                 createImpliedKeyRows(types[0], types[1], types[2]);
                 execute("CREATE TABLE ik_c3 AS (SELECT * FROM ik_c WHERE id <> 20)");
                 final String query = "SELECT a.id, b.id, c.id FROM %s a %s JOIN %s b ON b.x > %d JOIN ik_c3 c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2, 3";
@@ -1606,37 +1616,37 @@ public class OuterJoinTest extends AbstractCairoTest {
                         2\t10\t21
                         """;
                 for (boolean isFullFat : new boolean[]{false, true}) {
-                    assertGatedRows(query.formatted("ik_a", "LEFT", "ik_b", 1), isFullFat, keyedRows, """
+                    assertGatedRows(query.formatted("ik_a", "LEFT", "ik_b", 1), isFullFat, types[3], keyedRows, """
                             id\tid1\tid2
                             1\t13\t20
                             2\t10\t21
                             4\t13\t20
                             """);
-                    assertGatedRows(query.formatted("ik_a", "LEFT", "ik_b", 100), isFullFat, "id\tid1\tid2\n", """
+                    assertGatedRows(query.formatted("ik_a", "LEFT", "ik_b", 100), isFullFat, types[3], "id\tid1\tid2\n", """
                             id\tid1\tid2
                             1\tnull\t20
                             4\tnull\t20
                             """);
-                    assertGatedRows(query.formatted("ik_a", "RIGHT", "ik_b", 1), isFullFat, keyedRows, """
+                    assertGatedRows(query.formatted("ik_a", "RIGHT", "ik_b", 1), isFullFat, types[3], keyedRows, """
                             id\tid1\tid2
                             null\t11\t20
                             1\t13\t20
                             2\t10\t21
                             4\t13\t20
                             """);
-                    assertGatedRows(query.formatted("ik_a2", "RIGHT", "ik_b", 1), isFullFat, keyedRows, """
+                    assertGatedRows(query.formatted("ik_a2", "RIGHT", "ik_b", 1), isFullFat, types[3], keyedRows, """
                             id\tid1\tid2
                             null\t11\t20
                             2\t10\t21
                             """);
-                    assertGatedRows(query.formatted("ik_a", "FULL", "ik_b", 1), isFullFat, keyedRows, """
+                    assertGatedRows(query.formatted("ik_a", "FULL", "ik_b", 1), isFullFat, types[3], keyedRows, """
                             id\tid1\tid2
                             null\t11\t20
                             1\t13\t20
                             2\t10\t21
                             4\t13\t20
                             """);
-                    assertGatedRows(query.formatted("ik_a", "FULL", "ik_b2", 1), isFullFat, keyedRows, """
+                    assertGatedRows(query.formatted("ik_a", "FULL", "ik_b2", 1), isFullFat, types[3], keyedRows, """
                             id\tid1\tid2
                             null\t11\t20
                             2\t10\t21
@@ -1655,25 +1665,32 @@ public class OuterJoinTest extends AbstractCairoTest {
     @Test
     public void testImpliedKeyNullKeyGateFailureClosesEveryOwnerOnce() throws Exception {
         assertMemoryLeak(() -> {
-            try (
-                    OwnershipFixture fixture = new OwnershipFixture(engine);
-                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine)
-            ) {
-                execute("CREATE TABLE gate_c (id INT)");
-                final OwnershipFixture.TableSpec master = fixture.table("id", ColumnType.INT, "v", ColumnType.INT);
-                fixture.table("id", ColumnType.INT, "v", ColumnType.INT);
-                final String query = "SELECT * FROM owned_table(0) a LEFT JOIN owned_table(1) b ON b.v > 1 JOIN gate_c c ON a.id = c.id AND b.id = c.id";
-                for (boolean isFullFat : new boolean[]{false, true}) {
-                    compiler.setFullFatJoins(isFullFat);
-                    master.closeFailure = null;
-                    fixture.reset();
-                    try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                        TestUtils.assertContains(planText(factory), "Null key gate");
-                        Assert.assertEquals(2, fixture.tableCount());
+            execute("CREATE TABLE gate_c (id INT)");
+            execute("CREATE TABLE gate_c_ts (id TIMESTAMP)");
+            // a TIMESTAMP_NS master key pairs with no exact type, so the LEFT join reads no key table and keeps its gate
+            final int[][] keyTypes = {{ColumnType.INT, ColumnType.INT}, {ColumnType.TIMESTAMP_NANO, ColumnType.TIMESTAMP}};
+            final String[] slaves = {"gate_c", "gate_c_ts"};
+            final String[] gates = {"keyTable: c.id=b.id", NULL_KEY_GATE};
+            for (int i = 0; i < keyTypes.length; i++) {
+                try (
+                        OwnershipFixture fixture = new OwnershipFixture(engine);
+                        SqlCompilerImpl compiler = new SqlCompilerImpl(engine)
+                ) {
+                    final OwnershipFixture.TableSpec master = fixture.table("id", keyTypes[i][0], "v", ColumnType.INT);
+                    fixture.table("id", keyTypes[i][1], "v", ColumnType.INT);
+                    final String query = "SELECT * FROM owned_table(0) a LEFT JOIN owned_table(1) b ON b.v > 1 JOIN " + slaves[i] + " c ON a.id = c.id AND b.id = c.id";
+                    for (boolean isFullFat : new boolean[]{false, true}) {
+                        compiler.setFullFatJoins(isFullFat);
+                        master.closeFailure = null;
+                        fixture.reset();
+                        try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                            TestUtils.assertContains(planText(factory), gates[i]);
+                            Assert.assertEquals(2, fixture.tableCount());
+                        }
+                        fixture.assertAllClosedOnce();
+                        master.closeFailure = new RuntimeException("master close");
+                        fixture.assertMetadataFaultSweep(compiler, sqlExecutionContext, query);
                     }
-                    fixture.assertAllClosedOnce();
-                    master.closeFailure = new RuntimeException("master close");
-                    fixture.assertMetadataFaultSweep(compiler, sqlExecutionContext, query);
                 }
             }
         });
@@ -1682,29 +1699,37 @@ public class OuterJoinTest extends AbstractCairoTest {
     @Test
     public void testImpliedKeyNullKeyGateReadsRowsAtOpen() throws Exception {
         assertMemoryLeak(() -> {
-            createImpliedKeyRows();
-            execute("CREATE TABLE ik_cw (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final String query = "SELECT a.id, b.id, c.id FROM ik_a a LEFT JOIN ik_b b ON b.x > 100 JOIN %s c ON a.w = c.k AND b.k = c.k";
-            final String nullExtended = """
-                    id\tid1\tid2
-                    1\tnull\t20
-                    4\tnull\t20
-                    """;
-            for (String c : new String[]{"ik_c", "ik_cw"}) {
-                final boolean isWal = "ik_cw".equals(c);
-                for (boolean isFullFat : new boolean[]{false, true}) {
-                    execute("TRUNCATE TABLE " + c);
-                    execute("INSERT INTO " + c + (isWal ? " VALUES (20, NULL, 0), (21, 5, 0), (22, 9, 0)" : " VALUES (20, NULL), (21, 5), (22, 9)"));
-                    if (isWal) {
-                        drainWalQueue();
+            // a TIMESTAMP_NS master key pairs with no exact type, so the LEFT join reads no key table and keeps its gate
+            for (String[] types : new String[][]{{"INT", "INT", KEY_TABLE}, {"TIMESTAMP_NS", "TIMESTAMP", NULL_KEY_GATE}}) {
+                createImpliedKeyRows(types[0], types[1], types[1]);
+                execute("CREATE TABLE ik_cw (id INT, k " + types[1] + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final String query = "SELECT a.id, b.id, c.id FROM ik_a a LEFT JOIN ik_b b ON b.x > 100 JOIN %s c ON a.w = c.k AND b.k = c.k";
+                final String nullExtended = """
+                        id\tid1\tid2
+                        1\tnull\t20
+                        4\tnull\t20
+                        """;
+                final String five = keyLiteral(types[1], 5);
+                final String nine = keyLiteral(types[1], 9);
+                for (String c : new String[]{"ik_c", "ik_cw"}) {
+                    final boolean isWal = "ik_cw".equals(c);
+                    for (boolean isFullFat : new boolean[]{false, true}) {
+                        execute("TRUNCATE TABLE " + c);
+                        execute("INSERT INTO " + c + (isWal ? " VALUES (20, NULL, 0), (21, %s, 0), (22, %s, 0)" : " VALUES (20, NULL), (21, %s), (22, %s)").formatted(five, nine));
+                        if (isWal) {
+                            drainWalQueue();
+                        }
+                        assertGateRowsAtOpen(query.formatted(c), isFullFat, isWal, types[2], "UPDATE " + c + " SET k = " + five + " WHERE id = 20", nullExtended);
+                        assertGateRowsAtOpen(query.formatted(c), isFullFat, isWal, types[2], "INSERT INTO " + c + (isWal ? " VALUES (23, NULL, 0)" : " VALUES (23, NULL)"), "id\tid1\tid2\n");
+                        assertGateRowsAtOpen(query.formatted(c), isFullFat, isWal, types[2], "UPDATE " + c + " SET k = " + keyLiteral(types[1], 1) + " WHERE id = 23", """
+                                id\tid1\tid2
+                                1\tnull\t23
+                                4\tnull\t23
+                                """);
                     }
-                    assertGateRowsAtOpen(query.formatted(c), isFullFat, isWal, "UPDATE " + c + " SET k = 5 WHERE id = 20", nullExtended);
-                    assertGateRowsAtOpen(query.formatted(c), isFullFat, isWal, "INSERT INTO " + c + (isWal ? " VALUES (23, NULL, 0)" : " VALUES (23, NULL)"), "id\tid1\tid2\n");
-                    assertGateRowsAtOpen(query.formatted(c), isFullFat, isWal, "UPDATE " + c + " SET k = 1 WHERE id = 23", """
-                            id\tid1\tid2
-                            1\tnull\t23
-                            4\tnull\t23
-                            """);
+                }
+                for (String table : new String[]{"ik_a", "ik_a2", "ik_b", "ik_b2", "ik_c", "ik_cw"}) {
+                    execute("DROP TABLE " + table);
                 }
             }
         });
@@ -1713,7 +1738,8 @@ public class OuterJoinTest extends AbstractCairoTest {
     @Test
     public void testImpliedKeyNullKeyGatePlan() throws Exception {
         assertMemoryLeak(() -> {
-            createImpliedKeyRows();
+            // a TIMESTAMP_NS master key pairs with no exact type, so the LEFT join reads no key table and keeps its gate
+            createImpliedKeyRows("TIMESTAMP_NS", "TIMESTAMP", "TIMESTAMP");
             execute("CREATE TABLE ts_a (id INT, x INT, w TIMESTAMP)");
             execute("CREATE TABLE ts_b (id INT, x INT, k TIMESTAMP)");
             execute("CREATE TABLE ts_c (id INT, k TIMESTAMP_NS)");
@@ -1721,10 +1747,11 @@ public class OuterJoinTest extends AbstractCairoTest {
             execute("INSERT INTO ts_b VALUES (10, 2, '2024-01-01T00:00:05.000000Z'), (11, 0, NULL), (13, 3, NULL)");
             execute("INSERT INTO ts_c VALUES (20, NULL), (21, '2024-01-01T00:00:05.000000000Z')");
             assertQuery("SELECT a.id, b.id, c.id FROM ik_a a LEFT JOIN ik_b b ON b.x > 1 JOIN ik_c c ON a.w = c.k AND b.k = c.k")
+                    // the INNER join keeps c.k=a.w, as a.w is TIMESTAMP_NS, and the gate spells its TIMESTAMP check null=k
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
-                                  condition: c.k=b.k
+                                  condition: c.k=a.w and c.k=b.k
                                     Hash Left Outer Join Light
                                       condition: b.k=a.w
                                       impliedKey: true
@@ -1738,7 +1765,7 @@ public class OuterJoinTest extends AbstractCairoTest {
                                                 Frame forward scan on: ik_b
                                         Null key gate
                                             Async JIT Filter workers: 1
-                                              filter: k=null
+                                              filter: null=k
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: ik_c
@@ -1748,7 +1775,7 @@ public class OuterJoinTest extends AbstractCairoTest {
                                             Frame forward scan on: ik_c
                             """);
             assertQuery("SELECT a.id, b.id, c.id FROM ik_a a LEFT JOIN ik_b b ON b.x > 1 JOIN ik_a2 d ON d.x = a.x JOIN ik_c c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2, 3")
-                    .withPlanContaining("Null key gate", "filter: k=null")
+                    .withPlanContaining("Null key gate", "filter: null=k")
                     .returns("""
                             id\tid1\tid2
                             1\t13\t20
@@ -1785,12 +1812,12 @@ public class OuterJoinTest extends AbstractCairoTest {
                         .returns(inputRows);
             }
             assertQuery(inputQuery.formatted("(SELECT id, k, id + 1 n FROM ik_c WHERE id < 22)"))
-                    .withPlanContaining("Null key gate", "k=null")
+                    .withPlanContaining("Null key gate", "null=k")
                     .returns(inputRows);
             sqlExecutionContext.setParallelFilterEnabled(false);
             try {
                 assertQuery(inputQuery.formatted("ik_c"))
-                        .withPlanContaining("Null key gate", "Filter filter: k=null")
+                        .withPlanContaining("Null key gate", "Filter filter: null=k")
                         .returns(inputRows);
             } finally {
                 sqlExecutionContext.setParallelFilterEnabled(true);
@@ -1852,6 +1879,12 @@ public class OuterJoinTest extends AbstractCairoTest {
             execute("INSERT INTO b_short SELECT x::INT, x::SHORT, 10 FROM long_sequence(" + n + ")");
             execute("CREATE TABLE c_short (k SHORT)");
             execute("INSERT INTO c_short SELECT x::SHORT FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE a_ns (x INT, w TIMESTAMP_NS)");
+            execute("INSERT INTO a_ns SELECT CASE WHEN x % 2 = 0 THEN (-x)::INT ELSE 100 END, CASE WHEN x % 2 = 0 THEN NULL ELSE (x * 1_000)::TIMESTAMP_NS END FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE b_ts (x INT, k TIMESTAMP, u INT)");
+            execute("INSERT INTO b_ts SELECT x::INT, x::TIMESTAMP, 10 FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE c_ts (k TIMESTAMP)");
+            execute("INSERT INTO c_ts SELECT x::TIMESTAMP FROM long_sequence(" + n + ")");
             final String[] queries = {
                     "SELECT a.x, b.k FROM a_left a LEFT JOIN b_left b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
                     "SELECT a.x, b.k FROM a_right a RIGHT JOIN b_right b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
@@ -1859,9 +1892,13 @@ public class OuterJoinTest extends AbstractCairoTest {
                     "SELECT a.x, b.k FROM a_left a LEFT JOIN b_left b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k WHERE (b.u IS NULL OR b.u > 0) AND (SELECT count() > 0 FROM d_extra)",
                     "SELECT a.x, b.k FROM a_left a LEFT JOIN b_left b ON a.x > b.u LEFT JOIN d_extra d ON d.k = a.x JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
                     "SELECT a.x, b.k FROM a_short a LEFT JOIN b_short b ON a.x > b.u JOIN c_short c ON a.w = c.k AND b.k = c.k",
-                    "SELECT count() FROM a_left a LEFT JOIN b_left b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k"
+                    "SELECT count() FROM a_left a LEFT JOIN b_left b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
+                    "SELECT a.x, b.k FROM a_ns a LEFT JOIN b_ts b ON a.x > b.u JOIN c_ts c ON a.w = c.k AND b.k = c.k"
             };
-            final long[] rowCounts = {n / 2, n / 2, n / 2, n / 2, n / 2, n / 2, 1};
+            final long[] rowCounts = {n / 2, n / 2, n / 2, n / 2, n / 2, n / 2, 1, n / 2};
+            // the key table of the INNER join answers for the gate where the implied key pairs exact types; a
+            // TIMESTAMP_NS master key pairs with none, so the LEFT join keeps its gate
+            final String[] gates = {KEY_TABLE, KEY_TABLE, KEY_TABLE, KEY_TABLE, KEY_TABLE, KEY_TABLE, KEY_TABLE, NULL_KEY_GATE};
             for (boolean isFullFat : new boolean[]{false, true}) {
                 for (int i = 0; i < queries.length; i++) {
                     final String query = queries[i];
@@ -1870,7 +1907,7 @@ public class OuterJoinTest extends AbstractCairoTest {
                     try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                         compiler.setFullFatJoins(isFullFat);
                         try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                            TestUtils.assertContains(planText(factory), "Null key gate");
+                            TestUtils.assertContains(planText(factory), gates[i]);
                             ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
                             long rows = 0;
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -2988,7 +3025,12 @@ public class OuterJoinTest extends AbstractCairoTest {
     }
 
     private static String keyLiteral(String type, int value) {
-        return "INT".equals(type) ? Integer.toString(value) : "'" + value + "'";
+        return switch (type) {
+            case "INT" -> Integer.toString(value);
+            case "TIMESTAMP" -> value + "::TIMESTAMP";
+            case "TIMESTAMP_NS" -> value * 1_000 + "::TIMESTAMP_NS";
+            default -> "'" + value + "'";
+        };
     }
 
     private void assertImpliedKeyFullJoin(String a, String on, String expected) throws Exception {
@@ -3006,11 +3048,11 @@ public class OuterJoinTest extends AbstractCairoTest {
                 """.formatted(a, on), false, null, expected);
     }
 
-    private void assertGatedRows(String sql, boolean isFullFat, String withoutGateRow, String withGateRow) throws Exception {
+    private void assertGatedRows(String sql, boolean isFullFat, String gate, String withoutGateRow, String withGateRow) throws Exception {
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             compiler.setFullFatJoins(isFullFat);
             try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                TestUtils.assertContains(planText(factory), "Null key gate");
+                TestUtils.assertContains(planText(factory), gate);
                 assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns(withoutGateRow);
                 execute("INSERT INTO ik_c3 VALUES (20, NULL)");
                 assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns(withGateRow);
@@ -3181,11 +3223,11 @@ public class OuterJoinTest extends AbstractCairoTest {
         execute("INSERT INTO ic VALUES (30, 5), (31, 6), (32, NULL)");
     }
 
-    private void assertGateRowsAtOpen(String query, boolean isFullFat, boolean isWal, String write, String expected) throws Exception {
+    private void assertGateRowsAtOpen(String query, boolean isFullFat, boolean isWal, String gate, String write, String expected) throws Exception {
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             compiler.setFullFatJoins(isFullFat);
             try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
-                TestUtils.assertContains(planText(factory), "Null key gate");
+                TestUtils.assertContains(planText(factory), gate);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     execute(write);
                     if (isWal) {

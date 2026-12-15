@@ -65,6 +65,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
     private final JoinSymbolTableSource filterSymbolTableSource;
     private final boolean isFilterPerMasterRow;
     private final JoinKind joinType;
+    private final @Nullable JoinKeyTableRead keyTableRead;
     private final RecordSink masterSink;
     private final JoinNullExtension nullExtension;
     private final @Nullable NullKeyMatch nullKeyMatch;
@@ -98,7 +99,8 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             @Nullable Function nullKeyCheck,
             @Nullable NullKeyMatch nullKeyMatch,
             boolean isFilterPerMasterRow,
-            @Nullable RecordCursorFactory nullKeyGate
+            @Nullable RecordCursorFactory nullKeyGate,
+            @Nullable JoinKeyTableRead keyTableRead
     ) {
         super(metadata, joinCondition, masterFactory, slaveFactory);
         this.filter = filter;
@@ -107,6 +109,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         this.nullKeyMatch = nullKeyMatch;
         this.isFilterPerMasterRow = isFilterPerMasterRow;
         this.nullKeyGate = nullKeyGate;
+        this.keyTableRead = keyTableRead;
         try {
             this.masterSink = masterSink;
             this.slaveKeySink = slaveKeySink;
@@ -209,6 +212,9 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         if (nullExtension == JoinNullExtension.BY_ON_RESIDUAL) {
             sink.attr("impliedKey").val(true);
         }
+        if (keyTableRead != null) {
+            sink.attr("keyTable").val(keyTableRead.table());
+        }
         sink.attr("filter").val(filter);
         if (symbolTranslatingRecord != null) {
             sink.attr("symbolKeyJoin").val(true);
@@ -262,7 +268,8 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
 
         AbstractHashOuterJoinFilteredRecordCursor(int columnSplit, Map joinKeyMap, RecordChain slaveChain) {
             super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
-            nullKeys = new HashOuterJoinNullKeys(new NullKeyChains(), filter, joinKeyMap, masterSink, nullExtension, nullKeyCheck, null, nullKeyMatch, nullKeyGate);
+            nullKeys = new HashOuterJoinNullKeys(new NullKeyChains(), filter, joinKeyMap, masterSink, nullExtension, nullKeyCheck, null, nullKeyMatch, nullKeyGate,
+                    keyTableRead, getMetadata());
         }
 
         @Override
@@ -330,6 +337,11 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                 } finally {
                     keys.toTop();
                 }
+            }
+
+            @Override
+            public boolean hasSeveralRows(MapValue value) {
+                return value.getLong(2) > 1;
             }
 
             @Override
@@ -417,7 +429,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                 key.put(masterRecord, masterSink);
                 MapValue value = key.findValue();
                 nullKeys.matchNullKeyRows(record, slaveRecord, matchIdsMap, value);
-                if (value != null) {
+                if (value != null && !nullKeys.isChainSkipped(record, value)) {
                     slaveChain.of(value.getLong(0));
                     useSlaveCursor = true;
                     while (slaveChain.hasNext()) {
@@ -543,7 +555,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                 key.put(masterRecord, masterSink);
                 MapValue value = key.findValue();
                 record.hasSlave(true);
-                if (value != null && (!isFilterPerMasterRow || filter.getBool(record))) {
+                if (value != null && (!isFilterPerMasterRow || filter.getBool(record)) && !nullKeys.isChainSkipped(record, value)) {
                     slaveChain.of(value.getLong(0));
                     useSlaveCursor = true;
                     while (slaveChain.hasNext()) {
@@ -658,7 +670,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                 key.put(masterRecord, masterSink);
                 MapValue value = key.findValue();
                 nullKeys.matchNullKeyRows(record, slaveRecord, matchIdsMap, value);
-                if (value != null) {
+                if (value != null && !nullKeys.isChainSkipped(record, value)) {
                     slaveChain.of(value.getLong(0));
                     useSlaveCursor = true;
                     while (slaveChain.hasNext()) {

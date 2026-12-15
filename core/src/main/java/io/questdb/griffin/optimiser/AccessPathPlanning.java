@@ -1064,7 +1064,7 @@ final class AccessPathPlanning implements Mutable {
             operatorPlanning.countSharedConsumers(root);
             walk(root, isTimestampRequired);
             operatorPlanning.readUpdateOrder(root);
-            operatorPlanning.settleMasterSides();
+            operatorPlanning.settleJoinSteps();
         } catch (Throwable th) {
             operatorPlanning.clear();
             throw th;

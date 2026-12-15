@@ -52,11 +52,15 @@ import static io.questdb.griffin.engine.join.AbstractHashOuterJoinRecordCursor.p
 
 public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
     private final boolean isMasterRewindRecomputing;
+    private final @Nullable JoinKeyTable keyTable;
     private final RecordSink masterKeySink;
     private final RecordSink slaveKeySink;
     private HashJoinRecordCursor cursor;
     private SymbolTranslatingRecord symbolTranslatingRecord;
 
+    /**
+     * {@code keyTable} publishes the table of the join to an outer join under it; null when none reads it.
+     */
     public HashJoinRecordCursorFactory(
             CairoConfiguration configuration,
             RecordMetadata metadata,
@@ -70,9 +74,11 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
             int columnSplit,
             Plannable joinCondition,
             int @Nullable [] masterSymbolKeyColumnIndices,
-            int @Nullable [] slaveSymbolKeyColumnIndices
+            int @Nullable [] slaveSymbolKeyColumnIndices,
+            @Nullable JoinKeyTable keyTable
     ) {
         super(metadata, joinCondition, masterFactory, slaveFactory);
+        this.keyTable = keyTable;
         this.isMasterRewindRecomputing = masterFactory.isRewindRecomputing();
         Map joinKeyMap = null;
         RecordChain slaveChain = null;
@@ -211,6 +217,9 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
         public void close() {
             if (isOpen) {
                 isOpen = false;
+                if (keyTable != null) {
+                    keyTable.clear();
+                }
                 joinKeyMap.close();
                 slaveChain.close();
                 Misc.free(symbolTranslatingRecord);
@@ -287,6 +296,9 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
                 populateRecordHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveKeySink, slaveChain, keyRecord);
                 isMapBuilt = true;
                 isMapEmpty = joinKeyMap.size() == 0;
+                if (keyTable != null) {
+                    keyTable.of(joinKeyMap, masterKeySink);
+                }
             }
         }
 

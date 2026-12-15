@@ -494,7 +494,8 @@ public class FactoryCloseContractTest extends AbstractCairoTest {
                         sink -> {
                         },
                         new int[]{0},
-                        new int[]{0}
+                        new int[]{0},
+                        null
                 );
                 Assert.fail();
             } catch (RuntimeException e) {

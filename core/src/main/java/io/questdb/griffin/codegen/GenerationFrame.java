@@ -37,15 +37,18 @@ import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.IntervalExtractor;
+import io.questdb.griffin.Plannable;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.join.DomainKeepingEmptyRecordCursorFactory;
+import io.questdb.griffin.engine.join.JoinKeyTable;
 import io.questdb.griffin.engine.join.SharedRecordCursorFactory;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.engine.window.WindowMapSpec;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -115,6 +118,10 @@ final class GenerationFrame implements Closeable, Mutable {
     final WindowFactoryGenerator.WindowPartitionKeys windowPartitionKeys = new WindowFactoryGenerator.WindowPartitionKeys();
     final ObjList<WindowFunction> windowSpecFunctions = new ObjList<>();
     final ObjList<WindowMapSpec> windowSpecs = new ObjList<>();
+    // The key tables of the later INNER join steps that outer steps read, see JoinInput.getKeyTableStep(), until the
+    // generator builds those steps: keyTableSteps holds each step, keyTables its table.
+    private final ObjList<JoinInput> keyTableSteps = new ObjList<>();
+    private final ObjList<JoinKeyTable> keyTables = new ObjList<>();
     private final IntList ownedResourceKinds = new IntList();
     private final ObjList<Object> ownedResources = new ObjList<>();
     /**
@@ -226,6 +233,8 @@ final class GenerationFrame implements Closeable, Mutable {
         functions.clear();
         symbolAsString.clear();
         joinKeys.clear();
+        keyTableSteps.clear();
+        keyTables.clear();
         isMasterSuffixMasterBuilding = false;
         masterSuffixJoin = null;
         masterSuffixLimit = null;
@@ -662,6 +671,45 @@ final class GenerationFrame implements Closeable, Mutable {
     <T extends Closeable> T adopt(int mark, @Nullable Object adoptedA, @Nullable Object adoptedB, T owner) {
         untrack(mark, adoptedA);
         return adopt(mark, adoptedB, owner);
+    }
+
+    /**
+     * The key table of the INNER join step {@code step} that an earlier outer step reads, see
+     * {@link JoinInput#getKeyTableStep}, which the generator passes to the factory of {@code step} as it builds it;
+     * null when no earlier step reads it. A table goes to one factory.
+     */
+    @Nullable JoinKeyTable claimKeyTable(JoinInput step) {
+        final int index = keyTableSteps.indexOf(step);
+        if (index < 0) {
+            return null;
+        }
+        final JoinKeyTable table = keyTables.getQuick(index);
+        keyTableSteps.remove(index);
+        keyTables.remove(index);
+        return table;
+    }
+
+    /**
+     * The number of key tables that outer steps read and whose INNER steps the generator has yet to build, see
+     * {@link #keyTable} and {@link #claimKeyTable}.
+     */
+    int pendingKeyTableCount() {
+        return keyTableSteps.size();
+    }
+
+    /**
+     * The key table of the INNER join step {@code step} for an outer step that reads it, the one an earlier outer step
+     * reads, else a new one, whose join condition {@code condition} the plan of the outer step shows.
+     */
+    JoinKeyTable keyTable(JoinInput step, Plannable condition) {
+        final int index = keyTableSteps.indexOf(step);
+        if (index >= 0) {
+            return keyTables.getQuick(index);
+        }
+        final JoinKeyTable table = new JoinKeyTable(condition);
+        keyTableSteps.add(step);
+        keyTables.add(table);
+        return table;
     }
 
     int markResources() {

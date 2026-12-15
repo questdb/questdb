@@ -49,6 +49,7 @@ import io.questdb.griffin.plan.logical.HorizonJoinSlave;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
+import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
@@ -88,6 +89,11 @@ final class JoinOperatorPlanning implements Mutable {
     private final IntHashSet keyColumnIds = new IntHashSet();
     private final SymbolKeyTranslationPlanning keyTranslations = new SymbolKeyTranslationPlanning();
     private final OrderProof proof;
+    // The outer hash join steps NULL-extended by their ON residual, whose key table and NULL key gate settleJoinSteps()
+    // plans once the build sides of the later steps are settled.
+    private final IntList residualInputIndexes = new IntList();
+    private final ObjList<JoinPlan> residualJoins = new ObjList<>();
+    private final ObjList<JoinInput> residualSteps = new ObjList<>();
     private final RowCopyPlanning rowCopyPlanning;
     private final BoundExpressionRewriter.ConjunctTest slaveConjuncts = this::isSlaveConjunct;
     // The slave column a slave filter reads in place of each column its conjuncts may read: that of a key of the step for a
@@ -137,6 +143,9 @@ final class JoinOperatorPlanning implements Mutable {
         undecidedInputIndexes.clear();
         undecidedJoins.clear();
         undecidedSteps.clear();
+        residualInputIndexes.clear();
+        residualJoins.clear();
+        residualSteps.clear();
     }
 
     /**
@@ -585,7 +594,7 @@ final class JoinOperatorPlanning implements Mutable {
 
     /**
      * Records the NULL key gate of the step at {@code inputIndex}, see {@link JoinInput#getNullKeyGate}, over the input of
-     * the later step {@link PlanToFactoryRules#nullKeyGateStep} finds: the conjunction of the checks that each column of
+     * the later step {@link PlanToFactoryRules#nullKeyGateStep} finds, if any: the conjunction of the checks that each column of
      * that input its gate keys read, see {@link PlanToFactoryRules#isNullKeyGateKey}, holds the value a NULL record
      * reads for it. The generator filters the input as a filter over it runs: folded when the conjunction is constant,
      * else in parallel over its page frames when the parallel filter is enabled and the input offers them, which the JIT
@@ -594,7 +603,6 @@ final class JoinOperatorPlanning implements Mutable {
     private void planNullKeyGate(JoinPlan join, int inputIndex, JoinInput step) throws SqlException {
         final JoinInput gateStep = PlanToFactoryRules.nullKeyGateStep(join, inputIndex, context.isParallelGroupByEnabled());
         if (gateStep == null) {
-            step.setNullKeyGate(null, null, null, false);
             return;
         }
         final LogicalPlan input = gateStep.getInput();
@@ -844,7 +852,7 @@ final class JoinOperatorPlanning implements Mutable {
     /**
      * Records the input a light hash join step hashes, see {@link JoinInput#getBuildSide}: an INNER step over a master
      * without random access hashes the slave in the master's order, and any other INNER step waits for
-     * {@link #settleMasterSides}; a FULL or RIGHT step whose factory can hash its master, see
+     * {@link #settleJoinSteps}; a FULL or RIGHT step whose factory can hash its master, see
      * {@link PlanToFactoryRules#isOuterMasterHashable}, hashes the smaller input at execution when its master has random
      * access, and the slave otherwise.
      */
@@ -901,7 +909,14 @@ final class JoinOperatorPlanning implements Mutable {
             }
         }
         step.setSlaveNullKeyCheck(PlanToFactoryRules.isSlaveNullKeyChecked(step) ? nullKeyCheck(step, slave.getOutput()) : null);
-        planNullKeyGate(join, inputIndex, step);
+        step.setKeyTableStep(null);
+        step.setNullKeyGate(null, null, null, false);
+        if (step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL
+                && (step.getAlgorithm() == JoinInput.Algorithm.HASH || step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH)) {
+            residualSteps.add(step);
+            residualJoins.add(join);
+            residualInputIndexes.add(inputIndex);
+        }
     }
 
     /**
@@ -985,9 +1000,11 @@ final class JoinOperatorPlanning implements Mutable {
      * Lets the smaller input drive every light INNER hash join that no decision pinned since
      * {@link OperatorPlanning#planOperators} planned it, recording the input {@link #planBuildSide} decides it hashes;
      * a decision that acted on an order the step's master gave pinned it to {@link BuildSide#FIXED_MASTER}, see
-     * {@link OrderProof#pin}.
+     * {@link OrderProof#pin}. Then records the key table and the NULL key gate of each outer hash join step
+     * NULL-extended by its ON residual, which read the build sides of the later steps, see
+     * {@link PlanToFactoryRules#keyTableStep}.
      */
-    void settleMasterSides() {
+    void settleJoinSteps() throws SqlException {
         for (int i = 0, n = undecidedSteps.size(); i < n; i++) {
             final JoinInput step = undecidedSteps.getQuick(i);
             if (!step.isAlgorithmDecided()) {
@@ -997,6 +1014,16 @@ final class JoinOperatorPlanning implements Mutable {
         undecidedInputIndexes.clear();
         undecidedJoins.clear();
         undecidedSteps.clear();
+        for (int i = 0, n = residualSteps.size(); i < n; i++) {
+            final JoinPlan join = residualJoins.getQuick(i);
+            final int inputIndex = residualInputIndexes.getQuick(i);
+            final JoinInput step = residualSteps.getQuick(i);
+            step.setKeyTableStep(PlanToFactoryRules.keyTableStep(join, inputIndex));
+            planNullKeyGate(join, inputIndex, step);
+        }
+        residualInputIndexes.clear();
+        residualJoins.clear();
+        residualSteps.clear();
     }
 
     /**

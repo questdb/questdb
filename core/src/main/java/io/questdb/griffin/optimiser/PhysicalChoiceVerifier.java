@@ -789,9 +789,6 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Checks the join step at ordered position {@code position}, -1 for a step of a join without an order.
-     */
-    /**
      * Whether the step records the NULL key gate {@link PlanToFactoryRules#nullKeyGateStep} finds, see
      * {@link JoinInput#getNullKeyGate}, over a gate step whose input is a filtered scan, see
      * {@link io.questdb.griffin.plan.logical.LogicalPlans#isScanShaped}, under the parallel GROUP BY setting operator
@@ -813,6 +810,9 @@ final class PhysicalChoiceVerifier {
                 && (!step.isNullKeyGateJitEligible() || algorithm == FilterPlan.Algorithm.PARALLEL);
     }
 
+    /**
+     * Checks the join step at ordered position {@code position}, -1 for a step of a join without an order.
+     */
     static String joinStep(JoinPlan join, int position, JoinInput step, boolean isPlanned) {
         if (isPlanned && position > 0 && !step.isAlgorithmDecided()) {
             return PlanVerifier.CHOICE_UNPLANNED;
@@ -851,6 +851,9 @@ final class PhysicalChoiceVerifier {
         if ((step.getNullKeyCheck() != null) != PlanToFactoryRules.isMasterNullKeyChecked(step)
                 || (step.getSlaveNullKeyCheck() != null) != PlanToFactoryRules.isSlaveNullKeyChecked(step)) {
             return PlanVerifier.JOIN_NULL_KEY_CHECK;
+        }
+        if (step.getKeyTableStep() != (position > 0 ? PlanToFactoryRules.keyTableStep(join, position) : null)) {
+            return PlanVerifier.JOIN_KEY_TABLE;
         }
         if (!isNullKeyGatePlanned(join, position, step)) {
             return PlanVerifier.JOIN_NULL_KEY_GATE;
