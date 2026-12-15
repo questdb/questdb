@@ -2897,6 +2897,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             execute("CREATE TABLE o2 (oid INT, ox INT)");
             execute("INSERT INTO d VALUES (1), (2)");
             execute("INSERT INTO o2 VALUES (1, 10), (2, 20)");
+            // no .expectSize(): the residual on the outer x column filters the decorrelated join, and a filter reports no size
             assertQuery("""
                     SELECT o.id, t.aid FROM o CROSS JOIN LATERAL (
                         SELECT a.id aid FROM a JOIN d ON d.id = a.id WHERE a.id = o.id AND a.k <= o.x
@@ -2908,6 +2909,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             1\t1
                             2\t2
                             """);
+            // no .expectSize(): the residual on the outer x column filters the decorrelated join, and a filter reports no size
             assertQuery("""
                     SELECT o.id, t.aid FROM o CROSS JOIN LATERAL (
                         SELECT a.id aid FROM a JOIN d ON d.id = a.id WHERE a.id = o.id AND a.k != o.x
@@ -2931,6 +2933,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             1\t1
                             2\t2
                             """);
+            // no .expectSize(): a.k <= o.x filters the decorrelated LEFT join, which then reports no size
             assertQuery("""
                     SELECT o.id, t.aid FROM o LEFT JOIN LATERAL (
                         SELECT a.id aid FROM a JOIN d ON d.id = a.id WHERE a.id = o.id AND a.k <= o.x
@@ -2942,6 +2945,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             1\t1
                             2\t2
                             """);
+            // no .expectSize(): the residual on the outer x column filters the decorrelated join, and a filter reports no size
             assertQuery("""
                     SELECT o2.oid, t.aid FROM o2 CROSS JOIN LATERAL (
                         SELECT a.id aid FROM a JOIN d ON d.id = a.id WHERE a.id = o2.oid AND a.k <= o2.ox
@@ -2953,6 +2957,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             1\t1
                             2\t2
                             """);
+            // no .expectSize(): the residual on the outer x column filters the decorrelated join, and a filter reports no size
             assertQuery("""
                     SELECT o.id, t.aid FROM o CROSS JOIN LATERAL (
                         SELECT a.id aid FROM a JOIN a d ON d.id = a.id WHERE a.id = o.id AND a.k <= o.x
@@ -4165,6 +4170,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .returns(nextTwo);
+            // no .expectSize(): the ranked body joins o by its domain key in a Hash Join Light, which reports no size
             assertQuery("SELECT o.id, d.x FROM o JOIN LATERAL (SELECT x FROM (SELECT x, k FROM t ORDER BY x) WHERE x > o.id LIMIT 2) d ORDER BY o.id, d.x")
                     .noLeakCheck()
                     .returns(nextTwo);
@@ -8184,6 +8190,153 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             final String body = "SELECT o.id FROM o JOIN LATERAL (SELECT q.v, p.w FROM q ASOF JOIN p ON ";
             assertException(body + "p.c = o.k AND p.w > o.m) l", body.length() + 18, "unsupported ASOF join expression [expr='p.w > o.m']");
             assertException(body + "q.a = o.k) l", body.length() + 4, "unsupported ASOF join expression [expr='q.a = o.k']");
+        });
+    }
+
+    /**
+     * An outer key of another type than the right-hand column it picks, one that a LEFT join before the LATERAL
+     * null-extends, and a LEFT JOIN LATERAL whose body yields no rows for some outer rows.
+     */
+    @Test
+    public void testTemporalJoinKeyedByOuterColumnAcrossTypesAndOuterJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE q (ts TIMESTAMP, a INT, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE p (ts TIMESTAMP, c INT, w INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ps (ts TIMESTAMP, c SYMBOL, w INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO q VALUES
+                    ('2024-01-01T01:00:00.000000Z', 1, 5),
+                    ('2024-01-01T02:00:00.000000Z', 2, 15),
+                    ('2024-01-01T05:00:00.000000Z', 1, 35),
+                    ('2024-01-01T06:00:00.000000Z', NULL, 45)
+                    """);
+            execute("""
+                    INSERT INTO p VALUES
+                    ('2024-01-01T00:00:00.000000Z', 1, 100),
+                    ('2024-01-01T02:00:00.000000Z', 2, 200),
+                    ('2024-01-01T04:30:00.000000Z', 1, 300),
+                    ('2024-01-01T05:30:00.000000Z', NULL, 400)
+                    """);
+            execute("""
+                    INSERT INTO ps VALUES
+                    ('2024-01-01T00:00:00.000000Z', 'a', 100),
+                    ('2024-01-01T02:00:00.000000Z', 'b', 200),
+                    ('2024-01-01T04:30:00.000000Z', 'a', 300),
+                    ('2024-01-01T05:30:00.000000Z', NULL, 400)
+                    """);
+            // 4_294_967_297 is 1 in its low 32 bits, and no INT key equals it
+            execute("CREATE TABLE ol (id INT, k LONG, m INT)");
+            execute("INSERT INTO ol VALUES (1, 1, 100), (2, 2, 200), (3, 4_294_967_297, 0), (4, NULL, 0), (5, 3, 0)");
+            execute("CREATE TABLE ov (id INT, k VARCHAR, m INT)");
+            execute("INSERT INTO ov VALUES (1, 'a', 100), (2, 'b', 200), (3, 'zz', 0), (4, NULL, 0), (5, '', 0)");
+            // per key, the ASOF rows of q: key 1 or 'a' finds 100, 100, 300, 300; key 2 or 'b' finds null, 200,
+            // 200, 200; NULL finds the NULL row of p, null, null, null, 400; any other key finds nothing
+            final String asofRows = """
+                    id\tv\tw
+                    1\t5\t100
+                    1\t15\t100
+                    1\t35\t300
+                    1\t45\t300
+                    2\t5\tnull
+                    2\t15\t200
+                    2\t35\t200
+                    2\t45\t200
+                    3\t5\tnull
+                    3\t15\tnull
+                    3\t35\tnull
+                    3\t45\tnull
+                    4\t5\tnull
+                    4\t15\tnull
+                    4\t35\tnull
+                    4\t45\t400
+                    5\t5\tnull
+                    5\t15\tnull
+                    5\t35\tnull
+                    5\t45\tnull
+                    """;
+            // LT skips the row of p at the time of q: key 2 finds null at 02:00
+            final String ltRows = asofRows.replace("2\t15\t200", "2\t15\tnull");
+            for (String outer : new String[]{"ol", "ov"}) {
+                final String right = outer.equals("ol") ? "p" : "ps";
+                for (String join : new String[]{"ASOF", "LT"}) {
+                    assertQuery("SELECT o.id, l.v, l.w FROM " + outer + " o JOIN LATERAL (SELECT q.v, p.w FROM q " + join + " JOIN " + right + " p ON p.c = o.k) l ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns(join.equals("ASOF") ? asofRows : ltRows);
+                }
+            }
+
+            // a filter on p.w drops every row of some outer rows, which the LEFT JOIN LATERAL keeps null-extended
+            assertQuery("SELECT o.id, l.v, l.w FROM ol o LEFT JOIN LATERAL (SELECT q.v, p.w FROM q ASOF JOIN p ON p.c = o.k WHERE p.w > o.m) l ON true ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\tw
+                            1\t35\t300
+                            1\t45\t300
+                            2\tnull\tnull
+                            3\tnull\tnull
+                            4\t45\t400
+                            5\tnull\tnull
+                            """);
+            assertQuery("SELECT o.id, l.v, l.w FROM ov o LEFT JOIN LATERAL (SELECT q.v, p.w FROM q LT JOIN ps p ON p.c = o.k WHERE p.w >= o.m) l ON true ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv\tw
+                            1\t5\t100
+                            1\t15\t100
+                            1\t35\t300
+                            1\t45\t300
+                            2\t35\t200
+                            2\t45\t200
+                            3\tnull\tnull
+                            4\t45\t400
+                            5\tnull\tnull
+                            """);
+
+            // r null-extends ids 3 to 5, whose NULL key finds the NULL row of p as a NULL outer key does
+            execute("CREATE TABLE r (id INT, k INT)");
+            execute("INSERT INTO r VALUES (1, 1), (2, 2)");
+            final String nullExtendedRows = """
+                    id\tv\tw
+                    1\t5\t100
+                    1\t15\t100
+                    1\t35\t300
+                    1\t45\t300
+                    2\t5\tnull
+                    2\t15\t200
+                    2\t35\t200
+                    2\t45\t200
+                    3\t5\tnull
+                    3\t15\tnull
+                    3\t35\tnull
+                    3\t45\t400
+                    4\t5\tnull
+                    4\t15\tnull
+                    4\t35\tnull
+                    4\t45\t400
+                    5\t5\tnull
+                    5\t15\tnull
+                    5\t35\tnull
+                    5\t45\t400
+                    """;
+            assertQuery("SELECT o.id, l.v, l.w FROM ol o LEFT JOIN r ON r.id = o.id JOIN LATERAL (SELECT q.v, p.w FROM q ASOF JOIN p ON p.c = r.k) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(nullExtendedRows);
+            assertQuery("SELECT o.id, l.v, l.w FROM ol o LEFT JOIN r ON r.id = o.id LEFT JOIN LATERAL (SELECT q.v, p.w FROM q ASOF JOIN p ON p.c = r.k) l ON true ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .returns(nullExtendedRows);
+            final StringBuilder ltReference = new StringBuilder();
+            final String[] nullExtendedKeys = {"1", "2", "NULL", "NULL", "NULL"};
+            for (int i = 0; i < nullExtendedKeys.length; i++) {
+                ltReference.append(i == 0 ? "" : " UNION ALL ").append("SELECT ").append(i + 1)
+                        .append(" id, v, w FROM (SELECT q.v, p.w FROM q LT JOIN (SELECT * FROM p WHERE c = ")
+                        .append(nullExtendedKeys[i]).append("::INT) p)");
+            }
+            assertSqlCursors(
+                    "(" + ltReference + ") ORDER BY 1, 2",
+                    "SELECT o.id, l.v, l.w FROM ol o LEFT JOIN r ON r.id = o.id JOIN LATERAL (SELECT q.v, p.w FROM q LT JOIN p ON p.c = r.k) l ORDER BY 1, 2"
+            );
         });
     }
 
