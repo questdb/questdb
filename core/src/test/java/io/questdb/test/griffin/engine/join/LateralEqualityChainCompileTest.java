@@ -156,6 +156,39 @@ public class LateralEqualityChainCompileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDeepAndChainIterativeWalk() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 7), (2, NULL)");
+            createWideTable("t_deep", 16);
+            execute("INSERT INTO t_deep VALUES (10, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 99)");
+            execute("INSERT INTO t_deep VALUES (11, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 99)");
+
+            final int totalEqualities = 1_500;
+            final StringBuilder sql = new StringBuilder(
+                    "SELECT o.id, l.tid, l.n FROM o JOIN LATERAL (SELECT t.id tid, count(*) n FROM t_deep t WHERE "
+            );
+            for (int i = 0; i < totalEqualities; i++) {
+                if (i > 0) {
+                    sql.append(" AND ");
+                }
+                final int col = i % 16;
+                sql.append("t.c").append(col).append(" = t.c").append(col + 1);
+            }
+            sql.append(" AND t.c0 = o.k AND t.c16 = o.k GROUP BY t.id) l ORDER BY 1, 2");
+
+            assertOuterTableScanCount(sql.toString(), "o", 1);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            2\t11\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testJoinTypesSubqueriesUnqualifiedAndNestedLateral() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, x INT, ts TIMESTAMP) TIMESTAMP(ts)");
@@ -384,6 +417,73 @@ public class LateralEqualityChainCompileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLongChainsElideOuterScanOnlyWhenConnected() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, NULL), (3, 9)");
+
+            createWideTable("t_lazy", 20);
+            execute("INSERT INTO t_lazy VALUES (10, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 99)");
+            final StringBuilder lazySql = new StringBuilder(
+                    "SELECT o.id, l.tid, l.n FROM o JOIN LATERAL (SELECT t.id tid, count(*) n FROM t_lazy t WHERE "
+            );
+            for (int i = 0; i < 20; i++) {
+                if (i > 0) {
+                    lazySql.append(" AND ");
+                }
+                lazySql.append("t.c").append(i).append(" = t.c").append(i + 1);
+            }
+            lazySql.append(" AND t.c0 = o.k GROUP BY t.id) l ORDER BY 1, 2");
+            assertQuery(lazySql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            """);
+
+            for (int e : new int[]{50, 100, 200, 400}) {
+                final String tbl = "t_" + e;
+                createWideTable(tbl, e);
+                assertQuery(buildSingleTableChainSql(tbl, e, e, true, true, true))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("id\ttid\tn\n");
+                assertQuery(buildWorstEndpointSql(tbl, e, e, true))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("id\ttid\tn\n");
+            }
+            createWideTable("a_200", 200);
+            createWideTable("b_200", 200);
+            assertOuterTableScanCount(buildTwoTableJoinChainSql("a_200", "b_200", 200), "o", 1);
+
+            insertWideRow("t_50", 10, 50, 1, 1);
+            insertWideRow("t_50", 11, 50, 1, 99);
+            insertWideRow("t_50", 12, 50, null, null);
+            final String conn50 = buildSingleTableChainSql("t_50", 50, 50, true, true, true) + " ORDER BY 1, 2";
+            assertOuterTableScanCount(conn50, "o", 1);
+            assertQuery(conn50)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            1\t11\t1
+                            2\t12\t1
+                            """);
+
+            final String disconn50 = buildWorstEndpointSql("t_50", 50, 50, true) + " ORDER BY 1, 2";
+            assertOuterTableScanCount(disconn50, "o", 1);
+            assertQuery(disconn50)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            2\t12\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testResidualConjunctCompactionPreservesOrderAndPredicates() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, k INT, lo INT, hi INT)");
@@ -463,6 +563,62 @@ public class LateralEqualityChainCompileTest extends AbstractCairoTest {
                             id\tn
                             1\t1
                             2\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testSingleLateralKeyAfterWideChainAndUnknownNames() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1)");
+            createWideTable("t_wide", 400);
+            execute("CREATE TABLE t_small (id INT, c0 INT, c1 INT, c2 INT)");
+            execute("INSERT INTO t_small VALUES (10, 1, 1, 1)");
+
+            assertQuery(buildSingleTableChainSql("t_wide", 400, 400, true, true, true))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("id\ttid\tn\n");
+
+            final String unknownTableSql = """
+                    SELECT o.id, l.tid
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t_small t
+                        WHERE ghost.c0 = t.c0 AND t.c0 = o.k AND t.c1 = o.k
+                        GROUP BY t.id
+                    ) l
+                    """;
+            assertExceptionNoLeakCheck(unknownTableSql, unknownTableSql.indexOf("ghost.c0"), "Invalid table name or alias");
+            final String unknownColumnSql = """
+                    SELECT o.id, l.tid
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t_small t
+                        WHERE t.no_such_col = t.c0 AND t.c0 = o.k AND t.c1 = o.k
+                        GROUP BY t.id
+                    ) l
+                    """;
+            assertExceptionNoLeakCheck(unknownColumnSql, unknownColumnSql.indexOf("t.no_such_col"), "Invalid column");
+
+            assertQuery("""
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t_small t
+                        WHERE t.c1 = t.c2 AND t.c0 = t.c1 AND t.c0 = o.k AND t.c2 = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
                             """);
         });
     }
@@ -555,6 +711,125 @@ public class LateralEqualityChainCompileTest extends AbstractCairoTest {
                             1\t2
                             2\t1
                             2\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testUnionOfEqualityClassesWithCyclesAndCase() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("CREATE TABLE t (id INT, c0 INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, d0 INT, d1 INT, u INT)");
+            execute("INSERT INTO o VALUES (1, 5), (2, NULL)");
+            execute("INSERT INTO t VALUES (10, 5, 5, 5, 5, 5, 5, 5, 5, 5), (11, 5, 5, 5, 5, 5, 5, 9, 9, 9), (12, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)");
+
+            final String connectedCycleSql = """
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t
+                        WHERE t.c0 = t.c1
+                          AND t.c2 = t.c3 AND t.c3 = t.c4 AND t.c4 = t.c5
+                          AND t.c0 = t.C2
+                          AND t.c5 = t.C0
+                          AND t.C1 = o.k AND t.c5 = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """;
+            assertOuterTableScanCount(connectedCycleSql, "o", 1);
+            assertQuery(connectedCycleSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            1\t11\t1
+                            2\t12\t1
+                            """);
+
+            final String disjointRootsSql = """
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t
+                        WHERE t.c0 = t.c1 AND t.d0 = t.d1
+                          AND t.c0 = o.k AND t.d0 = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """;
+            assertOuterTableScanCount(disjointRootsSql, "o", 1);
+            assertQuery(disjointRootsSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            2\t12\t1
+                            """);
+
+            final String missingFirstSql = """
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t
+                        WHERE t.c0 = t.c1
+                          AND t.u = o.k AND t.c0 = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """;
+            assertOuterTableScanCount(missingFirstSql, "o", 1);
+            assertQuery(missingFirstSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            2\t12\t1
+                            """);
+
+            final String missingSecondSql = """
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t
+                        WHERE t.c0 = t.c1
+                          AND t.c0 = o.k AND t.u = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """;
+            assertOuterTableScanCount(missingSecondSql, "o", 1);
+            assertQuery(missingSecondSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            2\t12\t1
+                            """);
+
+            final String selfOnlySql = """
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t
+                        WHERE t.c0 = t.c0 AND t.c1 = t.C1
+                          AND t.c0 = o.k AND t.c1 = o.k AND t.u = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """;
+            assertOuterTableScanCount(selfOnlySql, "o", 1);
+            assertQuery(selfOnlySql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            2\t12\t1
                             """);
         });
     }
