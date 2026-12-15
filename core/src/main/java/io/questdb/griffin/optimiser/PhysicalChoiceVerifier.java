@@ -852,12 +852,6 @@ final class PhysicalChoiceVerifier {
                 || (step.getSlaveNullKeyCheck() != null) != PlanToFactoryRules.isSlaveNullKeyChecked(step)) {
             return PlanVerifier.JOIN_NULL_KEY_CHECK;
         }
-        if (step.getKeyTableStep() != (position > 0 ? PlanToFactoryRules.keyTableStep(join, position) : null)) {
-            return PlanVerifier.JOIN_KEY_TABLE;
-        }
-        if (!isNullKeyGatePlanned(join, position, step)) {
-            return PlanVerifier.JOIN_NULL_KEY_GATE;
-        }
         if (step.getMatchFilter() != (PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual())) {
             return PlanVerifier.JOIN_MATCH_FILTER;
         }
@@ -884,6 +878,12 @@ final class PhysicalChoiceVerifier {
         }
         if (!isBuildSideSettled(join, position, step)) {
             return PlanVerifier.JOIN_BUILD_SIDE;
+        }
+        if (step.getKeyTableStep() != (position > 0 ? PlanToFactoryRules.keyTableStep(join, position) : null)) {
+            return PlanVerifier.JOIN_KEY_TABLE;
+        }
+        if (!isNullKeyGatePlanned(join, position, step)) {
+            return PlanVerifier.JOIN_NULL_KEY_GATE;
         }
         if (step.isAlgorithmDecided() && step.getDeferredNullKeyBatchRows() != 0
                 && (step.getDeferredNullKeyBatchRows() < 0 || !PlanToFactoryRules.isNullKeyMatchDeferrable(join, step))) {

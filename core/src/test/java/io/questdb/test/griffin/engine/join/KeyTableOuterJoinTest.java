@@ -149,6 +149,81 @@ public class KeyTableOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInnerKeyOnLaterInputReadsNoTable() throws Exception {
+        assertMemoryLeak(() -> {
+            createChainRows();
+            // c keys on d.k, a column the first LEFT join does not hold: only the second LEFT join reads its table
+            final String query = "SELECT a.id, b.id, d.id, c.id FROM a LEFT JOIN b ON a.v < b.v LEFT JOIN d ON b.v < d.v "
+                    + "JOIN c ON b.k = c.k AND d.k = c.k WHERE a.k = b.k ORDER BY 1, 2, 3, 4";
+            printSql("""
+                    SELECT aid id, bid id1, did id2, c.id id3
+                    FROM (
+                        SELECT a.id aid, a.k ak, b.id bid, b.k bk, d.id did, d.k dk
+                        FROM a LEFT JOIN b ON a.v < b.v LEFT JOIN d ON b.v < d.v
+                        LIMIT 1_000_000
+                    ) x
+                    JOIN c ON x.bk = c.k AND x.dk = c.k
+                    WHERE x.ak = x.bk
+                    ORDER BY 1, 2, 3, 4
+                    """);
+            final String expected = sink.toString();
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                assertRows(query, isFullFat, "keyTable: c.k=d.k", null, expected);
+                Assert.assertEquals(1, keyTableCount(query, isFullFat));
+            }
+        });
+    }
+
+    @Test
+    public void testKeyTableOfOneInputKeepsGate() throws Exception {
+        assertMemoryLeak(() -> {
+            // c keys on a.id beside the key a.k, so the key of a NULL-extended row is not that of a NULL record: the
+            // RIGHT and FULL joins read the table only when they hash a, whose rows then probe it, and keep their gate
+            for (int[] sizes : new int[][]{{40, 30}, {30, 40}}) {
+                createKeyRows("INT", sizes[0], sizes[1]);
+                execute("INSERT INTO c SELECT x::INT, (x % 5)::INT FROM long_sequence(20)");
+                execute("INSERT INTO c VALUES (21, NULL)");
+                execute("ALTER TABLE c ADD COLUMN aid INT");
+                execute("ALTER TABLE c ADD COLUMN bid INT");
+                execute("UPDATE c SET aid = id * 3 % 40, bid = 100 + id * 3 % 40");
+                for (String joinType : new String[]{"RIGHT", "FULL"}) {
+                    printSql("""
+                            SELECT ab.aid id, ab.bid id1, c.id id2
+                            FROM (SELECT a.id aid, a.k ak, b.id bid, b.k bk FROM a %s JOIN b ON a.v < b.v LIMIT 1_000_000) ab
+                            JOIN c ON ab.ak = c.k AND ab.aid = c.aid
+                            WHERE ab.ak = ab.bk
+                            ORDER BY 1, 2, 3
+                            """.formatted(joinType));
+                    final String expected = sink.toString();
+                    final String query = ("SELECT a.id, b.id, c.id FROM a %s JOIN b ON a.v < b.v JOIN c ON a.k = c.k AND a.id = c.aid "
+                            + "WHERE a.k = b.k ORDER BY 1, 2, 3").formatted(joinType);
+                    for (boolean isFullFat : new boolean[]{false, true}) {
+                        assertRows(query, isFullFat, "keyTable: c.k=a.k and c.aid=a.id", null, expected);
+                        assertRows(query, isFullFat, "Null key gate", null, expected);
+                    }
+                }
+                // the LEFT join probes with a rows, and c keys on b.id beside the key b.k: it reads no table
+                printSql("""
+                        SELECT ab.aid id, ab.bid id1, c.id id2
+                        FROM (SELECT a.id aid, a.k ak, b.id bid, b.k bk FROM a LEFT JOIN b ON a.v < b.v LIMIT 1_000_000) ab
+                        JOIN c ON ab.bk = c.k AND ab.bid = c.bid
+                        WHERE ab.ak = ab.bk
+                        ORDER BY 1, 2, 3
+                        """);
+                final String expected = sink.toString();
+                final String query = "SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON a.v < b.v JOIN c ON b.k = c.k AND b.id = c.bid "
+                        + "WHERE a.k = b.k ORDER BY 1, 2, 3";
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    assertRows(query, isFullFat, "impliedKey: true", "keyTable", expected);
+                }
+                execute("DROP TABLE a");
+                execute("DROP TABLE b");
+                execute("DROP TABLE c");
+            }
+        });
+    }
+
+    @Test
     public void testKeyTableMatchesReference() throws Exception {
         assertMemoryLeak(() -> {
             final String[] cRows = {
@@ -240,6 +315,33 @@ public class KeyTableOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeyTableSharedByTwoOuterJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            createChainRows();
+            // c keys on b.k alone, which both LEFT joins hold as a key column, and its ON clause reads d, so it joins
+            // after both: each reads its one table
+            final String query = "SELECT a.id, b.id, d.id, c.id FROM a LEFT JOIN b ON a.v < b.v LEFT JOIN d ON b.v < d.v "
+                    + "JOIN c ON b.k = c.k AND c.v > coalesce(d.v, -1) WHERE a.k = b.k AND d.k = b.k ORDER BY 1, 2, 3, 4";
+            printSql("""
+                    SELECT aid id, bid id1, did id2, c.id id3
+                    FROM (
+                        SELECT a.id aid, a.k ak, b.id bid, b.k bk, d.id did, d.k dk, d.v dv
+                        FROM a LEFT JOIN b ON a.v < b.v LEFT JOIN d ON b.v < d.v
+                        LIMIT 1_000_000
+                    ) x
+                    JOIN c ON x.bk = c.k AND c.v > coalesce(x.dv, -1)
+                    WHERE x.ak = x.bk AND x.dk = x.bk
+                    ORDER BY 1, 2, 3, 4
+                    """);
+            final String expected = sink.toString();
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                assertRows(query, isFullFat, "keyTable: c.k=b.k", null, expected);
+                Assert.assertEquals(2, keyTableCount(query, isFullFat));
+            }
+        });
+    }
+
+    @Test
     public void testKeyTableSkipsAbsentChains() throws Exception {
         assertMemoryLeak(() -> {
             // c holds key 1 alone: the chains of key 2, three rows, are absent and skipped; that of key 3, one row,
@@ -280,6 +382,17 @@ public class KeyTableOuterJoinTest extends AbstractCairoTest {
         });
     }
 
+    private static void createChainRows() throws Exception {
+        execute("CREATE TABLE a (id INT, k INT, v INT)");
+        execute("CREATE TABLE b (id INT, k INT, v INT)");
+        execute("CREATE TABLE d (id INT, k INT, v INT)");
+        execute("CREATE TABLE c (id INT, k INT, v INT)");
+        execute("INSERT INTO a SELECT x::INT, CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::INT END, (x % 11)::INT FROM long_sequence(30)");
+        execute("INSERT INTO b SELECT (100 + x)::INT, CASE WHEN x % 6 = 0 THEN NULL ELSE (x % 4)::INT END, (x % 13)::INT FROM long_sequence(25)");
+        execute("INSERT INTO d SELECT (200 + x)::INT, CASE WHEN x % 5 = 0 THEN NULL ELSE (x % 3)::INT END, (x % 9)::INT FROM long_sequence(20)");
+        execute("INSERT INTO c VALUES (1, 1, 5), (2, 1, 20), (3, 2, 3), (4, NULL, 10), (5, 0, -5)");
+    }
+
     private static void createKeyRows(String type, int aRows, int bRows) throws Exception {
         execute("CREATE TABLE a (id INT, k " + type + ", v INT)");
         execute("CREATE TABLE b (id INT, k " + type + ", v INT)");
@@ -293,6 +406,20 @@ public class KeyTableOuterJoinTest extends AbstractCairoTest {
             case "INT", "LONG" -> "(" + value + ")::" + type;
             default -> "('k' || (" + value + "))::" + type;
         };
+    }
+
+    private static int keyTableCount(String query, boolean isFullFat) throws Exception {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            compiler.setFullFatJoins(isFullFat);
+            try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                final String plan = planText(factory);
+                int count = 0;
+                for (int i = plan.indexOf("keyTable:"); i >= 0; i = plan.indexOf("keyTable:", i + 1)) {
+                    count++;
+                }
+                return count;
+            }
+        }
     }
 
     private static String referenceRows(String joinType, String keyInput) throws Exception {

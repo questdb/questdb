@@ -64,12 +64,12 @@ public final class JoinKeyTable implements Plannable {
 
     /**
      * Whether the table holds the key of {@code joined}, a row whose columns are the first ones of the master rows of
-     * the INNER join; true while the table is not published.
+     * the INNER join. The outer join reads the table only as it produces a row, which it does only when the INNER join
+     * reads a row of its master, its own and the steps between; the INNER join publishes the table before it reads
+     * that master, and reads none when it knows an input empty.
      */
     boolean hasKeyOf(Record joined) {
-        if (map == null) {
-            return true;
-        }
+        assert map != null : "key table read before the INNER join published it";
         final MapKey key = map.withKey();
         key.put(joined, keySink);
         return key.findValue() != null;
