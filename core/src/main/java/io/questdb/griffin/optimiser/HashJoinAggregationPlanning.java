@@ -381,10 +381,11 @@ final class HashJoinAggregationPlanning implements Mutable {
      * other filter runs over the joined rows and reads each conjunct from one input. Returns false for a filter the
      * fused operator cannot run.
      * <p>
-     * Operator planning planned the join before the aggregate over it, so the join step's ON residual comes from the
-     * filters it recorded there: the step's match filter, see {@link JoinInput#getMatchFilter}, and the filter of the
-     * rows it joins, see {@link JoinInput#getJoinedRowFilter}. The step has no key filter: filter placement moved it
-     * into the step's input, see {@link FilterPushdown}, and no later pass records one.
+     * Operator planning planned the join before the aggregate over it, so the ON residual of an outer step is the match
+     * filter it recorded there, see {@link JoinInput#getMatchFilter}, and the filters over the rows an INNER step joins
+     * are {@link JoinInput#getSlaveFilter}, whose conjuncts read one input where they compared a master key with a slave
+     * column before, and {@link JoinInput#getJoinedRowFilter}. The step has no key filter: filter placement moved it into
+     * the step's input, see {@link FilterPushdown}, and no later pass records one.
      */
     private boolean planFilters(JoinPlan join) throws SqlException {
         final BoundExpressionRewriter rewriter = context.getRewriter();
@@ -396,7 +397,7 @@ final class HashJoinAggregationPlanning implements Mutable {
             throw new IllegalStateException("join step key filter outlived filter placement");
         }
         final BoundExpression on = second.getMatchFilter();
-        if (on != null && (onFilter = resolve(on)) == null || !addFilter(second.getJoinedRowFilter())) {
+        if (on != null && (onFilter = resolve(on)) == null || !addFilter(second.getSlaveFilter()) || !addFilter(second.getJoinedRowFilter())) {
             return false;
         }
         for (int i = filters.size() - 1; i >= 0; i--) {

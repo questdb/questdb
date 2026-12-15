@@ -1454,7 +1454,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testJoinKeyFilterCompositeKeyAndInterveningOperators() throws Exception {
+    public void testLaterJoinOnCompositeKeyAndInterveningOperators() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (x INT, w INT, tag INT)");
             execute("INSERT INTO a VALUES (10, 1, 1), (0, null, 1), (0, null, 2), (8, null, 1)");
@@ -1469,7 +1469,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 final String modeSuffix = isFullFat ? "" : " Light";
 
                 // Composite key on c: (null, 1) exists in c while (null, 2) does not.
-                // Per-row JoinKeyFilter probing must keep (0, null, 1) and drop (0, null, 2),
+                // The join to c keeps (0, null, 1) and drops (0, null, 2),
                 // while still rejecting (8, null, 1) which matches b=(2, 1, 5, 1) on a.x > b.u.
                 assertQuery("SELECT a.x ax, a.tag atag, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k AND a.tag = c.tag ORDER BY 1, 2, 3")
                         .noLeakCheck()
@@ -1544,7 +1544,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testJoinKeyFilterPrunesNullExtensionAcrossDmlAndSpecialTypes() throws Exception {
+    public void testLaterJoinDropsNullExtendedRowsAcrossDmlAndSpecialTypes() throws Exception {
         assertMemoryLeak(() -> {
             // 1. Factory reuse across DML toggling NULL presence in c (LEFT, RIGHT, FULL; Light & Full-fat)
             execute("CREATE TABLE a (x INT, w INT)");
@@ -1787,7 +1787,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMasterOnlyJoinKeyFilterPrunesSkewedBuckets() throws Exception {
+    public void testSelectiveLaterJoinOverSkewedKeys() throws Exception {
         final int n = 2_000;
         final long maxLinearChecks = 100_000L;
         assertMemoryLeak(() -> {
@@ -1925,7 +1925,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMasterOnlyJoinKeyFilterLongChainKeptDroppedAndNullPaths() throws Exception {
+    public void testSelectiveLaterJoinOverLongKeyChains() throws Exception {
         final long maxLinearChecks = 50_000L;
         assertMemoryLeak(() -> {
             // 1. Post-1,024 kept-row and dropped-row long-chain buckets (LEFT JOIN)
@@ -2164,7 +2164,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMasterOnlyJoinKeyFilterRightFullSoundnessAcrossDml() throws Exception {
+    public void testSelectiveLaterJoinAfterRightAndFullJoinsAcrossDml() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ra (k INT, x INT, v INT)");
             execute("INSERT INTO ra VALUES (null, 99, 10), (1, 1, 10), (null, 1, 100)");
@@ -6391,12 +6391,11 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testJoinKeyFilterSkipsQuadraticScanOnMostlyNullKeys() throws Exception {
+    public void testLaterJoinWithoutNullKeySkipsMostlyNullKeys() throws Exception {
         // With N = 2,000 and 50% NULL-sentinel keys failing the correlated ON predicate, an unpruned
         // per-row opposite-side scan performs > 1,000 * 2,000 = 2,000,000 circuit-breaker checks.
-        // With JoinKeyFilter pruning from the downstream INNER hash join (whose table has no NULL key),
-        // execution stays O(N) (< 50,000 breaker checks) even when every NULL-key row has a distinct
-        // correlated column value.
+        // The table of the later INNER join holds no NULL key, so the NULL key gate skips those scans
+        // (< 50,000 breaker checks) even when every NULL-key row has a distinct correlated column value.
         final int n = 2_000;
         final long maxLinearChecks = 50_000L;
         assertMemoryLeak(() -> {
@@ -8009,7 +8008,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     public void testVolatileOnFilterRndNoDroppedRows() throws Exception {
         // Implied-key LEFT/RIGHT/FULL joins with volatile rnd_*() ON predicates must never
         // double-evaluate NULL-sentinel pairs or drop preserved rows across WHERE promotion,
-        // later INNER JOIN promotion, JoinKeyFilter chains, all NULL-sentinel key types,
+        // later INNER JOIN promotion, chains of later joins, all NULL-sentinel key types,
         // and both light and full-fat execution modes.
         assertMemoryLeak(() -> {
             final String[][] typeSpecs = {
@@ -8062,7 +8061,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 }
             }
 
-            // Also verify promotion via a later INNER JOIN and trailing JoinKeyFilter chain.
+            // Also verify promotion via a later INNER JOIN and the joins after it.
             execute("DROP TABLE IF EXISTS a");
             execute("DROP TABLE IF EXISTS b");
             execute("DROP TABLE IF EXISTS c");

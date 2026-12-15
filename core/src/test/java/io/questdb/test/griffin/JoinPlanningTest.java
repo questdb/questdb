@@ -31,6 +31,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -1664,6 +1665,198 @@ public class JoinPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeylessLeftJoinsAfterNullingJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createTablesForKeylessLeftJoin();
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String light = isFullFat ? "" : " Light";
+                assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.k = d.k", isFullFat, """
+                        Nested Loop Left Join
+                          filter: a.x>=c.y
+                          outerJoinCheck: true
+                            Hash Right Outer Join%s
+                              condition: d.k=a.k
+                                Hash Join%s
+                                  condition: b.k=a.k
+                        """.formatted(light, light), """
+                        k	x	id	s	dk	v
+                        null	null	null		null	3
+                        null	null	null		5	2
+                        2	5	1	p	2	0
+                        2	5	1	p	2	1
+                        2	20	1	p	2	0
+                        2	20	1	p	2	1
+                        2	20	2	q	2	0
+                        2	20	2	q	2	1
+                        """);
+                assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.k = d.k AND a.x > d.v + 5", isFullFat, """
+                        Nested Loop Left Join
+                          filter: a.x>=c.y
+                          outerJoinCheck: true
+                            Hash Right Outer Join%s
+                              condition: d.k=a.k
+                              filter: d.v+5<a.x
+                        """.formatted(light), """
+                        k	x	id	s	dk	v
+                        null	null	null		null	3
+                        null	null	null		5	2
+                        2	20	1	p	2	0
+                        2	20	1	p	2	1
+                        2	20	2	q	2	0
+                        2	20	2	q	2	1
+                        """);
+                assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.x < d.v * 10", isFullFat, """
+                        Nested Loop Left Join
+                          filter: a.x>=c.y
+                          outerJoinCheck: true
+                            Nested Loop Right Join
+                              filter: a.x<d.v*10
+                        """, """
+                        k	x	id	s	dk	v
+                        null	null	null		2	0
+                        1	10	1	p	null	3
+                        1	10	1	p	5	2
+                        2	5	1	p	null	3
+                        2	5	1	p	2	1
+                        2	5	1	p	5	2
+                        2	20	1	p	null	3
+                        2	20	2	q	null	3
+                        """);
+                assertKeylessLeftJoin("FULL JOIN lp_kl_d d ON a.x < d.v * 10", isFullFat, """
+                        Nested Loop Left Join
+                          filter: a.x>=c.y
+                          outerJoinCheck: true
+                            Nested Loop Full Join
+                              filter: a.x<d.v*10
+                        """, """
+                        k	x	id	s	dk	v
+                        null	null	null		2	0
+                        1	10	1	p	null	3
+                        1	10	1	p	5	2
+                        2	5	1	p	null	3
+                        2	5	1	p	2	1
+                        2	5	1	p	5	2
+                        2	20	1	p	null	3
+                        2	20	2	q	null	3
+                        3	30	1	p	null	null
+                        3	30	2	q	null	null
+                        """);
+            }
+        });
+    }
+
+    @Test
+    public void testKeylessLeftJoinsAfterNullingJoinReturnsRowsAsWritten() throws Exception {
+        // the inner LIMIT of the reference keeps its LEFT JOIN before the outer join, the other one the WHERE after it
+        final String[] leftConditions = {"a.x >= c.y", "a.x IS NULL OR a.x > c.y", "true", "false", "c.id > 1", "a.x > 10", "c.s != 'p' AND a.x IS NOT NULL"};
+        final String[] outerConditions = {"a.k = d.k", "a.k = d.k AND a.x > d.v + 5", "a.x < d.v * 10", "d.v > 1", "false"};
+        final String[] filters = {"true", "c.id > 1", "c.id IS NULL", "c.s = 'q'", "a.k > 1", "a.k IS NULL", "d.k > 2", "d.v IS NULL", "a.k + c.id > 3", "coalesce(c.id, d.v) > 1", "a.k = d.v"};
+        assertMemoryLeak(() -> {
+            createTablesForKeylessLeftJoin();
+            int liftedCount = 0;
+            int queryCount = 0;
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (String table : new String[]{"lp_kl_c", "lp_kl_e"}) {
+                    for (String leftCondition : leftConditions) {
+                        final String left = " FROM lp_kl_a a JOIN lp_kl_b b ON a.k = b.k LEFT JOIN " + table + " c ON " + leftCondition;
+                        for (String outerCondition : outerConditions) {
+                            for (String joinType : new String[]{"RIGHT", "FULL"}) {
+                                final String outer = " " + joinType + " JOIN lp_kl_d d ON " + outerCondition;
+                                for (String filter : filters) {
+                                    final String actual = "SELECT a.k, a.x, c.id, c.y, c.s, d.k dk, d.v" + left + outer
+                                            + " WHERE " + filter + " ORDER BY k, x, id, dk, v";
+                                    final String reference = "SELECT * FROM (SELECT q.*, d.k dk, d.v FROM (SELECT a.k, a.x, c.id, c.y, c.s" + left + " LIMIT 1_000) q"
+                                            + outer.replace("a.", "q.") + " LIMIT 1_000) WHERE "
+                                            + filter.replace("a.", "").replace("c.", "").replace("d.k", "dk").replace("d.v", "v") + " ORDER BY k, x, id, dk, v";
+                                    compiler.setFullFatJoins((queryCount++ & 1) == 1);
+                                    TestUtils.assertSqlCursors(compiler, sqlExecutionContext, reference, actual, LOG);
+                                    if (getPlanSink(actual).getSink().toString().contains("outerJoinCheck: true")) {
+                                        liftedCount++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Assert.assertTrue(liftedCount + " of " + queryCount, liftedCount * 4 > queryCount);
+        });
+    }
+
+    @Test
+    public void testKeylessLeftJoinStaysBeforeNullingJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createTablesForKeylessLeftJoin();
+            final String columns = "SELECT a.k, c.id, d.k dk FROM lp_kl_a a JOIN lp_kl_b b ON a.k = b.k ";
+            final String rightJoin = " RIGHT JOIN lp_kl_d d ON a.k = d.k";
+            final String[] queries = {
+                    // the ON clause or the input yields other rows on another evaluation
+                    columns + "LEFT JOIN lp_kl_c c ON a.x >= c.y + rnd_int(0, 1, 0)" + rightJoin,
+                    columns + "LEFT JOIN (SELECT id + rnd_int(0, 1, 0) id, y FROM lp_kl_c) c ON a.x >= c.y" + rightJoin,
+                    // the outer join reads the input
+                    columns + "LEFT JOIN lp_kl_c c ON a.x >= c.y" + rightJoin + " AND c.id > 1",
+                    // a keyed FULL join keeps each row of its left side
+                    columns + "LEFT JOIN lp_kl_c c ON a.x >= c.y FULL JOIN lp_kl_d d ON a.k = d.k",
+                    // a key
+                    columns + "LEFT JOIN lp_kl_c c ON a.x = c.y" + rightJoin,
+                    // a join between the two reads the input
+                    columns + "LEFT JOIN lp_kl_c c ON a.x >= c.y JOIN lp_kl_c c2 ON c2.id = c.id" + rightJoin
+            };
+            for (String query : queries) {
+                assertQuery(query).noLeakCheck().assertsPlanNotContaining("outerJoinCheck");
+            }
+        });
+    }
+
+    @Test
+    public void testKeylessLeftJoinReducesWithNullingJoinItJoinsAfter() throws Exception {
+        assertMemoryLeak(() -> {
+            createTablesForKeylessLeftJoin();
+            final String query = "SELECT a.k, c.id, d.k dk FROM lp_kl_a a JOIN lp_kl_b b ON a.k = b.k LEFT JOIN lp_kl_c c ON a.x >= c.y "
+                    + "RIGHT JOIN lp_kl_d d ON a.k = d.k WHERE ";
+            // the WHERE drops the rows that the RIGHT JOIN NULL-extends, and keeps those that the LEFT JOIN does
+            assertQuery(query + "a.k > 0")
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("outerJoinCheck", "Outer Join");
+            // the WHERE drops the rows that either of them NULL-extends
+            assertQuery(query + "c.id > 1 ORDER BY k, id, dk")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [k, id, dk]
+                                SelectedRecord
+                                    Filter filter: a.x>=c.y
+                                        Cross Join
+                                            Hash Join Light
+                                              condition: d.k=a.k
+                                                Hash Join Light
+                                                  condition: b.k=a.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: lp_kl_a
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: lp_kl_b
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: lp_kl_d
+                                            Async JIT Filter workers: 1
+                                              filter: 1<id
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: lp_kl_c
+                            """)
+                    .returns("""
+                            k	id	dk
+                            2	2	2
+                            2	2	2
+                            """);
+        });
+    }
+
+    @Test
     public void testLeftJoinJoinsBeforeCrossInputItsOnDoesNotRead() throws Exception {
         assertMemoryLeak(() -> {
             createLeftJoinAnchorTables();
@@ -2087,6 +2280,15 @@ public class JoinPlanningTest extends AbstractCairoTest {
         }
     }
 
+    private void assertKeylessLeftJoin(String outerJoin, boolean isFullFat, String planFragment, String expected) throws Exception {
+        assertQuery("SELECT a.k, a.x, c.id, c.s, d.k dk, d.v FROM lp_kl_a a JOIN lp_kl_b b ON a.k = b.k LEFT JOIN lp_kl_c c ON a.x >= c.y "
+                + outerJoin + " ORDER BY k, x, id, dk, v")
+                .noLeakCheck()
+                .fullFatJoins(isFullFat)
+                .withPlanContaining(planFragment.indent(8))
+                .returns(expected);
+    }
+
     private void assertRows(String sql, boolean isFullFat, String expected) throws Exception {
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             compiler.setFullFatJoins(isFullFat);
@@ -2124,6 +2326,18 @@ public class JoinPlanningTest extends AbstractCairoTest {
                 (12,2,1,5,'b','1970-01-01T00:00:00.002000000Z'),
                 (13,null,2,31,null,null)
                 """);
+    }
+
+    private void createTablesForKeylessLeftJoin() throws Exception {
+        execute("CREATE TABLE lp_kl_a (k INT, x INT)");
+        execute("INSERT INTO lp_kl_a VALUES (1, 10), (2, 20), (3, 30), (null, null), (2, 5)");
+        execute("CREATE TABLE lp_kl_b (k INT)");
+        execute("INSERT INTO lp_kl_b VALUES (1), (2), (3)");
+        execute("CREATE TABLE lp_kl_c (id INT, y INT, s SYMBOL)");
+        execute("INSERT INTO lp_kl_c VALUES (1, 5, 'p'), (2, 15, 'q'), (3, null, 'r')");
+        execute("CREATE TABLE lp_kl_d (k INT, v INT)");
+        execute("INSERT INTO lp_kl_d VALUES (2, 1), (5, 2), (null, 3), (2, 0)");
+        execute("CREATE TABLE lp_kl_e (id INT, y INT, s SYMBOL)");
     }
 
     private static class FailingOpenFactory extends AbstractRecordCursorFactory {

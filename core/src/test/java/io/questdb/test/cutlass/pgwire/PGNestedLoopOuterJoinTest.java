@@ -113,12 +113,11 @@ public class PGNestedLoopOuterJoinTest extends BasePGTest {
 
     @Test
     public void testKeylessLeftJoinAfterOuterJoinUnderBindVariableGate() throws Exception {
-        // The LEFT JOIN to b runs after the FULL JOIN to c, which the query writes after it, and checks the outer join
-        // for each of its rows, see OuterJoinNullCheck. The WHERE names a.x and folds to ? > 0, a gate over the FULL
-        // join, which is false for 0 and NULL. The first execution with a false gate failed with "outer join cursor
-        // is not open". In the second statement, the gate sits in the ON clause of the INNER JOIN to c2, below a RIGHT
-        // JOIN to c3, which returns each c3 row with NULL in every other table while the gate is false. b row 4 has a
-        // NULL y, and a.x >= b.y is true when both are NULL.
+        // The FULL JOIN to c NULL-extends a and b, and b row 4 has a NULL y: a.x >= b.y is true when both are NULL, yet
+        // a row that the outer join NULL-extends comes once with NULL in b. The WHERE names a.x and folds to ? > 0, a
+        // gate over the joins, which is false for 0 and NULL. In the second statement, the gate sits in the ON clause
+        // of the INNER JOIN to c2, below a RIGHT JOIN to c3, which returns each c3 row with NULL in every other table
+        // while the gate is false.
         assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.execute("CREATE TABLE a (k INT, x INT)");

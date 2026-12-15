@@ -1168,7 +1168,9 @@ public class OuterJoinTest extends AbstractCairoTest {
                     assertOnResidualEvaluations(query.formatted("em_a", "FULL", "em_b"), isFullFat, keyedRows, 4, 4);
                     assertOnResidualEvaluations(query.formatted("em_a", "LEFT", "em_b0"), isFullFat, emptyRightRows, 0, 0);
                     assertOnResidualEvaluations(query.formatted("em_a", "FULL", "em_b0"), isFullFat, emptyRightRows, 0, 0);
-                    assertOnResidualEvaluations(query.formatted("em_a", "LEFT", "em_b2"), isFullFat, nullKeyRows, 30, 30);
+                    // once for each of rows 1 to 4, which find a hash chain, whatever its length, and once more for rows 2
+                    // and 3, which fail it there, to learn whether they match a row of b that the chain does not hold
+                    assertOnResidualEvaluations(query.formatted("em_a", "LEFT", "em_b2"), isFullFat, nullKeyRows, 6, 6);
                     assertOnResidualEvaluations(query.formatted("em_a", "FULL", "em_b2"), isFullFat, nullKeyRows, 31, 30);
                     assertOnResidualEvaluations(query.formatted("em_a", "RIGHT", "em_b2"), isFullFat, rightNullKeyRows, 29, 28);
                     // only the light factory hashes the smaller input, em_a2, whose answer for the ON residual a re-read keeps

@@ -581,6 +581,18 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Whether the factory of the LEFT hash join step evaluates the step's match filter, see
+     * {@link JoinInput#getMatchFilter}, once for a master row that finds a key chain instead of once per row of the
+     * chain: the filter reads no column of the slave and takes the same value for a row on every evaluation, see
+     * {@link LogicalPlans#isOrderIndependent}.
+     */
+    public static boolean isMatchFilterPerMasterRow(JoinInput step) {
+        final BoundExpression matchFilter = step.getMatchFilter();
+        return step.getJoinType() == JoinKind.LEFT_OUTER && matchFilter != null && LogicalPlans.isOrderIndependent(matchFilter)
+                && (LogicalPlans.columnReads(matchFilter, step.getSourceOutput()) & LogicalPlans.READS_OUTPUT_COLUMN) == 0;
+    }
+
+    /**
      * Whether the fill keeps the previous value of a column of the type tag in a fixed-size slot of its map value:
      * a fixed-size scalar or wide type that a map value puts and gets directly, a SYMBOL as its key. A column of any
      * other type, UUID, INTERVAL or a variable-size type, the fill reads back from the row that held it, see

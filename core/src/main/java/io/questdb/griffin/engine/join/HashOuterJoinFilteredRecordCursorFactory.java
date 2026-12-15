@@ -63,6 +63,7 @@ import static io.questdb.griffin.engine.join.HashOuterJoinFilteredLightRecordCur
 public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecordCursorFactory {
     private final int columnSplit;
     private final JoinSymbolTableSource filterSymbolTableSource;
+    private final boolean isFilterPerMasterRow;
     private final JoinKind joinType;
     private final RecordSink masterSink;
     private final JoinNullExtension nullExtension;
@@ -96,6 +97,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             JoinNullExtension nullExtension,
             @Nullable Function nullKeyCheck,
             @Nullable NullKeyMatch nullKeyMatch,
+            boolean isFilterPerMasterRow,
             @Nullable RecordCursorFactory nullKeyGate
     ) {
         super(metadata, joinCondition, masterFactory, slaveFactory);
@@ -103,6 +105,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         this.nullExtension = nullExtension;
         this.nullKeyCheck = nullKeyCheck;
         this.nullKeyMatch = nullKeyMatch;
+        this.isFilterPerMasterRow = isFilterPerMasterRow;
         this.nullKeyGate = nullKeyGate;
         try {
             this.masterSink = masterSink;
@@ -528,7 +531,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             if (useSlaveCursor) {
                 while (slaveChain.hasNext()) {
                     circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                    if (filter.getBool(record)) {
+                    if (isFilterPerMasterRow || filter.getBool(record)) {
                         return true;
                     }
                 }
@@ -540,12 +543,12 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                 key.put(masterRecord, masterSink);
                 MapValue value = key.findValue();
                 record.hasSlave(true);
-                if (value != null) {
+                if (value != null && (!isFilterPerMasterRow || filter.getBool(record))) {
                     slaveChain.of(value.getLong(0));
                     useSlaveCursor = true;
                     while (slaveChain.hasNext()) {
                         circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                        if (filter.getBool(record)) {
+                        if (isFilterPerMasterRow || filter.getBool(record)) {
                             return true;
                         }
                     }
@@ -560,6 +563,11 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         }
 
         @Override
+        public boolean isKnownEmpty() {
+            return masterCursor.isKnownEmpty();
+        }
+
+        @Override
         protected boolean isSlaveNullExtended() {
             return true;
         }
@@ -567,6 +575,8 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         @Override
         protected void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
             ofWithoutAdopt(masterCursor, slaveCursor, sqlExecutionContext);
+            // No row of a master known to hold none probes the hash table, so the slave goes unread.
+            isMapBuilt = masterCursor.isKnownEmpty();
             record.of(masterRecord, slaveRecord);
             initFunctions(masterCursor, slaveCursor, sqlExecutionContext);
             if (symbolTranslatingRecord != null) {
