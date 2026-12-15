@@ -75,6 +75,66 @@ public class FullFatJoinConvertedKeyTest extends AbstractCairoTest {
             """;
 
     @Test
+    public void testAsOfAndLtJoinReadSlaveKeysThatShareMasterColumn() throws Exception {
+        // two slave columns of different types compared with one master column, which the query reads back both
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, sy SYMBOL, st STRING, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                        (1, 'é', 'é', 'é', '1970-01-01T00:00:01.000000Z'),
+                        (2, 'B', 'B', 'B', '1970-01-01T00:00:02.000000Z'),
+                        (3, '', '', '', '1970-01-01T00:00:03.000000Z'),
+                        (4, NULL, NULL, NULL, '1970-01-01T00:00:04.000000Z')
+                    """);
+            execute("CREATE TABLE sl (id INT, sy SYMBOL, st STRING, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO sl VALUES
+                        (10, 'é', 'é', 'é', '1970-01-01T00:00:00.000000Z'),
+                        (11, 'B', 'C', 'D', '1970-01-01T00:00:00.000001Z'),
+                        (12, 'C', 'B', 'C', '1970-01-01T00:00:00.000002Z'),
+                        (15, 'D', 'D', 'B', '1970-01-01T00:00:00.000002Z'),
+                        (13, '', '', '', '1970-01-01T00:00:00.000003Z'),
+                        (14, NULL, NULL, NULL, '1970-01-01T00:00:00.000004Z')
+                    """);
+            final String expected = """
+                    id\tid1\tk1\tk2\tl1\tl2
+                    1\t10\té\té\t1\t1
+                    2\tnull\t\t\t-1\t-1
+                    3\t13\t\t\t0\t0
+                    4\t14\t\t\t-1\t-1
+                    """;
+            for (String join : new String[]{"ASOF", "LT"}) {
+                for (String masterKey : new String[]{"sy", "st", "v"}) {
+                    for (String[] keys : new String[][]{{"sy", "v"}, {"v", "sy"}, {"st", "v"}, {"v", "st"}, {"sy", "st"}, {"st", "sy"}}) {
+                        // the full-fat join keeps a STRING or VARCHAR column only as a key
+                        final String query = "SELECT m.id, s.id, s.k1, s.k2, length(s.k1) l1, length(s.k2) l2 FROM m " + join
+                                + " JOIN (SELECT id, " + keys[0] + " AS k1, " + keys[1] + " AS k2, ts FROM sl) s ON s.k1 = m." + masterKey + " AND s.k2 = m." + masterKey;
+                        assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(expected);
+                        assertQuery(query).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(expected);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAsOfAndLtJoinToleranceReadsStringKeyAfterEvacuationAndRewind() throws Exception {
+        // a threshold decides at which master row the join map moves into the other map, and so which of the
+        // two maps the first pass ends on, while the second pass starts on the first one again
+        assertMemoryLeak(() -> {
+            createStringOverVarcharTables();
+            for (int threshold = 1; threshold < 5; threshold++) {
+                setProperty(PropertyKey.CAIRO_SQL_ASOF_JOIN_EVACUATION_THRESHOLD, threshold);
+                for (String join : new String[]{"ASOF", "LT"}) {
+                    final String select = "SELECT a0.ts, a0.k, a1.k, length(a1.k) len, a1.k = 'é' is_e, a1.ts FROM m a0 " + join + " JOIN ";
+                    final String on = " a1 ON a1.k = a0.k TOLERANCE 3s";
+                    assertConvertedKeyJoin(STRING_OVER_VARCHAR_ROWS, select + "s" + on, select + unionOf("s") + on);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testAsOfJoinReadsStringKeyComparedWithVarchar() throws Exception {
         assertStringKeyComparedWithVarchar("ASOF");
     }
@@ -370,24 +430,21 @@ public class FullFatJoinConvertedKeyTest extends AbstractCairoTest {
                         ('x', 4, '1970-01-01T00:00:06Z'),
                         ('z', 5, '1970-01-01T00:00:08Z')
                     """);
-            // a1.k is compared with SYMBOL a0.sy and VARCHAR a0.v, so the join map stores both of its
-            // key pairs as VARCHAR. The full-fat join exposes a1.k from one of the pairs, and the order
-            // of the equalities picks it. With the first ON clause the pair compares a1.k with a0.v, and
-            // the join returns a1.k as VARCHAR, as for a single VARCHAR key. With the second it compares
-            // a1.k with a0.sy, and the join returns a1.k as SYMBOL. Master returns the same types.
+            // a1.k is compared with SYMBOL a0.sy and VARCHAR a0.v, so the join map stores its key as VARCHAR.
+            // Every join returns a1.k as SYMBOL, the type the query binds it at, in both orders of the
+            // equalities: the full-fat join casts the text it reads back from the map.
             final String[] ons = {" a1 ON a0.sy = a1.k AND a0.v = a1.k", " a1 ON a0.v = a1.k AND a0.sy = a1.k"};
-            final int[] fullFatKeyTypes = {ColumnType.VARCHAR, ColumnType.SYMBOL};
             final String select = "SELECT a0.ts, a0.sy, a0.v, a1.k, length(a1.k) len, a1.k = 'é' is_e, a0.sy = a1.k sy_is_k, a1.j, a1.ts FROM m a0 " + join + " JOIN ";
-            for (int i = 0; i < ons.length; i++) {
-                final String tableJoin = select + "s" + ons[i];
+            for (String on : ons) {
+                final String tableJoin = select + "s" + on;
                 // the join over the table reads a1.k from the table
                 assertQuery(tableJoin).noLeakCheck().noRandomAccess().timestamp("ts").expectSize()
                         .columnType(3, ColumnType.SYMBOL).returns(SYMBOL_OVER_SYMBOL_AND_VARCHAR_ROWS);
                 // the forced full-fat join and the join over a UNION ALL read it from the join map
                 assertQuery(tableJoin).noLeakCheck().noRandomAccess().timestamp("ts").expectSize().fullFatJoins()
-                        .columnType(3, fullFatKeyTypes[i]).returns(SYMBOL_OVER_SYMBOL_AND_VARCHAR_ROWS);
-                assertQuery(select + unionOf("s") + ons[i]).noLeakCheck().noRandomAccess().timestamp("ts").expectSize()
-                        .columnType(3, fullFatKeyTypes[i]).returns(SYMBOL_OVER_SYMBOL_AND_VARCHAR_ROWS);
+                        .columnType(3, ColumnType.SYMBOL).returns(SYMBOL_OVER_SYMBOL_AND_VARCHAR_ROWS);
+                assertQuery(select + unionOf("s") + on).noLeakCheck().noRandomAccess().timestamp("ts").expectSize()
+                        .columnType(3, ColumnType.SYMBOL).returns(SYMBOL_OVER_SYMBOL_AND_VARCHAR_ROWS);
             }
         });
     }

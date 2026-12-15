@@ -98,10 +98,17 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
             case SYMBOL_AND_TIMESTAMP -> renamed
                     ? " on (t1.s = t2.s2) and (t1.ts = t2.ts2) "
                     : " on (t1.s = t2.s) and (t1.ts = t2.ts) ";
+            case TIMESTAMP_COPY_SHARING_SLAVE_COLUMN -> renamed
+                    ? " on (t1.tc = t2.tk2) and (t1.tk = t2.tk2) "
+                    : " on (t1.tc = t2.tk) and (t1.tk = t2.tk) ";
             case TIMESTAMP_SHARING_SLAVE_COLUMN -> renamed
                     ? " on (t1.ts = t2.tk2) and (t1.tk = t2.tk2) "
                     : " on (t1.ts = t2.tk) and (t1.tk = t2.tk) ";
         };
+    }
+
+    private static boolean isDesignatedTimestampKey(JoinKeyType joinKeyType) {
+        return joinKeyType == JoinKeyType.SYMBOL_AND_TIMESTAMP || joinKeyType == JoinKeyType.TIMESTAMP_SHARING_SLAVE_COLUMN;
     }
 
     /**
@@ -119,17 +126,15 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
             return false;
         }
 
-        // ASOF/LT JOIN cannot use the designated timestamp as a join key: SqlCodeGenerator
-        // rejects it with a clear SqlException (see testJoinOnTimestampAndSomethingElseNotAllowed
-        // in AsOfJoinTest). Skip here so the fuzz test only exercises supported permutations.
-        if (joinKeyType == JoinKeyType.SYMBOL_AND_TIMESTAMP) {
+        // assertDesignatedTimestampKeysRejected() covers the keys that the planner rejects
+        if (isDesignatedTimestampKey(joinKeyType)) {
             return false;
         }
 
         // Keyed joins can't remove symbol column since it is used as a JOIN key
         if (projectionType == ProjectionType.REMOVE_SYMBOL_COLUMN &&
                 (joinType == JoinType.ASOF || joinType == JoinType.LT) &&
-                joinKeyType != JoinKeyType.TIMESTAMP_SHARING_SLAVE_COLUMN) {
+                joinKeyType != JoinKeyType.TIMESTAMP_COPY_SHARING_SLAVE_COLUMN) {
             return false;
         }
 
@@ -151,6 +156,24 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
             return "null";
         }
         return String.valueOf(masterMicros.getQuick(rnd.nextInt(masterMicros.size())));
+    }
+
+    // An ASOF or LT join on several keys cannot use a designated timestamp as one of them.
+    private void assertDesignatedTimestampKeysRejected() throws Exception {
+        for (JoinKeyType joinKeyType : JoinKeyType.values()) {
+            if (!isDesignatedTimestampKey(joinKeyType)) {
+                continue;
+            }
+            for (ProjectionType projectionType : new ProjectionType[]{ProjectionType.NONE, ProjectionType.RENAME_COLUMN}) {
+                final String slave = projectionType == ProjectionType.NONE ? "t2" : "(select s as s2, ts as ts2, i as i2, val as val2, tk as tk2 from t2) t2";
+                for (String join : new String[]{"ASOF", "LT"}) {
+                    final String query = "select * from t1 " + join + " JOIN " + slave + generateOnClause(joinKeyType, projectionType);
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .fails(query.indexOf(join), "ASOF/LT JOIN cannot use designated timestamp as a join key");
+                }
+            }
+        }
     }
 
     private void assertResultSetsMatch0(Rnd rnd) {
@@ -414,7 +437,7 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
 
             final TimestampDriver leftTimestampDriver = leftTableTimestampType.getDriver();
             final LongList masterMicros = new LongList();
-            executeWithRewriteTimestamp("CREATE TABLE t1 (ts #TIMESTAMP, i INT, s SYMBOL, val INT, tk TIMESTAMP) timestamp(ts) partition by day bypass wal", leftTableTimestampType.getTypeName());
+            executeWithRewriteTimestamp("CREATE TABLE t1 (ts #TIMESTAMP, i INT, s SYMBOL, val INT, tk TIMESTAMP, tc #TIMESTAMP) timestamp(ts) partition by day bypass wal", leftTableTimestampType.getTypeName());
             long ts = leftTimestampDriver.parseFloorLiteral("2000-01-01T00:00:00.000Z");
             ts += leftTimestampDriver.fromHours((int) (rnd.nextLong() % 48));
             for (int i = 0; i < table1Size; i++) {
@@ -425,7 +448,7 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
                 int val = rnd.nextInt(20);
                 final long tsMicros = leftTimestampDriver.toMicros(ts);
                 masterMicros.add(tsMicros);
-                execute("INSERT INTO t1 values (" + ts + ", " + i + ", '" + symbol + "', " + val + ", " + masterTk(rnd, tsMicros) + ");");
+                execute("INSERT INTO t1 values (" + ts + ", " + i + ", '" + symbol + "', " + val + ", " + masterTk(rnd, tsMicros) + ", " + ts + ");");
             }
 
             final TimestampDriver rightTimestampDriver = rightTableTimestampType.getDriver();
@@ -443,6 +466,7 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
                 execute("INSERT INTO t2 values (" + ts + ", " + i + ", '" + symbol + "', " + val + ", " + slaveTk(rnd, masterMicros) + ");");
             }
 
+            assertDesignatedTimestampKeysRejected();
             assertResultSetsMatch0(rnd);
         });
     }
@@ -455,7 +479,7 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
 
             final TimestampDriver leftTimestampDriver = leftTableTimestampType.getDriver();
             final LongList masterMicros = new LongList();
-            executeWithRewriteTimestamp("CREATE TABLE t1 (ts #TIMESTAMP, i INT, s SYMBOL, val INT, tk TIMESTAMP) timestamp(ts)", leftTableTimestampType.getTypeName());
+            executeWithRewriteTimestamp("CREATE TABLE t1 (ts #TIMESTAMP, i INT, s SYMBOL, val INT, tk TIMESTAMP, tc #TIMESTAMP) timestamp(ts)", leftTableTimestampType.getTypeName());
             long ts = leftTimestampDriver.parseFloorLiteral("2000-01-01T00:00:00.000Z");
             ts += leftTimestampDriver.fromHours((int) (rnd.nextLong() % 48));
             for (int i = 0; i < table1Size; i++) {
@@ -466,7 +490,7 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
                 int val = rnd.nextInt(20);
                 final long tsMicros = leftTimestampDriver.toMicros(ts);
                 masterMicros.add(tsMicros);
-                execute("INSERT INTO t1 values (" + ts + ", " + i + ", '" + symbol + "', " + val + ", " + masterTk(rnd, tsMicros) + ");");
+                execute("INSERT INTO t1 values (" + ts + ", " + i + ", '" + symbol + "', " + val + ", " + masterTk(rnd, tsMicros) + ", " + ts + ");");
             }
 
             final TimestampDriver rightTimestampDriver = rightTableTimestampType.getDriver();
@@ -484,6 +508,7 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
                 execute("INSERT INTO t2 values (" + ts + ", " + i + ", '" + symbol + "', " + val + ", " + slaveTk(rnd, masterMicros) + ");");
             }
 
+            assertDesignatedTimestampKeysRejected();
             assertResultSetsMatch0(rnd);
         });
     }
@@ -513,13 +538,18 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
         SYMBOL_AND_INT,
         /**
          * Symbol + timestamp columns: ON (t1.s = t2.s) AND (t1.ts = t2.ts)
-         * Tests multi-column join including the designated timestamp column.
+         * The planner rejects the designated timestamp as one of several keys.
          */
         SYMBOL_AND_TIMESTAMP,
         /**
+         * Copy of the designated timestamp, of its type, and a TIMESTAMP column that share one slave
+         * column: ON (t1.tc = t2.tk) AND (t1.tk = t2.tk). The join looks up one of the keys and checks
+         * that t1.tc and t1.tk agree.
+         */
+        TIMESTAMP_COPY_SHARING_SLAVE_COLUMN,
+        /**
          * Designated timestamp and another timestamp column that share one slave column:
-         * ON (t1.ts = t2.tk) AND (t1.tk = t2.tk). The join keeps both key pairs and checks
-         * that t1.ts and t1.tk agree.
+         * ON (t1.ts = t2.tk) AND (t1.tk = t2.tk), which the planner rejects.
          */
         TIMESTAMP_SHARING_SLAVE_COLUMN,
     }

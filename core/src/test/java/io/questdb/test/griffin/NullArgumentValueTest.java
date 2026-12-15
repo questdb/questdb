@@ -232,7 +232,7 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             Assert.assertTrue(booleanOverloads.size() > 200);
             Assert.assertTrue(String.valueOf(checked), checked > 300);
             Assert.assertEquals(
-                    "[!=, !~, %, *, +, -, /, <, <<, <<=, <=, <>, =, >, >=, >>, >>=, __timestamp_key_eq, and, base64, between, cast, "
+                    "[!=, !~, %, *, +, -, /, <, <<, <<=, <=, <>, =, >, >=, >>, >>=, __double_key_eq, __timestamp_key_eq, and, base64, between, cast, "
                             + "dateadd, glob, hour, ilike, in, is_end_of_month, is_leap_year, json_extract, like, md5, not, or, "
                             + "regexp_replace, sha1, sha256, starts_with, to_char, within, ~]",
                     declaring.toString()

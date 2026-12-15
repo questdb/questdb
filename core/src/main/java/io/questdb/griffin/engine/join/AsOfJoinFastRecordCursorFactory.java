@@ -213,9 +213,8 @@ public final class AsOfJoinFastRecordCursorFactory extends AbstractJoinRecordCur
             if (symbolTranslatingRecord != null) {
                 symbolTranslatingRecord.of(masterRecord);
                 masterKeyRecord = symbolTranslatingRecord;
-            } else {
-                symbolShortCircuit.of(slaveCursor);
             }
+            symbolShortCircuit.of(slaveCursor);
         }
 
         @Override
@@ -230,6 +229,10 @@ public final class AsOfJoinFastRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         protected void performKeyMatching(long masterTimestamp) {
+            if (symbolShortCircuit.isShortCircuit(masterRecord)) {
+                record.hasSlave(false);
+                return;
+            }
             if (symbolTranslatingRecord != null) {
                 // The non-keyed matcher found a record with a matching timestamp.
                 // We have to make sure the JOIN keys match as well.
@@ -242,10 +245,6 @@ public final class AsOfJoinFastRecordCursorFactory extends AbstractJoinRecordCur
                     return;
                 }
             } else {
-                if (symbolShortCircuit.isShortCircuit(masterRecord)) {
-                    record.hasSlave(false);
-                    return;
-                }
                 masterSinkTarget.clear();
                 masterKeySink.copy(masterKeyRecord, masterSinkTarget);
             }

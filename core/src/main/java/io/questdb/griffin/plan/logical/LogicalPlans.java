@@ -30,6 +30,7 @@ import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.EqDoubleKeyFunctionFactory;
 import io.questdb.griffin.engine.functions.eq.EqTimestampKeyFunctionFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.FiberLocal;
@@ -354,8 +355,8 @@ public final class LogicalPlans {
      * column on another slave column when the join filters its slave on the equality of that slave column and the
      * slave column {@code slaveColumnId} instead of keying the master column on it a second time, or -1 when the join
      * keys it. The join filters when no earlier key keys the slave column, as the join then checks the master instead,
-     * see {@link JoinKey#getLookupKeyIndex}, and join keys on the two slave columns match exactly the values {@code =}
-     * between them pairs, see {@link #isKeyMatchType}: a slave row equals the master column in both keys only when its
+     * see {@link JoinKey#getLookupKeyIndex}, and join keys on the two slave columns match only where the equality of the
+     * columns holds, see {@link #isKeyEqualityType}: a slave row equals the master column in both keys only when its
      * two columns hold the same value, so the filter drops no slave row the join can match. {@code slave} is the
      * output the slave columns come from.
      */
@@ -370,7 +371,7 @@ public final class LogicalPlans {
                 keyIndex = i;
             }
         }
-        return keyIndex > -1 && isKeyMatchType(slave.getColumnType(slave.getColumnIndexById(keys.getQuick(keyIndex).getSlaveColumnId())),
+        return keyIndex > -1 && isKeyEqualityType(slave.getColumnType(slave.getColumnIndexById(keys.getQuick(keyIndex).getSlaveColumnId())),
                 slave.getColumnType(slave.getColumnIndexById(slaveColumnId))) ? keyIndex : -1;
     }
 
@@ -772,13 +773,28 @@ public final class LogicalPlans {
     }
 
     /**
-     * The function that compares two columns of these types as a join key does: {@code =}, except for a TIMESTAMP and a
+     * Whether join keys on one column that pair it with a column of {@code typeA} and a column of {@code typeB} match
+     * exactly where the key equality of the two columns holds, see {@link #keyEqualityName}, so that one of the keys
+     * answers for both there: where the keys match what {@code =} pairs, see {@link #isKeyMatchType}, and for two
+     * LONG256 or DECIMAL columns of one type, two FLOAT or two DOUBLE columns and two timestamps of any precision.
+     */
+    public static boolean isKeyEqualityType(int typeA, int typeB) {
+        return isKeyMatchType(typeA, typeB)
+                || typeA == typeB && (typeA == ColumnType.LONG256 || ColumnType.isDecimal(typeA) || isFloatingPoint(typeA))
+                || ColumnType.isTimestamp(typeA) && ColumnType.isTimestamp(typeB);
+    }
+
+    /**
+     * The function that compares two columns of these types as a join key does: {@code =}, except for two FLOAT or two
+     * DOUBLE columns, which a join key compares by their bits and {@code =} with a tolerance, and for a TIMESTAMP and a
      * TIMESTAMP_NS column, where {@code =} fails on a TIMESTAMP that TIMESTAMP_NS cannot hold, while a join key matches
      * it with no TIMESTAMP_NS.
      */
     public static String keyEqualityName(int typeA, int typeB) {
-        return typeA != typeB && ColumnType.isTimestamp(typeA) && ColumnType.isTimestamp(typeB)
-                ? EqTimestampKeyFunctionFactory.NAME : "=";
+        if (typeA == typeB) {
+            return isFloatingPoint(typeA) ? EqDoubleKeyFunctionFactory.NAME : "=";
+        }
+        return ColumnType.isTimestamp(typeA) && ColumnType.isTimestamp(typeB) ? EqTimestampKeyFunctionFactory.NAME : "=";
     }
 
     /**
@@ -1732,6 +1748,10 @@ public final class LogicalPlans {
             }
         }
         return false;
+    }
+
+    private static boolean isFloatingPoint(int type) {
+        return type == ColumnType.FLOAT || type == ColumnType.DOUBLE;
     }
 
     /**
