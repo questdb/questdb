@@ -1494,18 +1494,14 @@ public final class PlanToFactoryRules {
 
     /**
      * Which rows of the hash join step NULL-extended by its ON residual probe its table, as {@link #keyTableReads}
-     * counts them: the master rows of a step that hashes its slave, the slave rows of one that hashes its master, and
-     * either of a step that hashes the smaller input at execution.
+     * counts them: the master rows of a step that hashes its slave, and either of a step that hashes the smaller input
+     * at execution. No such step hashes its master alone: a LEFT step hashes its slave, and a RIGHT or FULL one its
+     * slave or the smaller input, as the plan verifier checks.
      */
     private static int probedReads(JoinInput step) {
-        if (step.getAlgorithm() != JoinInput.Algorithm.LIGHT_HASH) {
-            return KEY_TABLE_PER_MASTER_ROW;
-        }
-        return switch (step.getBuildSide()) {
-            case MASTER -> KEY_TABLE_PER_SLAVE_ROW;
-            case SMALLER -> KEY_TABLE_PER_MASTER_ROW | KEY_TABLE_PER_SLAVE_ROW;
-            case null, default -> KEY_TABLE_PER_MASTER_ROW;
-        };
+        assert step.getBuildSide() != BuildSide.MASTER : "outer join that hashes its master on every execution";
+        return step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH && step.getBuildSide() == BuildSide.SMALLER
+                ? KEY_TABLE_PER_MASTER_ROW | KEY_TABLE_PER_SLAVE_ROW : KEY_TABLE_PER_MASTER_ROW;
     }
 
     /**
