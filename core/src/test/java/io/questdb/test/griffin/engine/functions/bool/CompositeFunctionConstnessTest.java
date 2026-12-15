@@ -172,7 +172,7 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCompositeIsEquivalentToRequiresExactClass() {
+    public void testCompositeIsEquivalentToDefaultsToIdentity() {
         final Function argA = new StubBooleanFunction(false, false, true);
         final Function argB = new StubBooleanFunction(false, false, false);
         final Function argC = new StubBooleanFunction(false, false, true);
@@ -180,7 +180,8 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
         final UnaryFunction u1a = new StubUnaryBooleanFunctionA(argA);
         final UnaryFunction u1b = new StubUnaryBooleanFunctionA(argA);
         final UnaryFunction u2 = new StubUnaryBooleanFunctionB(argA);
-        Assert.assertTrue(u1a.isEquivalentTo(u1b));
+        Assert.assertTrue(u1a.isEquivalentTo(u1a));
+        Assert.assertFalse(u1a.isEquivalentTo(u1b));
         Assert.assertFalse(u1a.isEquivalentTo(u2));
         Assert.assertFalse(u2.isEquivalentTo(u1a));
         Assert.assertFalse(u1a.isEquivalentTo(null));
@@ -188,7 +189,8 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
         final BinaryFunction b1a = new StubBinaryBooleanFunction(argA, argB);
         final BinaryFunction b1b = new StubBinaryBooleanFunction(argA, argB);
         final BinaryFunction b2 = new StubBinaryBooleanFunctionB(argA, argB);
-        Assert.assertTrue(b1a.isEquivalentTo(b1b));
+        Assert.assertTrue(b1a.isEquivalentTo(b1a));
+        Assert.assertFalse(b1a.isEquivalentTo(b1b));
         Assert.assertFalse(b1a.isEquivalentTo(b2));
         Assert.assertFalse(b2.isEquivalentTo(b1a));
         Assert.assertFalse(b1a.isEquivalentTo(null));
@@ -196,7 +198,8 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
         final TernaryFunction t1a = new StubTernaryBooleanFunction(argA, argB, argC);
         final TernaryFunction t1b = new StubTernaryBooleanFunction(argA, argB, argC);
         final TernaryFunction t2 = new StubTernaryBooleanFunctionB(argA, argB, argC);
-        Assert.assertTrue(t1a.isEquivalentTo(t1b));
+        Assert.assertTrue(t1a.isEquivalentTo(t1a));
+        Assert.assertFalse(t1a.isEquivalentTo(t1b));
         Assert.assertFalse(t1a.isEquivalentTo(t2));
         Assert.assertFalse(t2.isEquivalentTo(t1a));
         Assert.assertFalse(t1a.isEquivalentTo(null));
@@ -210,7 +213,8 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
         final MultiArgFunction m1a = new StubMultiArgBooleanFunctionA(list1);
         final MultiArgFunction m1b = new StubMultiArgBooleanFunctionA(list2);
         final MultiArgFunction m2 = new StubMultiArgBooleanFunctionB(list2);
-        Assert.assertTrue(m1a.isEquivalentTo(m1b));
+        Assert.assertTrue(m1a.isEquivalentTo(m1a));
+        Assert.assertFalse(m1a.isEquivalentTo(m1b));
         Assert.assertFalse(m1a.isEquivalentTo(m2));
         Assert.assertFalse(m2.isEquivalentTo(m1a));
         Assert.assertFalse(m1a.isEquivalentTo(null));

@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.AsyncFilterAtom;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongHashSet;
 import io.questdb.std.str.LPSZ;
@@ -453,7 +454,14 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                             Assert.assertTrue(cursor.hasNext());
                             final String touchJson = cursor.getRecord().getStrA(0).toString();
                             Assert.assertFalse(cursor.hasNext());
-                            TestUtils.assertContains(touchJson, "\"data_pages\": 35");
+                            // target holds 5 daily partitions of 1,000 rows: id (4B), l (8B), str (4B len + 20 UTF-16 chars = 44B), sym (4B), ts (8B).
+                            final long pageSize = Files.PAGE_SIZE;
+                            final long expectedDataPagesPerPartition = (1_000L * Integer.BYTES + pageSize - 1) / pageSize
+                                    + (1_000L * Long.BYTES + pageSize - 1) / pageSize
+                                    + (1_000L * (Integer.BYTES + 20L * Character.BYTES) + pageSize - 1) / pageSize
+                                    + (1_000L * Integer.BYTES + pageSize - 1) / pageSize
+                                    + (1_000L * Long.BYTES + pageSize - 1) / pageSize;
+                            TestUtils.assertContains(touchJson, "\"data_pages\": " + (5L * expectedDataPagesPerPartition));
                             Assert.assertTrue(tff.targetOpenRO.get() > 0);
                             Assert.assertTrue(tff.targetMmap.get() > 0);
                             Assert.assertTrue(AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum() - bhBeforeIter > 0);

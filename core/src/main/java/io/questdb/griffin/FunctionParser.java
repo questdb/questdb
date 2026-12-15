@@ -562,7 +562,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     static boolean isFixedWidthNumericType(int type) {
         return switch (ColumnType.tagOf(type)) {
             case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG,
-                    ColumnType.FLOAT, ColumnType.DOUBLE -> true;
+                 ColumnType.FLOAT, ColumnType.DOUBLE -> true;
             default -> false;
         };
     }

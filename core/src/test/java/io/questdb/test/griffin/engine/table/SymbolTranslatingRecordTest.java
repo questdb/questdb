@@ -710,23 +710,39 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
                         slaveCols[i] = i;
                         distinctMasterCols[i] = i;
                     }
-                    final long distinctBefore = bean.getThreadAllocatedBytes(tid);
-                    try (SymbolTranslatingRecord distinctRec = new SymbolTranslatingRecord(configuration, wideColumnCount, distinctMasterCols, slaveCols)) {
-                        Assert.assertNotNull(distinctRec);
-                    }
-                    final long distinctAlloc = bean.getThreadAllocatedBytes(tid) - distinctBefore;
+                    // Track min distinct and repeat allocations independently across a small sample
+                    // so a one-time HotSpot C2 constant-pool string resolution on the test thread
+                    // (for example, DirectIntIntPagedMap.<init> crossing Tier-4 mid-case) neither
+                    // triggers a false positive nor hides a real double int[wideColumnCount] copy.
+                    long minDistinctAlloc = Long.MAX_VALUE;
+                    long minRepeatAlloc = Long.MAX_VALUE;
+                    for (int sample = 0; sample < 8; sample++) {
+                        final long distinctBefore = bean.getThreadAllocatedBytes(tid);
+                        try (SymbolTranslatingRecord distinctRec = new SymbolTranslatingRecord(configuration, wideColumnCount, distinctMasterCols, slaveCols)) {
+                            final long distinctAlloc = bean.getThreadAllocatedBytes(tid) - distinctBefore;
+                            Assert.assertNotNull(distinctRec);
+                            if (distinctAlloc < minDistinctAlloc) {
+                                minDistinctAlloc = distinctAlloc;
+                            }
+                        }
 
-                    final long repeatBefore = bean.getThreadAllocatedBytes(tid);
-                    try (SymbolTranslatingRecord repeatRec = new SymbolTranslatingRecord(configuration, wideColumnCount, masterCols, slaveCols)) {
-                        final long repeatAlloc = bean.getThreadAllocatedBytes(tid) - repeatBefore;
-                        // Extra slots add at most k * Integer.BYTES (+ alignment), never a full int[wideColumnCount] copy.
-                        final long maxExpectedDelta = (long) k * Integer.BYTES + 64;
-                        Assert.assertTrue(
-                                "double allocation for k=" + k + ": repeat=" + repeatAlloc + ", distinct=" + distinctAlloc,
-                                repeatAlloc - distinctAlloc <= maxExpectedDelta
-                        );
-                        assertExactMapping(wideColumnCount, masterCols, repeatRec);
+                        final long repeatBefore = bean.getThreadAllocatedBytes(tid);
+                        try (SymbolTranslatingRecord repeatRec = new SymbolTranslatingRecord(configuration, wideColumnCount, masterCols, slaveCols)) {
+                            final long repeatAlloc = bean.getThreadAllocatedBytes(tid) - repeatBefore;
+                            if (repeatAlloc < minRepeatAlloc) {
+                                minRepeatAlloc = repeatAlloc;
+                            }
+                            if (sample == 0) {
+                                assertExactMapping(wideColumnCount, masterCols, repeatRec);
+                            }
+                        }
                     }
+                    // Extra slots add at most k * Integer.BYTES (+ alignment), never a full int[wideColumnCount] copy.
+                    final long maxExpectedDelta = (long) k * Integer.BYTES + 64;
+                    Assert.assertTrue(
+                            "double allocation for k=" + k + ": repeat=" + minRepeatAlloc + ", distinct=" + minDistinctAlloc,
+                            minRepeatAlloc - minDistinctAlloc <= maxExpectedDelta
+                    );
                 }
             }
 

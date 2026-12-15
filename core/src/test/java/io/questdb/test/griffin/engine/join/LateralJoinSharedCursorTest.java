@@ -3809,17 +3809,17 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             """);
             assertSqlCursors(
                     """
-                    SELECT o.grp, o.p90_l, o.p90_d, o.p90_l + 1.0 AS op90_l, o.p90_d + 1.0 AS op90_d, f.qty
-                    FROM (
-                        SELECT grp,
-                               approx_percentile(v_long, 0.9, 3) AS p90_l,
-                               approx_percentile(v_double, 0.9, 3) AS p90_d
-                        FROM orders
-                        GROUP BY grp
-                    ) o
-                    JOIN fills f ON f.order_id = o.grp
-                    ORDER BY o.grp, f.qty
-                    """,
+                            SELECT o.grp, o.p90_l, o.p90_d, o.p90_l + 1.0 AS op90_l, o.p90_d + 1.0 AS op90_d, f.qty
+                            FROM (
+                                SELECT grp,
+                                       approx_percentile(v_long, 0.9, 3) AS p90_l,
+                                       approx_percentile(v_double, 0.9, 3) AS p90_d
+                                FROM orders
+                                GROUP BY grp
+                            ) o
+                            JOIN fills f ON f.order_id = o.grp
+                            ORDER BY o.grp, f.qty
+                            """,
                     highPrecisionLateralSql
             );
 
@@ -3886,23 +3886,23 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                                 """);
                 assertSqlCursors(
                         """
-                        SELECT o.grp, o.pl, o.pd, o.plp, o.pdp, f.qty,
-                               CASE WHEN f.qty IS NOT NULL THEN o.pl END AS opl,
-                               CASE WHEN f.qty IS NOT NULL THEN o.pd END AS opd,
-                               CASE WHEN f.qty IS NOT NULL THEN o.plp END AS oplp,
-                               CASE WHEN f.qty IS NOT NULL THEN o.pdp END AS opdp
-                        FROM (
-                            SELECT grp,
-                                   approx_percentile(v_long, $1) AS pl,
-                                   approx_percentile(v_double, $1) AS pd,
-                                   approx_percentile(v_long, $1, 3) AS plp,
-                                   approx_percentile(v_double, $1, 3) AS pdp
-                            FROM orders
-                            GROUP BY grp
-                        ) o
-                        LEFT JOIN fills f ON f.order_id = o.grp
-                        ORDER BY o.grp, f.qty
-                        """,
+                                SELECT o.grp, o.pl, o.pd, o.plp, o.pdp, f.qty,
+                                       CASE WHEN f.qty IS NOT NULL THEN o.pl END AS opl,
+                                       CASE WHEN f.qty IS NOT NULL THEN o.pd END AS opd,
+                                       CASE WHEN f.qty IS NOT NULL THEN o.plp END AS oplp,
+                                       CASE WHEN f.qty IS NOT NULL THEN o.pdp END AS opdp
+                                FROM (
+                                    SELECT grp,
+                                           approx_percentile(v_long, $1) AS pl,
+                                           approx_percentile(v_double, $1) AS pd,
+                                           approx_percentile(v_long, $1, 3) AS plp,
+                                           approx_percentile(v_double, $1, 3) AS pdp
+                                    FROM orders
+                                    GROUP BY grp
+                                ) o
+                                LEFT JOIN fills f ON f.order_id = o.grp
+                                ORDER BY o.grp, f.qty
+                                """,
                         bindSql
                 );
             }
@@ -4351,157 +4351,157 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             final ObjList<SubQueryCase> subQueryCases = new ObjList<>();
             subQueryCases.add(new SubQueryCase(
                     """
-                    SELECT o.grp, o.val, l.qty, l.oval
-                    FROM (SELECT grp, percentile_disc(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                    ORDER BY o.grp, l.qty
-                    """,
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, percentile_disc(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
                     """
-                    grp\tval\tqty\toval
-                    1\t90\t50\t90
-                    1\t90\t200\t90
-                    2\t900\t100\t900
-                    3\t10\tnull\tnull
-                    """
+                            grp\tval\tqty\toval
+                            1\t90\t50\t90
+                            1\t90\t200\t90
+                            2\t900\t100\t900
+                            3\t10\tnull\tnull
+                            """
             ));
             subQueryCases.add(new SubQueryCase(
                     """
-                    SELECT o.grp, o.val, l.qty, l.oval
-                    FROM (SELECT grp, percentile_disc(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                    ORDER BY o.grp, l.qty
-                    """,
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, percentile_disc(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
                     """
-                    grp\tval\tqty\toval
-                    1\t90.0\t50\t90.0
-                    1\t90.0\t200\t90.0
-                    2\t900.0\t100\t900.0
-                    3\t10.0\tnull\tnull
-                    """
+                            grp\tval\tqty\toval
+                            1\t90.0\t50\t90.0
+                            1\t90.0\t200\t90.0
+                            2\t900.0\t100\t900.0
+                            3\t10.0\tnull\tnull
+                            """
             ));
             subQueryCases.add(new SubQueryCase(
                     """
-                    SELECT o.grp, o.val, l.qty, l.oval
-                    FROM (SELECT grp, percentile_cont(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                    ORDER BY o.grp, l.qty
-                    """,
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, percentile_cont(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN 0.9 ELSE 0.1 END) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
                     """
-                    grp\tval\tqty\toval
-                    1\t91.0\t50\t91.0
-                    1\t91.0\t200\t91.0
-                    2\t910.0\t100\t910.0
-                    3\t10.0\tnull\tnull
-                    """
+                            grp\tval\tqty\toval
+                            1\t91.0\t50\t91.0
+                            1\t91.0\t200\t91.0
+                            2\t910.0\t100\t910.0
+                            3\t10.0\tnull\tnull
+                            """
             ));
             subQueryCases.add(new SubQueryCase(
                     """
-                    SELECT o.grp, o.val, l.qty, l.oval
-                    FROM (SELECT grp, percentile_disc(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                    ORDER BY o.grp, l.qty
-                    """,
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, percentile_disc(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
                     """
-                    grp\tval\tqty\toval
-                    1\t[50.0,90.0]\t50\t[50.0,90.0]
-                    1\t[50.0,90.0]\t200\t[50.0,90.0]
-                    2\t[500.0,900.0]\t100\t[500.0,900.0]
-                    3\t[10.0,10.0]\tnull\tnull
-                    """
+                            grp\tval\tqty\toval
+                            1\t[50.0,90.0]\t50\t[50.0,90.0]
+                            1\t[50.0,90.0]\t200\t[50.0,90.0]
+                            2\t[500.0,900.0]\t100\t[500.0,900.0]
+                            3\t[10.0,10.0]\tnull\tnull
+                            """
             ));
             subQueryCases.add(new SubQueryCase(
                     """
-                    SELECT o.grp, o.val, l.qty, l.oval
-                    FROM (SELECT grp, percentile_cont(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                    ORDER BY o.grp, l.qty
-                    """,
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, percentile_cont(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
                     """
-                    grp\tval\tqty\toval
-                    1\t[55.0,91.0]\t50\t[55.0,91.0]
-                    1\t[55.0,91.0]\t200\t[55.0,91.0]
-                    2\t[550.0,910.0]\t100\t[550.0,910.0]
-                    3\t[10.0,10.0]\tnull\tnull
-                    """
+                            grp\tval\tqty\toval
+                            1\t[55.0,91.0]\t50\t[55.0,91.0]
+                            1\t[55.0,91.0]\t200\t[55.0,91.0]
+                            2\t[550.0,910.0]\t100\t[550.0,910.0]
+                            3\t[10.0,10.0]\tnull\tnull
+                            """
             ));
             subQueryCases.add(new SubQueryCase(
                     """
-                    SELECT o.grp, o.val, l.qty, l.oval
-                    FROM (SELECT grp, approx_percentile(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                    ORDER BY o.grp, l.qty
-                    """,
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, approx_percentile(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
                     """
-                    grp\tval\tqty\toval
-                    1\t[51.0,91.0]\t50\t[51.0,91.0]
-                    1\t[51.0,91.0]\t200\t[51.0,91.0]
-                    2\t[511.0,927.0]\t100\t[511.0,927.0]
-                    3\t[10.0,10.0]\tnull\tnull
-                    """
+                            grp\tval\tqty\toval
+                            1\t[51.0,91.0]\t50\t[51.0,91.0]
+                            1\t[51.0,91.0]\t200\t[51.0,91.0]
+                            2\t[511.0,927.0]\t100\t[511.0,927.0]
+                            3\t[10.0,10.0]\tnull\tnull
+                            """
             ));
             subQueryCases.add(new SubQueryCase(
                     """
-                    SELECT o.grp, o.val, l.qty, l.oval
-                    FROM (SELECT grp, approx_percentile(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                    ORDER BY o.grp, l.qty
-                    """,
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, approx_percentile(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
                     """
-                    grp\tval\tqty\toval
-                    1\t[51.5,91.5]\t50\t[51.5,91.5]
-                    1\t[51.5,91.5]\t200\t[51.5,91.5]
-                    2\t[508.0,924.0]\t100\t[508.0,924.0]
-                    3\t[10.0,10.0]\tnull\tnull
-                    """
+                            grp\tval\tqty\toval
+                            1\t[51.5,91.5]\t50\t[51.5,91.5]
+                            1\t[51.5,91.5]\t200\t[51.5,91.5]
+                            2\t[508.0,924.0]\t100\t[508.0,924.0]
+                            3\t[10.0,10.0]\tnull\tnull
+                            """
             ));
             subQueryCases.add(new SubQueryCase(
                     """
-                    SELECT o.grp, o.val, l.qty, l.oval
-                    FROM (SELECT grp, approx_percentile(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END, 4) AS val FROM orders GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                    ORDER BY o.grp, l.qty
-                    """,
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, approx_percentile(v_long, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END, 4) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
                     """
-                    grp\tval\tqty\toval
-                    1\t[50.0,90.0]\t50\t[50.0,90.0]
-                    1\t[50.0,90.0]\t200\t[50.0,90.0]
-                    2\t[500.0,900.0]\t100\t[500.0,900.0]
-                    3\t[10.0,10.0]\tnull\tnull
-                    """
+                            grp\tval\tqty\toval
+                            1\t[50.0,90.0]\t50\t[50.0,90.0]
+                            1\t[50.0,90.0]\t200\t[50.0,90.0]
+                            2\t[500.0,900.0]\t100\t[500.0,900.0]
+                            3\t[10.0,10.0]\tnull\tnull
+                            """
             ));
             subQueryCases.add(new SubQueryCase(
                     """
-                    SELECT o.grp, o.val, l.qty, l.oval
-                    FROM (SELECT grp, approx_percentile(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END, 4) AS val FROM orders GROUP BY grp) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                    ORDER BY o.grp, l.qty
-                    """,
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (SELECT grp, approx_percentile(v_double, CASE WHEN (SELECT count() = 1 FROM params WHERE test_latched_counter()) AND true THEN ARRAY[0.5, 0.9] ELSE ARRAY[0.1, 0.2] END, 4) AS val FROM orders GROUP BY grp) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
                     """
-                    grp\tval\tqty\toval
-                    1\t[50.00146484375,90.00341796875]\t50\t[50.00146484375,90.00341796875]
-                    1\t[50.00146484375,90.00341796875]\t200\t[50.00146484375,90.00341796875]
-                    2\t[500.01171875,900.02734375]\t100\t[500.01171875,900.02734375]
-                    3\t[10.0,10.0]\tnull\tnull
-                    """
+                            grp\tval\tqty\toval
+                            1\t[50.00146484375,90.00341796875]\t50\t[50.00146484375,90.00341796875]
+                            1\t[50.00146484375,90.00341796875]\t200\t[50.00146484375,90.00341796875]
+                            2\t[500.01171875,900.02734375]\t100\t[500.01171875,900.02734375]
+                            3\t[10.0,10.0]\tnull\tnull
+                            """
             ));
             subQueryCases.add(new SubQueryCase(
                     """
-                    SELECT o.grp, o.val, l.qty, l.oval
-                    FROM (
-                        SELECT grp, sum(CASE WHEN v_long >= (SELECT max(v) FROM params WHERE test_latched_counter()) THEN v_long ELSE 0 END) AS val
-                        FROM orders
-                        GROUP BY grp
-                    ) o
-                    LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
-                    ORDER BY o.grp, l.qty
-                    """,
+                            SELECT o.grp, o.val, l.qty, l.oval
+                            FROM (
+                                SELECT grp, sum(CASE WHEN v_long >= (SELECT max(v) FROM params WHERE test_latched_counter()) THEN v_long ELSE 0 END) AS val
+                                FROM orders
+                                GROUP BY grp
+                            ) o
+                            LEFT JOIN LATERAL (SELECT f.qty, o.val AS oval FROM fills f WHERE f.order_id = o.grp) l
+                            ORDER BY o.grp, l.qty
+                            """,
                     """
-                    grp\tval\tqty\toval
-                    1\t450\t50\t450
-                    1\t450\t200\t450
-                    2\t5500\t100\t5500
-                    3\t0\tnull\tnull
-                    """
+                            grp\tval\tqty\toval
+                            1\t450\t50\t450
+                            1\t450\t200\t450
+                            2\t5500\t100\t5500
+                            3\t0\tnull\tnull
+                            """
             ));
             for (int i = 0, n = subQueryCases.size(); i < n; i++) {
                 final SubQueryCase tc = subQueryCases.getQuick(i);

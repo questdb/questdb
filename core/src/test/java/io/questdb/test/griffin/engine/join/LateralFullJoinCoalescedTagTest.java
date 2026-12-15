@@ -2509,7 +2509,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                         JOIN LATERAL (
                             SELECT *
                             FROM (
-                                """ + midProj + """
+                        """ + midProj + """
                                 FROM (SELECT * FROM t2_m WHERE t2_m.k = o.k) a
                                 FULL JOIN t3_m ON a.id = t3_m.id
                             ) mid

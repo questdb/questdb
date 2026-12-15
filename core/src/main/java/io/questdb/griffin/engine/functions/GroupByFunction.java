@@ -302,9 +302,9 @@ public interface GroupByFunction extends Function, Mutable {
      * is a no-op. Overrides bind only the post-init state their getters read, such as symbol table
      * views or runtime-constant percentile parameters.
      *
-     * @param primary          the owner function instance already initialized for this execution
+     * @param primary           the owner function instance already initialized for this execution
      * @param symbolTableSource the owner's symbol table source for this execution
-     * @param executionContext the current SQL execution context
+     * @param executionContext  the current SQL execution context
      */
     default void initShared(
             GroupByFunction primary,

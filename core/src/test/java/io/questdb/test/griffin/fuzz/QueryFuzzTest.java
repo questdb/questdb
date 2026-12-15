@@ -473,35 +473,39 @@ public class QueryFuzzTest extends AbstractCairoTest {
             execute("INSERT INTO l SELECT (x % 5)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20)");
             execute("INSERT INTO r SELECT (x % 5)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(5)");
 
-            final String[] queries = {
-                    // Empty l via interval (BuildChoice picks alternate)
+            final String[] ordinaryThrowsQueries = {
+                    // Empty l via interval (BuildChoice picks alternate; ordinary builds r first and throws)
                     """
                     SELECT count(), count(r.k)
                     FROM l JOIN r ON l.k = r.k
                     WHERE abs(r.lk)::DECIMAL(2,2) <= 1 AND l.ts IN '2099-01-01'""",
-                    // Empty r via interval (BuildChoice picks primary)
-                    """
-                    SELECT count(), count(r.k)
-                    FROM l JOIN r ON l.k = r.k
-                    WHERE abs(l.lk)::DECIMAL(2,2) <= 1 AND r.ts IN '2099-01-01'""",
-                    // Empty r via build-side filter (no BuildChoice)
-                    """
-                    SELECT count(), count(r.k)
-                    FROM l JOIN r ON l.k = r.k
-                    WHERE r.k = -999 AND abs(l.lk)::DECIMAL(2,2) <= 1""",
-                    // Keyed INNER JOIN with empty build via interval
+                    // Keyed INNER JOIN with empty l via interval (ordinary builds r first and throws)
                     """
                     SELECT l.k, count(), count(r.k)
                     FROM l JOIN r ON l.k = r.k
                     WHERE abs(r.lk)::DECIMAL(2,2) <= 1 AND l.ts IN '2099-01-01'
                     GROUP BY l.k"""
             };
+            final String[] bothShortCircuitQueries = {
+                    // Empty r via interval (BuildChoice picks primary; ordinary INNER hash join also
+                    // skips probing l when r's hash table is empty, so both plans return (0, 0))
+                    """
+                    SELECT count(), count(r.k)
+                    FROM l JOIN r ON l.k = r.k
+                    WHERE abs(l.lk)::DECIMAL(2,2) <= 1 AND r.ts IN '2099-01-01'""",
+                    // Empty r via build-side filter (no BuildChoice; ordinary INNER hash join also
+                    // skips probing l when r's hash table is empty, so both plans return (0, 0))
+                    """
+                    SELECT count(), count(r.k)
+                    FROM l JOIN r ON l.k = r.k
+                    WHERE r.k = -999 AND abs(l.lk)::DECIMAL(2,2) <= 1"""
+            };
 
             final QueryRunner runner = new QueryRunner(
                     engine, sqlExecutionContext,
                     true, false, true, false, null, true, new ObjList<>(), null
             );
-            for (String sql : queries) {
+            for (String sql : ordinaryThrowsQueries) {
                 // Confirm the ordinary plan actually throws ImplicitCastException on this query.
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
                 try {
@@ -525,8 +529,32 @@ public class QueryFuzzTest extends AbstractCairoTest {
                                 + (result.getFailure() != null ? result.getFailure().getMessage() : ""),
                         result.isFailed());
             }
-            Assert.assertEquals(queries.length, runner.getFusedAxisRuns());
-            Assert.assertEquals(queries.length, runner.getFusedAxisSelected());
+            for (String sql : bothShortCircuitQueries) {
+                // Both ordinary and fused INNER hash joins short-circuit on the empty build side r.
+                sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+                try {
+                    try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(0L, cursor.getRecord().getLong(0));
+                        Assert.assertEquals(0L, cursor.getRecord().getLong(1));
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                } finally {
+                    sqlExecutionContext.setParallelHashJoinGroupByEnabled(true);
+                }
+
+                final QueryRunner.Result result = runner.run(
+                        new GeneratedQuery(sql, true).withShape(QueryShape.HASH_JOIN_GROUP_BY));
+                Assert.assertFalse(
+                        "matching empty-build short-circuit must succeed, not fail: "
+                                + (result.getFailure() != null ? result.getFailure().getMessage() : ""),
+                        result.isFailed());
+                Assert.assertFalse("matching empty-build short-circuit must not be skipped", result.isSkipped());
+            }
+            final int totalQueries = ordinaryThrowsQueries.length + bothShortCircuitQueries.length;
+            Assert.assertEquals(totalQueries, runner.getFusedAxisRuns());
+            Assert.assertEquals(totalQueries, runner.getFusedAxisSelected());
 
             // LEFT JOIN with an empty build (ON-clause filter empties r) must still probe, so both
             // fused and ordinary throw ImplicitCastException on the probe-side filter.

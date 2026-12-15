@@ -4251,9 +4251,9 @@ public final class WhereClauseParser implements Mutable {
                 }
                 if (bound.isRuntimeConstant()
                         && (!isScanFilterCopy
-                                || (isTimestamp
-                                        ? isNonThrowingMonotonicTimestampBound(outDriver, bound, functionParser.isLastFunctionNonThrowing())
-                                        : functionParser.isLastFunctionNonThrowing()))) {
+                        || (isTimestamp
+                        ? isNonThrowingMonotonicTimestampBound(outDriver, bound, functionParser.isLastFunctionNonThrowing())
+                        : functionParser.isLastFunctionNonThrowing()))) {
                     resolvedBoundFunc = bound;
                     isRetained = true;
                     return BOUND_FUNC;
